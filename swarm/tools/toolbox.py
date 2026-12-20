@@ -57,13 +57,17 @@ _NAME = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 # Thin typed wrappers: Pydantic AI builds each tool's JSON schema from the
 # signature and the docstring, so these are what the model reads.
 
-def bash(command: str) -> str:
+def bash(command: str, timeout: int = 180) -> str:
     """Run a shell command and return its output. On Windows this is cmd.exe.
 
+    If the command exceeds `timeout` seconds, it is automatically promoted to a background task
+    and returns a task_id you can inspect with `bash_status` or stop with `bash_kill`.
+
     Args:
-        command: The command line to run. It is stopped after 180 seconds.
+        command: The command line to run.
+        timeout: Seconds to wait in foreground before moving to background (default 180).
     """
-    return _local.bash(command)
+    return _local.bash(command, timeout=timeout)
 
 
 def powershell(script: str, timeout: int = 180) -> str:

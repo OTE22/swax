@@ -132,9 +132,10 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
                     env: dict[str, str] | None = None) -> str:
     ws = workspace.current()
     ws.killed = False
+    started = time.time()
     proc = subprocess.Popen(
         popen_args, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
-        env=env, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+        env=env, stdin=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     job = _make_win_job(proc)
     ws.proc = proc
@@ -145,50 +146,109 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     dropped_bytes = 0
     capped = False
     hook = ws.output_hook
+    state_lock = threading.Lock()
+    promoted: list[BackgroundTask | None] = [None]
 
     def pump():
         nonlocal captured_bytes, dropped_lines, dropped_bytes, capped
         assert proc.stdout is not None
         for raw_line in proc.stdout:
             line = raw_line.rstrip("\r\n")
+            with state_lock:
+                bg = promoted[0]
+            if bg is not None:
+                with bg.lock:
+                    bg.lines.append(line)
+                    bg.total_lines += 1
+                continue
             if hook:
                 try:
                     hook(line)
                 except Exception:
                     pass
             bsize = len(line.encode("utf-8", "replace")) + 1
-            if not capped and captured_bytes + bsize <= MAX_SHELL_OUTPUT_BYTES:
-                head_lines.append(line)
-                captured_bytes += bsize
-            else:
-                if not capped:
-                    capped = True
-                    # Trim head_lines down to MAX_SHELL_HEAD_LINES so total stays compact
-                    if len(head_lines) > MAX_SHELL_HEAD_LINES:
-                        excess = head_lines[MAX_SHELL_HEAD_LINES:]
-                        del head_lines[MAX_SHELL_HEAD_LINES:]
-                        for ex in excess:
-                            tail_lines.append(ex)
-                if len(tail_lines) == MAX_SHELL_TAIL_LINES:
-                    evicted = tail_lines[0]
-                    dropped_lines += 1
-                    dropped_bytes += len(evicted.encode("utf-8", "replace")) + 1
-                tail_lines.append(line)
+            with state_lock:
+                if not capped and captured_bytes + bsize <= MAX_SHELL_OUTPUT_BYTES:
+                    head_lines.append(line)
+                    captured_bytes += bsize
+                else:
+                    if not capped:
+                        capped = True
+                        if len(head_lines) > MAX_SHELL_HEAD_LINES:
+                            excess = head_lines[MAX_SHELL_HEAD_LINES:]
+                            del head_lines[MAX_SHELL_HEAD_LINES:]
+                            for ex in excess:
+                                tail_lines.append(ex)
+                    if len(tail_lines) == MAX_SHELL_TAIL_LINES:
+                        evicted = tail_lines[0]
+                        dropped_lines += 1
+                        dropped_bytes += len(evicted.encode("utf-8", "replace")) + 1
+                    tail_lines.append(line)
+        # If promoted to background, record finish time & release job handle cleanly when process exits
+        with state_lock:
+            bg = promoted[0]
+        if bg is not None:
+            try:
+                proc.wait()
+            except Exception:
+                pass
+            bg.finished_at = time.time()
+            if bg.job:
+                _close_win_job(bg.job)
+                bg.job = None
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
+    promoted_task: BackgroundTask | None = None
+    timed_out_killed = False
     try:
         proc.wait(timeout=max(1, int(timeout)))
-        timed_out = False
     except subprocess.TimeoutExpired:
-        _kill_tree(proc, job=job)
-        job = None
-        proc.wait()
-        timed_out = True
+        active = [t for t in ws.bg_tasks.values() if t.running]
+        if len(active) < MAX_BG_TASKS:
+            # Claude-style auto-background: promote running process without killing it!
+            ws.bg_counter += 1
+            slug = _safe_slug(label.split()[0] if label else "cmd") or "cmd"
+            tid = f"bg-{ws.bg_counter}-{slug}"
+            task = BackgroundTask(
+                task_id=tid,
+                name=slug,
+                command=label,
+                proc=proc,
+                started=started,
+                job=job,
+            )
+            with state_lock:
+                snapshot_lines = list(head_lines) + list(tail_lines)
+                for ln in snapshot_lines[-BG_LOG_LINES:]:
+                    task.lines.append(ln)
+                task.total_lines = len(snapshot_lines) + dropped_lines
+                promoted[0] = task
+            ws.bg_tasks[tid] = task
+            promoted_task = task
+            job = None  # ownership transferred to BackgroundTask
+        else:
+            _kill_tree(proc, job=job)
+            job = None
+            proc.wait()
+            timed_out_killed = True
     finally:
         ws.proc = None
         if job:
             _close_win_job(job)
+
+    if promoted_task is not None:
+        with state_lock:
+            partial = "\n".join((list(head_lines) + list(tail_lines))[-30:]).strip()
+        head = (
+            f"[Timed out after {timeout}s — moved to background: {promoted_task.task_id} "
+            f"(pid {proc.pid})]\n"
+            f"Use bash_status({promoted_task.task_id!r}) to check output, "
+            f"bash_input({promoted_task.task_id!r}, '...') to send input, or "
+            f"bash_kill({promoted_task.task_id!r}) to stop it."
+        )
+        return f"{head}\n\nPartial output so far:\n{partial}" if partial else head
+
     reader.join(timeout=2)
 
     if capped:
@@ -197,8 +257,8 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
         output = ("\n".join(head_lines) + notice + "\n".join(tail_lines)).strip()
     else:
         output = "\n".join(head_lines).strip()
-    if timed_out:
-        return (output + f"\nCommand timed out after {timeout}s: {label}").strip()
+    if timed_out_killed:
+        return (output + f"\nCommand timed out after {timeout}s (max {MAX_BG_TASKS} background tasks reached): {label}").strip()
     if ws.killed:
         return (output + "\n[stopped by the user]").strip()
     if proc.returncode != 0:
@@ -206,13 +266,13 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     return output
 
 
-def bash(command: str) -> str:
-    """Run a shell command in the session's root (wrapped by the active OS/Docker Sandbox if set)."""
+def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
+    """Run a shell command in the session's root (auto-moves to background if it exceeds `timeout`)."""
     ws = workspace.current()
     if ws.sandbox is not None:
         prep = ws.sandbox.prepare(command, ws.root, kind="bash")
-        return _run_foreground(prep.args, shell=prep.shell, timeout=BASH_TIMEOUT, label=command, env=prep.env)
-    return _run_foreground(command, shell=True, timeout=BASH_TIMEOUT, label=command)
+        return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command, env=prep.env)
+    return _run_foreground(command, shell=True, timeout=timeout, label=command)
 
 
 def powershell(script: str, timeout: int = BASH_TIMEOUT) -> str:

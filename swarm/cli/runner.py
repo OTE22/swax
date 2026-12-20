@@ -349,7 +349,7 @@ class Runner:
             d = event.data
             if event.kind == "perm_request":
                 ui.warn(f"Permission required [{d['req_id']}] {d['tool']} ({d['target'][:80]}): {d['reason']}\n"
-                        f"  Use: /permissions allow-once {d['req_id']}  |  /permissions allow-session {d['req_id']}  |  /permissions deny-req {d['req_id']}")
+                        f"  Use: /permissions allow-once {d['req_id']}  |  allow-session {d['req_id']}  |  always-ask {d['req_id']}  |  deny-session {d['req_id']}  |  deny-req {d['req_id']}")
             return
         if event.session == "board":
             d = event.data

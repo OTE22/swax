@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 PermissionMode = Literal["default", "auto-edit", "plan", "yolo"]
 VALID_MODES = ("default", "auto-edit", "plan", "yolo")
+SessionPolicy = Literal["default", "approved", "always-ask", "deny"]
+VALID_SESSION_POLICIES = ("default", "approved", "always-ask", "deny")
 
 READ_TOOLS = {
     "read_file", "list_dir", "repo_map", "file_info", "grep", "glob",
@@ -89,7 +91,7 @@ class PermissionRequest:
 
 @dataclass
 class PermissionDecision:
-    action: Literal["allow_once", "allow_session", "allow_always", "deny"]
+    action: Literal["allow_once", "allow_session", "allow_always", "always_ask", "deny_session", "deny"]
     rule: str = ""
     reason: str = ""
 
@@ -211,7 +213,7 @@ class QueuePermissionPrompter:
         if entry is None:
             return False
         _, fut = entry
-        if action not in ("allow_once", "allow_session", "allow_always", "deny"):
+        if action not in ("allow_once", "allow_session", "allow_always", "always_ask", "deny_session", "deny"):
             action = "deny"
         if not fut.done():
             fut.set_result(PermissionDecision(action=action, rule=rule, reason=reason))  # type: ignore[arg-type]
@@ -252,12 +254,15 @@ class PermissionPolicy:
     """Production permission engine loaded from `<root>/.agent/permissions.json` + live session rules."""
 
     mode: PermissionMode = "default"
+    session_policy: SessionPolicy = "default"
     root: Path | None = None
     prompter: PermissionPrompter | None = None
     allow_rules: list[str] = field(default_factory=list)
     deny_rules: list[str] = field(default_factory=list)
+    ask_rules: list[str] = field(default_factory=list)
     session_allow: list[str] = field(default_factory=list)
     session_deny: list[str] = field(default_factory=list)
+    session_ask: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.root is not None:
@@ -341,6 +346,8 @@ class PermissionPolicy:
         r = rule.strip()
         if not r:
             return
+        if r in self.session_allow:
+            self.session_allow.remove(r)
         if persist:
             if r not in self.deny_rules:
                 self.deny_rules.append(r)
@@ -348,11 +355,45 @@ class PermissionPolicy:
         elif r not in self.session_deny:
             self.session_deny.append(r)
 
+    def add_ask(self, rule: str, *, persist: bool = False) -> None:
+        """Always prompt before running tools matching `rule` (overrides auto-allow / session allow)."""
+        r = rule.strip()
+        if not r:
+            return
+        if r in self.session_allow:
+            self.session_allow.remove(r)
+        if persist:
+            if r not in self.ask_rules:
+                self.ask_rules.append(r)
+            self.save()
+        elif r not in self.session_ask:
+            self.session_ask.append(r)
+
+    def set_session_policy(self, policy: str) -> SessionPolicy:
+        """Set session-wide execution control: approved | always-ask | deny | default (or reset)."""
+        p = policy.strip().lower().replace("_", "-")
+        if p in ("reset", "clear"):
+            self.session_policy = "default"
+            self.session_allow.clear()
+            self.session_deny.clear()
+            self.session_ask.clear()
+            return self.session_policy
+        if p in ("approve", "allow", "approved"):
+            p = "approved"
+        elif p in ("ask", "always-ask"):
+            p = "always-ask"
+        elif p in ("block", "deny", "denied"):
+            p = "deny"
+        if p not in VALID_SESSION_POLICIES:
+            raise ValueError(f"Session policy must be one of: {', '.join(VALID_SESSION_POLICIES)}, reset")
+        self.session_policy = p  # type: ignore[assignment]
+        return self.session_policy
+
     def evaluate(self, tool: str, args: dict[str, Any], root: Path) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
         """Pure synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
         a = assess_tool(tool, args, root)
 
-        # 1. Explicit DENY rules always win (even in yolo mode)
+        # 1. Explicit DENY rules always win (even in yolo or session-approved mode)
         for rule in (*self.deny_rules, *self.session_deny):
             if matches_rule(rule, a):
                 return "deny", a, f"blocked by deny rule {rule!r}"
@@ -363,11 +404,23 @@ class PermissionPolicy:
                 return "allow", a, "read-only allowed in plan mode"
             return "deny", a, f"blocked in read-only 'plan' mode (switch with /permissions default)"
 
-        # 3. YOLO mode: auto-allow everything not explicitly denied
+        # 3. Explicit ALWAYS-ASK rules force confirmation every time
+        for rule in (*self.ask_rules, *self.session_ask):
+            if matches_rule(rule, a):
+                return "ask", a, f"always-ask rule {rule!r} requires confirmation"
+
+        # 4. Session-wide execution control (approved | always-ask | deny)
+        is_safe_read = a.category == "read" and not a.sensitive_file and not a.outside_workspace
+        if self.session_policy == "deny" and not is_safe_read:
+            return "deny", a, "blocked by session execution policy 'deny' (change with /permissions session ...)"
+        if self.session_policy == "always-ask" and not is_safe_read:
+            return "ask", a, "session execution policy 'always-ask' requires confirmation"
+
+        # 5. YOLO mode: auto-allow everything not explicitly denied or marked always-ask
         if self.mode == "yolo":
             return "allow", a, "yolo mode"
 
-        # 4. High-risk escalations ALWAYS require explicit approval
+        # 6. High-risk escalations ALWAYS require explicit approval
         if a.dangerous_reason:
             return "ask", a, f"DANGEROUS operation detected: {a.dangerous_reason}"
         if a.sensitive_file:
@@ -375,16 +428,20 @@ class PermissionPolicy:
         if a.outside_workspace:
             return "ask", a, f"path resolves outside workspace root: {a.target}"
 
-        # 5. Remote Swax Network send_message already has its own 3-Gate Total Confirm
+        # 7. Session-approved execution (auto-approves non-dangerous workspace tools for this session)
+        if self.session_policy == "approved":
+            return "allow", a, "approved for this session"
+
+        # 8. Remote Swax Network send_message already has its own 3-Gate Total Confirm
         if tool == "send_message" and (a.target.startswith("@") or a.target.startswith("?")):
             return "allow", a, "protected by Swax Network 3-Gate Total Confirm"
 
-        # 6. Explicit ALLOW rules (saved or session)
+        # 9. Explicit ALLOW rules (saved or session)
         for rule in (*self.allow_rules, *self.session_allow):
             if matches_rule(rule, a):
                 return "allow", a, f"allowed by rule {rule!r}"
 
-        # 7. Mode defaults
+        # 10. Mode defaults
         if a.category == "read":
             return "allow", a, "safe workspace read"
         if self.mode == "auto-edit" and a.category == "write" and tool != "delete_path":
@@ -407,22 +464,32 @@ class PermissionPolicy:
         req = PermissionRequest(req_id=uuid.uuid4().hex[:10], tool=tool, args=args,
                                 assessment=assessment, reason=reason)
         decision = await self.prompter.ask_permission(req)
+        rule = decision.rule or assessment.suggested_rule
         if decision.action == "allow_once":
             return True, "approved once", assessment
         if decision.action == "allow_session":
-            self.add_allow(decision.rule or assessment.suggested_rule, persist=False)
-            return True, f"approved for session ({decision.rule or assessment.suggested_rule})", assessment
+            self.add_allow(rule, persist=False)
+            return True, f"approved for session ({rule})", assessment
         if decision.action == "allow_always":
-            self.add_allow(decision.rule or assessment.suggested_rule, persist=True)
-            return True, f"saved allow rule ({decision.rule or assessment.suggested_rule})", assessment
+            self.add_allow(rule, persist=True)
+            return True, f"saved allow rule ({rule})", assessment
+        if decision.action == "always_ask":
+            self.add_ask(rule, persist=False)
+            return True, f"approved once; set to always-ask for session ({rule})", assessment
+        if decision.action == "deny_session":
+            self.add_deny(rule, persist=False)
+            return False, f"denied for session ({rule})", assessment
         return False, decision.reason or "denied by user", assessment
 
     def describe(self) -> dict[str, Any]:
         return {
             "mode": self.mode,
+            "session_policy": self.session_policy,
             "allow_rules": list(self.allow_rules),
             "deny_rules": list(self.deny_rules),
+            "ask_rules": list(self.ask_rules),
             "session_allow": list(self.session_allow),
             "session_deny": list(self.session_deny),
+            "session_ask": list(self.session_ask),
             "config_path": str(self.config_path) if self.config_path else None,
         }

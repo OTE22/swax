@@ -378,7 +378,11 @@ def _dialog_permission(req):
         root.destroy()
 
     tk.Button(btns, text="Deny", command=lambda: choose("deny"), bg=RED, fg="white",
-              relief="flat", padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="right", padx=(6, 0))
+              relief="flat", padx=10, pady=6, font=("Segoe UI", 9, "bold")).pack(side="right", padx=(6, 0))
+    tk.Button(btns, text="Deny Session", command=lambda: choose("deny_session"), bg="#7f1d1d", fg="white",
+              relief="flat", padx=10, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(6, 0))
+    tk.Button(btns, text="Always Ask", command=lambda: choose("always_ask"), bg=CARD, fg="#facc15",
+              relief="flat", padx=10, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(6, 0))
     if not is_danger:
         tk.Button(btns, text="Always Allow (Save)", command=lambda: choose("allow_always"),
                   bg=CARD, fg=ACCENT, relief="flat", padx=10, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(6, 0))

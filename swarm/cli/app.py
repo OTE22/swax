@@ -884,6 +884,17 @@ def cmd_permissions(arg):
         pm.set_mode(sub)
         ui.ok(f"Permission mode set to {sub}.")
         return
+    if sub == "session":
+        if not rest:
+            ui.info(f"Session execution policy: [bold]{pm.session_policy}[/] "
+                    "(change with: /permissions session approved | always-ask | deny | default | reset)")
+            return
+        try:
+            pol = pm.set_session_policy(words[1])
+            ui.ok(f"Session execution policy set to `{pol}`.")
+        except ValueError as exc:
+            ui.warn(str(exc))
+        return
     if sub == "allow" and rest:
         pm.add_allow(rest, persist=True)
         ui.ok(f"Saved allow rule: {rest}")
@@ -892,13 +903,20 @@ def cmd_permissions(arg):
         pm.add_deny(rest, persist=True)
         ui.ok(f"Saved deny rule: {rest}")
         return
-    if sub in ("allow-once", "allow-session", "allow-always", "deny-req") and rest:
+    if sub == "ask" and rest:
+        persist = "--save" in words[1:]
+        rule = " ".join(w for w in words[1:] if w != "--save").strip()
+        if rule:
+            pm.add_ask(rule, persist=persist)
+            ui.ok(f"{'Saved' if persist else 'Session'} always-ask rule: {rule}")
+            return
+    if sub in ("allow-once", "allow-session", "allow-always", "always-ask", "deny-session", "deny-req") and rest:
         req_id = words[1]
         action = "deny" if sub == "deny-req" else sub.replace("-", "_")
         ok = runner.perm_decide(req_id, action)
         ui.ok(f"Recorded {action} for {req_id}.") if ok else ui.warn(f"No pending permission request {req_id!r}.")
         return
-    ui.warn("Usage: /permissions [default|auto-edit|plan|yolo | allow <rule> | deny <rule>]")
+    ui.warn("Usage: /permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny <rule>]")
 
 
 def cmd_guardrails(arg):

@@ -1187,12 +1187,182 @@ def cmd_update(arg):
         ui.set_status(None)
 
 
+_prev_perm_mode: str = "default"
+
+
+def cmd_init(arg):
+    from swarm.cli import power_cmds as _pc
+
+    force = "--force" in arg.split() or "-f" in arg.split()
+    res = _pc.generate_swax_md(runner.harness.workspace.root, force=force)
+    if res["ok"]:
+        ui.ok(f"{res['message']} -> {res['path']}")
+        ui.info("[dim]swax automatically loads SWAX.md into every session and subagent.[/]")
+    else:
+        ui.warn(res["message"])
+
+
+def cmd_doctor(_):
+    from rich.panel import Panel
+    from rich.table import Table
+    from swarm.cli import power_cmds as _pc
+
+    checks = _pc.run_doctor(runner)
+    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+    tbl.add_column("Check", style="bold")
+    tbl.add_column("Status")
+    tbl.add_column("Details")
+    tbl.add_column("Fix / Tip", style="dim")
+    badges = {"ok": "[green]✓ ok[/]", "warn": "[yellow]! warn[/]", "fail": "[red]✗ fail[/]", "info": "[cyan]· info[/]"}
+    for c in checks:
+        tbl.add_row(c["check"], badges.get(c["status"], c["status"]), c["detail"], c["fix"])
+    ui.console.print(Panel(tbl, title="🩺 swax doctor", border_style="bright_cyan"))
+
+
+def cmd_diff(arg):
+    from rich.panel import Panel
+    from rich.syntax import Syntax
+    from swarm.cli import power_cmds as _pc
+
+    words = arg.split()
+    staged = "--staged" in words or "--cached" in words
+    stat = "--stat" in words
+    targets = [w for w in words if not w.startswith("-")]
+    target = targets[0] if targets else ""
+    res = _pc.get_git_diff(runner.harness.workspace.root, staged=staged, stat=stat, target=target)
+    if not res["ok"]:
+        ui.warn(res["message"])
+        return
+    if not res["diff"] and not res["status"]:
+        ui.info("Working tree is clean (no uncommitted changes).")
+        return
+    if res["status"] and not target:
+        ui.info(f"[bold cyan]Git status:[/]\n{res['status']}")
+    if res["diff"]:
+        clipped = "\n".join(res["diff"].splitlines()[:180])
+        if len(res["diff"].splitlines()) > 180:
+            clipped += "\n... (truncated; pass a file path or `--stat` to narrow)"
+        ui.console.print(Panel(Syntax(clipped, "diff", theme="ansi_dark", word_wrap=False),
+                               title=f"± git diff{' --staged' if staged else ''}{' --stat' if stat else ''}",
+                               border_style="cyan"))
+    else:
+        ui.info("No diff hunks for the selected scope (check untracked files in git status above).")
+
+
+def cmd_review(arg):
+    from swarm.cli import power_cmds as _pc
+
+    words = arg.split()
+    staged = "--staged" in words or "--cached" in words
+    bases = [w for w in words if not w.startswith("-")]
+    base = bases[0] if bases else ""
+    prompt, err = _pc.build_review_prompt(runner.harness.workspace.root, staged=staged, base=base)
+    if err or not prompt:
+        ui.warn(err or "Nothing to review.")
+        return
+    ui.ok("Starting senior code review…")
+    start_task(prompt)
+
+
+def cmd_plan(arg):
+    global _prev_perm_mode
+    goal = arg.strip()
+    pm = runner.permissions
+    if goal:
+        if pm.mode != "plan":
+            _prev_perm_mode = pm.mode
+            pm.set_mode("plan")
+        ui.ok("Plan Mode ON (read-only) — designing plan without modifying files.")
+        start_task(
+            "Enter Plan Mode (read-only). Analyze the codebase and produce a crisp, step-by-step "
+            f"implementation plan with exact file paths, risks, and test strategy for:\n\n{goal}"
+        )
+        return
+    if pm.mode == "plan":
+        restore = _prev_perm_mode if _prev_perm_mode != "plan" else "default"
+        pm.set_mode(restore)
+        ui.ok(f"Plan Mode OFF -> permissions restored to `{restore}`.")
+    else:
+        _prev_perm_mode = pm.mode
+        pm.set_mode("plan")
+        ui.ok(f"Plan Mode ON (read-only). Run `/plan` again to restore `{_prev_perm_mode}`.")
+
+
+def cmd_cost(_):
+    from rich.panel import Panel
+    from rich.table import Table
+    from swarm.cli import power_cmds as _pc
+
+    c = _pc.cost_summary(runner)
+    tbl = Table(show_header=False, box=None, pad_edge=False)
+    tbl.add_column("Metric", style="bold cyan")
+    tbl.add_column("Value")
+    tbl.add_row("Model", f"{c['model']}  (${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M)")
+    tbl.add_row("Model calls", str(c["calls"]))
+    tbl.add_row("Tokens", f"in={c['prompt_tokens']:,} · out={c['completion_tokens']:,} · cached={c['cached_tokens']:,} · reasoning={c['reasoning_tokens']:,}")
+    tbl.add_row("Estimated spend", f"[bold green]${c['cost_usd']:.4f}[/]")
+    tbl.add_row("Prompt-cache savings", f"[green]${c['cache_saved_usd']:.4f}[/]")
+    pct = (100.0 * c["context_tokens"] / max(1, c["context_budget"]))
+    tbl.add_row("Context window", f"{c['context_tokens']:,} / {c['context_budget']:,} ({pct:.1f}%)")
+    ui.console.print(Panel(tbl, title="💰 Session Cost & Token Economics", border_style="green"))
+
+
+def cmd_export(arg):
+    from swarm.cli import power_cmds as _pc
+
+    if not runner.harness.history:
+        ui.warn("Nothing in conversation history to export yet.")
+        return
+    words = arg.split()
+    as_json = "--json" in words
+    paths = [w for w in words if not w.startswith("-")]
+    out_arg = paths[0] if paths else None
+    out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json)
+    ui.ok(f"Exported conversation ({len(runner.harness.history)} messages) -> {out_path}")
+
+
+def cmd_status(_):
+    from rich.panel import Panel
+    from rich.table import Table
+    from swarm.cli import power_cmds as _pc
+    from swarm.providers import fast_model_spec
+
+    c = _pc.cost_summary(runner)
+    ws_root = runner.harness.workspace.root
+    rc, branch = _pc._git(ws_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    net = runner.network
+    net_s = f"connected as {net.address} ({net.visibility})" if (net and net.connected) else "offline"
+    mcp_rows = runner.harness.toolbox.mcp.describe()
+    helpers = max(0, len(runner.hub.sessions) - 1)
+    fast = fast_model_spec(getattr(runner.harness, "model_spec", None)) or "off"
+
+    tbl = Table(show_header=False, box=None, pad_edge=False)
+    tbl.add_column("Field", style="bold cyan")
+    tbl.add_column("Value")
+    tbl.add_row("Model / Fast tier", f"{c['model']}  ·  fast={fast}")
+    tbl.add_row("Session ID", runner.session_id or "(unsaved until first turn)")
+    tbl.add_row("Workspace / Git", f"{ws_root}  ·  branch={branch if rc == 0 else 'n/a'}")
+    tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={'on' if runner.sandbox.allow_network else 'off'}")
+    tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode} · guardrails={runner.guardrails.profile}")
+    tbl.add_row("Swarm / MCP / Net", f"helpers={helpers} · mcp={len(mcp_rows)} · swax-net={net_s}")
+    tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · ${c['cost_usd']:.4f} (saved ${c['cache_saved_usd']:.4f})")
+    ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
+
+
 def cmd_exit(_):
     raise SystemExit
 
 
 COMMANDS = {
     "/help":     (cmd_help,     "Show this list",                                          ANY),
+    "/init":     (cmd_init,     "Scan repo & generate SWAX.md project guide: /init [--force]", IDLE),
+    "/doctor":   (cmd_doctor,   "10-point environment, API key, sandbox, rg & MCP health check", ANY),
+    "/status":   (cmd_status,   "Unified session HUD (model, session, git, sandbox, cost)",  ANY),
+    "/diff":     (cmd_diff,     "Show syntax-highlighted git diff: /diff [--staged|--stat|FILE]", ANY),
+    "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>]",   IDLE),
+    "/plan":     (cmd_plan,     "Toggle read-only Plan Mode, or /plan <goal> to plan now",   IDLE),
+    "/cost":     (cmd_cost,     "Show session USD spend, cache savings & model rates",       ANY),
+    "/export":   (cmd_export,   "Export chat transcript: /export [--json] [filename]",       ANY),
     "/steer":    (cmd_steer,    "Change course now; skips tools not yet run: /steer <msg>", BUSY),
     "/btw":      (cmd_btw,      "Add info without interrupting: /btw <msg>",               BUSY),
     "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
@@ -1238,7 +1408,7 @@ COMMANDS = {
 }
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
            "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
-           "/upgrade": "/update",
+           "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 

@@ -32,6 +32,101 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "You can append `--describe` (or `--help`) to ANY slash command, even while the agent is busy.",
     },
+    "/init": {
+        "summary": "Scan the current repository (language, package manifests, test/build scripts, and folder layout) and generate a tailored `SWAX.md` project memory guide (just like Claude Code / Codex `/init`).",
+        "usage": "/init [--force]",
+        "options": [
+            ("--force, -f", "Overwrite an existing `SWAX.md` file instead of keeping it."),
+        ],
+        "examples": [
+            ("/init", "Generate `SWAX.md` in the current project root if it does not exist yet."),
+            ("/init --force", "Regenerate `SWAX.md` from scratch after major repo restructuring."),
+        ],
+        "tips": "`SWAX.md` is automatically loaded into the system prompt of every session and subagent. Use `/remember` to append extra rules anytime.",
+    },
+    "/doctor": {
+        "summary": "Run a 10-point diagnostic health check on your swax environment: Python version, configured API keys, git status, ripgrep (`rg`), `~/.swax` home writability, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.",
+        "usage": "/doctor",
+        "options": [],
+        "examples": [
+            ("/doctor", "Audit your setup and get actionable fix tips for any warning or offline MCP server."),
+        ],
+        "tips": "Aliases: `/diag`, `/health`. API key values are never printed—only which variable names are set.",
+    },
+    "/status": {
+        "summary": "Display a compact unified status HUD for the active session: model & fast tier, session ID, workspace & git branch, sandbox backend, permission & guardrail modes, active helpers, MCP servers, Swax Network state, context fill, and USD spend.",
+        "usage": "/status",
+        "options": [],
+        "examples": [
+            ("/status", "Inspect every active setting and live telemetry counter in one panel."),
+        ],
+        "tips": "Safe to run anytime—even while the agent is busy.",
+    },
+    "/diff": {
+        "summary": "Show a syntax-highlighted `git status` and `git diff` directly inside the terminal with zero LLM token usage.",
+        "usage": "/diff [--staged | --stat | <file>]",
+        "options": [
+            ("--staged, --cached", "Show staged changes in the git index instead of unstaged working-tree edits."),
+            ("--stat", "Show a compact file-change summary instead of full diff hunks."),
+            ("<file>", "Limit the diff output to a specific file or directory path."),
+        ],
+        "examples": [
+            ("/diff", "Inspect all unstaged changes in the current repo."),
+            ("/diff --staged", "Review what is currently staged for commit."),
+            ("/diff --stat", "View a compact summary of changed files and line counts."),
+            ("/diff swarm/harness.py", "Inspect changes in a single file."),
+        ],
+        "tips": "Follow up with `/review` when you want the AI to audit the diff for bugs and security issues.",
+    },
+    "/review": {
+        "summary": "Run a structured senior-engineer code review on your uncommitted changes, staged diff, or branch diff—checking for bugs, race conditions, security flaws, performance regressions, and missing tests.",
+        "usage": "/review [--staged | <base-ref>]",
+        "options": [
+            ("--staged, --cached", "Review only staged changes (`git diff --cached`)."),
+            ("<base-ref>", "Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`)."),
+        ],
+        "examples": [
+            ("/review", "Review all uncommitted changes (falls back to staged changes if working tree is clean)."),
+            ("/review --staged", "Audit staged changes right before committing."),
+            ("/review main", "Review your feature branch diff against `main`."),
+        ],
+        "tips": "The reviewer reports findings grouped by severity (Critical / High / Medium / Low) with `file:line` references and never edits files unless you ask.",
+    },
+    "/plan": {
+        "summary": "Toggle read-only Plan Mode (sets permissions to `plan` and restores your previous mode on the next `/plan`), or pass a goal to enter Plan Mode and immediately draft a step-by-step architecture plan.",
+        "usage": "/plan [<goal>]",
+        "options": [
+            ("<goal>", "Optional task description—switches to `plan` mode and immediately generates a concrete implementation plan."),
+        ],
+        "examples": [
+            ("/plan", "Toggle read-only Plan Mode on or off."),
+            ("/plan Add OAuth2 PKCE login with refresh tokens", "Enter Plan Mode and design the architecture before touching any files."),
+        ],
+        "tips": "In Plan Mode, write and shell tools are blocked structurally by the permission engine so exploration is 100% safe.",
+    },
+    "/cost": {
+        "summary": "Show detailed USD spend, prompt-cache savings, per-million token rates for the active model, token counts, and context window utilization.",
+        "usage": "/cost",
+        "options": [],
+        "examples": [
+            ("/cost", "Inspect estimated session cost and cache savings."),
+        ],
+        "tips": "Pair with `FAST_MODEL` (or `SWAX_AUTO_FAST=1`) in `.env` to cut subagent and compaction costs dramatically.",
+    },
+    "/export": {
+        "summary": "Export the current conversation transcript (user prompts, assistant replies, tool calls, and todos) to a clean Markdown (`.md`) or JSON (`--json`) file.",
+        "usage": "/export [--json] [filename]",
+        "options": [
+            ("--json", "Export full structured Pydantic AI message history and todos as JSON."),
+            ("[filename]", "Output path (relative to workspace or absolute). Defaults to `swax-chat-YYYYMMDD-HHMMSS.md`."),
+        ],
+        "examples": [
+            ("/export", "Save the current conversation to a timestamped Markdown file in the workspace."),
+            ("/export notes/auth-session.md", "Save the transcript to a specific Markdown file."),
+            ("/export --json transcript.json", "Export machine-readable JSON history."),
+        ],
+        "tips": "Works anytime without interrupting or clearing your active conversation.",
+    },
     "/steer": {
         "summary": "Redirect the agent immediately while it is working. Any remaining queued tool calls from the current step are skipped so the agent reads your new instruction right away.",
         "usage": "/steer <new direction>",

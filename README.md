@@ -168,7 +168,19 @@ tests/                         17 offline test suites (146 tests)
 
 ## Core Features & Commands
 
-> Tip: Append `--describe` (or `--help` / `-h`) to **any** slash command inside `swax` (e.g., `/net --describe`, `/guardrails --describe`, `/eval --describe`, `/bench --describe`) for full usage, flags, and examples.
+> Tip: Append `--describe` (or `--help` / `-h`) to **any** slash command inside `swax` (e.g., `/init --describe`, `/doctor --describe`, `/review --describe`, `/plan --describe`, `/net --describe`, `/guardrails --describe`, `/eval --describe`, `/bench --describe`, `/update --describe`) for full usage, flags, and examples.
+
+### 0. Everyday Coding Workflow Commands (Claude Code & Codex Parity)
+| Command | Purpose |
+|---|---|
+| `/init [--force]` | Auto-scans the repo and generates a tailored `SWAX.md` project memory guide |
+| `/doctor` | 10-point health check (Python, API keys, git, `rg`, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
+| `/status` | Unified session HUD (model, fast tier, session ID, git branch, sandbox, permissions, MCP, net, context, cost) |
+| `/diff [--staged\|--stat\|FILE]` | Syntax-highlighted `git status` + `git diff` with zero LLM token usage |
+| `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |
+| `/plan [<goal>]` | Toggles read-only Plan Mode (or plans `<goal>` immediately without modifying files) |
+| `/cost` | Dedicated USD spend, prompt-cache savings, per-1M model rates, and context utilization |
+| `/export [--json] [file]` | Exports the current conversation & todos to clean Markdown or JSON |
 
 ### 1. One-Shot Print Mode (`swax -p`) & Session Resume
 - Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings), and supports persistent session resume (`-c`, `-r <id>`, `--session <name>`):

@@ -1,4 +1,4 @@
-"""SWARM-OF-AGENT - all user-interface code (terminal UI built with rich + prompt_toolkit).
+"""swax - all user-interface code (terminal UI built with rich + prompt_toolkit).
 
 Nothing in here talks to the model or runs tools; agent.py and main.py call these
 functions to show things on screen and to read what the user types.
@@ -24,7 +24,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-APP_NAME = "SWARM-OF-AGENT"
+APP_NAME = "swax"
 PREVIEW_LINES = 12      # tool output lines shown on screen (the model always gets the full output)
 HISTORY_FILE = Path(".agent") / "history.txt"
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()

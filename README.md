@@ -4,10 +4,14 @@ A coding agent in the terminal, built on [Pydantic AI](https://ai.pydantic.dev) 
 Nemotron models through OpenRouter.
 
 ```
-uv run main.py            # nemotron-3.5-super-vl (default)
-uv run main.py ultra      # nemotron-3-ultra
+swax                      # nemotron-3.5-super-vl (default), works on the folder you start it in
+swax ultra                # nemotron-3-ultra
 uv run pytest             # tests, no model calls
 ```
+
+Install the `swax` command once, from this folder: `uv tool install --editable .`
+(editable: it runs this folder's code, so changes apply without reinstalling).
+Inside the project, `uv run swax` and `uv run main.py` work too.
 
 Needs a `.env` with `API_KEY=<your OpenRouter key>`. Type `/help` in the app for the commands.
 

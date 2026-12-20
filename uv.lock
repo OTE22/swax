@@ -1256,9 +1256,9 @@ wheels = [
 ]
 
 [[package]]
-name = "swarm-of-agent"
+name = "swax"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "openai" },
     { name = "prompt-toolkit" },

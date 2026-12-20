@@ -1,5 +1,5 @@
 [project]
-name = "swarm-of-agent"
+name = "swax"
 version = "0.1.0"
 description = "A coding agent in the terminal on Pydantic AI and free Nemotron models"
 readme = "README.md"
@@ -12,6 +12,17 @@ dependencies = [
     "pyyaml>=6.0.1",
     "rich>=15.0.0",
 ]
+
+[project.scripts]
+swax = "swarm.cli.app:main"          # swax [model]   e.g. swax ultra
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "swarm"                # the package folder is swarm/, the command is swax
+module-root = ""
 
 [dependency-groups]
 dev = [

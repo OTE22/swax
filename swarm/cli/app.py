@@ -1,6 +1,6 @@
-"""SWARM-OF-AGENT app: the input loop and all /commands.
+"""swax app: the input loop and all /commands.
 
-Run:  uv run main.py [model]        e.g.  uv run main.py ultra
+Run:  swax [model]        e.g.  swax ultra      (or: uv run main.py [model])
 Type /help inside the app for the command list.
 
 The agent runs on a background loop (see runner.py), so the input line stays

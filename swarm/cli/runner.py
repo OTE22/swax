@@ -23,7 +23,7 @@ SESSION = "main"
 
 
 class Runner:
-    def __init__(self, model: str):
+    def __init__(self, model: str, swarm: bool = False):
         self.verbose = False
         self.totals = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0}
         self._calls: dict[str, tuple[int, int]] = {}      # tool_call_id -> (index, total) of this step
@@ -34,8 +34,8 @@ class Runner:
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
         self.hub = Hub()
-        self.hub.events.subscribe(self.on_event, session=SESSION)
-        self.session = self.call(self.hub.spawn(SESSION, model))   # connects MCP servers once
+        self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
+        self.session = self.call(self.hub.spawn(SESSION, model, coordinator=swarm))   # connects MCP servers once
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
 
@@ -85,13 +85,49 @@ class Runner:
 
     # ----------------------------------------------------------------- events
 
+    def spawn(self, name: str, model: str | None = None, worktree: bool = False):
+        root = self.session.workspace.root
+        return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
+                                        parent=SESSION), timeout=120)
+
+    def send_to(self, name: str, kind: str, text: str = ""):
+        """A command to any session. A prompt returns at once; its progress shows as helper lines."""
+        future = self.hub.send(name, kind, text, sender="user")
+        return future if kind == "prompt" else future.result(30)
+
     def on_event(self, event) -> None:
+        if event.session != SESSION:
+            try:
+                self._on_helper(event)
+            except Exception as exc:
+                ui.warn(f"(display error in {event.session} {event.kind}: {exc})")
+            return
         handler = getattr(self, f"_on_{event.kind}", None)
         if handler:
             try:
                 handler(event.data)
             except Exception as exc:          # a drawing bug must never break the agent run
                 ui.warn(f"(display error in {event.kind}: {exc})")
+
+    def _on_helper(self, e):
+        """One line per notable helper event, so the main panels stay readable."""
+        d, name = e.data, e.session
+        if e.kind == "spawned":
+            where = "own worktree" if d.get("worktree") else "shared folder"
+            ui.show_agent_line(name, "✚", f"started · {d['model']} · {where} {d['root']}")
+        elif e.kind == "turn_start":
+            ui.show_agent_line(name, "▶", f"task from {d['sender']}: {d['prompt']}")
+        elif e.kind == "tool_start":
+            ui.show_agent_line(name, "·", ui.tool_summary(d["tool"], d["args"]), dim=True)
+        elif e.kind == "todos" and d.get("active"):
+            ui.show_agent_line(name, "◐", f"{d['active']} ({d['done']}/{d['total']} done)", dim=True)
+        elif e.kind == "answer":
+            ui.show_agent_line(name, "✓", d["text"] or "(no answer)")
+        elif e.kind in ("stopped", "step_limit", "error", "rejected"):
+            detail = d.get("exc") or d.get("reason") or ""
+            ui.show_agent_line(name, "✗", f"{e.kind} {detail}".strip())
+        elif e.kind == "closed":
+            ui.show_agent_line(name, "■", "closed", dim=True)
 
     def _on_tool_output(self, d):
         ui.tool_output(d["line"])

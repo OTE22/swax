@@ -17,10 +17,11 @@ TIMEOUT = 20
 
 def model(*steps):
     """A fake model that plays `steps` in order. A step is a ModelResponse or an async fn(messages)."""
-    seen = []
+    seen, infos = [], []
 
     async def answer(messages, info):
         seen.append(list(messages))
+        infos.append(info)
         step = steps[min(len(seen), len(steps)) - 1]
         return await step(messages) if callable(step) else step
 
@@ -35,7 +36,7 @@ def model(*steps):
                    for i, p in enumerate(tool_calls)}
 
     fm = FunctionModel(answer, stream_function=stream)
-    fm.seen = seen
+    fm.seen, fm.infos = seen, infos
     return fm
 
 
@@ -258,3 +259,103 @@ def test_each_session_keeps_its_own_todo_list(tmp_path):
     lists, events = run(main())
     assert lists == {"a": "[~] a task", "b": "[~] b task"}
     assert {(e.session, e.data["active"]) for e in events} == {("a", "Doing a"), ("b", "Doing b")}
+
+
+# ------------------------------------------------------------------ swarm ---
+
+def returns(messages, tool):
+    from pydantic_ai.messages import ToolReturnPart
+    return [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart) and p.tool_name == tool]
+
+
+def test_a_coordinator_spawns_delegates_and_collects_the_answer(tmp_path):
+    scout = model(text("found 3 TODOs"))
+    coordinator = model(
+        calls(("spawn_agent", {"name": "scout", "task_role": "You search", "model": "", "worktree": False})),
+        calls(("message_agent", {"name": "scout", "text": "count the TODOs"})),
+        calls(("wait_for_agents", {"names": ["scout"]})),
+        text("scout says 3"),
+    )
+
+    async def main():
+        hub = Hub()
+        events = []
+        hub.events.subscribe(events.append, kinds={"spawned", "turn_start"})
+        coord = await hub.spawn("main", coordinator, root=tmp_path, coordinator=True,
+                                toolbox=Toolbox(local=False, mcp_config=None))
+        coord.harness.model = coordinator
+        real_spawn = hub.spawn
+
+        async def spawn_with_fake_model(name, model_spec, **kw):          # the helper gets its own fake
+            return await real_spawn(name, scout, toolbox=Toolbox(local=False, mcp_config=None), **kw)
+        hub.spawn = spawn_with_fake_model
+        answer = await hub.ask("main", "how many TODOs?")
+        history = coord.harness.history
+        helper_prompt = hub.sessions["scout"].harness.ce.system_prompt()
+        await hub.close()
+        return answer, history, events, helper_prompt
+
+    answer, history, events, helper_prompt = run(main())
+    assert answer == "scout says 3"
+    assert "## scout (done)\nfound 3 TODOs" in returns(history, "wait_for_agents")[0].content
+    assert "spawn_agent" in {t.name for t in coordinator.infos[0].function_tools}
+    assert not {"spawn_agent", "message_agent"} & {t.name for t in scout.infos[0].function_tools}   # no recursion
+    assert "Your role: You search" in helper_prompt
+    spawned = {e.session: e.data for e in events if e.kind == "spawned"}
+    assert spawned["main"]["coordinator"] and spawned["scout"]["parent"] == "main"
+    assert [(e.session, e.data["sender"]) for e in events if e.kind == "turn_start"] == [("main", "user"), ("scout", "main")]
+
+
+def test_agent_tools_refuse_bad_requests(tmp_path):
+    coordinator = model(
+        calls(("message_agent", {"name": "main", "text": "hi"})),                 # itself
+        calls(("message_agent", {"name": "ghost", "text": "hi"})),                # nobody
+        calls(("spawn_agent", {"name": "coder", "worktree": True})),              # tmp_path is no git repo
+        text("ok"),
+    )
+
+    async def main():
+        hub = Hub()
+        coord = await hub.spawn("main", coordinator, root=tmp_path, coordinator=True,
+                                toolbox=Toolbox(local=False, mcp_config=None))
+        await hub.ask("main", "go")
+        history = coord.harness.history
+        await hub.close()
+        return history
+
+    history = run(main())
+    retried = [p.content for p in returns(history, "message_agent") if p.outcome == "retried"]
+    assert "That is you" in retried[0] and "No agent named 'ghost'" in retried[1]
+    assert returns(history, "spawn_agent")[0].content.startswith("Error: could not start coder")
+
+
+def test_worktree_sessions_edit_their_own_copy(tmp_path, monkeypatch):
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=tmp_path,
+                              check=True, capture_output=True, text=True).stdout
+    git("init", "-q", "-b", "main")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    (tmp_path / ".gitignore").write_text(".agent/\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "start")
+
+    async def main():
+        hub = Hub()
+        coder = await hub.spawn("coder", model(calls(("write_file", {"file_path": "app.py", "content": "x = 2\n"})),
+                                               text("edited")), root=tmp_path, worktree=True,
+                                toolbox=Toolbox(mcp_config=None))
+        await hub.ask("coder", "edit app.py")
+        root = coder.workspace.root
+        await hub.close()
+        again = await Hub().spawn("coder", model(text("x")), root=tmp_path, worktree=True,
+                                  toolbox=Toolbox(local=False, mcp_config=None))
+        await again.harness.__aexit__(None, None, None)
+        return root, again.workspace.root
+
+    root, reused = run(main())
+    assert root == (tmp_path / ".agent" / "worktrees" / "coder").resolve() and reused == root
+    assert (root / "app.py").read_text() == "x = 2\n" and (tmp_path / "app.py").read_text() == "x = 1\n"
+    assert "swax/coder" in git("branch", "--list", "swax/*")
+    assert git("status", "--porcelain") == ""                              # the main checkout is untouched

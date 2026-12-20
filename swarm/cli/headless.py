@@ -1,11 +1,12 @@
 """swax --headless: drive the Hub with JSON lines. Nothing but JSON is written to stdout.
 
-    swax --headless [model] [--root DIR] [--events kind,kind]
+    swax --headless [model] [--root DIR] [--events kind,kind] [--swarm]
 
 stdin, one per line (a line that isn't JSON is a prompt to "main"):
     {"id": "1", "kind": "prompt", "text": "fix the test"}            to defaults to "main"
     {"id": "2", "to": "main", "kind": "steer", "text": "use pytest"}  also btw followup stop compact clear model close
     {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "root": "E:/copy"}
+         optional: "worktree": true (own git worktree), "coordinator": true (agent tools), "role": "..."
     {"id": "4", "kind": "sessions"}
     {"id": "5", "kind": "shutdown"}                                   stop everything and exit
 
@@ -78,9 +79,9 @@ class Headless:
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    async def run(self, model: Any, root: str | None = None) -> int:
+    async def run(self, model: Any, root: str | None = None, swarm: bool = False) -> int:
         self.hub.events.subscribe(self.on_event)
-        await self.hub.spawn("main", model, root=root)
+        await self.hub.spawn("main", model, root=root, coordinator=swarm)
         loop, queue = asyncio.get_running_loop(), asyncio.Queue()
         threading.Thread(target=self._read_lines, args=(loop, queue), daemon=True, name="stdin").start()
         while (line := await queue.get()) is not None:
@@ -116,7 +117,8 @@ class Headless:
                 return None
             if kind == "spawn":
                 session = await self.hub.spawn(msg["name"], msg.get("model", "super-vl"), root=msg.get("root"),
-                                               budget=msg.get("budget"))
+                                               budget=msg.get("budget"), worktree=bool(msg.get("worktree")),
+                                               coordinator=bool(msg.get("coordinator")), role=msg.get("role", ""))
                 self.reply(rid, {"name": session.name, "model": session.harness.model_name,
                                  "root": str(session.workspace.root)})
                 return None
@@ -129,14 +131,14 @@ class Headless:
         return None
 
 
-def main(model: Any, root: str | None = None, events: set[str] | None = None) -> int:
+def main(model: Any, root: str | None = None, events: set[str] | None = None, swarm: bool = False) -> int:
     for stream in (sys.stdout, sys.stdin):
         try:
             stream.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
     try:
-        return asyncio.run(Headless(sys.stdin, sys.stdout, events).run(model, root))
+        return asyncio.run(Headless(sys.stdin, sys.stdout, events).run(model, root, swarm))
     except KeyboardInterrupt:
         return 130
     except Exception as exc:                        # e.g. a missing API key: say so on stderr

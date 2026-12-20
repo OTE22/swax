@@ -487,6 +487,35 @@ def show_answer(content):
                         border_style="green", padding=(1, 2)))
 
 
+_AGENT_COLOURS = ["cyan", "green", "magenta", "yellow", "bright_blue", "bright_red"]
+
+
+def _agent_colour(name):
+    return _AGENT_COLOURS[sum(map(ord, name)) % len(_AGENT_COLOURS)]
+
+
+def tool_summary(name, args):
+    style = TOOL_STYLES.get(name, TOOL_STYLES["_"])
+    return f"{style['icon']} {name}  {_fit(_tool_label(name, args), 70)}"
+
+
+def show_agent_line(name, icon, text, dim=False):
+    """One line of a helper agent's activity, under the main agent's panels."""
+    text = " ".join(str(text).split())
+    console.print(Text.assemble((f"  ⟫ {name} ", f"bold {_agent_colour(name)}"), (f"{icon} ", _agent_colour(name)),
+                                (_fit(text, 150), "dim" if dim else "")))
+
+
+def show_agents(rows):
+    """/agents: every session in the hub."""
+    table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD)
+    for col in ("agent", "model", "state", "folder"):
+        table.add_column(col, overflow="fold")
+    for r in rows:
+        table.add_row(Text(r["name"], style=f"bold {_agent_colour(r['name'])}"), r["model"], r["state"], r["root"])
+    console.print(table)
+
+
 def show_todos(todos):
     """The agent's plan: done, the one in progress, still to do."""
     if not todos:

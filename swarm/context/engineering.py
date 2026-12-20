@@ -62,7 +62,7 @@ from swarm.context.todos import Todo, TodoList
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
 LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills",
-               "write_todos"}
+               "write_todos", "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent"}
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
 MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
 MAX_COPY_BYTES = 200_000    # files the agent sees are kept as text up to this size, to diff later

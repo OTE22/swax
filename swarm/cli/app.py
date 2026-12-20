@@ -109,6 +109,71 @@ def cmd_usage(_):
     ui.show_usage(runner.totals, len(runner.harness.history))
 
 
+def cmd_spawn(arg):
+    words = arg.split()
+    if not words:
+        ui.warn("Usage: /spawn <name> [model] [--worktree]")
+        return
+    worktree = "--worktree" in words
+    words = [w for w in words if w != "--worktree"]
+    try:
+        session = runner.spawn(words[0], words[1] if len(words) > 1 else None, worktree)
+    except Exception as exc:
+        ui.error(f"Could not start {words[0]}: {exc}")
+        return
+    ui.ok(f"{session.name} is ready. Give it work with /to {session.name} <task>.")
+
+
+def cmd_agents(_):
+    rows = []
+    for s in runner.hub.sessions.values():
+        active = s.harness.ce.todos.active_form()
+        state = ("working" + (f": {active}" if active else "")) if s.busy else f"idle {s.last_outcome}".strip()
+        rows.append({"name": s.name + (" (you talk to it)" if s.name == "main" else ""),
+                     "model": s.harness.model_name, "state": state, "root": str(s.workspace.root)})
+    ui.show_agents(rows)
+
+
+TO_KINDS = {"/steer": "steer", "/btw": "btw", "/followup": "followup", "/stop": "stop"}
+
+
+def cmd_to(arg):
+    name, _, text = arg.partition(" ")
+    word, _, rest = text.strip().partition(" ")
+    kind = TO_KINDS.get(word)
+    text = rest.strip() if kind else text.strip()
+    kind = kind or "prompt"
+    if not name or (not text and kind != "stop"):
+        ui.warn("Usage: /to <agent> <task>   or   /to <agent> /steer|/btw|/followup <msg>   or   /to <agent> /stop")
+        return
+    if name == "main":
+        ui.warn("Type to main directly.")
+        return
+    try:
+        result = runner.send_to(name, kind, text)
+    except Exception as exc:
+        ui.error(str(exc))
+        return
+    if kind == "prompt":
+        def done(f):
+            if f.exception():
+                ui.error(f"{name}: {f.exception()}")
+        result.add_done_callback(done)
+    elif kind != "stop" and not result:
+        ui.warn(f"{name} is idle, so nothing was queued. Send it a task: /to {name} <task>")
+
+
+def cmd_close(arg):
+    name = arg.strip()
+    if not name or name == "main":
+        ui.warn("Usage: /close <agent>  (not main)")
+        return
+    try:
+        runner.send_to(name, "close")
+    except Exception as exc:
+        ui.error(str(exc))
+
+
 def cmd_todos(_):
     ui.show_todos(runner.ce.todos.to_dicts())
 
@@ -175,13 +240,17 @@ COMMANDS = {
     "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
+    "/spawn":    (cmd_spawn,    "Start a helper agent: /spawn <name> [model] [--worktree]",  ANY),
+    "/agents":   (cmd_agents,   "Every agent: model, state, folder",                      ANY),
+    "/to":       (cmd_to,       "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
+    "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
     "/todos":    (cmd_todos,    "The agent's todo list: done, in progress, still to do",   ANY),
     "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
     "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
     "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
-ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
+ALIASES = {"/sessions": "/agents", "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 
 
@@ -280,6 +349,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
     parser.add_argument("model", nargs="?", default="super-vl",
                         help="super-vl (default), ultra, openai:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("--swarm", action="store_true",
+                        help="main becomes a coordinator: it can spawn helper agents and delegate to them")
     parser.add_argument("--headless", action="store_true",
                         help="no screen: JSON commands on stdin, JSON events and replies on stdout")
     parser.add_argument("--root", help="headless: the folder the main session works in (default: here)")
@@ -293,8 +364,8 @@ def main(argv=None):
     if args.headless:
         from swarm.cli import headless
         events = {k.strip() for k in args.events.split(",") if k.strip()} if args.events else None
-        sys.exit(headless.main(args.model, args.root, events))
-    runner = Runner(args.model)
+        sys.exit(headless.main(args.model, args.root, events, swarm=args.swarm))
+    runner = Runner(args.model, swarm=args.swarm)
     try:
         show_banner()
         main_interactive() if ui.INTERACTIVE else main_piped()

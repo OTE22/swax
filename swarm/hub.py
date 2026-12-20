@@ -17,6 +17,11 @@
 The agents mostly wait on the network, so one loop runs them all at once. A turn is
 a task of its own, so a session keeps reading its mailbox while it works: steer,
 btw, followup and stop reach it mid-turn.
+
+A coordinator session (coordinator=True) also gets the agent tools (swarm/tools/agents.py),
+so the model itself can spawn helpers, message them and wait for their answers.
+worktree=True gives a session its own git worktree in <repo>/.agent/worktrees/<name>
+on branch swax/<name>, so parallel coders never edit the same files.
 """
 
 from __future__ import annotations
@@ -27,9 +32,12 @@ from pathlib import Path
 from typing import Any
 
 from swarm.bus import Command, EventBus, MessageBus
-from swarm.harness import Harness
+from swarm.harness import Harness, base_prompt
+from swarm.tools import agents
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
+
+OUTCOMES = {"done", "stopped", "step_limit", "error"}
 
 
 class SessionBusy(RuntimeError):
@@ -41,6 +49,8 @@ class Session:
         self.hub, self.name, self.harness, self.mailbox = hub, name, harness, mailbox
         self.turn: asyncio.Task | None = None
         self.serving: asyncio.Task | None = None
+        self.last_outcome = ""                 # done, stopped, step_limit or error: how the last turn ended
+        self.parent: str | None = None         # the coordinator that spawned it
 
     @property
     def busy(self) -> bool:
@@ -136,20 +146,43 @@ class Hub:
         self.sessions: dict[str, Session] = {}
 
     async def spawn(self, name: str, model: str | object = "super-vl", *, root: str | Path | None = None,
-                    budget: int | None = None, toolbox: Toolbox | None = None,
-                    prompt: str | None = None) -> Session:
-        """Start a session on the running loop. root=None works in the process's working directory."""
+                    budget: int | None = None, toolbox: Toolbox | None = None, prompt: str | None = None,
+                    worktree: bool = False, coordinator: bool = False, role: str = "",
+                    parent: str | None = None) -> Session:
+        """Start a session on the running loop.
+
+        root=None works in the process's working directory. worktree=True works in a new git
+        worktree of the repo at root instead. coordinator=True adds the agent tools.
+        """
+        name = Workspace(name=name).name                  # the same normalized name everywhere
         if name in self.sessions:
             raise ValueError(f"a session named {name!r} already exists")
+        if worktree:
+            root = await asyncio.to_thread(make_worktree, root or Path.cwd(), name)
         ws = Workspace(root, name)
         ws.output_hook = lambda line: self.events.publish(name, "tool_output", {"line": line})
-        harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt,
-                          listener=lambda kind, data: self.events.publish(name, kind, data))
+        toolbox = toolbox or Toolbox(mcp_config=ws.root / ".agent" / "mcp.json")
+        if coordinator:
+            toolbox.add_toolset("agents", agents.agent_toolset(self, name), agents.TOOL_NAMES)
+        if prompt is None and (role or coordinator):
+            prompt = "\n\n".join(filter(None, [base_prompt(ws.root), role and f"Your role: {role}",
+                                                 coordinator and agents.COORDINATOR_PROMPT]))
+        holder: list[Session] = []
+
+        def listener(kind, data):
+            if kind in OUTCOMES and holder:
+                holder[0].last_outcome = kind
+            self.events.publish(name, kind, data)
+
+        harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt, listener=listener)
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name))
+        session.parent = parent
+        holder.append(session)
         self.sessions[name] = session
         session.serving = asyncio.create_task(session.serve(), name=f"serve-{name}")
-        self.events.publish(name, "spawned", {"model": harness.model_name, "root": str(ws.root)})
+        self.events.publish(name, "spawned", {"model": harness.model_name, "root": str(ws.root),
+                                              "worktree": worktree, "coordinator": coordinator, "parent": parent})
         return session
 
     def send(self, to: str, kind: str, text: str = "", *, sender: str = "user", **data) -> concurrent.futures.Future:
@@ -165,3 +198,29 @@ class Hub:
         names = [name] if name else list(self.sessions)
         waits = [asyncio.wrap_future(self.send(n, "close")) for n in names if n in self.sessions]
         await asyncio.gather(*waits, return_exceptions=True)
+
+
+def make_worktree(root: str | Path, name: str) -> Path:
+    """<repo>/.agent/worktrees/<name> on branch swax/<name>, from HEAD. Reused if it exists."""
+    import subprocess
+
+    def git(*args, cwd):
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+        return r.stdout.strip()
+
+    top = Path(git("rev-parse", "--show-toplevel", cwd=root)).resolve()
+    path = top / ".agent" / "worktrees" / name
+    if (path / ".git").exists():
+        return path
+    branch = f"swax/{name}"
+    exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=top,
+                            capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if exists:
+        git("worktree", "add", str(path), branch, cwd=top)
+    else:
+        git("worktree", "add", "-b", branch, str(path), "HEAD", cwd=top)
+    return path

@@ -21,5 +21,8 @@ wheels/
 # Agent scratchpad (saved tool outputs, plan.md)
 .agent/scratch/
 
+# Git worktrees of helper agents (their work is on branches swax/<name>)
+.agent/worktrees/
+
 # Test cache
 .pytest_cache/

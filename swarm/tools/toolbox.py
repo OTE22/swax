@@ -201,6 +201,14 @@ class Toolbox:
         self.sources[name] = source
         return source
 
+    def add_toolset(self, name: str, toolset: AbstractToolset, tool_names: list[str]) -> ToolSource:
+        """Built-in tools from inside swax (e.g. the agent tools), without a name prefix."""
+        if name in self.sources:
+            raise ValueError(f"a tool source named {name!r} already exists")
+        source = ToolSource(name, "local", "built-in", toolset, list(tool_names))
+        self.sources[name] = source
+        return source
+
     # -- what the agent gets ------------------------------------------------
 
     def toolsets(self) -> list[AbstractToolset]:

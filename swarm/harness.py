@@ -65,8 +65,9 @@ class Harness:
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")))
         # One tool at a time: /steer can skip the rest, and the live panel shows one tool.
+        # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
-                           max_tool_concurrency=1)
+                           max_tool_concurrency=1, retries=3)
         self.history: list[ModelMessage] = []
 
     def _emit(self, kind: str, data: dict) -> None:

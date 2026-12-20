@@ -6,6 +6,7 @@ Nemotron models through OpenRouter.
 ```
 swax                      # nemotron-3.5-super-vl (default), works on the folder you start it in
 swax ultra                # nemotron-3-ultra
+swax --swarm              # main can spawn helper agents and delegate to them
 swax --headless           # no screen: JSON lines in and out, for scripts and other programs
 uv run pytest             # tests, no model calls
 ```
@@ -35,6 +36,7 @@ swarm/
     toolbox.py          local tools + MCP servers (stdio and http, .agent/mcp.json)
     local.py            bash, read_file, write_file, str_replace
     search.py           grep, glob
+    agents.py           spawn_agent, message_agent, wait_for_agents ... for a coordinator session
   cli/                  what YOU see
     app.py              input loop and /commands
     runner.py           the terminal as one Hub client: commands in, events → panels
@@ -70,6 +72,28 @@ await hub.close()
 Each session's tools, bash, scratch folder and `/stop` stay inside its own `root`. Two sessions on
 the same folder will edit the same files, so give parallel coders separate folders or git worktrees.
 
+### Swarm: agents that delegate
+
+With `swax --swarm` (or `"coordinator": true` on a headless spawn) the main session gets five agent
+tools and runs the swarm itself:
+
+| tool              | what it does                                                                   |
+|-------------------|--------------------------------------------------------------------------------|
+| `spawn_agent`     | start a helper (same model unless given one); its own git worktree by default |
+| `message_agent`   | give it a task, or steer / btw / followup it; returns at once                  |
+| `wait_for_agents` | wait for their turns to end and get their answers                              |
+| `list_agents`     | every agent, its model, folder and what it is doing                            |
+| `close_agent`     | end a helper; its worktree and branch stay                                     |
+
+A helper never gets these tools, so it can't start more agents (at most 6 in all). A helper with a
+worktree works in `<repo>/.agent/worktrees/<name>` on branch `swax/<name>`, started from the last
+commit, so parallel coders never touch the same files. Review its work with `git diff main swax/<name>`
+and merge it yourself; remove the worktree with `git worktree remove .agent/worktrees/<name>`.
+
+You can drive helpers by hand too: `/spawn <name> [model] [--worktree]`, `/to <name> <task>`
+(or `/to <name> /steer <msg>`), `/agents`, `/close <name>`. Helper activity shows as one line per step
+under the main agent's panels.
+
 ### swax --headless
 
 `swax --headless [model] [--root DIR] [--events kind,kind]` reads one JSON command per line on stdin
@@ -79,7 +103,7 @@ written to stdout; errors go to stderr. A line that isn't JSON is a prompt to `m
 ```
 in   {"id": "1", "kind": "prompt", "text": "fix the failing test"}          "to" defaults to "main"
 in   {"id": "2", "kind": "steer", "text": "use pytest"}                     btw followup stop compact clear model close
-in   {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "root": "E:/copy"}
+in   {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "worktree": true}
 in   {"id": "4", "to": "scout", "kind": "prompt", "text": "list the TODOs"}
 in   {"id": "5", "kind": "sessions"}        {"kind": "shutdown"}
 out  {"type": "event", "session": "main", "kind": "tool_output", "seq": 7, "time": ..., "data": {"line": "..."}}

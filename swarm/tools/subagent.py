@@ -136,7 +136,13 @@ async def run_subagent(
 
     sub_id = f"sub-{uuid.uuid4().hex[:6]}"
     started = time.perf_counter()
-    resolved_model = model if model is not None else (os.environ.get("SWAX_SUBAGENT_MODEL") or parent.model)
+    if model is not None:
+        resolved_model = model
+    else:
+        from swarm.providers import fast_model_spec
+        env_sub = (os.environ.get("SWAX_SUBAGENT_MODEL") or "").strip()
+        fast_sub = fast_model_spec(getattr(parent, "model_spec", None)) if mode == "explore" else None
+        resolved_model = env_sub or fast_sub or parent.model
 
     # Inherits parent's root & OS/Docker sandbox, with an isolated disposable scratch folder
     sub_ws = Workspace(root=parent.workspace.root, name=sub_id, sandbox=parent.workspace.sandbox)
@@ -157,7 +163,7 @@ async def run_subagent(
         include_skills_tool=True,
         include_todos=False,                # structurally withholds write_todos!
         max_steps=max_turns,
-        max_tool_concurrency=4 if mode == "explore" else 1,  # parallel read-only tool batches!
+        max_tool_concurrency=6 if mode == "explore" else 1,  # parallel read-only tool batches!
         permissions=parent.ce.permissions,  # same PermissionPolicy: never a privilege escalation!
         guardrails=parent.guardrails,       # same GuardrailEngine: never a guardrail bypass!
     )

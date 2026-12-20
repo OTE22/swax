@@ -465,8 +465,14 @@ class Runner:
         ui.info("changed outside the agent: " + ", ".join(names[:6]) + (" …" if len(names) > 6 else ""))
 
     def _on_thinking(self, d):
+        ui.stream_end()
         doing = self.active or "Thinking"
         ui.set_status(f"{doing}… (step {d['step']})")
+
+    def _on_text_delta(self, d):
+        delta = d.get("delta", "")
+        if delta:
+            ui.stream_delta(delta)
 
     def _on_todos(self, d):
         self.active = d["active"]
@@ -474,14 +480,17 @@ class Runner:
             ui.show_todos(d["todos"])
 
     def _on_step(self, d):
+        was_streamed = ui.stream_end()
         calls = d["calls"]
         self._calls = {c["id"]: (i, len(calls)) for i, c in enumerate(calls, 1)}
         ui.show_step(d["step"], len(calls))
-        if d["text"]:
+        if d["text"] and not was_streamed:
             ui.show_thought(d["text"])
 
     def _on_answer(self, d):
-        ui.show_answer(d["text"] or "_(no answer)_")
+        was_streamed = ui.stream_end()
+        if not was_streamed:
+            ui.show_answer(d["text"] or "_(no answer)_")
 
     def _on_tool_start(self, d):
         index, total = self._calls.get(d["id"], (1, 1))

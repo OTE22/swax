@@ -376,7 +376,17 @@ class Sandbox:
             self.mode = m  # type: ignore[assignment]
         if not self._probe:
             if self.lazy and self.mode in ("auto", "os", "workspace", "off", "bubblewrap", "seatbelt"):
-                self.refresh(check_docker=False)
+                kind = os_kind(self.platform_name)
+                native_default = "win-job" if kind == "windows" else "workspace"
+                self._probe = {
+                    "os": kind,
+                    "workspace_root": str(self.workspace_root) if self.workspace_root is not None else "",
+                    "backends": {"docker": {"available": False, "detail": "skipped"}},
+                    "native_default": native_default,
+                    "docker_ready": False,
+                    "gvisor_ready": False,
+                    "microvm_auto_ready": False,
+                }
             else:
                 self.refresh(check_docker=True)
         else:

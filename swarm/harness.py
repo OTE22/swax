@@ -44,7 +44,7 @@ from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
-from swarm.providers import ALIASES, display_name, make_model
+from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
 from swarm.security.guardrails import GuardrailEngine
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
@@ -92,21 +92,31 @@ class Harness:
                  workspace: Workspace | None = None, prompt: str | None = None,
                  sandboxed: bool = False, include_skills_tool: bool = True,
                  include_todos: bool = True, max_steps: int = MAX_STEPS,
-                 max_tool_concurrency: int = 1,
+                 max_tool_concurrency: int = 6,
                  permissions: Any = None, guardrails: Any = None,
                  status_provider: Callable[[], list[str]] | None = None):
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
         self.max_steps = max(1, int(max_steps))
+        self.model_spec = model if isinstance(model, str) else None
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
+        summary_model = None
+        if isinstance(model, str):
+            fspec = fast_model_spec(model)
+            if fspec:
+                try:
+                    summary_model = make_model(fspec)
+                except Exception:
+                    summary_model = None
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
                                           mcp_config=None if sandboxed else self.workspace.root / ".agent" / "mcp.json")
         self.hooks = None if sandboxed else HookManager(self.workspace.root)
         self.guardrails = None if sandboxed else (guardrails if guardrails is not None else GuardrailEngine(root=self.workspace.root))
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")),
+                                     summary_model=summary_model,
                                      sandboxed=sandboxed, include_skills_tool=include_skills_tool,
                                      include_todos=include_todos, permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,

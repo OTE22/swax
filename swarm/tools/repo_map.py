@@ -8,9 +8,12 @@ cached incrementally by `(path, mtime)` so repeat lookups are near-instant.
 from __future__ import annotations
 
 import ast
+import json
+import os
 import re
 from pathlib import Path
 
+from swarm import paths as _paths
 from swarm import workspace
 
 SKIP_DIRS = {
@@ -18,7 +21,57 @@ SKIP_DIRS = {
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", ".next", "target",
 }
 
-_SYMBOL_CACHE: dict[tuple[str, float], list[str]] = {}
+_SYMBOL_CACHE: dict[tuple[str, int, int], list[str]] = {}
+_DISK_LOADED = False
+_DISK_CACHE: dict[str, dict] = {}
+_DISK_DIRTY = False
+
+
+def _repo_cache_path() -> Path:
+    return _paths.swax_home() / "cache" / "repo_map.json"
+
+
+def _ensure_disk_loaded() -> None:
+    global _DISK_LOADED, _DISK_CACHE
+    if _DISK_LOADED:
+        return
+    _DISK_LOADED = True
+    try:
+        p = _repo_cache_path()
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                _DISK_CACHE = raw
+    except Exception:
+        _DISK_CACHE = {}
+
+
+def _flush_disk_cache() -> None:
+    global _DISK_DIRTY
+    if not _DISK_DIRTY:
+        return
+    _DISK_DIRTY = False
+    try:
+        p = _repo_cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # Cap disk cache size to 5,000 files so it stays tiny and fast to load
+        if len(_DISK_CACHE) > 5000:
+            for k in list(_DISK_CACHE.keys())[:-4000]:
+                _DISK_CACHE.pop(k, None)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_DISK_CACHE, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
+def reset_cache() -> None:
+    """Clear in-memory symbol caches (used in benchmarks/tests)."""
+    global _DISK_LOADED, _DISK_DIRTY
+    _SYMBOL_CACHE.clear()
+    _DISK_CACHE.clear()
+    _DISK_LOADED = False
+    _DISK_DIRTY = False
 
 _TS_JS_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
@@ -98,15 +151,28 @@ def _extract_regex(text: str, ext: str) -> list[str]:
 
 
 def extract_symbols(file_path: Path) -> list[str]:
+    global _DISK_DIRTY
     try:
         st = file_path.stat()
     except OSError:
         return []
     if st.st_size > 512_000:
         return []
-    key = (str(file_path.resolve()), st.st_mtime)
+    resolved = str(file_path.resolve())
+    key = (resolved, st.st_mtime_ns, st.st_size)
     if key in _SYMBOL_CACHE:
         return _SYMBOL_CACHE[key]
+    _ensure_disk_loaded()
+    cached = _DISK_CACHE.get(resolved)
+    if (
+        cached
+        and cached.get("mtime_ns") == st.st_mtime_ns
+        and cached.get("size") == st.st_size
+        and isinstance(cached.get("syms"), list)
+    ):
+        syms = cached["syms"]
+        _SYMBOL_CACHE[key] = syms
+        return syms
     try:
         text = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -114,6 +180,8 @@ def extract_symbols(file_path: Path) -> list[str]:
     ext = file_path.suffix.lower()
     syms = _extract_python(text) if ext == ".py" else _extract_regex(text, ext)
     _SYMBOL_CACHE[key] = syms
+    _DISK_CACHE[resolved] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "syms": syms}
+    _DISK_DIRTY = True
     return syms
 
 
@@ -166,6 +234,7 @@ def repo_map(path: str = ".", max_files: int = 60, max_chars: int = 12_000) -> s
         total_chars += len(block)
         shown_files += 1
 
+    _flush_disk_cache()
     if shown_files == 0:
         return f"No supported source symbols found in {path}."
     return "\n".join(lines)

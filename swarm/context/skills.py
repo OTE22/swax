@@ -8,6 +8,7 @@ Because global skills live in the user's PC home directory, running `swax` from 
 folder on the machine automatically has access to all installed global skills.
 """
 
+import json
 import math
 import os
 import re
@@ -15,17 +16,40 @@ import threading
 import warnings
 from pathlib import Path
 
-import yaml
-
 from swarm import paths as _paths
 from swarm import workspace
 
 HOME_SKILLS = Path.home() / ".agents" / "skills"
+_FRONTMATTER_READ_BYTES = 8192
 
 
 def _include_home():
     # Set INCLUDE_HOME_SKILLS=0 in .env to load only the project's skills (much smaller prompt)
     return os.environ.get("INCLUDE_HOME_SKILLS", "1") != "0"
+
+
+def _fast_parse_simple_yaml(block_lines: list[str]) -> dict | None:
+    """Fast-path parser for flat `key: value` frontmatter; returns None to fall back to PyYAML."""
+    out: dict = {}
+    for raw in block_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw[0] in (" ", "\t") or stripped.startswith("- "):
+            return None  # nested or list structure -> use PyYAML
+        colon = raw.find(":")
+        if colon <= 0:
+            return None
+        key = raw[:colon].strip()
+        val = raw[colon + 1:].strip()
+        if not key or val in ("|", ">", "|-", ">-", "|+", ">+"):
+            return None
+        if val.startswith(("{", "[", "&", "*")):
+            return None
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1]
+        out[key] = val
+    return out
 
 
 def parse_frontmatter(text):
@@ -34,36 +58,102 @@ def parse_frontmatter(text):
         return None
     for index in range(1, len(lines)):
         if lines[index].strip() == "---":
-            data = yaml.safe_load("\n".join(lines[1:index]))
+            block = lines[1:index]
+            fast = _fast_parse_simple_yaml(block)
+            if fast is not None:
+                return fast
+            import yaml
+            data = yaml.safe_load("\n".join(block))
             return data if isinstance(data, dict) else None
     return None
 
 
-def _scan(skill_dir):
-    """{name: (frontmatter, SKILL.md path)} for one folder of skills."""
+def _disk_cache_path() -> Path:
+    return _paths.swax_home() / "cache" / "skills_index.json"
+
+
+def _load_disk_cache() -> dict[str, dict]:
+    try:
+        p = _disk_cache_path()
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _save_disk_cache(cache: dict[str, dict]) -> None:
+    try:
+        p = _disk_cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        pass
+
+
+def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool] | None = None):
+    """{name: (frontmatter, SKILL.md path)} for one folder of skills (mtime-cached)."""
     found = {}
     if not skill_dir.is_dir():
         return found
-    for skill_file in sorted(skill_dir.glob("*/SKILL.md")):
+    try:
+        entries = sorted(os.scandir(skill_dir), key=lambda e: e.name)
+    except OSError:
+        return found
+    for entry in entries:
         try:
-            data = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        skill_file = Path(entry.path) / "SKILL.md"
+        try:
+            st = skill_file.stat()
+        except OSError:
+            continue
+        key = str(skill_file)
+        cached = disk_cache.get(key) if disk_cache is not None else None
+        if (
+            cached
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+            and isinstance(cached.get("data"), dict)
+        ):
+            found[entry.name] = (cached["data"], skill_file)
+            continue
+        try:
+            with open(skill_file, "r", encoding="utf-8") as fh:
+                head = fh.read(_FRONTMATTER_READ_BYTES)
+            data = parse_frontmatter(head)
+        except Exception as exc:
             warnings.warn(f"Skipping {skill_file}: {exc}", RuntimeWarning, stacklevel=2)
             continue
         if data is None:
             warnings.warn(f"Skipping {skill_file}: missing or invalid frontmatter", RuntimeWarning, stacklevel=2)
             continue
-        found[skill_file.parent.name] = (data, skill_file)
+        found[entry.name] = (data, skill_file)
+        if disk_cache is not None:
+            disk_cache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
+            if dirty is not None:
+                dirty[0] = True
     return found
 
 
 def _scan_dirs(dirs):
     """Scan an ordered list of skill folders; earlier folders win on duplicate skill names."""
+    disk_cache = _load_disk_cache()
+    dirty = [False]
     merged = {}
     for folder in dirs:
-        for name, entry in _scan(Path(folder)).items():
+        for name, entry in _scan(Path(folder), disk_cache=disk_cache, dirty=dirty).items():
             if name not in merged:
                 merged[name] = entry
+    if dirty[0]:
+        _save_disk_cache(disk_cache)
     return merged
 
 

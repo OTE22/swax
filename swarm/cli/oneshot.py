@@ -43,6 +43,7 @@ async def run_oneshot(
     sandbox_mode: str = "auto",
     permission_mode: str = "default",
     guardrail_profile: str = "standard",
+    stream_to: Any = None,
 ) -> dict[str, Any]:
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, guardrail_blocks}`."""
     _paths.ensure_home_dirs()
@@ -53,11 +54,25 @@ async def run_oneshot(
     ws = Workspace(root=resolved_root, name="oneshot", sandbox=sb)
 
     events: list[tuple[str, dict]] = []
+    streamed = [False]
     started = time.perf_counter()
+
+    def _on_event(kind: str, data: dict) -> None:
+        events.append((kind, data))
+        if stream_to is not None and kind == "text_delta":
+            delta = data.get("delta", "")
+            if delta:
+                try:
+                    stream_to.write(delta)
+                    stream_to.flush()
+                    streamed[0] = True
+                except Exception:
+                    pass
+
     h = Harness(
         model,
         workspace=ws,
-        listener=lambda k, d: events.append((k, d)),
+        listener=_on_event,
         permissions=perms,
         guardrails=gr,
     )
@@ -73,6 +88,7 @@ async def run_oneshot(
         "tokens": h.ce.tokens(h.history),
         "seconds": seconds,
         "guardrail_blocks": guardrail_blocks,
+        "streamed": streamed[0],
     }
 
 
@@ -112,6 +128,7 @@ def main(
             sandbox_mode=sandbox_mode,
             permission_mode=permission_mode,
             guardrail_profile=guardrail_profile,
+            stream_to=None if as_json else sys.stdout,
         ))
     except KeyboardInterrupt:
         return 130
@@ -121,6 +138,8 @@ def main(
 
     if as_json:
         print(json.dumps(res, ensure_ascii=False))
+    elif res.get("streamed"):
+        print()
     else:
         print(res["answer"])
     return 0

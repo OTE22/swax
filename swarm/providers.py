@@ -14,8 +14,11 @@ Keys come from the environment or .env. They are only read, never printed.
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import os
 import re
+import weakref
 
 from dotenv import load_dotenv
 
@@ -23,8 +26,61 @@ ALIASES = {
     "super-vl": "openrouter:nvidia/nemotron-3.5-super-vl:free",     # vision + language, 120B
     "ultra": "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",   # biggest, strongest reasoning
 }
+FAST_TIER_MAP = {
+    "ultra": "super-vl",
+    "openai:gpt-4.1": "openai:gpt-4.1-mini",
+    "openai:gpt-4o": "openai:gpt-4o-mini",
+    "openai:o3": "openai:o4-mini",
+    "anthropic:claude-opus-4-6": "anthropic:claude-haiku-4-5",
+    "anthropic:claude-sonnet-4-6": "anthropic:claude-haiku-4-5",
+    "anthropic:claude-sonnet-4-5": "anthropic:claude-haiku-4-5",
+    "google-gla:gemini-2.5-pro": "google-gla:gemini-2.5-flash",
+}
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
 OLLAMA_URL = "http://localhost:11434/v1"
+_HAS_HTTP2 = importlib.util.find_spec("h2") is not None
+_POOL_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = weakref.WeakKeyDictionary()
+
+
+def pooled_http_client():
+    """Return a warm keep-alive (and HTTP/2 when `h2` is installed) httpx.AsyncClient per event loop, or None."""
+    try:
+        import httpx
+    except ImportError:
+        return None
+
+    limits = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0)
+    timeout = httpx.Timeout(120.0, connect=10.0)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(http2=_HAS_HTTP2, limits=limits, timeout=timeout)
+    client = _POOL_BY_LOOP.get(loop)
+    if client is None or getattr(client, "is_closed", True):
+        client = httpx.AsyncClient(http2=_HAS_HTTP2, limits=limits, timeout=timeout)
+        _POOL_BY_LOOP[loop] = client
+    return client
+
+
+def fast_model_spec(primary_spec: str | None = None) -> str | None:
+    """Resolve the fast-tier model spec for explore subagents and compaction, if configured."""
+    explicit = (os.environ.get("FAST_MODEL") or os.environ.get("SWAX_FAST_MODEL") or "").strip()
+    if explicit:
+        return explicit
+    if os.environ.get("SWAX_AUTO_FAST", "0") != "1" or not primary_spec:
+        return None
+    norm = primary_spec.strip()
+    if norm in FAST_TIER_MAP:
+        return FAST_TIER_MAP[norm]
+    provider, model = resolve(norm)
+    full = f"{provider}:{model}"
+    if full in FAST_TIER_MAP:
+        return FAST_TIER_MAP[full]
+    if "sonnet" in model or "opus" in model:
+        return f"{provider}:claude-haiku-4-5"
+    if "gemini-2.5-pro" in model:
+        return f"{provider}:gemini-2.5-flash"
+    return None
 
 
 def resolve(spec: str) -> tuple[str, str]:
@@ -60,22 +116,31 @@ def make_model(spec: str):
     if provider == "test":
         from pydantic_ai.models.test import TestModel
         return TestModel(call_tools=[], custom_output_text=model)
+    client = pooled_http_client()
+    extra = {"http_client": client} if client is not None else {}
     if provider == "openrouter":
         from pydantic_ai.providers.openrouter import OpenRouterProvider
         return OpenAIChatModel(model, provider=OpenRouterProvider(
-            api_key=_key(provider, "OPENROUTER_API_KEY", "API_KEY"), app_title="swarm-of-agent"))
+            api_key=_key(provider, "OPENROUTER_API_KEY", "API_KEY"),
+            app_title="swarm-of-agent",
+            **extra))
     if provider == "openai":
         from pydantic_ai.providers.openai import OpenAIProvider
         return OpenAIChatModel(model, provider=OpenAIProvider(
-            api_key=_key(provider, "OPENAI_API_KEY"), base_url=os.environ.get("OPENAI_BASE_URL")))
+            api_key=_key(provider, "OPENAI_API_KEY"),
+            base_url=os.environ.get("OPENAI_BASE_URL"),
+            **extra))
     if provider == "ollama":
         from pydantic_ai.providers.ollama import OllamaProvider
         return OpenAIChatModel(model, provider=OllamaProvider(
-            base_url=os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL)))
+            base_url=os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL),
+            **extra))
     if provider == "compat":
         from pydantic_ai.providers.openai import OpenAIProvider
         return OpenAIChatModel(model, provider=OpenAIProvider(
-            base_url=_key(provider, "BASE_URL"), api_key=_key(provider, "API_KEY")))
+            base_url=_key(provider, "BASE_URL"),
+            api_key=_key(provider, "API_KEY"),
+            **extra))
     from pydantic_ai.models import infer_model
     try:
         return infer_model(f"{provider}:{model}")

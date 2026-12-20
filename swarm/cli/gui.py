@@ -108,6 +108,41 @@ def tool_output(line):
         live["count"] += 1
 
 
+_stream_active = False
+
+
+def stream_delta(delta: str) -> None:
+    """Write a live model token delta straight to stdout for instant TTFT."""
+    global _stream_active
+    if not delta:
+        return
+    if not _stream_active:
+        _stream_active = True
+        try:
+            sys.stdout.write("\n")
+        except Exception:
+            pass
+    try:
+        sys.stdout.write(delta)
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def stream_end() -> bool:
+    """Finish a live-streamed block. Returns True if any tokens were streamed."""
+    global _stream_active
+    if not _stream_active:
+        return False
+    _stream_active = False
+    try:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return True
+
+
 def tool_finished():
     global _live
     _live = None

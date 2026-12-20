@@ -1,12 +1,17 @@
 """File search tools for the agent: grep (content) and glob (names).
 
-Written in Python because the agent's shell is cmd.exe, which has no grep/find.
+Uses native ripgrep (`rg`) when installed for 10x–50x faster content search,
+falling back seamlessly to an `os.scandir`-accelerated pure-Python engine.
 Both skip heavy or generated folders, cap their output, and return paths
 relative to the working directory with forward slashes.
 """
 
+from __future__ import annotations
+
 import os
 import re
+import shutil
+import subprocess
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
@@ -15,36 +20,63 @@ SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".ego",
 MAX_FILE_BYTES = 2_000_000   # skip bigger files (logs, dumps)
 MAX_LINE_CHARS = 200         # cut long matching lines (minified code)
 
+_RG_BIN: str | None = shutil.which("rg")
 
 from swarm import workspace
+
+
+def rg_available() -> bool:
+    return bool(_RG_BIN) and os.environ.get("SWAX_DISABLE_RG", "0") != "1"
 
 
 def _rel(path):
     return workspace.current().rel(path)
 
 
-def _walk(root):
-    """Yield every file under root, skipping SKIP_DIRS.
-
-    The scratch folder (saved tool outputs) is skipped too, unless the search
-    starts inside it, so old outputs don't show up as matches in the code.
-    """
-    root = Path(root)
+def _walk_entries(root: Path):
+    """Yield `(Path, os.DirEntry | None)` under root using fast `os.scandir`, skipping SKIP_DIRS."""
     if root.is_file():
-        yield root
+        yield root, None
         return
-    SCRATCH_ROOT = workspace.current().scratch_root.resolve()
-    in_scratch = root.resolve().is_relative_to(SCRATCH_ROOT)
-    for folder, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and
-                         (in_scratch or (Path(folder) / d).resolve() != SCRATCH_ROOT))
-        for name in sorted(files):
-            yield Path(folder) / name
+    scratch_root = workspace.current().scratch_root.resolve()
+    in_scratch = root.resolve().is_relative_to(scratch_root)
+
+    def _recurse(folder: Path):
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            return
+        dirs = []
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if entry.name in SKIP_DIRS:
+                    continue
+                p = Path(entry.path)
+                if not in_scratch and p.resolve() == scratch_root:
+                    continue
+                dirs.append(p)
+            else:
+                yield Path(entry.path), entry
+        for sub in dirs:
+            yield from _recurse(sub)
+
+    yield from _recurse(root)
 
 
-def _is_text(path):
+def _walk(root):
+    """Yield every file Path under root, skipping SKIP_DIRS."""
+    for p, _ in _walk_entries(Path(root)):
+        yield p
+
+
+def _is_text(path: Path, entry: os.DirEntry | None = None) -> bool:
     try:
-        if path.stat().st_size > MAX_FILE_BYTES:
+        st = entry.stat(follow_symlinks=False) if entry is not None else path.stat()
+        if st.st_size > MAX_FILE_BYTES:
             return False
         with open(path, "rb") as f:
             return b"\0" not in f.read(2048)
@@ -60,6 +92,80 @@ def _glob_match(path, root, patterns):
     return any(fnmatch(path.name, p) or fnmatch(rel, p) for p in patterns)
 
 
+def _grep_rg(pattern: str, root: Path, patterns: list[str], ignore_case: bool,
+             files_only: bool, max_results: int) -> tuple[dict, dict, int, int] | None:
+    """Fast ripgrep backend. Returns `(by_file, counts, total, shown)` or None to fall back."""
+    if not rg_available():
+        return None
+    cmd = [
+        _RG_BIN,
+        "--no-heading",
+        "--line-number",
+        "--color", "never",
+        "--no-ignore",
+        "--hidden",
+        "--max-filesize", f"{MAX_FILE_BYTES}",
+        "--with-filename",
+    ]
+    if ignore_case:
+        cmd.append("-i")
+    for skip in SKIP_DIRS:
+        cmd.extend(["-g", f"!{skip}/**", "-g", f"!**/{skip}/**"])
+    scratch_root = workspace.current().scratch_root.resolve()
+    if not root.resolve().is_relative_to(scratch_root):
+        try:
+            rel_scratch = scratch_root.relative_to(root.resolve()).as_posix()
+            cmd.extend(["-g", f"!{rel_scratch}/**"])
+        except ValueError:
+            pass
+    for pat in patterns:
+        cmd.extend(["-g", pat])
+    cmd.extend(["--", pattern, str(root)])
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # rg exits 0 (matches), 1 (no matches), 2 (regex/IO error -> fall back to Python)
+    if proc.returncode not in (0, 1):
+        return None
+
+    by_file: dict[str, list[tuple[int, str]]] = {}
+    counts: dict[str, int] = {}
+    total = shown = 0
+    if proc.returncode == 0 and proc.stdout:
+        for raw_line in proc.stdout.splitlines():
+            # Format on Windows can start with drive letter e.g. E:\path\file.py:12:text
+            # Parse by matching :<digits>: from the left after optional drive prefix.
+            start = 2 if len(raw_line) > 2 and raw_line[1] == ":" else 0
+            c1 = raw_line.find(":", start)
+            if c1 < 0:
+                continue
+            c2 = raw_line.find(":", c1 + 1)
+            if c2 < 0:
+                continue
+            fpath, lno_s, text = raw_line[:c1], raw_line[c1 + 1:c2], raw_line[c2 + 1:]
+            if not lno_s.isdigit():
+                continue
+            name = _rel(Path(fpath))
+            total += 1
+            counts[name] = counts.get(name, 0) + 1
+            if not files_only and shown < max_results:
+                clean = text.strip()
+                if len(clean) > MAX_LINE_CHARS:
+                    clean = clean[:MAX_LINE_CHARS] + "…"
+                by_file.setdefault(name, []).append((int(lno_s), clean))
+                shown += 1
+    return by_file, counts, total, shown
+
+
 def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = False,
          files_only: bool = False, max_results: int = 100) -> str:
     """Search file contents with a regular expression."""
@@ -73,28 +179,32 @@ def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = Fals
     patterns = [p.strip() for p in glob.split(",") if p.strip()]
     max_results = max(1, min(int(max_results), 500))
 
-    by_file = {}          # rel path -> [(line no, text)]
-    counts = {}           # rel path -> number of matching lines
-    total = shown = 0
-    for file in _walk(root):
-        if not _glob_match(file, root if root.is_dir() else file, patterns) or not _is_text(file):
-            continue
-        name = _rel(file)
-        try:
-            with open(file, encoding="utf-8", errors="replace") as f:
-                for number, line in enumerate(f, 1):
-                    if not regex.search(line):
-                        continue
-                    total += 1
-                    counts[name] = counts.get(name, 0) + 1
-                    if not files_only and shown < max_results:
-                        text = line.rstrip("\r\n").strip()
-                        if len(text) > MAX_LINE_CHARS:
-                            text = text[:MAX_LINE_CHARS] + "…"
-                        by_file.setdefault(name, []).append((number, text))
-                        shown += 1
-        except OSError:
-            continue
+    rg_res = _grep_rg(pattern, root, patterns, ignore_case, files_only, max_results)
+    if rg_res is not None:
+        by_file, counts, total, shown = rg_res
+    else:
+        by_file = {}          # rel path -> [(line no, text)]
+        counts = {}           # rel path -> number of matching lines
+        total = shown = 0
+        for file, entry in _walk_entries(root):
+            if not _glob_match(file, root if root.is_dir() else file, patterns) or not _is_text(file, entry):
+                continue
+            name = _rel(file)
+            try:
+                with open(file, encoding="utf-8", errors="replace") as f:
+                    for number, line in enumerate(f, 1):
+                        if not regex.search(line):
+                            continue
+                        total += 1
+                        counts[name] = counts.get(name, 0) + 1
+                        if not files_only and shown < max_results:
+                            text = line.rstrip("\r\n").strip()
+                            if len(text) > MAX_LINE_CHARS:
+                                text = text[:MAX_LINE_CHARS] + "…"
+                            by_file.setdefault(name, []).append((number, text))
+                            shown += 1
+            except OSError:
+                continue
 
     where = f" in {glob}" if glob else ""
     under = "" if path in (".", "./", "") else f" under {path}"
@@ -127,11 +237,12 @@ def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     pattern = pattern.replace("\\", "/")
     max_results = max(1, min(int(max_results), 500))
     matches = []
-    for file in _walk(root):
+    for file, entry in _walk_entries(root):
         rel = PurePosixPath(file.relative_to(root).as_posix())
         if rel.full_match(pattern) or ("/" not in pattern and "**" in pattern and fnmatch(rel.name, pattern.replace("**", "*"))):
             try:
-                matches.append((file.stat().st_mtime, _rel(file)))
+                st = entry.stat(follow_symlinks=False) if entry is not None else file.stat()
+                matches.append((st.st_mtime, _rel(file)))
             except OSError:
                 continue
     if not matches:

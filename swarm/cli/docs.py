@@ -558,6 +558,16 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "The model always sees the full (or offloaded) output regardless of `/verbose`.",
     },
+    "/bench": {
+        "summary": "Run swax's built-in local speed microbenchmarks (lazy sandbox startup, disk-cached skills & AST repo_map, ripgrep/scandir search, and parallel read-batch concurrency).",
+        "usage": "/bench",
+        "options": [],
+        "examples": [
+            ("/bench", "Measure real local latencies inside the current workspace with zero LLM calls."),
+            ("swax --bench", "Run the same speed benchmark directly from your shell and exit."),
+        ],
+        "tips": "Set `FAST_MODEL` (or `SWAX_AUTO_FAST=1`) in `.env` to also route `explore` subagents and `/compact` summarization to a fast/mini model tier.",
+    },
     "/clear": {
         "summary": "Clear the active conversation history, todos, `plan.md`, and terminal screen, starting a fresh session.",
         "usage": "/clear",

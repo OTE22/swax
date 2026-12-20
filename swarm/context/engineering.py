@@ -70,6 +70,13 @@ LOCAL_TOOLS = {
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 }
 EXPLORE_STREAK_TOOLS = {"grep", "glob", "list_dir", "repo_map", "file_info", "read_file"}
+PARALLEL_SAFE_TOOLS = frozenset({
+    "read_file", "grep", "glob", "list_dir", "file_info",
+    "git_status", "git_diff", "git_log", "repo_map",
+    "web_search", "web_fetch", "env_check",
+    "read_skill", "search_skills", "list_peers",
+    "board_read", "bash_list", "bash_status",
+})
 SUBAGENT_PRESSURE_AT = 0.45
 SUBAGENT_STREAK_AT = 3
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
@@ -530,6 +537,15 @@ class ContextEngineering(AbstractCapability[Any]):
     _explore_streak: int = 0
     _last_tokens: int = 0
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
+    _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
+
+    def _serial_lock(self) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        lock = self._serial_locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._serial_locks[loop_id] = lock
+        return lock
 
     @property
     def keep_tokens(self) -> int:
@@ -763,7 +779,13 @@ class ContextEngineering(AbstractCapability[Any]):
     # (before 4 because it shares the tool hook)
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
-        """Checkpoint 2: a steer is waiting, so the tools the model queued don't run."""
+        """Checkpoint 2: read-only tools run in parallel; mutating/unknown tools serialize so /steer skips cleanly."""
+        if call.tool_name in PARALLEL_SAFE_TOOLS:
+            return await self._execute_tool_guarded(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+        async with self._serial_lock():
+            return await self._execute_tool_guarded(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+
+    async def _execute_tool_guarded(self, ctx, *, call, tool_def, args, handler):
         with self.inbox.lock:
             skip = self.inbox.skip_tools
         if skip:

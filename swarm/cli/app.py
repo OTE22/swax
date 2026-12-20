@@ -1137,6 +1137,12 @@ def cmd_scratch(arg):
     ui.show_scratch(scratch.rel(scratch.session_dir()), scratch.files(), scratch.plan_top())
 
 
+def cmd_bench(_):
+    from swarm import bench as _bench
+    report = _bench.run_benchmark(runner.harness.workspace.root if runner else None)
+    _bench.print_benchmark(report)
+
+
 def cmd_exit(_):
     raise SystemExit
 
@@ -1174,6 +1180,7 @@ COMMANDS = {
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
     "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
     "/eval":         (cmd_eval,        "Eval Harness: /eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE]]", IDLE),
+    "/bench":        (cmd_bench,       "Run local speed benchmark (skills cache, rg, glob, repo_map, parallel reads)", ANY),
     "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
     "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
     "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
@@ -1362,6 +1369,8 @@ def parse_args(argv):
                         help="6-layer AI guardrails profile (default: standard)")
     parser.add_argument("--eval", dest="run_eval", action="store_true",
                         help="run the Eval Harness benchmark/regression suite and exit with CI code")
+    parser.add_argument("--bench", dest="run_bench", action="store_true",
+                        help="run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads) and exit")
     parser.add_argument("--suite", default="evals", help="eval suite JSON file or folder (default: evals)")
     parser.add_argument("--offline", action="store_true", help="run eval suite deterministically offline (zero LLM calls)")
     parser.add_argument("--models", default="", help="comma-separated model specs to benchmark side-by-side")
@@ -1389,6 +1398,11 @@ def main(argv=None):
             guardrail_profile=args.guardrails,
             as_json=args.print_json,
         ))
+    if args.run_bench:
+        from swarm import bench as _bench
+        report = _bench.run_benchmark(args.root)
+        _bench.print_benchmark(report)
+        sys.exit(0)
     if args.run_eval:
         import asyncio as _asyncio
         from swarm.evals.runner import EvalRunner

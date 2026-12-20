@@ -16,14 +16,11 @@ MAX_FILE_BYTES = 2_000_000   # skip bigger files (logs, dumps)
 MAX_LINE_CHARS = 200         # cut long matching lines (minified code)
 
 
+from swarm import workspace
+
+
 def _rel(path):
-    try:
-        return Path(path).resolve().relative_to(Path.cwd()).as_posix()
-    except ValueError:
-        return Path(path).as_posix()
-
-
-SCRATCH_ROOT = (Path.cwd() / ".agent" / "scratch").resolve()
+    return workspace.current().rel(path)
 
 
 def _walk(root):
@@ -36,6 +33,7 @@ def _walk(root):
     if root.is_file():
         yield root
         return
+    SCRATCH_ROOT = workspace.current().scratch_root.resolve()
     in_scratch = root.resolve().is_relative_to(SCRATCH_ROOT)
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and
@@ -69,7 +67,7 @@ def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = Fals
         regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
     except re.error as exc:
         return f"Error: invalid regex {pattern!r}: {exc}"
-    root = Path(path)
+    root = workspace.current().path(path)
     if not root.exists():
         return f"Error: path not found: {path}"
     patterns = [p.strip() for p in glob.split(",") if p.strip()]
@@ -123,7 +121,7 @@ def _n(count, word):
 
 def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     """Find files by name pattern. '*.py' = this folder only, '**/*.py' = all subfolders."""
-    root = Path(path)
+    root = workspace.current().path(path)
     if not root.is_dir():
         return f"Error: folder not found: {path}"
     pattern = pattern.replace("\\", "/")

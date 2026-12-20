@@ -1,5 +1,8 @@
 """Harness: the model, the Toolbox and ContextEngineering wired into one Pydantic AI agent.
 
+Headless: it never draws anything. Every event goes to one listener, and the Hub
+(swarm/hub.py) runs several harnesses side by side, each in its own Workspace.
+
     harness = Harness("super-vl", listener=print)
     async with harness:                       # keeps MCP servers connected between turns
         await harness.turn("fix the failing test")
@@ -25,47 +28,40 @@ import sys
 import time
 from collections.abc import Callable
 
-from dotenv import load_dotenv
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart
 from pydantic_ai.usage import UsageLimits
 
+from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
+from swarm.providers import ALIASES, display_name, make_model
 from swarm.tools.toolbox import Toolbox
+from swarm.workspace import Workspace
 
-MODELS = {
-    "super-vl": "nvidia/nemotron-3.5-super-vl:free",     # vision + language, 120B
-    "ultra": "nvidia/nemotron-3-ultra-550b-a55b:free",   # biggest, strongest reasoning
-}
+MODELS = {name: display_name(spec) for name, spec in ALIASES.items()}
 MAX_STEPS = 40          # safety limit: model calls per turn
-
-BASE_PROMPT = f"""You are a coding agent. Your job is to code.
-Your tools: bash (cmd.exe on Windows), read_file, write_file, str_replace, grep, glob, read_skill, search_skills,
-plus any MCP server tools, whose names start with the server name.
-Your working directory is {os.getcwd()}"""
 
 Listener = Callable[[str, dict], None]
 
 
-def make_model(name: str):
-    """An OpenRouter model from a key in MODELS or a full model id. Reads API_KEY from .env."""
-    from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.providers.openrouter import OpenRouterProvider
-
-    load_dotenv()
-    provider = OpenRouterProvider(api_key=os.environ["API_KEY"], app_title="swarm-of-agent")
-    return OpenAIChatModel(MODELS.get(name, name), provider=provider)
+def base_prompt(root) -> str:
+    return f"""You are a coding agent. Your job is to code.
+Your tools: bash (cmd.exe on Windows), read_file, write_file, str_replace, grep, glob, read_skill, search_skills,
+plus any MCP server tools, whose names start with the server name.
+Your working directory is {root}. Relative paths are resolved against it."""
 
 
 class Harness:
     def __init__(self, model: str | object = "super-vl", *, budget: int | None = None,
-                 toolbox: Toolbox | None = None, listener: Listener | None = None):
+                 toolbox: Toolbox | None = None, listener: Listener | None = None,
+                 workspace: Workspace | None = None, prompt: str | None = None):
         self.listener = listener
-        self.model_name = MODELS.get(model, model) if isinstance(model, str) else getattr(model, "model_name", "model")
+        self.workspace = workspace or _workspace.current()
+        self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
-        self.toolbox = toolbox or Toolbox()
-        self.ce = ContextEngineering(base_prompt=BASE_PROMPT, listener=self._emit,
+        self.toolbox = toolbox or Toolbox(mcp_config=self.workspace.root / ".agent" / "mcp.json")
+        self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")))
         # One tool at a time: /steer can skip the rest, and the live panel shows one tool.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
@@ -85,7 +81,7 @@ class Harness:
 
     def set_model(self, name: str) -> str:
         self.model = make_model(name)
-        self.model_name = MODELS.get(name, name)
+        self.model_name = display_name(name)
         return self.model_name
 
     async def turn(self, prompt: str) -> str | None:
@@ -100,6 +96,10 @@ class Harness:
         return output
 
     async def _run(self, prompt: str):
+        with _workspace.use(self.workspace):          # tools and hooks see this session's folder
+            return await self._run_in_workspace(prompt)
+
+    async def _run_in_workspace(self, prompt: str):
         started, step, output = time.perf_counter(), 0, None
         try:
             async with self.agent.iter(prompt, message_history=self.history, model=self.model,
@@ -137,14 +137,15 @@ class Harness:
             self._emit("answer", {"text": text})
 
     def stop(self) -> bool:
-        self.toolbox.kill_running()
+        self.toolbox.kill_running(self.workspace)
         return self.ce.stop()
 
     async def compact(self, focus: str = "") -> bool:
         """/compact: queued for the next model request while busy (True), done now while idle (False)."""
         if self.ce.compact(focus):
             return True
-        self.history = await self.ce.compact_idle(self.agent, self.history, focus)
+        with _workspace.use(self.workspace):
+            self.history = await self.ce.compact_idle(self.agent, self.history, focus)
         return False
 
     def clear(self) -> None:

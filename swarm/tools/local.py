@@ -2,18 +2,19 @@
 
 Context work (tracking read files, offloading big outputs) is not done here:
 ContextEngineering applies it to every tool's result.
+
+Every tool works in the current session's Workspace: relative paths resolve against
+its root, bash runs there and streams to its output_hook, and kill_running stops
+only that session's command.
 """
 
 import os
 import subprocess
 import threading
 
-BASH_TIMEOUT = 180
+from swarm import workspace
 
-# Set by the UI to receive each output line of a running command as it appears.
-OUTPUT_HOOK = None
-_current_proc = None      # the shell command running right now (so /stop can kill it)
-_killed = False
+BASH_TIMEOUT = 180
 
 
 def _kill_tree(proc):
@@ -25,35 +26,36 @@ def _kill_tree(proc):
         proc.kill()
 
 
-def kill_running():
-    """Stop the command that is running right now, if any. Returns True if one was killed."""
-    global _killed
-    proc = _current_proc
+def kill_running(ws=None):
+    """Stop the session's running command, if any. Returns True if one was killed."""
+    ws = ws or workspace.current()
+    proc = ws.proc
     if proc is None or proc.poll() is not None:
         return False
-    _killed = True
+    ws.killed = True
     _kill_tree(proc)
     return True
 
 
 def bash(command: str):
-    """Run a shell command (cmd.exe on Windows), streaming its output to OUTPUT_HOOK."""
-    global _current_proc, _killed
-    _killed = False
+    """Run a shell command (cmd.exe on Windows) in the session's root, streaming to its output_hook."""
+    ws = workspace.current()
+    ws.killed = False
     proc = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
         stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
-    _current_proc = proc
+    ws.proc = proc
     lines = []
+    hook = ws.output_hook
 
     def pump():
         for line in proc.stdout:
             line = line.rstrip("\r\n")
             lines.append(line)
-            if OUTPUT_HOOK:
+            if hook:
                 try:
-                    OUTPUT_HOOK(line)
+                    hook(line)
                 except Exception:
                     pass
 
@@ -67,13 +69,13 @@ def bash(command: str):
         proc.wait()
         timed_out = True
     finally:
-        _current_proc = None
+        ws.proc = None
     reader.join(timeout=2)
 
     output = "\n".join(lines).strip()
     if timed_out:
         return (output + f"\nCommand timed out after {BASH_TIMEOUT}s: {command}").strip()
-    if _killed:
+    if ws.killed:
         return (output + "\n[stopped by the user]").strip()
     if proc.returncode != 0:
         output += f"\n[exit code {proc.returncode}]"
@@ -82,7 +84,7 @@ def bash(command: str):
 
 def read_file(file_path: str, offset: int = None, limit: int = None):
     """Read a file. offset = first line (1-based), limit = number of lines."""
-    with open(file_path, "r", encoding="utf-8", errors="replace") as file:
+    with open(workspace.current().path(file_path), "r", encoding="utf-8", errors="replace") as file:
         text = file.read()
     if offset is None and limit is None:
         return text
@@ -99,22 +101,22 @@ def read_file(file_path: str, offset: int = None, limit: int = None):
 
 def write_file(file_path: str, content: str):
     """Write content to a file (UTF-8), creating folders if needed"""
-    folder = os.path.dirname(file_path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    with open(file_path, "w", encoding="utf-8") as file:
+    target = workspace.current().path(file_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8") as file:
         file.write(content)
     return f"Wrote {len(content)} characters to {file_path}"
 
 def str_replace(path: str, old: str, new: str,allow_multi_edit=False):
     """SWAP exact text in a file. old_str must match exactly once"""
-    with open(path, "r", encoding="utf-8") as file:
+    target = workspace.current().path(path)
+    with open(target, "r", encoding="utf-8") as file:
         content = file.read()
     if content.count(old) == 0:
         return f"Error: '{old}' not found in {path}"
     if content.count(old) > 1 and not allow_multi_edit:
         return f"Error: '{old}' found multiple times in {path}. Use allow_multi_edit=True to replace all occurrences."
     content = content.replace(old, new)
-    with open(path, "w", encoding="utf-8") as file:
+    with open(target, "w", encoding="utf-8") as file:
         file.write(content)
     return f"Replaced '{old}' with '{new}' in {path}"

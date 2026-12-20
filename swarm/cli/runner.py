@@ -1,14 +1,13 @@
-"""Runner: the agent's asyncio loop in a background thread, and its events turned into panels.
+"""Runner: the terminal as one client of a headless Hub.
 
-The input line (prompt_toolkit) owns the main thread. Pydantic AI is async, so the
-harness lives on its own event loop in a daemon thread. That loop stays up for the
-whole session, so MCP servers stay connected between turns.
+The input line (prompt_toolkit) owns the main thread. The Hub and its sessions run
+on an asyncio loop in a daemon thread. That loop stays up for the whole session,
+so MCP servers stay connected between turns.
 
-    main thread                         loop thread
-    -----------                         -----------
-    runner.start(prompt)   ───────────▶  harness.turn(prompt)
-    ce.steer / btw / followup / stop      (thread-safe: AgentRun.enqueue / cancel)
-                           ◀───────────  events → gui panels (printed above the input line)
+    main thread                              loop thread
+    -----------                              -----------
+    runner.send("prompt" | "steer" | ...) ──▶ MessageBus ──▶ Session "main" ──▶ Harness
+                                          ◀── EventBus  ◀── events → gui panels
 """
 
 from __future__ import annotations
@@ -18,8 +17,9 @@ import threading
 import time
 
 from swarm.cli import gui as ui
-from swarm.harness import Harness
-from swarm.tools import local
+from swarm.hub import Hub
+
+SESSION = "main"
 
 
 class Runner:
@@ -32,10 +32,11 @@ class Runner:
 
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
-        self.harness = Harness(model, listener=self.on_event)
+        self.hub = Hub()
+        self.hub.events.subscribe(self.on_event, session=SESSION)
+        self.session = self.call(self.hub.spawn(SESSION, model))   # connects MCP servers once
+        self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
-        local.OUTPUT_HOOK = ui.tool_output                 # stream shell output into the live panel
-        self.call(self.harness.__aenter__())               # connect MCP servers once
 
     def _loop_main(self):
         asyncio.set_event_loop(self.loop)
@@ -51,20 +52,21 @@ class Runner:
     def busy(self) -> bool:
         return self._future is not None and not self._future.done()
 
+    def send(self, kind: str, text: str = "", timeout: float | None = 30):
+        """A command to the session through the message bus; waits for its result."""
+        return self.hub.send(SESSION, kind, text).result(timeout)
+
     def start(self, prompt: str) -> None:
         """Run a turn in the background; the input line stays open."""
-        self._future = asyncio.run_coroutine_threadsafe(self._turn(prompt), self.loop)
+        self._future = self.hub.send(SESSION, "prompt", prompt)
 
     def run(self, prompt: str) -> None:
         """Run a turn and wait for it (piped input)."""
         self.start(prompt)
-        self._future.result()
-
-    async def _turn(self, prompt):
         try:
-            await self.harness.turn(prompt)
-        finally:
-            ui.set_status(None)
+            self._future.result()
+        except Exception:
+            pass
 
     def wait(self, timeout: float = 5) -> None:
         if self._future:
@@ -75,20 +77,26 @@ class Runner:
 
     def close(self) -> None:
         try:
-            self.call(self.harness.__aexit__(None, None, None), timeout=10)
+            self.call(self.hub.close(), timeout=15)
         except Exception:
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)
 
     # ----------------------------------------------------------------- events
 
-    def on_event(self, kind: str, data: dict) -> None:
-        handler = getattr(self, f"_on_{kind}", None)
+    def on_event(self, event) -> None:
+        handler = getattr(self, f"_on_{event.kind}", None)
         if handler:
             try:
-                handler(data)
+                handler(event.data)
             except Exception as exc:          # a drawing bug must never break the agent run
-                ui.warn(f"(display error in {kind}: {exc})")
+                ui.warn(f"(display error in {event.kind}: {exc})")
+
+    def _on_tool_output(self, d):
+        ui.tool_output(d["line"])
+
+    def _on_idle(self, d):
+        ui.set_status(None)
 
     def _on_outside_changes(self, d):
         first = d["text"].splitlines()[1:]

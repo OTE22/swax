@@ -212,9 +212,9 @@ class Toolbox:
                 for s in self.sources.values()]
 
     @staticmethod
-    def kill_running() -> bool:
-        """Stop the shell command that is running right now (used by /stop)."""
-        return _local.kill_running()
+    def kill_running(ws=None) -> bool:
+        """Stop the session's running shell command (used by /stop)."""
+        return _local.kill_running(ws)
 
 
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")

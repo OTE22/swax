@@ -20,7 +20,11 @@ Needs a `.env` with `API_KEY=<your OpenRouter key>`. Type `/help` in the app for
 ```
 main.py                 entry point
 swarm/
+  hub.py                runs several headless sessions side by side on one asyncio loop
+  bus.py                EventBus (events out) and MessageBus (commands in)
   harness.py            the model, the Toolbox and ContextEngineering wired into one agent
+  workspace.py          one session's root folder, scratch folder, output stream, running command
+  providers.py          "ultra", "openai:gpt-4.1-mini", "ollama:qwen3:8b" ... -> a model
   context/              what the model SEES
     engineering.py      ContextEngineering: prompt, live block, offload, trim, summary, steering
     scratch.py          .agent/scratch/<session>/: big tool outputs and plan.md
@@ -31,13 +35,45 @@ swarm/
     search.py           grep, glob
   cli/                  what YOU see
     app.py              input loop and /commands
-    runner.py           the agent's asyncio loop in a background thread; events → panels
+    runner.py           the terminal as one Hub client: commands in, events → panels
     gui.py              rich panels, live tool panel, prompt_toolkit input line
 tests/                  FunctionModel tests and a tiny MCP server
 scripts/install-ego.ps1 installs the ego-browser used by the ego-browser skill
 .agent/                 skills/, scratch/ (gitignored), mcp.json (optional)
-legacy/                 the first harness, kept for comparison only
 ```
+
+## Headless sessions
+
+The harness never draws anything. A `Hub` runs any number of sessions at once, each with its own
+model, provider and folder. The terminal is just one client: it sends commands to the `main`
+session and draws its events.
+
+```python
+hub = Hub()
+await hub.spawn("coder", "ultra", root="E:/proj")
+await hub.spawn("scout", "ollama:qwen3:8b", root="E:/proj-copy")
+hub.events.subscribe(lambda e: print(e.to_json()))          # every event, tagged with its session
+await asyncio.gather(hub.ask("coder", "fix the failing test"),
+                     hub.ask("scout", "list the TODOs"))
+hub.send("coder", "steer", "use pytest")                    # from any thread; returns a Future
+await hub.close()
+```
+
+| Bus          | Direction | What travels                                                                 |
+|--------------|-----------|------------------------------------------------------------------------------|
+| `MessageBus` | in        | `prompt` `steer` `btw` `followup` `stop` `compact` `clear` `model` `close`   |
+| `EventBus`   | out       | `turn_start` `thinking` `step` `tool_start` `tool_output` `tool_result` `answer` `done` `error` ... |
+
+Each session's tools, bash, scratch folder and `/stop` stay inside its own `root`. Two sessions on
+the same folder will edit the same files, so give parallel coders separate folders or git worktrees.
+
+| Model spec                      | Provider     | Needs in `.env`                         |
+|---------------------------------|--------------|-----------------------------------------|
+| `super-vl`, `ultra`, `nvidia/...` | OpenRouter | `API_KEY` or `OPENROUTER_API_KEY`       |
+| `openai:<model>`                | OpenAI       | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
+| `ollama:<model>`                | local Ollama | `OLLAMA_BASE_URL` (default localhost:11434) |
+| `compat:<model>`                | any OpenAI-compatible server | `BASE_URL` and `API_KEY` |
+| `anthropic:<model>`, `groq:<model>` ... | anything Pydantic AI knows | its key, and `uv add "pydantic-ai-slim[<provider>]"` |
 
 ## While the agent works
 

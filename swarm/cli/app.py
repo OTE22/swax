@@ -55,19 +55,19 @@ def _need(arg, usage):
 
 
 def cmd_steer(arg):
-    if _need(arg, "/steer <message>") and runner.ce.steer(arg):
+    if _need(arg, "/steer <message>") and runner.send("steer", arg):
         ui.show_steer_queued(arg)
 
 
 def cmd_btw(arg):
-    if _need(arg, "/btw <message>") and runner.ce.btw(arg):
+    if _need(arg, "/btw <message>") and runner.send("btw", arg):
         ui.show_btw_queued(arg)
 
 
 def cmd_followup(arg):
     if not _need(arg, "/followup <message>"):
         return
-    if busy() and runner.ce.followup(arg):
+    if busy() and runner.send("followup", arg):
         ui.show_followup_queued(arg)
     else:
         start_task(arg)          # nothing running: just run it now
@@ -80,14 +80,17 @@ def cmd_pending(_):
 def cmd_stop(_):
     counts = (len(_queued("steer")), len(_queued("btw")), len(_queued("followup")))
     ui.show_stopping(*counts)
-    runner.harness.stop()        # cancels the run and kills a running shell command
+    runner.send("stop")         # cancels the run and kills a running shell command
 
 
 def cmd_model(arg):
     if not arg:
         ui.show_models(MODELS, runner.harness.model_name)
         return
-    ui.ok(f"Model set to {runner.harness.set_model(arg)}")
+    try:
+        ui.ok(f"Model set to {runner.send('model', arg)}")
+    except ValueError as exc:
+        ui.warn(str(exc))
 
 
 def cmd_skills(arg):
@@ -111,7 +114,7 @@ def cmd_verbose(_):
 
 
 def cmd_clear(_):
-    runner.harness.clear()
+    runner.send("clear")
     scratch.clear_plan()         # the plan belonged to the conversation; saved outputs stay
     ui.clear_screen()
     show_banner()
@@ -121,7 +124,7 @@ def cmd_clear(_):
 def cmd_compact(arg):
     focus = arg.strip()
     if busy():
-        runner.ce.compact(focus)
+        runner.send("compact", focus)
         ui.show_compact_queued(focus)
         return
     if not runner.harness.history:
@@ -129,7 +132,7 @@ def cmd_compact(arg):
         return
     ui.set_status("Compacting…")
     try:
-        runner.call(runner.harness.compact(focus))
+        runner.send("compact", focus, timeout=None)
     except Exception as exc:
         ui.show_model_error(exc)
     finally:
@@ -147,7 +150,7 @@ def cmd_scratch(arg):
     if arg.strip() == "clear-plan":
         ui.ok("plan.md removed") if scratch.clear_plan() else ui.info("There is no plan.md")
         return
-    ui.show_scratch(scratch.rel(scratch.SESSION_DIR), scratch.files(), scratch.plan_top())
+    ui.show_scratch(scratch.rel(scratch.session_dir()), scratch.files(), scratch.plan_top())
 
 
 def cmd_exit(_):
@@ -275,7 +278,7 @@ def main(argv=None):
         main_interactive() if ui.INTERACTIVE else main_piped()
     finally:
         if busy():
-            runner.harness.stop()
+            runner.send("stop")
             runner.wait(5)
         runner.close()
     ui.info("[magenta]Bye![/]")

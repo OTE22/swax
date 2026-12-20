@@ -55,6 +55,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
+from swarm import workspace
 from swarm.context import scratch, skills
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
@@ -150,11 +151,11 @@ def grep_files(result: str) -> list[str]:
 
 
 def _is_file(text: str) -> bool:
-    """A short one-line string naming an existing file (relative to the working directory or absolute)."""
+    """A short one-line string naming an existing file (relative to the session root or absolute)."""
     if not text or len(text) > MAX_PATH_CHARS or "\n" in text:
         return False
     try:
-        return Path(text).is_file()
+        return workspace.current().path(text).is_file()
     except (OSError, ValueError):
         return False
 
@@ -241,7 +242,7 @@ class Freshness:
     def note(self, path: str) -> None:
         """The agent now knows this file as it is: remember its modification time and text."""
         try:
-            full = Path(path).resolve()
+            full = workspace.current().path(path).resolve()
             stat = full.stat()
         except OSError:
             return
@@ -257,7 +258,7 @@ class Freshness:
     def note_new(self, path: str) -> None:
         """The agent saw part of this file (a grep match): track it, but never hide an older change."""
         try:
-            full = Path(path).resolve()
+            full = workspace.current().path(path).resolve()
         except OSError:
             return
         if str(full) not in self.seen and full.is_file():
@@ -309,7 +310,7 @@ class Freshness:
         import subprocess
         try:
             r = subprocess.run(["git", *args], capture_output=True, timeout=GIT_TIMEOUT,
-                               stdin=subprocess.DEVNULL, cwd=self.root or None)
+                               stdin=subprocess.DEVNULL, cwd=self.root or workspace.current().root)
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
@@ -437,7 +438,7 @@ class Freshness:
             return self._branch[1]
         try:
             r = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True,
-                               timeout=5, stdin=subprocess.DEVNULL)
+                               timeout=5, stdin=subprocess.DEVNULL, cwd=workspace.current().root)
             branch = (r.stdout.strip() or "(detached)") if r.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             branch = ""
@@ -522,7 +523,7 @@ class ContextEngineering(AbstractCapability[Any]):
         if stale := self.freshness.stale():
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
         if plan := scratch.plan_top():
-            lines.append(f"plan ({scratch.rel(scratch.PLAN_FILE)}, top lines):\n{plan}")
+            lines.append(f"plan ({scratch.rel(scratch.plan_file())}, top lines):\n{plan}")
         return neutralize_tags("\n".join(lines))
 
     def usage_line(self, tokens: int) -> str:

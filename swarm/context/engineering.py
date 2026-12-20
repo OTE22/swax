@@ -58,6 +58,8 @@ from pydantic_ai.usage import RequestUsage
 from swarm.context import scratch, skills
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
+LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills"}
+PATH_ARGS = ("path", "file_path", "filename", "file", "source", "destination")   # MCP servers' usual names
 TRIM_MIN_CHARS = 400        # smaller tool results are not worth a stub
 TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than this is trimmed
 MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
@@ -122,6 +124,33 @@ def _as_text(value) -> str:
         return str(value)
 
 
+def _mtime(path: str) -> float | None:
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return None
+
+
+def grep_files(result: str) -> list[str]:
+    """File names in grep's output: the unindented lines after the header, without '  (N matches)'."""
+    lines = result.splitlines()[1:]
+    return [re.sub(r"\s+\(\d+ match(es)?\)$", "", line).strip()
+            for line in lines if line.strip() and not line[0].isspace() and not line.startswith("…")]
+
+
+def arg_paths(args: dict) -> list[str]:
+    """Path-like arguments of a tool call, for tools whose names we don't know (MCP)."""
+    out = []
+    for key in PATH_ARGS:
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            out.append(value)
+    for value in args.get("paths") or []:
+        if isinstance(value, str):
+            out.append(value)
+    return out
+
+
 def counted_parts(message: ModelMessage):
     """Parts that reach the model. Old live blocks are request-scoped, so they no longer count."""
     return [p for p in message.parts if not isinstance(p, LiveContextPart)]
@@ -162,11 +191,39 @@ class Freshness:
     _branch: tuple[float, str] = (0.0, "")
 
     def note(self, path: str) -> None:
+        """The agent now knows this file as it is: remember its current modification time."""
         try:
             full = str(Path(path).resolve())
             self.seen[full] = Path(full).stat().st_mtime
         except OSError:
             pass
+
+    def note_new(self, path: str) -> None:
+        """The agent saw part of this file (a grep match): track it, but never hide an older change."""
+        try:
+            full = Path(path).resolve()
+        except OSError:
+            return
+        if str(full) not in self.seen and full.is_file():
+            self.note(str(full))
+
+    def snapshot(self) -> dict[str, float | None]:
+        """Modification times of the tracked files right now (None = missing)."""
+        return {path: _mtime(path) for path in self.seen}
+
+    def absorb(self, before: dict[str, float | None]) -> None:
+        """After a bash command: files it changed were changed by the agent, so they are not stale.
+
+        A file that was already stale before the command stays stale. One the command deleted is dropped.
+        """
+        for path, old in before.items():
+            now = _mtime(path)
+            if now == old:
+                continue
+            if now is None:
+                self.seen.pop(path, None)
+            else:
+                self.seen[path] = now
 
     def stale(self) -> list[str]:
         out = []
@@ -289,8 +346,7 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def process_tool_result(self, name: str, args: dict, result: Any) -> Any:
         """What of a tool result enters the history. Works the same for local and MCP tools."""
-        if name in FILE_TOOLS and isinstance(result, str) and not result.startswith("Error"):
-            self.freshness.note(str(args.get(FILE_TOOLS[name], "")))
+        self.track_files(name, args, result)
         text = result if isinstance(result, str) else _as_text(result)
         self._emit("tool_result", {"tool": name, "args": args, "result": text})   # the screen gets it all
         content, info = scratch.offload(name, text)
@@ -298,6 +354,29 @@ class ContextEngineering(AbstractCapability[Any]):
             return result
         self._emit("offloaded", {"tool": name, **info})
         return content
+
+    def track_files(self, name: str, args: dict, result: Any) -> None:
+        """Remember every file the agent has now seen, so a later outside change shows in the live block.
+
+        read_file / write_file / str_replace   the agent knows the whole file: record it as it is now
+        MCP tools named *read* *write* *edit*  the same, for any path in their arguments
+        grep, and other tools with a path      the agent saw part of it: track it if it is new
+        bash                                   handled in wrap_tool_execute (its own edits aren't stale)
+        """
+        if isinstance(result, str) and result.startswith("Error"):
+            return
+        if name in FILE_TOOLS:
+            self.freshness.note(str(args.get(FILE_TOOLS[name], "")))
+            return
+        if name == "grep" and isinstance(result, str):
+            for path in grep_files(result):
+                self.freshness.note_new(path)
+        whole = name not in LOCAL_TOOLS and any(word in name for word in ("read", "write", "edit"))
+        for path in arg_paths(args):
+            if whole and Path(path).is_file():
+                self.freshness.note(path)
+            else:
+                self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
         return self.process_tool_result(call.tool_name, args, result)
@@ -313,7 +392,13 @@ class ContextEngineering(AbstractCapability[Any]):
             self._emit("skipped", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
             return SKIPPED
         self._emit("tool_start", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
-        return await handler(args)
+        if call.tool_name != "bash":
+            return await handler(args)
+        before = self.freshness.snapshot()       # what bash itself changes is not an outside change
+        try:
+            return await handler(args)
+        finally:
+            self.freshness.absorb(before)
 
     def attach(self, run) -> None:
         """Call right after `async with agent.iter(...) as run:`."""

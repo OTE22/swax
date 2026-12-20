@@ -173,6 +173,63 @@ def test_local_tools_return_errors_and_files_are_tracked(tmp_path):
     assert "changed since you last read them" in ce.live_block()
 
 
+def _outside_edit(path, text="changed by someone else"):
+    import os
+    path.write_text(text)
+    os.utime(path, (1, 1))                 # a clearly different modification time
+
+
+def test_grep_results_are_tracked_but_never_hide_an_older_change(tmp_path):
+    ce = ContextEngineering()
+    a, b = tmp_path / "a.py", tmp_path / "b.py"
+    a.write_text("def alpha(): pass\n")
+    b.write_text("def beta(): pass\n")
+    def edit_b_then_grep(messages, info):    # b changes outside after it was read, before the grep
+        _outside_edit(b, "def beta(): return 1\n")
+        return calls(("grep", {"pattern": "def ", "path": str(tmp_path)}))
+
+    script = Script(calls(("read_file", {"file_path": str(b)})), edit_b_then_grep, text("ok"))
+    Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+
+    assert str(a.resolve()) in ce.freshness.seen           # seen through grep only
+    assert ce.freshness.stale() == [scratch.rel(b)]        # the grep did not hide b's change
+    _outside_edit(a)
+    assert sorted(ce.freshness.stale()) == sorted([scratch.rel(a), scratch.rel(b)])
+
+
+def test_the_agents_own_bash_edits_are_not_stale_but_outside_edits_stay(tmp_path):
+    ce = ContextEngineering()
+    mine, theirs, gone = tmp_path / "mine.txt", tmp_path / "theirs.txt", tmp_path / "gone.txt"
+    for f in (mine, theirs, gone):
+        f.write_text("v1")
+    reads = [calls(("read_file", {"file_path": str(f)})) for f in (mine, theirs, gone)]
+
+    def outside_then_bash(messages, info):
+        _outside_edit(theirs)
+        return calls(("bash", {"command": f'echo more>> "{mine}" && del "{gone}"'}))
+
+    script = Script(*reads, outside_then_bash, text("ok"))
+    Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+
+    assert "more" in mine.read_text() and not gone.exists()
+    assert ce.freshness.stale() == [scratch.rel(theirs)]   # mine: the agent's edit; gone: dropped
+    assert str(gone.resolve()) not in ce.freshness.seen
+
+
+def test_mcp_file_tools_are_tracked_by_their_arguments(tmp_path):
+    ce = ContextEngineering()
+    read, listed = tmp_path / "read.md", tmp_path / "listed.md"
+    read.write_text("x")
+    listed.write_text("y")
+    ce.track_files("fs_read_text_file", {"path": str(read)}, "x")
+    ce.track_files("fs_get_file_info", {"path": str(listed)}, "info")
+    ce.track_files("fs_read_multiple_files", {"paths": [str(listed)]}, "y")
+    ce.track_files("fs_read_text_file", {"path": str(tmp_path / "nope")}, "Error: missing")
+    assert {str(read.resolve()), str(listed.resolve())} == set(ce.freshness.seen)
+    _outside_edit(read)
+    assert ce.freshness.stale() == [scratch.rel(read)]
+
+
 # ---------------------------------------------------------------- 5 inject ---
 
 def _two_tool_agent(ce, first_tool_action, *later):

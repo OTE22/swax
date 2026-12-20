@@ -42,7 +42,7 @@ EXPLORE_TOOL_NAMES = frozenset({
     "list_dir", "repo_map", "file_info", "read_file", "grep", "glob",
     "git_status", "git_diff", "git_log", "env_check",
 })
-VERIFY_TOOL_NAMES = EXPLORE_TOOL_NAMES | frozenset({"bash", "powershell"})
+VERIFY_TOOL_NAMES = EXPLORE_TOOL_NAMES | frozenset({"bash", "powershell", "run_tests"})
 
 # Structurally withheld from every ephemeral subagent (cannot recurse, cannot edit, cannot touch todos)
 WITHHELD = frozenset({

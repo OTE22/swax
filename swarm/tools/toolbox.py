@@ -317,6 +317,27 @@ def web_fetch(url: str, max_chars: int = 12_000, timeout: int = 15) -> str:
     return _web_tools.web_fetch(url, max_chars, timeout)
 
 
+def run_tests(target: str = "", failed_only: bool = False, fail_fast: bool = False,
+              keyword: str = "", timeout: int = 180) -> str:
+    """Run the project's test suite with auto-detected .venv/pytest (or npm/cargo/go) and structured failure tracebacks.
+
+    Prefer this over raw `bash("pytest")` — it automatically finds the project's virtualenv pytest,
+    runs with `--tb=short`, and returns exact `file:line` + `E   assert` diffs for every failure.
+
+    Args:
+        target: Optional test file or node ID (e.g. "tests/test_auth.py::test_login").
+        failed_only: Re-run only tests that failed in the last run (`pytest --lf`).
+        fail_fast: Stop on the first failure (`pytest -x`).
+        keyword: Optional pytest `-k` expression to filter test names.
+        timeout: Timeout in seconds (default 180).
+    """
+    from swarm.tools import test_runner as _test_runner
+    return _test_runner.run_tests(
+        target=target, failed_only=failed_only, fail_fast=fail_fast,
+        keyword=keyword, timeout=timeout,
+    )
+
+
 def _safe(fn):
     """A failing local tool returns "Error: ..." for the model to read, instead of ending the run."""
     @functools.wraps(fn)
@@ -331,7 +352,7 @@ def _safe(fn):
 LOCAL_TOOLS = [_safe(f) for f in (
     bash, powershell, bash_background, bash_status, bash_input, bash_kill, bash_list, env_check,
     list_dir, repo_map, file_info, read_file, write_file, str_replace, multi_edit, move_path, delete_path,
-    grep, glob, git_status, git_diff, git_log, http_request, web_search, web_fetch,
+    grep, glob, git_status, git_diff, git_log, http_request, web_search, web_fetch, run_tests,
 )]
 
 

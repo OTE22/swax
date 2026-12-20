@@ -82,11 +82,48 @@ def save(name, text):
     return rel(path)
 
 
+def _extract_failure_digest(lines: list[str], max_lines: int = 45) -> list[str]:
+    """Pull actionable pytest/traceback failure lines out of the middle of large tool outputs."""
+    out: list[str] = []
+    in_failures = False
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if "=== FAILURES ===" in line or "=== ERRORS ===" in line:
+            in_failures = True
+            out.append(_cut(line))
+            continue
+        if "=== short test summary info ===" in line:
+            in_failures = False
+            out.append(_cut(line))
+            continue
+        if in_failures:
+            # Keep headers, failing code lines (> ...), assertion lines (E   ...), and file:line frames
+            if (
+                stripped.startswith(("____", "> ", "E ", "FAILED ", "ERROR "))
+                or re.search(r"[^\s:]+\.py:\d+:", line)
+                or re.search(r"(AssertionError|TypeError|ValueError|AttributeError|KeyError|ImportError|RuntimeError|Error:)", line)
+            ):
+                out.append(_cut(line))
+        else:
+            if (
+                stripped.startswith(("FAILED ", "ERROR ", "Traceback (most recent call last):"))
+                or re.search(r'^\s*File ".*", line \d+', line)
+                or re.search(r"^(AssertionError|TypeError|ValueError|AttributeError|KeyError|ImportError|ModuleNotFoundError|SyntaxError|RuntimeError):", stripped)
+            ):
+                out.append(_cut(line))
+        if len(out) >= max_lines:
+            out.append("… (more failure lines in scratch file)")
+            break
+    return out
+
+
 def offload(name, result, *, offload_bytes: int = OFFLOAD_BYTES, max_hard_chars: int = MAX_HARD_TOOL_CHARS):
     """Return (content for the history, info or None).
 
     - Normal tools bigger than `offload_bytes` (default 4 KB) are saved to scratch and replaced
       by a compact preview (hard-capped at MAX_PREVIEW_CHARS) + path.
+    - Traceback-aware: when a large output contains test failures or tracebacks, key failure lines
+      (FAILED, file:line, `> code`, `E   assert`) are preserved in the preview instead of omitted.
     - Tools in NEVER_OFFLOAD bypass the 4 KB threshold, EXCEPT if they exceed `max_hard_chars`
       (100 KB default), in which case they are safely capped & offloaded so no single tool result
       can ever overflow the context window.
@@ -103,7 +140,16 @@ def offload(name, result, *, offload_bytes: int = OFFLOAD_BYTES, max_hard_chars:
     if len(lines) > 2 * PREVIEW_LINES:
         head = [_cut(l) for l in lines[:PREVIEW_LINES]]
         tail = [_cut(l) for l in lines[-PREVIEW_LINES:]]
-        middle = [f"… {len(lines) - 2 * PREVIEW_LINES} lines omitted …"]
+        mid_lines = lines[PREVIEW_LINES:-PREVIEW_LINES]
+        digest = _extract_failure_digest(mid_lines)
+        if digest:
+            middle = [
+                f"… ({len(mid_lines)} middle lines; extracted {len(digest)} failure/traceback line(s) below) …",
+                *digest,
+                "… (end of extracted failures) …",
+            ]
+        else:
+            middle = [f"… {len(lines) - 2 * PREVIEW_LINES} lines omitted …"]
         preview = head + middle + tail
     else:
         preview = [_cut(l) for l in lines]

@@ -1,0 +1,22 @@
+[project]
+name = "swarm-of-agent"
+version = "0.1.0"
+description = "A coding agent in the terminal on Pydantic AI and free Nemotron models"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "openai>=3.71.0",
+    "prompt-toolkit>=3.0.53",
+    "pydantic-ai-slim[mcp,openai]>=2.83.0",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.1",
+    "rich>=15.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

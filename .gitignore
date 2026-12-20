@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets
+.env
+
+# ego-browser scratch scripts
+.ego/
+
+# CLI prompt history
+.agent/history.txt
+
+# Agent scratchpad (saved tool outputs, plan.md)
+.agent/scratch/
+
+# Test cache
+.pytest_cache/

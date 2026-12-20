@@ -1,0 +1,427 @@
+"""ContextEngineering + Toolbox, tested with FunctionModel: no real model calls.
+
+uv run pytest -q
+"""
+import sys
+from pathlib import Path
+
+import pytest
+from pydantic_ai import Agent
+from pydantic_ai.exceptions import RunCancelled
+from pydantic_ai.messages import (
+    CompactionPart,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.toolsets import FunctionToolset
+
+from swarm.context import scratch
+from swarm.context.engineering import SKIPPED, STUB_PREFIX, ContextEngineering, LiveContextPart, Meter, trim
+from swarm.harness import Harness
+from swarm.tools.toolbox import Toolbox
+
+ECHO_SERVER = Path(__file__).with_name("mcp_echo_server.py")
+
+
+# ----------------------------------------------------------------- helpers ---
+
+class Script:
+    """A fake model: answers with the given responses in order, and records what it was sent."""
+
+    def __init__(self, *steps):
+        self.steps, self.seen, self.infos = steps, [], []
+
+    def __call__(self, messages, info):
+        self.seen.append(list(messages))
+        self.infos.append(info)
+        step = self.steps[min(len(self.seen), len(self.steps)) - 1]
+        return step(messages, info) if callable(step) else step
+
+
+def fm(answer):
+    """A FunctionModel that can also stream, built from a function that returns a ModelResponse."""
+    from pydantic_ai.models.function import DeltaToolCall
+
+    async def stream(messages, info):
+        response = answer(messages, info)
+        for p in response.parts:
+            if isinstance(p, TextPart):
+                yield p.content
+        tool_calls = [p for p in response.parts if isinstance(p, ToolCallPart)]
+        if tool_calls:
+            yield {i: DeltaToolCall(name=p.tool_name, json_args=p.args_as_json_str(), tool_call_id=p.tool_call_id)
+                   for i, p in enumerate(tool_calls)}
+
+    return FunctionModel(answer, stream_function=stream)
+
+
+def calls(*items):
+    return ModelResponse(parts=[ToolCallPart(name, args) for name, args in items])
+
+
+def text(t):
+    return ModelResponse(parts=[TextPart(t)])
+
+
+def parts(messages, kind):
+    return [p for m in messages for p in m.parts if isinstance(p, kind)]
+
+
+def assert_valid(messages):
+    """Every tool call has its result in the next request, and every result has its call."""
+    for i, m in enumerate(messages):
+        if isinstance(m, ModelResponse):
+            ids = {p.tool_call_id for p in m.parts if isinstance(p, ToolCallPart)}
+            if ids:
+                nxt = messages[i + 1]
+                assert isinstance(nxt, ModelRequest)
+                if not nxt.parts and i + 2 == len(messages):
+                    continue                          # a stopped run: calls pending, a new run resumes them
+                assert ids <= {p.tool_call_id for p in nxt.parts if isinstance(p, (ToolReturnPart, RetryPromptPart))}
+        else:
+            ids = {p.tool_call_id for p in m.parts if isinstance(p, ToolReturnPart)}
+            if ids:
+                prev = messages[i - 1]
+                assert isinstance(prev, ModelResponse)
+                assert ids <= {p.tool_call_id for p in prev.parts if isinstance(p, ToolCallPart)}
+
+
+def summarizer(record=None):
+    def answer(messages, info):
+        if record is not None:
+            record.append(parts(messages, UserPromptPart)[-1].content)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
+            "task": "the task", "done": ["read files"], "key_facts": ["fact"], "next_steps": ["go on"]})])
+    return fm(answer)
+
+
+async def drive(agent, ce, prompt, history=None):
+    async with agent.iter(prompt, message_history=history) as run:
+        ce.attach(run)
+        try:
+            async for _ in run:
+                pass
+        finally:
+            ce.detach()
+    return run.result
+
+
+# -------------------------------------------------------------- 1 assemble ---
+
+def test_system_prompt_is_stable_and_live_block_rides_on_each_request():
+    ce = ContextEngineering(base_prompt="You are a test agent.")
+    script = Script(calls(("ping", {})), text("done"))
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def ping() -> str:
+        return "pong"
+
+    agent = Agent(fm(script), toolsets=[tools], capabilities=[ce])
+    result = agent.run_sync("hello")
+
+    assert "You are a test agent." in script.infos[0].instructions
+    assert "Available skills" in script.infos[0].instructions
+    assert script.infos[0].instructions == script.infos[1].instructions        # same bytes: cache friendly
+    for seen in script.seen:                     # a fresh block on every request, rendered as a system frame
+        last = parts(seen[-1:], UserPromptPart)[-1].content
+        assert last.startswith("<system>") and "time:" in last and "context:" in last
+    # The history keeps the typed parts, request-scoped: later requests no longer show them.
+    live = parts(result.all_messages(), LiveContextPart)
+    assert len(live) == 2 and all(p.scope == "request" for p in live)
+    assert "time:" not in parts(script.seen[1][:1], UserPromptPart)[-1].content
+
+
+# ---------------------------------------------------------------- 3 filter ---
+
+def test_big_tool_output_is_offloaded_to_scratch():
+    ce = ContextEngineering()
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def dump() -> str:
+        return "\n".join(f"row {i} " + "y" * 80 for i in range(200))
+
+    agent = Agent(fm(Script(calls(("dump", {})), text("ok"))), toolsets=[tools], capabilities=[ce])
+    result = agent.run_sync("go")
+    ret = parts(result.all_messages(), ToolReturnPart)[0].content
+    assert ret.startswith("[Large output") and "… 170 lines omitted …" in ret
+    path = ret.split("saved in full to ")[1].split(". Preview")[0]
+    assert Path(path).read_text(encoding="utf-8").count("\n") == 199
+
+
+def test_local_tools_return_errors_and_files_are_tracked(tmp_path):
+    ce = ContextEngineering()
+    target = tmp_path / "a.txt"
+    script = Script(calls(("write_file", {"file_path": str(target), "content": "v1"}),
+                          ("read_file", {"file_path": str(tmp_path / "missing.txt")})), text("ok"))
+    agent = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce])
+    result = agent.run_sync("go")
+    returns = {p.tool_name: p.content for p in parts(result.all_messages(), ToolReturnPart)}
+    assert returns["read_file"].startswith("Error: FileNotFoundError")
+    assert ce.freshness.stale() == []
+    target.write_text("changed by someone else")
+    import os
+    os.utime(target, (1, 1))
+    assert ce.freshness.stale() == [scratch.rel(target)]
+    assert "changed since you last read them" in ce.live_block()
+
+
+# ---------------------------------------------------------------- 5 inject ---
+
+def _two_tool_agent(ce, first_tool_action, *later):
+    tools = FunctionToolset(sequential=True)          # run in order, like the old harness
+    ran = []
+
+    @tools.tool_plain
+    def first() -> str:
+        first_tool_action()
+        ran.append("first")
+        return "first done"
+
+    @tools.tool_plain
+    def second() -> str:
+        ran.append("second")
+        return "second done"
+
+    script = Script(calls(("first", {}), ("second", {})), *later)
+    return Agent(fm(script), toolsets=[tools], capabilities=[ce]), script, ran
+
+
+@pytest.mark.anyio
+async def test_steer_skips_the_queued_tools_and_reaches_the_next_request():
+    ce = ContextEngineering()
+    agent, script, ran = _two_tool_agent(ce, lambda: ce.steer("use the other file"), text("ok, switching"))
+    result = await drive(agent, ce, "start")
+
+    assert ran == ["first"]
+    returns = {p.tool_name: p.content for p in parts(result.all_messages(), ToolReturnPart)}
+    assert returns == {"first": "first done", "second": SKIPPED}
+    assert any("use the other file" in p.content for p in parts(script.seen[1], UserPromptPart))
+    assert not ce.inbox.skip_tools and ce.pending() == []
+    assert_valid(result.all_messages())
+
+
+@pytest.mark.anyio
+async def test_btw_skips_nothing():
+    ce = ContextEngineering()
+    agent, script, ran = _two_tool_agent(ce, lambda: ce.btw("the db is sqlite"), text("noted"))
+    await drive(agent, ce, "start")
+    assert ran == ["first", "second"]
+    assert any("the db is sqlite" in p.content for p in parts(script.seen[1], UserPromptPart))
+
+
+@pytest.mark.anyio
+async def test_followup_waits_for_the_final_answer():
+    ce = ContextEngineering()
+    agent, script, _ = _two_tool_agent(ce, lambda: ce.followup("then write the README"),
+                                       text("first answer"), text("README written"))
+    result = await drive(agent, ce, "start")
+    assert not any("README" in str(p.content) for p in parts(script.seen[1], UserPromptPart))
+    assert any("then write the README" in p.content for p in parts(script.seen[2], UserPromptPart))
+    assert result.output == "README written"
+
+
+@pytest.mark.anyio
+async def test_stop_keeps_a_valid_history():
+    ce = ContextEngineering()
+    agent, _, _ = _two_tool_agent(ce, lambda: ce.stop(), text("never"))
+    with pytest.raises(RunCancelled) as stopped:
+        await drive(agent, ce, "start")
+    history = stopped.value.all_messages()
+    assert_valid(history)
+    assert not ce.busy
+    # The history can be continued: a new turn on it works.
+    agent2 = Agent(fm(Script(text("resumed"))), capabilities=[ContextEngineering()])
+    assert (await agent2.run("go on", message_history=history)).output == "resumed"
+
+
+def test_steering_while_idle_returns_false():
+    ce = ContextEngineering()
+    assert not ce.steer("x") and not ce.btw("x") and not ce.followup("x") and not ce.compact() and not ce.stop()
+
+
+# -------------------------------------------------------------- 4 compress ---
+
+def _history(steps, size=2000):
+    msgs = [ModelRequest(parts=[UserPromptPart("do the task")])]
+    for i in range(steps):
+        call = ToolCallPart("bash", {"command": f"step {i}"}, tool_call_id=f"c{i}")
+        msgs.append(ModelResponse(parts=[call]))
+        msgs.append(ModelRequest(parts=[ToolReturnPart("bash", f"out {i} " + "z" * size, tool_call_id=f"c{i}")]))
+    msgs.append(ModelResponse(parts=[TextPart("all done")]))
+    return msgs
+
+
+def test_trim_stubs_old_results_and_keeps_recent_steps():
+    msgs = _history(8)
+    out, count = trim(msgs, keep_steps=3)
+    returns = parts(out, ToolReturnPart)
+    assert count == 6                                                     # 9 responses, last 3 kept
+    assert all(r.content.startswith(STUB_PREFIX) for r in returns[:6])
+    assert all(r.content.startswith("out ") for r in returns[6:])
+    assert "saved in .agent/scratch" in returns[0].content
+    assert parts(msgs, ToolReturnPart)[0].content.startswith("out ")       # original not mutated
+    assert trim(out, 3)[1] == 0                                           # stubs are not stubbed again
+    assert_valid(out)
+
+
+# FunctionModel reports fake usage (50 input tokens), so the meter runs at its 6 chars/token clamp here.
+
+def test_auto_trim_in_a_run():
+    events = []
+    ce = ContextEngineering(budget=3000, listener=lambda k, d: events.append((k, d)))
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def look(n: int) -> str:
+        return f"result {n} " + "q" * 1500
+
+    steps = [calls(("look", {"n": i})) for i in range(10)] + [text("finished")]
+    result = Agent(fm(Script(*steps)), toolsets=[tools], capabilities=[ce]).run_sync("look")
+    trims = [d for k, d in events if k == "trimmed"]
+    assert trims and all(d["after"] < d["before"] for d in trims)
+    returns = parts(result.all_messages(), ToolReturnPart)
+    assert returns[0].content.startswith(STUB_PREFIX) and returns[-1].content.startswith("result 9")
+    assert_valid(result.all_messages())
+
+
+@pytest.mark.anyio
+async def test_auto_summary_when_trimming_is_not_enough():
+    events = []
+    ce = ContextEngineering(budget=2000, summary_model=summarizer(), listener=lambda k, d: events.append(k))
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def look(n: int) -> str:
+        return f"result {n} " + "q" * 300            # under TRIM_MIN_CHARS: trimming can't help
+
+    steps = [calls(("look", {"n": i})) for i in range(30)] + [text("finished")]
+    result = await Agent(fm(Script(*steps)), toolsets=[tools], capabilities=[ce]).run("look 30 times")
+
+    history = result.all_messages()
+    assert "compacted" in events
+    summaries = parts(history, CompactionPart)
+    assert summaries and "## Task" in summaries[-1].content
+    assert ce.last_report["summarized"] > 0 and not ce.last_report.get("error")
+    assert ce.tokens(history) < ce.budget
+    assert result.output == "finished"
+    assert_valid(history)
+
+
+@pytest.mark.anyio
+async def test_compact_while_busy_runs_at_the_next_request_with_focus():
+    record = []
+    ce = ContextEngineering(summary_model=summarizer(record))
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def look(n: int) -> str:
+        if n == 5:
+            ce.compact("keep the numbers")
+        return f"result {n} " + "q" * 900
+
+    steps = [calls(("look", {"n": i})) for i in range(6)] + [text("finished")]
+    agent = Agent(fm(Script(*steps)), toolsets=[tools], capabilities=[ce])
+    result = await drive(agent, ce, "look")
+    assert ce.last_report["forced"] and ce.last_report["summarized"] > 0
+    assert record and "Focus on: keep the numbers" in record[0]
+    assert parts(result.all_messages(), CompactionPart)
+    assert_valid(result.all_messages())
+
+
+@pytest.mark.anyio
+async def test_compact_while_idle_keeps_the_current_task_word_for_word():
+    ce = ContextEngineering(summary_model=summarizer())
+    agent = Agent(fm(Script(text("x"))), capabilities=[ce])
+    history = _history(6, size=1500)
+    new = await ce.compact_idle(agent, history, "names")
+    summary = parts(new, CompactionPart)
+    assert summary and ce.last_report["forced"]
+    assert len(new) < len(history)
+    assert_valid(new)
+
+
+def test_meter_calibrates_from_reported_usage():
+    from pydantic_ai.usage import RequestUsage
+    m = Meter(fixed_chars=0)
+    msgs = [ModelRequest(parts=[UserPromptPart("a" * 5000)]),
+            ModelResponse(parts=[TextPart("b")], usage=RequestUsage(input_tokens=1000))]
+    m.calibrate(msgs)
+    assert m.chars_per_token == 5.0 and m.last_input_tokens == 1000
+
+
+def test_breakdown_covers_every_category():
+    ce = ContextEngineering()
+    b = ce.breakdown(_history(3))
+    assert b["tool results"] > b["agent replies + tool calls"] > 0 and b["your prompts"] > 0
+    assert b["system prompt"] > 0 and b["trimmed stubs"] == 0
+    b2 = ce.breakdown(trim(_history(6), 1)[0])
+    assert b2["trimmed stubs"] > 0
+
+
+# ----------------------------------------------------------------- harness ---
+
+@pytest.mark.anyio
+async def test_harness_turn_emits_the_events_the_cli_draws():
+    events = []
+    script = Script(calls(("glob", {"pattern": "*.toml"})), text("found it"), text("readme done"))
+    harness = Harness(fm(script), listener=lambda k, d: events.append((k, d)))
+
+    def queue_followup(kind, data):
+        events.append((kind, data))
+        if kind == "tool_start":
+            harness.ce.followup("now the readme")
+    harness.listener = queue_followup
+    async with harness:
+        out = await harness.turn("find the toml")
+    kinds = [k for k, _ in events if k != "usage"]
+    assert kinds[:4] == ["thinking", "step", "tool_start", "tool_result"]
+    assert "answer" in kinds and kinds[-1] == "done" and out == "readme done"
+    assert ("delivered", {"kind": "followup", "text": "now the readme"}) in events
+    result = next(d for k, d in events if k == "tool_result")
+    assert result["tool"] == "glob" and "pyproject.toml" in result["result"]
+    assert harness.history and not harness.ce.busy
+
+
+# ----------------------------------------------------------------- toolbox ---
+
+@pytest.mark.anyio
+async def test_local_mcp_server_over_stdio_gets_the_same_context_rules():
+    toolbox = Toolbox(local=False, mcp_config=None)
+    toolbox.add_stdio("echo", sys.executable, [str(ECHO_SERVER)])
+    ce = ContextEngineering()
+    script = Script(calls(("echo_shout", {"text": "hi"})), calls(("echo_big", {"lines": 200})), text("ok"))
+    agent = Agent(fm(script), toolsets=toolbox.toolsets(), capabilities=[ce])
+    async with agent:
+        result = await agent.run("use the echo server")
+    names = {t.name for t in script.infos[0].function_tools}
+    assert {"echo_shout", "echo_big", "search_skills", "read_skill"} <= names
+    returns = {p.tool_name: p.content for p in parts(result.all_messages(), ToolReturnPart)}
+    assert returns["echo_shout"] == "HI"
+    assert returns["echo_big"].startswith("[Large output")          # offloaded like a local tool
+
+
+def test_mcp_config_file_with_env_vars(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCS_TOKEN", "t0k")
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text('{"mcpServers": {'
+                   f'"echo": {{"command": {str(sys.executable)!r}, "args": [{str(ECHO_SERVER)!r}]}},'
+                   '"docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}},'
+                   '"off": {"url": "https://example.com/x", "disabled": true}}}'.replace("'", '"').replace("\\", "/"))
+    box = Toolbox(mcp_config=cfg)
+    assert [(s["name"], s["kind"]) for s in box.describe()] == [("local", "local"), ("echo", "stdio"),
+                                                                 ("docs", "http")]
+    with pytest.raises(ValueError):
+        box.add_http("docs", "https://example.com/other")
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"

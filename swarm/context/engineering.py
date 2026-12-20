@@ -1,0 +1,629 @@
+"""ContextEngineering: one Pydantic AI capability that decides what the model sees.
+
+    agent = Agent(model, toolsets=toolbox.toolsets(), capabilities=[ce])
+
+Where each job hooks into the Pydantic AI run loop:
+
+    job                          hook                     when
+    ---------------------------  -----------------------  -------------------------------------
+    1 assemble   system prompt   get_instructions         built once, stable (cache friendly)
+                 live block      before_model_request     every request, request-scoped part
+    2 retrieve   skills          get_toolset              search_skills / read_skill tools
+    3 filter     tool results    after_tool_execute       note_read + offload > 4 KB to scratch
+    4 compress   L1 trim         process_history          >= trim_at of the budget, no model call
+                 L2 summarize    compact_history          >= summarize_at, or /compact [focus]
+    5 inject     steer           wrap_tool_execute        queued tools are skipped, then the text
+                 btw / followup  AgentRun.enqueue         'asap' / 'when_idle'
+    6 inspect    /context        breakdown()              any time
+
+Every hook applies to every tool, local or MCP: the Toolbox only provides tools.
+
+Steering is called from the UI thread while the run works in another thread.
+AgentRun.enqueue / request_compaction / cancel are safe to call from there.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, RunContext
+from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.framing import neutralize_tags, register_tag, render_history_as_data, second_model_prompt
+from pydantic_ai.messages import (
+    CompactionPart,
+    EnqueuedMessagesEvent,
+    InstructionCapabilityPart,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    OperatorSource,
+    RetryPromptPart,
+    SystemPromptPart,
+    ThinkingPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RequestUsage
+
+from swarm.context import scratch, skills
+
+FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
+TRIM_MIN_CHARS = 400        # smaller tool results are not worth a stub
+TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than this is trimmed
+MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
+MIN_FORCED_GAIN = 200       # /compact: a smaller gain is still worth it
+STUB_PREFIX = "[Trimmed"
+SKIPPED = ("[Skipped: the user sent a new instruction before this tool ran. "
+           "Read it and decide whether this call is still needed.]")
+_OFFLOAD_NOTE = re.compile(r"^\[Large output \(([\d.]+) KB, \d+ lines\) saved in full to (\S+?)\.")
+TRANSCRIPT_TAG = register_tag("session_transcript")
+
+
+# ------------------------------------------------------------------ parts ---
+
+@dataclass(kw_only=True)
+class LiveContextPart(InstructionCapabilityPart, namespace="swarm", name="live_context"):
+    """Time, branch, context use, stale files, top of plan.md. Seen by one request only."""
+
+
+# ---------------------------------------------------------------- summary ---
+
+class Summary(BaseModel):
+    """What the summarizer must return. A missing section fails validation and is retried."""
+    task: str = Field(description="The user's goals and requests, quoting exact requirements, names and constraints.")
+    done: list[str] = Field(description="What the agent did, and the results.")
+    key_facts: list[str] = Field(description="File paths, function names, values, commands that worked, "
+                                             "decisions, errors and how they were fixed.")
+    files_changed: list[str] = Field(default_factory=list, description="Each file created or edited, and how.")
+    next_steps: list[str] = Field(default_factory=list, description="Open problems and what to do next.")
+
+    def markdown(self) -> str:
+        def block(title, items):
+            return f"## {title}\n" + ("\n".join(f"- {i}" for i in items) if items else "- (none)")
+        return "\n\n".join([f"## Task\n{self.task}", block("Done so far", self.done),
+                            block("Key facts", self.key_facts), block("Files changed", self.files_changed),
+                            block("Open problems and next steps", self.next_steps)])
+
+
+SUMMARY_INSTRUCTIONS = """You compress the history of a coding agent's session so it can keep working with less context.
+You get the earlier part of the session as a transcript. Keep every detail the agent needs to continue
+the work without the original messages: exact names, paths, values, errors and decisions. Drop chatter.
+Long tool outputs are shortened in this transcript only: the agent saw them in full, so don't report them as cut off.
+Stay under 500 words in total."""
+
+
+# ------------------------------------------------------------- components ---
+
+def part_text(part) -> str:
+    """The text of one message part, as the model would read it."""
+    if isinstance(part, ToolCallPart):
+        args = part.args if isinstance(part.args, str) else json.dumps(part.args or {}, ensure_ascii=False)
+        return part.tool_name + args
+    content = getattr(part, "content", None)
+    if content is None:
+        return ""
+    return content if isinstance(content, str) else _as_text(content)
+
+
+def _as_text(value) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def counted_parts(message: ModelMessage):
+    """Parts that reach the model. Old live blocks are request-scoped, so they no longer count."""
+    return [p for p in message.parts if not isinstance(p, LiveContextPart)]
+
+
+def chars(messages) -> int:
+    return sum(len(part_text(p)) for m in messages for p in counted_parts(m))
+
+
+@dataclass
+class Meter:
+    """Tokens from characters, calibrated by the input_tokens the API reported last."""
+    chars_per_token: float = 3.6
+    fixed_chars: int = 0                 # system prompt + tool definitions, sent with every request
+    prompt_chars: int = 0
+    tool_chars: int = 0
+    last_input_tokens: int | None = None
+
+    def calibrate(self, messages: list[ModelMessage]) -> None:
+        for i in range(len(messages) - 1, -1, -1):
+            msg = messages[i]
+            if isinstance(msg, ModelResponse):
+                tokens = msg.usage.input_tokens if msg.usage else 0
+                if tokens:
+                    self.last_input_tokens = tokens
+                    ratio = (self.fixed_chars + chars(messages[:i])) / tokens
+                    self.chars_per_token = min(6.0, max(2.0, ratio))
+                return
+
+    def tokens(self, messages, *, with_fixed: bool = True) -> int:
+        return int((chars(messages) + (self.fixed_chars if with_fixed else 0)) / self.chars_per_token)
+
+
+@dataclass
+class Freshness:
+    """Files the agent has seen, so it hears when someone else changes them."""
+    seen: dict[str, float] = field(default_factory=dict)
+    _branch: tuple[float, str] = (0.0, "")
+
+    def note(self, path: str) -> None:
+        try:
+            full = str(Path(path).resolve())
+            self.seen[full] = Path(full).stat().st_mtime
+        except OSError:
+            pass
+
+    def stale(self) -> list[str]:
+        out = []
+        for path, mtime in self.seen.items():
+            try:
+                if Path(path).stat().st_mtime != mtime:
+                    out.append(scratch.rel(path))
+            except OSError:
+                out.append(scratch.rel(path) + " (deleted)")
+        return out
+
+    def git_branch(self) -> str:
+        import subprocess
+        import time
+        now = time.monotonic()
+        if self._branch[0] and now - self._branch[0] < 10:
+            return self._branch[1]
+        try:
+            r = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True,
+                               timeout=5, stdin=subprocess.DEVNULL)
+            branch = (r.stdout.strip() or "(detached)") if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            branch = ""
+        self._branch = (now, branch)
+        return branch
+
+
+@dataclass
+class Inbox:
+    """Steering state shared between the UI thread and the run."""
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    run: Any = None                                  # the AgentRun while one is going
+    skip_tools: bool = False                         # set by steer, cleared at the next model request
+    queued: dict[str, tuple[str, str]] = field(default_factory=dict)   # enqueue_id -> (kind, text)
+
+
+# ------------------------------------------------------------- capability ---
+
+@dataclass
+class ContextEngineering(AbstractCapability[Any]):
+    """Owns everything that decides what the model sees. See the module docstring for the map."""
+
+    budget: int = 64_000
+    trim_at: float = 0.60
+    summarize_at: float = 0.80
+    keep_steps: int = 3                       # tool results of the last N model steps are never trimmed
+    summary_model: Any = None                 # None: summarize with the model serving the conversation
+    base_prompt: str = ""                     # the agent's own rules, put before the generated sections
+    listener: Callable[[str, dict], None] | None = None   # UI events: trimmed, compacted, offloaded, ...
+    id: str | None = "context_engineering"
+
+    meter: Meter = field(default_factory=Meter)
+    freshness: Freshness = field(default_factory=Freshness)
+    inbox: Inbox = field(default_factory=Inbox)
+    last_report: dict = field(default_factory=dict)
+
+    @property
+    def keep_tokens(self) -> int:
+        return self.budget // 4
+
+    def _emit(self, kind: str, data: dict) -> None:
+        if self.listener:
+            try:
+                self.listener(kind, data)
+            except Exception:
+                pass
+
+    # ======================================================== 1. ASSEMBLE ===
+
+    def system_prompt(self) -> str:
+        """Stable text: the agent's rules, the scratchpad, the project skills. Same bytes every request."""
+        return "\n".join(filter(None, [
+            self.base_prompt.strip(),
+            "To find code or files, use grep and glob, not dir/findstr in bash. "
+            "Search first, then read_file only the files you need.",
+            "Before using a skill, call read_skill with its name and follow its instructions. "
+            "If none of the skills listed below fits, call search_skills with a few keywords first.",
+            "A message marked live_context is refreshed before every request: trust it over older messages.",
+            scratch.prompt_text(),
+            "Available skills:\n" + skills.skills_prompt(),
+        ]))
+
+    def get_instructions(self):
+        return self.system_prompt()
+
+    def live_block(self, context_line: str = "") -> str:
+        """Fresh facts for this request only. Never in the system prompt, so the prefix stays cached."""
+        lines = [f"time: {datetime.now():%Y-%m-%d %H:%M}"]
+        if branch := self.freshness.git_branch():
+            lines.append(f"git branch: {branch}")
+        if context_line:
+            lines.append(f"context: {context_line}")
+        if stale := self.freshness.stale():
+            lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
+        if plan := scratch.plan_top():
+            lines.append(f"plan ({scratch.rel(scratch.PLAN_FILE)}, top lines):\n{plan}")
+        return neutralize_tags("\n".join(lines))
+
+    def usage_line(self, tokens: int) -> str:
+        pct = 100 * tokens / self.budget
+        return (f"{tokens / 1000:.1f}k of {self.budget / 1000:.0f}k tokens ({pct:.0f}%). "
+                f"Old tool outputs are trimmed at {self.trim_at:.0%}, history summarized at {self.summarize_at:.0%}.")
+
+    async def before_model_request(self, ctx: RunContext[Any], request_context):
+        with self.inbox.lock:
+            self.inbox.skip_tools = False      # the steer text is delivered with this request
+        tokens = self.meter.tokens(request_context.messages)
+        ctx.enqueue(LiveContextPart(content=self.live_block(self.usage_line(tokens)),
+                                    source=OperatorSource(), scope="request"))
+        self._emit("usage", {"tokens": tokens, "budget": self.budget})
+        return request_context
+
+    # ======================================================== 2. RETRIEVE ===
+
+    def get_toolset(self):
+        """Just-in-time retrieval of skills. Code search (grep/glob) is in the Toolbox."""
+        return FunctionToolset([search_skills, read_skill], id="skills")
+
+    # ========================================================== 3. FILTER ===
+
+    def process_tool_result(self, name: str, args: dict, result: Any) -> Any:
+        """What of a tool result enters the history. Works the same for local and MCP tools."""
+        if name in FILE_TOOLS and isinstance(result, str) and not result.startswith("Error"):
+            self.freshness.note(str(args.get(FILE_TOOLS[name], "")))
+        text = result if isinstance(result, str) else _as_text(result)
+        self._emit("tool_result", {"tool": name, "args": args, "result": text})   # the screen gets it all
+        content, info = scratch.offload(name, text)
+        if info is None:
+            return result
+        self._emit("offloaded", {"tool": name, **info})
+        return content
+
+    async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
+        return self.process_tool_result(call.tool_name, args, result)
+
+    # ========================================================== 5. INJECT ===
+    # (before 4 because it shares the tool hook)
+
+    async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        """Checkpoint 2: a steer is waiting, so the tools the model queued don't run."""
+        with self.inbox.lock:
+            skip = self.inbox.skip_tools
+        if skip:
+            self._emit("skipped", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
+            return SKIPPED
+        self._emit("tool_start", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
+        return await handler(args)
+
+    def attach(self, run) -> None:
+        """Call right after `async with agent.iter(...) as run:`."""
+        with self.inbox.lock:
+            self.inbox.run, self.inbox.skip_tools = run, False
+
+    def detach(self) -> list[tuple[str, str]]:
+        """Call when the run ends. Returns follow-ups that were never delivered, to start the next run with."""
+        with self.inbox.lock:
+            left = list(self.inbox.queued.values())
+            self.inbox.run, self.inbox.skip_tools = None, False
+            self.inbox.queued.clear()
+        return left
+
+    @property
+    def busy(self) -> bool:
+        return self.inbox.run is not None
+
+    def _enqueue(self, kind: str, text: str, wrapped: str, priority: str) -> bool:
+        with self.inbox.lock:
+            run = self.inbox.run
+            if run is None:
+                return False
+            enqueue_id = run.enqueue(wrapped, priority=priority)
+            if enqueue_id:
+                self.inbox.queued[enqueue_id] = (kind, text)
+            if kind == "steer":
+                self.inbox.skip_tools = True
+        return True
+
+    def steer(self, text: str) -> bool:
+        """Change direction now: the tools not yet run are skipped, then the model reads this."""
+        return self._enqueue("steer", text, "[The user sent this while you were working. Tool calls that had "
+                             "not run yet were skipped; run again only the ones still needed.]\n" + text, "asap")
+
+    def btw(self, text: str) -> bool:
+        """Extra information: nothing is skipped, the model reads it at the next request."""
+        return self._enqueue("btw", text, "[Extra information from the user while you were working. "
+                             "Use it and keep going with the task.]\n" + text, "asap")
+
+    def followup(self, text: str) -> bool:
+        """A new prompt for when the agent would otherwise give its final answer."""
+        return self._enqueue("followup", text, text, "when_idle")
+
+    def stop(self) -> bool:
+        with self.inbox.lock:
+            run = self.inbox.run
+        if run is None:
+            return False
+        run.cancel()
+        return True
+
+    def pending(self) -> list[tuple[str, str]]:
+        with self.inbox.lock:
+            return list(self.inbox.queued.values())
+
+    async def on_event(self, ctx, *, event) -> None:
+        if isinstance(event, EnqueuedMessagesEvent):
+            with self.inbox.lock:
+                item = self.inbox.queued.pop(event.enqueue_id, None)
+            if item:
+                self._emit("delivered", {"kind": item[0], "text": item[1]})
+
+    def listens_to(self, event) -> bool:
+        return isinstance(event, EnqueuedMessagesEvent)
+
+    # ======================================================== 4. COMPRESS ===
+
+    def tokens(self, messages) -> int:
+        return self.meter.tokens(messages)
+
+    async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Checkpoint 1, before every model call: measure, trim, and ask for a summary if still too big."""
+        self._measure_fixed(ctx)
+        self.meter.calibrate(messages)
+        before = self.meter.tokens(messages)
+        if before >= self.trim_at * self.budget:
+            messages, trimmed = trim(messages, self.keep_steps)
+            if trimmed:
+                after = self.meter.tokens(messages)
+                self._emit("trimmed", {"count": trimmed, "before": before, "after": after})
+                before = after
+        if before >= self.summarize_at * self.budget:
+            ctx.request_compaction(reason="threshold")
+        return messages
+
+    def _measure_fixed(self, ctx: RunContext[Any]) -> None:
+        params = getattr(ctx, "model_request_parameters", None)
+        tool_chars = 0
+        for tool in getattr(params, "function_tools", None) or []:
+            tool_chars += len(tool.name) + len(tool.description or "") + len(json.dumps(tool.parameters_json_schema))
+        self.meter.prompt_chars = len(self.system_prompt())
+        self.meter.tool_chars = tool_chars
+        self.meter.fixed_chars = self.meter.prompt_chars + tool_chars
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        """Level 2: the oldest messages become one summary; the recent ones stay word for word."""
+        messages = request.messages
+        force = request.reason in ("manual", "context_overflow")
+        before = self.meter.tokens(messages)
+        # The kept tail must stay exactly as given (Pydantic AI checks it), so no trimming here:
+        # process_history trims it at the next request if it is still too big.
+        # /compact keeps only the last step word for word; automatic compaction keeps keep_steps.
+        cut = cut_index(messages, self.meter, keep_steps=1 if force else self.keep_steps,
+                        keep_tokens=self.keep_tokens, force=force,
+                        min_gain=MIN_FORCED_GAIN if force else max(MIN_FORCED_GAIN, min(MIN_SUMMARY_GAIN,
+                                                                                         self.budget // 10)))
+        report = {"before": before, "forced": force, "focus": request.focus, "summarized": 0}
+        if cut is None:
+            report["error"] = "nothing old enough to summarize"
+            self.last_report = report
+            self._emit("compacted", report)
+            return None
+
+        head, tail = messages[:cut], messages[cut:]
+        try:
+            summary, usage = await self._summarize(head, request.focus, request.conversation_request.model)
+        except Exception as exc:                 # rate limit, bad output: keep the history as it is
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            self.last_report = report
+            self._emit("compacted", report)
+            return None
+
+        if not any(isinstance(p, UserPromptPart) for m in tail for p in m.parts):
+            prompt = last_user_prompt(head)
+            if prompt:
+                summary += "\n\n## Current task (the user's prompt, word for word)\n" + prompt
+        lead = leading_system_parts(messages)
+        part = CompactionPart(content=summary)
+        result = [ModelRequest(parts=[*lead, part]), *tail]
+        report.update(summarized=len(head), after=self.meter.tokens(result), summary=summary)
+        self.last_report = report
+        self._emit("compacted", report)
+        return CompactionResult(messages=result, part=part, handler="swarm_summary", usage=usage,
+                                kept_from=1, metadata={"summarized_messages": len(head)})
+
+    async def _summarize(self, head, focus, conversation_model) -> tuple[str, RequestUsage]:
+        transcript = render_history_as_data(
+            head, tag=TRANSCRIPT_TAG, max_chars=120_000, keep="head_and_tail", part_max_chars=4_000,
+            include=lambda p: not isinstance(p, LiveContextPart))
+        prompt = (f"Focus on: {focus}\n\n" if focus else "") + "Summarize this session so far:\n\n" + transcript
+        model = self.summary_model or conversation_model
+        with second_model_prompt():
+            try:
+                result = await Agent(model, output_type=Summary, instructions=SUMMARY_INSTRUCTIONS,
+                                     retries=2).run(prompt)
+                text = result.output.markdown()
+            except Exception:                    # weak at structured output: ask for plain markdown
+                result = await Agent(model, instructions=SUMMARY_INSTRUCTIONS + "\nUse the sections ## Task, "
+                                     "## Done so far, ## Key facts, ## Files changed, ## Open problems and "
+                                     "next steps.").run(prompt)
+                text = str(result.output).strip()
+        u = result.usage
+        return text, RequestUsage(input_tokens=u.input_tokens, output_tokens=u.output_tokens)
+
+    def compact(self, focus: str = "") -> bool:
+        """/compact while the agent works: done before its next model request. False when idle."""
+        with self.inbox.lock:
+            run = self.inbox.run
+        if run is None:
+            return False
+        run.request_compaction(reason="manual", focus=focus or None)
+        return True
+
+    async def compact_idle(self, agent: Agent, messages: list[ModelMessage], focus: str = "") -> list[ModelMessage]:
+        """/compact between turns. Returns the new history (the old one if nothing was compacted)."""
+        result = await agent.compact_history(messages, focus=focus or None, reason="manual")
+        return result.all_messages()
+
+    # ========================================================= 6. INSPECT ===
+
+    def breakdown(self, messages: list[ModelMessage]) -> dict[str, int]:
+        """Tokens per category, for /context. Tool schemas are known after the first model call."""
+        prompt_chars = self.meter.prompt_chars or len(self.system_prompt())
+        cats = {"system prompt": prompt_chars, "tool schemas": self.meter.tool_chars, "your prompts": 0,
+                "agent replies + tool calls": 0, "tool results": 0, "trimmed stubs": 0, "summary": 0}
+        for m in messages:
+            for p in counted_parts(m):
+                text = part_text(p)
+                if isinstance(p, CompactionPart):
+                    cats["summary"] += len(text)
+                elif isinstance(p, (UserPromptPart, InstructionCapabilityPart, SystemPromptPart)):
+                    cats["your prompts"] += len(text)
+                elif isinstance(p, (ToolReturnPart, RetryPromptPart)):
+                    cats["trimmed stubs" if text.startswith(STUB_PREFIX) else "tool results"] += len(text)
+                else:
+                    cats["agent replies + tool calls"] += len(text)
+        return {k: int(v / self.meter.chars_per_token) for k, v in cats.items()}
+
+
+# -------------------------------------------------------- skills as tools ---
+
+def search_skills(query: str, limit: int = 10) -> str:
+    """Find skills by keywords when none of the listed skills fits the task.
+
+    Args:
+        query: A few keywords describing the task, e.g. "pdf extract tables".
+        limit: Maximum number of skills to return.
+    """
+    return skills.search_skills(query, limit)
+
+
+def read_skill(name: str) -> str:
+    """Read a skill's full instructions. Call this before using a skill.
+
+    Args:
+        name: The skill name, exactly as listed.
+    """
+    return skills.read_skill(name)
+
+
+# ------------------------------------------------------- history helpers ---
+
+def leading_system_parts(messages) -> list:
+    if messages and isinstance(messages[0], ModelRequest):
+        lead = []
+        for p in messages[0].parts:
+            if not isinstance(p, SystemPromptPart):
+                break
+            lead.append(p)
+        return lead
+    return []
+
+
+def last_user_prompt(messages) -> str:
+    for m in reversed(messages):
+        for p in reversed(m.parts):
+            if isinstance(p, UserPromptPart) and isinstance(p.content, str):
+                return p.content
+    return ""
+
+
+def _stub(part: ToolReturnPart) -> str:
+    text = part_text(part)
+    if part.tool_name == "read_skill":
+        return f"{STUB_PREFIX}: skill instructions from read_skill. Call read_skill again if you need them.]"
+    m = _OFFLOAD_NOTE.match(text)
+    if m:
+        kb, path = m.groups()
+    else:
+        path, kb = scratch.save(part.tool_name, text), f"{len(text.encode('utf-8')) / 1024:.1f}"
+    first = next((line for line in text.splitlines() if line.strip() and not line.startswith("[Large")), "")[:120]
+    return (f"{STUB_PREFIX}: old {part.tool_name} output ({kb} KB) is saved in {path}. "
+            f"grep it or read_file it if you need it again. It began: {first}]")
+
+
+def _trim_args(part: ToolCallPart) -> ToolCallPart:
+    if part.tool_name not in ("write_file", "str_replace"):
+        return part
+    args = part.args_as_dict() if hasattr(part, "args_as_dict") else (part.args or {})
+    changed = False
+    for key in ("content", "old", "new"):
+        value = args.get(key)
+        if isinstance(value, str) and len(value) > TRIM_ARG_CHARS:
+            args[key] = value[:200] + f"\n… [{len(value)} characters trimmed from the history]"
+            changed = True
+    return replace(part, args=args) if changed else part
+
+
+def trim(messages: list[ModelMessage], keep_steps: int) -> tuple[list[ModelMessage], int]:
+    """Level 1: old tool results become stubs, old reasoning is dropped, big edit arguments are cut.
+
+    The last `keep_steps` model responses, and the results that answer them, are left alone.
+    Returns (new messages, number of tool results trimmed). Parts are replaced, never mutated.
+    """
+    responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
+    if len(responses) <= keep_steps:
+        return messages, 0
+    cutoff = responses[-keep_steps] if keep_steps else len(messages)
+    out, count = [], 0
+    for i, msg in enumerate(messages):
+        if i >= cutoff:
+            out.append(msg)
+        elif isinstance(msg, ModelRequest):
+            parts = []
+            for p in msg.parts:
+                if (isinstance(p, ToolReturnPart) and len(part_text(p)) >= TRIM_MIN_CHARS
+                        and not part_text(p).startswith(STUB_PREFIX)):
+                    p = replace(p, content=_stub(p))
+                    count += 1
+                parts.append(p)
+            out.append(replace(msg, parts=parts))
+        else:
+            parts = [_trim_args(p) if isinstance(p, ToolCallPart) else p
+                     for p in msg.parts if not isinstance(p, ThinkingPart)]
+            out.append(replace(msg, parts=parts or msg.parts))
+    return out, count
+
+
+def is_cut_point(messages, k: int) -> bool:
+    """A cut before messages[k] never separates a tool call from its result."""
+    msg = messages[k]
+    if isinstance(msg, ModelResponse):
+        return True
+    return not any(isinstance(p, (ToolReturnPart, RetryPromptPart)) for p in msg.parts)
+
+
+def cut_index(messages, meter: Meter, *, keep_steps: int, keep_tokens: int, force: bool,
+              min_gain: int = MIN_SUMMARY_GAIN) -> int | None:
+    """Where the kept tail starts, or None when summarizing would not help."""
+    points = [k for k in range(1, len(messages)) if is_cut_point(messages, k)]
+    if not points:
+        return None
+    if force:
+        responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
+        start = responses[-keep_steps] if len(responses) >= keep_steps else points[0]
+        candidates = [k for k in points if k >= start] or [points[-1]]
+    else:
+        candidates = points
+    cut = next((k for k in candidates if meter.tokens(messages[k:], with_fixed=False) <= keep_tokens),
+               candidates[-1])
+    gain = meter.tokens(messages[:cut], with_fixed=False)
+    return cut if gain >= min_gain else None

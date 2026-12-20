@@ -1,0 +1,285 @@
+"""SWARM-OF-AGENT app: the input loop and all /commands.
+
+Run:  uv run main.py [model]        e.g.  uv run main.py ultra
+Type /help inside the app for the command list.
+
+The agent runs on a background loop (see runner.py), so the input line stays
+open while it works. While it is busy:
+  /steer <msg>     change course: tools not yet run are skipped, then the model reads it
+  /btw <msg>       add information: nothing is skipped
+  /followup <msg>  a new prompt that runs after the final answer
+  plain text       refused (stays in the box) with a hint to use one of the above
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+from swarm.cli import gui as ui
+from swarm.cli.runner import Runner
+from swarm.context import scratch, skills
+from swarm.harness import MODELS
+
+IDLE, BUSY, ANY = "idle", "busy", "any"   # when a command may be used
+runner: Runner | None = None
+
+
+def busy() -> bool:
+    return runner is not None and runner.busy
+
+
+def start_task(prompt: str) -> None:
+    ui.separator()
+    if ui.INTERACTIVE:
+        runner.start(prompt)
+    else:
+        runner.run(prompt)        # piped input: one after another
+
+
+def _queued(kind: str):
+    return [text for k, text in runner.ce.pending() if k == kind]
+
+
+# ---------------------------------------------------------------- commands ---
+
+def cmd_help(_):
+    when_label = {IDLE: "when idle", BUSY: "while the agent works", ANY: ""}
+    ui.show_help([(name, text, when_label[when]) for name, (_, text, when) in COMMANDS.items()])
+
+
+def _need(arg, usage):
+    if not arg:
+        ui.warn(f"Usage: {usage}")
+    return bool(arg)
+
+
+def cmd_steer(arg):
+    if _need(arg, "/steer <message>") and runner.ce.steer(arg):
+        ui.show_steer_queued(arg)
+
+
+def cmd_btw(arg):
+    if _need(arg, "/btw <message>") and runner.ce.btw(arg):
+        ui.show_btw_queued(arg)
+
+
+def cmd_followup(arg):
+    if not _need(arg, "/followup <message>"):
+        return
+    if busy() and runner.ce.followup(arg):
+        ui.show_followup_queued(arg)
+    else:
+        start_task(arg)          # nothing running: just run it now
+
+
+def cmd_pending(_):
+    ui.show_pending(_queued("steer"), _queued("btw"), _queued("followup"))
+
+
+def cmd_stop(_):
+    counts = (len(_queued("steer")), len(_queued("btw")), len(_queued("followup")))
+    ui.show_stopping(*counts)
+    runner.harness.stop()        # cancels the run and kills a running shell command
+
+
+def cmd_model(arg):
+    if not arg:
+        ui.show_models(MODELS, runner.harness.model_name)
+        return
+    ui.ok(f"Model set to {runner.harness.set_model(arg)}")
+
+
+def cmd_skills(arg):
+    if arg.strip():
+        ui.show_skill_search(skills.search_skills(arg.strip(), limit=15))
+    else:
+        ui.show_skills({n: skills.SKILLS[n] for n in skills.PROJECT_SKILLS}, total=len(skills.SKILLS))
+
+
+def cmd_tools(_):
+    ui.show_tools(runner.harness.toolbox.describe(), ["search_skills", "read_skill"])
+
+
+def cmd_usage(_):
+    ui.show_usage(runner.totals, len(runner.harness.history))
+
+
+def cmd_verbose(_):
+    runner.verbose = not runner.verbose
+    ui.info(f"Full tool output: [bold]{'on' if runner.verbose else 'off'}[/]")
+
+
+def cmd_clear(_):
+    runner.harness.clear()
+    scratch.clear_plan()         # the plan belonged to the conversation; saved outputs stay
+    ui.clear_screen()
+    show_banner()
+    ui.ok("Conversation cleared.")
+
+
+def cmd_compact(arg):
+    focus = arg.strip()
+    if busy():
+        runner.ce.compact(focus)
+        ui.show_compact_queued(focus)
+        return
+    if not runner.harness.history:
+        ui.info("Nothing to compact yet.")
+        return
+    ui.set_status("Compacting…")
+    try:
+        runner.call(runner.harness.compact(focus))
+    except Exception as exc:
+        ui.show_model_error(exc)
+    finally:
+        ui.set_status(None)
+
+
+def cmd_context(_):
+    ce, history = runner.ce, runner.harness.history
+    tokens = ce.tokens(history)
+    ui.show_context(ce.breakdown(history), ce.budget, ce.trim_at, ce.summarize_at,
+                    ce.meter.last_input_tokens, len(history), ce.live_block(ce.usage_line(tokens)))
+
+
+def cmd_scratch(arg):
+    if arg.strip() == "clear-plan":
+        ui.ok("plan.md removed") if scratch.clear_plan() else ui.info("There is no plan.md")
+        return
+    ui.show_scratch(scratch.rel(scratch.SESSION_DIR), scratch.files(), scratch.plan_top())
+
+
+def cmd_exit(_):
+    raise SystemExit
+
+
+COMMANDS = {
+    "/help":     (cmd_help,     "Show this list",                                          ANY),
+    "/steer":    (cmd_steer,    "Change course now; skips tools not yet run: /steer <msg>", BUSY),
+    "/btw":      (cmd_btw,      "Add info without interrupting: /btw <msg>",               BUSY),
+    "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
+    "/pending":  (cmd_pending,  "Show queued steer, btw and follow-up messages",           ANY),
+    "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
+    "/model":    (cmd_model,    "List models, or switch: /model ultra",                    ANY),
+    "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
+    "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
+    "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
+    "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
+    "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
+    "/scratch":  (cmd_scratch,  "Saved outputs and plan.md (/scratch clear-plan)",        ANY),
+    "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
+    "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
+    "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
+}
+ALIASES = {"/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
+COMMAND_NAMES = list(COMMANDS) + ["/quit"]
+
+
+def is_command(line):
+    line = line.strip()
+    return line.startswith("/") or line.lower() in ALIASES
+
+
+def handle_command(line):
+    word, _, arg = line.strip().partition(" ")
+    word = ALIASES.get(word.lower(), word.lower())
+    if word not in COMMANDS:
+        ui.error(f"Unknown command {word}. Type /help.")
+        return
+    func, _, when = COMMANDS[word]
+    if when == IDLE and busy():
+        ui.warn(f"{word} can't be used while the agent works. Use /stop first.")
+        return
+    if when == BUSY and not busy():
+        if word in ("/steer", "/btw"):
+            ui.warn("The agent isn't working right now. Just type your message as a normal prompt.")
+        else:
+            ui.warn(f"{word} only works while the agent is working.")
+        return
+    func(arg.strip())
+
+
+# -------------------------------------------------------------------- main ---
+
+def tool_names():
+    names = []
+    for source in runner.harness.toolbox.describe():
+        names += source["tools"] if source["kind"] == "local" else [f"{source['name']}_* (MCP)"]
+    return names + ["search_skills", "read_skill"]
+
+
+def show_banner():
+    removed = scratch.cleanup_old_sessions()
+    if removed:
+        ui.info(f"Removed {removed} old scratch folder(s); keeping the last {scratch.KEEP_SESSIONS}.")
+    ui.banner(runner.harness.model_name, os.getcwd(), tool_names(), len(skills.SKILLS), len(skills.PROJECT_SKILLS))
+
+
+def pending_counts():
+    pending = runner.ce.pending()
+    return tuple(sum(1 for k, _ in pending if k == kind) for kind in ("steer", "btw", "followup"))
+
+
+def main_piped():
+    """Input is piped (tests, scripts): run each line to completion."""
+    while True:
+        try:
+            line = input().strip()
+        except EOFError:
+            break
+        if not line:
+            continue
+        if is_command(line):
+            try:
+                handle_command(line)
+            except SystemExit:
+                break
+            continue
+        start_task(line)
+
+
+def main_interactive():
+    read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts)
+    with ui.output_guard():                  # agent output prints above the input line
+        while True:
+            try:
+                line = read().strip()
+            except KeyboardInterrupt:        # Ctrl+C: stop the task, or quit when idle
+                if busy():
+                    cmd_stop("")
+                    continue
+                break
+            except EOFError:                 # Ctrl+D
+                if busy():
+                    cmd_stop("")
+                    runner.wait(5)
+                break
+            if not line:
+                continue
+            if is_command(line):
+                try:
+                    handle_command(line)
+                except SystemExit:
+                    break
+                continue
+            start_task(line)                 # the prompt refuses plain text while busy
+
+
+def main(argv=None):
+    global runner
+    argv = sys.argv[1:] if argv is None else argv
+    runner = Runner(argv[0] if argv else "super-vl")
+    try:
+        show_banner()
+        main_interactive() if ui.INTERACTIVE else main_piped()
+    finally:
+        if busy():
+            runner.harness.stop()
+            runner.wait(5)
+        runner.close()
+    ui.info("[magenta]Bye![/]")
+
+
+if __name__ == "__main__":
+    main()

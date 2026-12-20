@@ -59,7 +59,8 @@ from swarm.context import scratch, skills
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
 LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills"}
-PATH_ARGS = ("path", "file_path", "filename", "file", "source", "destination")   # MCP servers' usual names
+MAX_PATH_CHARS = 260        # longer strings are content, not a path
+MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
 TRIM_MIN_CHARS = 400        # smaller tool results are not worth a stub
 TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than this is trimmed
 MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
@@ -138,17 +139,43 @@ def grep_files(result: str) -> list[str]:
             for line in lines if line.strip() and not line[0].isspace() and not line.startswith("…")]
 
 
-def arg_paths(args: dict) -> list[str]:
-    """Path-like arguments of a tool call, for tools whose names we don't know (MCP)."""
+def _is_file(text: str) -> bool:
+    """A short one-line string naming an existing file (relative to the working directory or absolute)."""
+    if not text or len(text) > MAX_PATH_CHARS or "\n" in text:
+        return False
+    try:
+        return Path(text).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def arg_paths(args, depth: int = 0) -> list[str]:
+    """Every string in a tool call's arguments, at any key and nested up to 3 levels, that names a file.
+
+    MCP servers name their path arguments freely (path, uri, target_file, source...), so the
+    values are checked instead of the keys. File content is long or multi-line, so it is skipped.
+    """
+    if depth > 3:
+        return []
+    values = args.values() if isinstance(args, dict) else args if isinstance(args, list) else [args]
     out = []
-    for key in PATH_ARGS:
-        value = args.get(key)
-        if isinstance(value, str) and value:
-            out.append(value)
-    for value in args.get("paths") or []:
+    for value in values:
         if isinstance(value, str):
-            out.append(value)
+            path = value[7:] if value.startswith("file://") else value
+            if _is_file(path):
+                out.append(path)
+        elif isinstance(value, (dict, list)):
+            out += arg_paths(value, depth + 1)
     return out
+
+
+_WORD = re.compile(r'"([^"]+)"|\'([^\']+)\'|([^\s|&<>;()"\']+)')
+
+
+def command_paths(command: str) -> list[str]:
+    """Files named in a shell command: type a.py, python run.py > out.txt, findstr x "my notes.txt"."""
+    words = [next(g for g in m.groups() if g) for m in _WORD.finditer(command or "")][:MAX_COMMAND_WORDS]
+    return [w for w in words if _is_file(w)]
 
 
 def counted_parts(message: ModelMessage):
@@ -359,9 +386,10 @@ class ContextEngineering(AbstractCapability[Any]):
         """Remember every file the agent has now seen, so a later outside change shows in the live block.
 
         read_file / write_file / str_replace   the agent knows the whole file: record it as it is now
-        MCP tools named *read* *write* *edit*  the same, for any path in their arguments
-        grep, and other tools with a path      the agent saw part of it: track it if it is new
-        bash                                   handled in wrap_tool_execute (its own edits aren't stale)
+        MCP tools named *read* *write* *edit*  the same, for every argument that names a file
+        grep, and other tools naming a file    the agent saw part of it: track it if it is new
+        bash                                   in wrap_tool_execute: its own edits aren't stale, and
+                                               files named in the command are tracked if new
         """
         if isinstance(result, str) and result.startswith("Error"):
             return
@@ -371,9 +399,11 @@ class ContextEngineering(AbstractCapability[Any]):
         if name == "grep" and isinstance(result, str):
             for path in grep_files(result):
                 self.freshness.note_new(path)
+        if name == "bash":
+            return                              # wrap_tool_execute handles it, around the command
         whole = name not in LOCAL_TOOLS and any(word in name for word in ("read", "write", "edit"))
         for path in arg_paths(args):
-            if whole and Path(path).is_file():
+            if whole:
                 self.freshness.note(path)
             else:
                 self.freshness.note_new(path)
@@ -399,6 +429,8 @@ class ContextEngineering(AbstractCapability[Any]):
             return await handler(args)
         finally:
             self.freshness.absorb(before)
+            for path in command_paths(str(args.get("command", ""))):
+                self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
 
     def attach(self, run) -> None:
         """Call right after `async with agent.iter(...) as run:`."""

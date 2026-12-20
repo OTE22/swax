@@ -230,6 +230,31 @@ def test_mcp_file_tools_are_tracked_by_their_arguments(tmp_path):
     assert ce.freshness.stale() == [scratch.rel(read)]
 
 
+def test_files_named_in_a_bash_command_are_tracked(tmp_path):
+    ce = ContextEngineering()
+    shown, spaced, out = tmp_path / "shown.py", tmp_path / "my notes.txt", tmp_path / "out.txt"
+    shown.write_text("print(1)\n")
+    spaced.write_text("note\n")
+    command = f'type "{shown}" && type "{spaced}" > "{out}"'
+    script = Script(calls(("bash", {"command": command})), text("ok"))
+    Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+
+    assert {str(p.resolve()) for p in (shown, spaced, out)} <= set(ce.freshness.seen)
+    assert ce.freshness.stale() == []                       # out.txt was written by the agent itself
+    _outside_edit(spaced)
+    assert ce.freshness.stale() == [scratch.rel(spaced)]
+
+
+def test_mcp_paths_are_found_under_any_argument_name(tmp_path):
+    ce = ContextEngineering()
+    a, b, c = (tmp_path / n for n in ("a.md", "b.md", "c.md"))
+    for f in (a, b, c):
+        f.write_text("x")
+    ce.track_files("docs_open", {"target_file": str(a), "content": "line1\nline2 " + str(c)}, "ok")
+    ce.track_files("docs_index", {"options": {"items": [{"uri": f"file://{b}"}]}}, "ok")
+    assert {str(a.resolve()), str(b.resolve())} == set(ce.freshness.seen)   # c is inside content: skipped
+
+
 # ---------------------------------------------------------------- 5 inject ---
 
 def _two_tool_agent(ce, first_tool_action, *later):

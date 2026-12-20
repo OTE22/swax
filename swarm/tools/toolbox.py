@@ -39,6 +39,7 @@ from swarm.tools import git_http
 from swarm.tools import local as _local
 from swarm.tools import repo_map as _repo_map
 from swarm.tools import search
+from swarm.tools import web_tools as _web_tools
 from swarm.tools.mcp_client import (
     DEFAULT_CALL_TIMEOUT,
     DEFAULT_CONNECT_TIMEOUT,
@@ -291,6 +292,27 @@ def http_request(url: str, method: str = "GET", headers: dict[str, str] | None =
     return git_http.http_request(url, method, headers, body, timeout)
 
 
+def web_search(query: str, max_results: int = 5) -> str:
+    """Search the web for documentation, APIs, or error solutions (Tavily/Brave/Exa if key set, else DuckDuckGo).
+
+    Args:
+        query: Concise search query.
+        max_results: Number of results to return (1-10, default 5).
+    """
+    return _web_tools.web_search(query, max_results)
+
+
+def web_fetch(url: str, max_chars: int = 12_000, timeout: int = 15) -> str:
+    """Fetch a web page and extract clean readable text (strips scripts/styles/HTML tags).
+
+    Args:
+        url: Full http:// or https:// URL to read.
+        max_chars: Max characters to return (default 12000).
+        timeout: Request timeout in seconds (default 15).
+    """
+    return _web_tools.web_fetch(url, max_chars, timeout)
+
+
 def _safe(fn):
     """A failing local tool returns "Error: ..." for the model to read, instead of ending the run."""
     @functools.wraps(fn)
@@ -305,7 +327,7 @@ def _safe(fn):
 LOCAL_TOOLS = [_safe(f) for f in (
     bash, powershell, bash_background, bash_status, bash_input, bash_kill, bash_list, env_check,
     list_dir, repo_map, file_info, read_file, write_file, str_replace, multi_edit, move_path, delete_path,
-    grep, glob, git_status, git_diff, git_log, http_request,
+    grep, glob, git_status, git_diff, git_log, http_request, web_search, web_fetch,
 )]
 
 

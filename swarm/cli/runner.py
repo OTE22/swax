@@ -39,7 +39,10 @@ class Runner:
         _paths.ensure_home_dirs()
         self.swarm = swarm
         self.verbose = False
-        self.totals = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0}
+        self.totals = {
+            "prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0,
+            "cost_usd": 0.0, "cache_saved_usd": 0.0,
+        }
         self._calls: dict[str, tuple[int, int]] = {}      # tool_call_id -> (index, total) of this step
         self._tool: tuple[str, int, int, float] | None = None
         self.active: str | None = None                    # the in_progress todo, for the status line
@@ -52,7 +55,7 @@ class Runner:
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
         self.hub = Hub()
-        self.sandbox = Sandbox(mode=sandbox_mode, workspace_root=Path.cwd())  # type: ignore[arg-type]
+        self.sandbox = Sandbox(mode=sandbox_mode, workspace_root=Path.cwd(), lazy=True)  # type: ignore[arg-type]
         self.permissions = PermissionPolicy(
             mode=permission_mode, root=Path.cwd(),        # type: ignore[arg-type]
             prompter=DesktopPermissionPrompter(self.hub, allow_gui=ui.INTERACTIVE),
@@ -531,19 +534,29 @@ class Runner:
         ui.show_agent_line(d["id"], "·", ui.tool_summary(d["tool"], d["args"]), dim=True)
 
     def _on_subagent_done(self, d):
+        from swarm.costs import estimate_cost
+
         u = d.get("usage")
         if u is not None:
-            self.totals["prompt"] += getattr(u, "input_tokens", 0) or 0
-            self.totals["completion"] += getattr(u, "output_tokens", 0) or 0
+            inp = getattr(u, "input_tokens", 0) or 0
+            out = getattr(u, "output_tokens", 0) or 0
+            cached = getattr(u, "cache_read_tokens", 0) or 0
+            self.totals["prompt"] += inp
+            self.totals["completion"] += out
             self.totals["reasoning"] += getattr(u, "output_reasoning_tokens", 0) or 0
-            self.totals["cached"] += getattr(u, "cache_read_tokens", 0) or 0
+            self.totals["cached"] += cached
             self.totals["calls"] += getattr(u, "requests", 0) or 0
+            cost, saved = estimate_cost(d.get("model", ""), input_tokens=inp, output_tokens=out, cached_tokens=cached)
+            self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
+            self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
         state = "partial" if d.get("partial") else ("stopped" if d.get("cancelled") else "done")
         ui.show_agent_line(d["id"], "✓" if state == "done" else "!",
                            f"{state} · {d['steps']} step{'s' if d['steps'] != 1 else ''} · {d['seconds']:.1f}s",
                            dim=True)
 
     def _on_done(self, d):
+        from swarm.costs import estimate_cost
+
         u = d["usage"]
         turn = {"prompt": u.input_tokens, "completion": u.output_tokens,
                 "reasoning": u.output_reasoning_tokens or 0}
@@ -552,6 +565,10 @@ class Runner:
         self.totals["reasoning"] += u.output_reasoning_tokens or 0
         self.totals["cached"] += u.cache_read_tokens or 0
         self.totals["calls"] += u.requests
+        cost, saved = estimate_cost(d.get("model", ""), input_tokens=u.input_tokens,
+                                    output_tokens=u.output_tokens, cached_tokens=u.cache_read_tokens or 0)
+        self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
+        self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
         if self.harness.history:
             try:
                 self.save_session()

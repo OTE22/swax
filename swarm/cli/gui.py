@@ -539,6 +539,10 @@ def _tool_label(name, args):
         return f"last {args.get('limit', 15)} commits{p}"
     if name == "http_request":
         return f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}"
+    if name == "web_search":
+        return f"\"{args.get('query', '')}\""
+    if name == "web_fetch":
+        return str(args.get("url", ""))[:80]
     if name == "read_file":
         label = _short_path(args.get("file_path", ""))
         if args.get("offset") or args.get("limit"):
@@ -630,6 +634,8 @@ TOOL_STYLES = {
     "git_diff":        {"icon": "±", "colour": "yellow"},
     "git_log":         {"icon": "◎", "colour": "green"},
     "http_request":    {"icon": "⇅", "colour": "bright_cyan"},
+    "web_search":      {"icon": "🌐", "colour": "bright_cyan"},
+    "web_fetch":       {"icon": "⤓", "colour": "bright_cyan"},
     "write_todos":     {"icon": "☑", "colour": "yellow"},
     "send_message":    {"icon": "⬡", "colour": "bright_cyan"},
     "list_peers":      {"icon": "◈", "colour": "bright_cyan"},
@@ -1305,6 +1311,10 @@ def show_usage(totals, message_count):
     table.add_row("reasoning tokens", f"{totals['reasoning']:,}")
     table.add_row("cached tokens", f"{totals['cached']:,}")
     table.add_row("messages in history", f"{message_count:,}")
+    if "cost_usd" in totals:
+        table.add_row("estimated cost", f"${totals['cost_usd']:.4f}")
+    if totals.get("cache_saved_usd"):
+        table.add_row("cache savings", f"[green]${totals['cache_saved_usd']:.4f}[/]")
     console.print(Panel(table, title="[bold]Session usage[/]", title_align="left", border_style="cyan"))
 
 

@@ -309,6 +309,7 @@ class ACPChat:
     sandbox: Sandbox
     cancelled: bool = False
     current_call_id: str | None = None
+    streamed_text_this_step: bool = False
     active_task: asyncio.Task | None = None
     usage: Counter = field(default_factory=Counter)
     turn_usage: Counter = field(default_factory=Counter)
@@ -376,14 +377,24 @@ class ACPServer:
             return
         kind, d = event.kind, event.data
 
-        if kind == "step":
-            if (d.get("text") or "").strip():
+        if kind == "thinking":
+            chat.streamed_text_this_step = False
+        elif kind == "text_delta":
+            delta = str(d.get("delta") or "")
+            if delta:
+                chat.streamed_text_this_step = True
+                self._notify_update(chat.id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": delta},
+                })
+        elif kind == "step":
+            if (d.get("text") or "").strip() and not chat.streamed_text_this_step:
                 self._notify_update(chat.id, {
                     "sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": d["text"]},
                 })
         elif kind == "answer":
-            if (d.get("text") or "").strip():
+            if (d.get("text") or "").strip() and not chat.streamed_text_this_step:
                 self._notify_update(chat.id, {
                     "sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": d["text"]},

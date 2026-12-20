@@ -366,21 +366,34 @@ class Sandbox:
     docker_image: str = DEFAULT_DOCKER_IMAGE
     platform_name: str | None = None
     workspace_root: Path | None = None
+    lazy: bool = False
     _probe: dict[str, Any] = field(default_factory=dict, repr=False)
+    _docker_checked: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         m = _MODE_ALIASES.get(str(self.mode).strip().lower(), str(self.mode).strip().lower())
         if m in VALID_SANDBOX_MODES:
             self.mode = m  # type: ignore[assignment]
         if not self._probe:
-            self.refresh()
+            if self.lazy and self.mode in ("auto", "os", "workspace", "off", "bubblewrap", "seatbelt"):
+                self.refresh(check_docker=False)
+            else:
+                self.refresh(check_docker=True)
+        else:
+            self._docker_checked = True
 
     def refresh(self, *, which_fn=shutil.which, run_fn=subprocess.run, check_docker: bool = True) -> dict[str, Any]:
         self._probe = detect_backends(
             platform_name=self.platform_name, workspace_root=self.workspace_root,
             which_fn=which_fn, run_fn=run_fn, check_docker=check_docker,
         )
+        if check_docker:
+            self._docker_checked = True
         return self._probe
+
+    def _ensure_docker_probed(self) -> None:
+        if not self._docker_checked and self.mode in ("auto", "docker", "gvisor", "microvm"):
+            self.refresh(check_docker=True)
 
     @property
     def os(self) -> str:
@@ -454,6 +467,7 @@ class Sandbox:
         return self.active_backend
 
     def describe(self) -> dict[str, Any]:
+        self._ensure_docker_probed()
         return {
             "os": self.os,
             "mode": self.mode,
@@ -493,6 +507,7 @@ class Sandbox:
     def prepare(self, command: str, root: Path, *, kind: Literal["bash", "powershell"] = "bash",
                 ps_exe: str | None = None) -> PreparedCommand:
         """Wrap a shell command for the active sandbox backend."""
+        self._ensure_docker_probed()
         backend = self.active_backend
         resolved_root = Path(root).resolve()
 

@@ -30,7 +30,14 @@ from collections.abc import Callable
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage, TextPart, ToolCallPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+    ToolCallPart,
+)
 from pydantic_ai.usage import UsageLimits
 
 from swarm import workspace as _workspace
@@ -85,6 +92,7 @@ class Harness:
                  workspace: Workspace | None = None, prompt: str | None = None,
                  sandboxed: bool = False, include_skills_tool: bool = True,
                  include_todos: bool = True, max_steps: int = MAX_STEPS,
+                 max_tool_concurrency: int = 1,
                  permissions: Any = None, guardrails: Any = None,
                  status_provider: Callable[[], list[str]] | None = None):
         self.listener = listener
@@ -103,10 +111,10 @@ class Harness:
                                      include_todos=include_todos, permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,
                                      status_provider=status_provider)
-        # One tool at a time: /steer can skip the rest, and the live panel shows one tool.
+        # Main defaults to 1 so /steer skips queued tools cleanly; read-only explore subagents pass 4 for parallel reads.
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
-                           max_tool_concurrency=1, retries=3)
+                           max_tool_concurrency=max(1, int(max_tool_concurrency)), retries=3)
         self.history: list[ModelMessage] = []
         self.last_partial_text: str = ""
         self.last_steps: int = 0
@@ -169,6 +177,13 @@ class Harness:
                         step += 1
                         self.last_steps = step
                         self._emit("thinking", {"step": step})
+                        # Stream live token deltas as they arrive (for responsive CLI & ACP clients)
+                        async with node.stream(run.ctx) as req_stream:
+                            async for ev in req_stream:
+                                if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart) and ev.part.content:
+                                    self._emit("text_delta", {"step": step, "delta": ev.part.content})
+                                elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
+                                    self._emit("text_delta", {"step": step, "delta": ev.delta.content_delta})
                     elif Agent.is_call_tools_node(node):
                         txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
                         if txt:

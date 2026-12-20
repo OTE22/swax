@@ -64,7 +64,7 @@ FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace"
 LOCAL_TOOLS = {
     "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
     "list_dir", "repo_map", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-    "grep", "glob", "git_status", "git_diff", "git_log", "http_request",
+    "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "web_search", "web_fetch",
     "read_skill", "search_skills", "write_todos", "send_message", "list_peers", "task",
     "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent", "swarm_run", "merge_agent",
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",

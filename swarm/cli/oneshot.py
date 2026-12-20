@@ -47,7 +47,7 @@ async def run_oneshot(
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, guardrail_blocks}`."""
     _paths.ensure_home_dirs()
     resolved_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
-    sb = Sandbox(mode=sandbox_mode, workspace_root=resolved_root)            # type: ignore[arg-type]
+    sb = Sandbox(mode=sandbox_mode, workspace_root=resolved_root, lazy=True)  # type: ignore[arg-type]
     perms = PermissionPolicy(mode=permission_mode, root=resolved_root)      # type: ignore[arg-type]
     gr = GuardrailEngine(profile=guardrail_profile, root=resolved_root)     # type: ignore[arg-type]
     ws = Workspace(root=resolved_root, name="oneshot", sandbox=sb)

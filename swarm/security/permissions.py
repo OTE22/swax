@@ -37,7 +37,7 @@ VALID_MODES = ("default", "auto-edit", "plan", "yolo")
 
 READ_TOOLS = {
     "read_file", "list_dir", "repo_map", "file_info", "grep", "glob",
-    "git_status", "git_diff", "git_log", "env_check",
+    "git_status", "git_diff", "git_log", "env_check", "web_search", "web_fetch",
     "bash_list", "bash_status",
     "search_skills", "read_skill", "write_todos", "task",
     "list_agents", "list_peers", "wait_for_agents",

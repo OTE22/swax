@@ -102,7 +102,7 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("curl_pipe_shell", re.compile(r"(?i)\b(?:curl|wget)\s+[^\n|]{4,}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b")),
 ]
 
-UNTRUSTED_OUTPUT_TOOLS = {"http_request"}
+UNTRUSTED_OUTPUT_TOOLS = {"http_request", "web_search", "web_fetch"}
 
 
 class InjectionScanner:
@@ -417,8 +417,8 @@ class GuardrailEngine:
             self._audit("taint", "block", {"tool": tool, "taint": self._tainted_reason})
             return GuardrailDecision(allowed=False, reason=reason, layer="taint")
 
-        # Layer 4: SSRF & network egress on http_request
-        if tool == "http_request":
+        # Layer 4: SSRF & network egress on http_request and web_fetch
+        if tool in ("http_request", "web_fetch"):
             url = str(args.get("url", ""))
             if cfg.ssrf_block_metadata or cfg.allow_domains or cfg.deny_domains:
                 ok_url, url_reason = SSRFGuard.check_url(

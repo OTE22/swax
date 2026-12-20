@@ -54,6 +54,13 @@ class _PlainStreamFilter:
         return out
 
 
+_ONESHOT_SUFFIX = (
+    "\n\n## One-Shot Print Mode (`swax -p`)\n"
+    "- Return ONLY the final answer in clean plain text.\n"
+    "- Do NOT use Markdown bold (`**`), do NOT narrate tool calls or steps, and do NOT add preamble or sign-offs."
+)
+
+
 def _combine_prompt_and_stdin(prompt: str, stdin_text: str) -> str:
     p = (prompt or "").strip()
     s = (stdin_text or "").strip()
@@ -74,6 +81,8 @@ async def run_oneshot(
     plain: bool = True,
 ) -> dict[str, Any]:
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, guardrail_blocks}`."""
+    from swarm.harness import base_prompt
+
     _paths.ensure_home_dirs()
     resolved_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
     sb = Sandbox(mode=sandbox_mode, workspace_root=resolved_root, lazy=True)  # type: ignore[arg-type]
@@ -103,6 +112,7 @@ async def run_oneshot(
     h = Harness(
         model,
         workspace=ws,
+        prompt=base_prompt(resolved_root) + _ONESHOT_SUFFIX,
         listener=_on_event,
         permissions=perms,
         guardrails=gr,
@@ -144,6 +154,9 @@ def main(
     guardrail_profile: str = "standard",
     as_json: bool = False,
 ) -> int:
+    import warnings
+
+    warnings.filterwarnings("ignore", category=RuntimeWarning)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8")
@@ -170,7 +183,7 @@ def main(
             sandbox_mode=sandbox_mode,
             permission_mode=permission_mode,
             guardrail_profile=guardrail_profile,
-            stream_to=None if as_json else sys.stdout,
+            stream_to=None,   # print ONLY the final answer, never intermediate tool-step thoughts
         ))
     except KeyboardInterrupt:
         return 130
@@ -180,8 +193,6 @@ def main(
 
     if as_json:
         print(json.dumps(res, ensure_ascii=False))
-    elif res.get("streamed"):
-        print()
     else:
         print(res["answer"])
     return 0

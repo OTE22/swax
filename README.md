@@ -1,11 +1,12 @@
 # SWARM-OF-AGENT (`swax`)
 
-A production-grade coding agent in the terminal built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
+A high-speed, production-grade coding agent in the terminal built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **built-in `web_search` & `web_fetch`**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **6-layer AI Guardrails**, **Eval Harness & Flight-Recorder Session Replay**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
 
 ```powershell
-swax                                                    # interactive CLI (default model super-vl)
-swax -p "explain this repo"                             # one-shot mode (like `claude -p`): prints ONLY the final answer
-git diff | swax -p "review this diff for bugs"          # pipe stdin directly into `swax -p` (add `--json` for JSON output)
+swax                                                    # interactive CLI (default model super-vl, live token streaming)
+swax -p "explain this repo"                             # one-shot mode (like `claude -p`): prints ONLY the clean final answer (no **)
+git diff | swax -p "review this diff for bugs"          # pipe stdin directly into `swax -p` (add `--json` for structured JSON)
+swax --bench                                            # run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads)
 swax ultra                                              # nemotron-3-ultra
 swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
 swax --web                                              # launch Live Web Mission Control at http://127.0.0.1:8787
@@ -19,7 +20,7 @@ swax --acp                                              # Agent Client Protocol 
 swax --headless                                         # JSON lines on stdin/stdout for scripts & orchestrators
 swax --relay --port 8765                                # run a Swax Network Relay server
 swax --net alice --senior --discoverable --tags python  # join the Swax Peer Network on startup
-uv run pytest                                           # run full offline test suite (134 tests, zero LLM calls)
+uv run pytest                                           # run full offline test suite (146 tests, zero LLM calls)
 ```
 
 ---
@@ -56,6 +57,8 @@ uv sync
 uv tool install --editable .
 ```
 
+### Model & Performance Configuration (`.env`)
+
 Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `API_KEY=<your key>`):
 
 | Model spec | Provider | Required env var |
@@ -67,7 +70,11 @@ Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `A
 | `anthropic:<model>`, `groq:<model>`, ... | Any Pydantic AI provider | Provider key + `uv add "pydantic-ai-slim[<provider>]"` |
 | `test`, `test:<answer>` | Offline fake model | None |
 
-*(Optional: set `SWAX_SUBAGENT_MODEL=<spec>` to use a faster/cheaper model for ephemeral subagents.)*
+**Optional speed & search env vars:**
+- `FAST_MODEL=<spec>` (or `SWAX_AUTO_FAST=1`): automatically routes `explore` subagents and `/compact` summarization to a fast/mini model tier (e.g., `gpt-4.1` → `gpt-4.1-mini`, `claude-sonnet` → `claude-haiku-4-5`, `ultra` → `super-vl`).
+- `SWAX_SUBAGENT_MODEL=<spec>`: override model specifically for ephemeral subagents.
+- `INCLUDE_HOME_SKILLS=0`: load only project-local skills for an ultra-lean prompt.
+- `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`: auto-upgrades `web_search` from the built-in zero-key DuckDuckGo backend.
 
 ---
 
@@ -75,36 +82,51 @@ Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `A
 
 ```text
 main.py                        Entry point
+package.json / bin/swax.js     Global npm CLI wrapper (`npm install -g github:OTE22/swax`)
+scripts/                       install.ps1, install.sh, npm-postinstall.js
+.github/workflows/ci.yml       GitHub Actions CI (pytest + offline Eval Harness on Ubuntu & Windows)
+evals/
+  core_regression.json         Offline coding & exploration regression suite
+  guardrail_redteam.json       DLP, SSRF, and strict-profile guardrail red-team suite
 swarm/
   hub.py                       Multi-session asyncio Hub, parallel `run_swarm`, git worktree diff/merge
-  bus.py                       EventBus (events out) and MessageBus (commands in)
-  harness.py                   Model + Toolbox + ContextEngineering + HookManager + Vision wired together
+  bus.py                       Thread-safe EventBus (monotonic seq ordering) & MessageBus (per-session mailboxes)
+  harness.py                   Model + Toolbox + ContextEngineering + Guardrails + Hooks + Live Streaming + Vision
   workspace.py                 Per-session root folder, scratch dir, sandbox, foreground/background procs
   paths.py                     Global system-PC home (~/.swax, ~/.agent, ~/.skills) usable from any folder
   sessions.py                  Persistent cross-folder sessions (~/.swax/sessions/) with ModelMessage + Todo replay
   checkpoints.py               Time-travel filesystem + history snapshots (~/.swax/checkpoints/) & /rewind
   hooks.py                     Lifecycle hooks engine (.agent/hooks.json & ~/.swax/hooks.json)
-  providers.py                 Model spec resolver ("ultra", "openai:...", "ollama:...", "test")
+  costs.py                     Live USD spend & prompt-cache savings estimator for /usage
+  bench.py                     Built-in local speed benchmark (`swax --bench` / `/bench`)
+  providers.py                 Model spec resolver, pooled HTTP keep-alive/HTTP2 client & fast-model tier router
   context/
-    engineering.py             ContextEngineering: cache-stable prompt, <live_context>, offload, trim, summary, steering
+    engineering.py             ContextEngineering: cache-stable prompt, parallel read-batch / steer-safe write lock,
+                               <live_context>, offload, trim, summary, steering
     memory.py                  Auto-loads SWAX.md / AGENTS.md / CLAUDE.md + durable ~/.swax/memory/ rules
     vision.py                  Multimodal @image.png attachment loader (BinaryContent)
     scratch.py                 Universal tool output capping + scratchpad offload + plan.md
     todos.py                   Session TodoList (write_todos)
-    skills.py                  Project (.agent/skills, .skills) + global (~/.swax/skills, ~/.agent/skills, ~/.skills) discovery
+    skills.py                  Fast zero-YAML parser + persistent mtime disk cache (~/.swax/cache/skills_index.json)
   tools/
-    toolbox.py                 23 built-in local tools + dynamic MCPManager registry
+    toolbox.py                 25 built-in local tools + dynamic MCPManager registry
     local.py                   Shell (bash/powershell/background + Win32 Job kill), safe file ops, env_check
     git_http.py                git_status, git_diff, git_log, http_request
-    search.py                  grep, glob
-    repo_map.py                Incremental AST/symbol repo map (Python, TS/JS, Go, Rust, Java, C#)
+    web_tools.py               Built-in `web_search` (DuckDuckGo / Tavily / Brave / Exa) & `web_fetch` (SSRF-guarded)
+    search.py                  Native ripgrep (`rg`) + `os.scandir` accelerated `grep` and `glob`
+    repo_map.py                AST/symbol repo map with persistent mtime disk cache (~/.swax/cache/repo_map.json)
     mcp_client.py              Resilient MCPManager (fault isolation, timeouts, reconnect, live add/remove/reload)
-    subagent.py                Ephemeral `task(description, mode="explore"|"verify")` subagents (MAX_TURNS=12)
+    subagent.py                Ephemeral `task(description, mode="explore"|"verify")` subagents (MAX_TURNS=12, 6x parallel reads)
     agents.py                  Coordinator tools (swarm_run, merge_agent, spawn_agent, message_agent, wait_for_agents) + send_message
     swarm_board.py             Shared thread-safe Swarm Blackboard & atomic task queue
   security/
-    sandbox.py                 gVisor, microVM (Kata/Firecracker/Lima/Multipass/WSL2), Docker, Bubblewrap, Seatbelt, Win32 Job
+    sandbox.py                 Zero-probe lazy startup + gVisor, microVM (Kata/Firecracker/Lima/Multipass/WSL2),
+                               Docker, Bubblewrap, Seatbelt, Win32 Job
     permissions.py             4-mode permission engine (default, auto-edit, plan, yolo), dangerous-cmd & secret checks
+    guardrails.py              6-layer AI Guardrails (injection quarantine, DLP/secrets, SSRF, exfil, loop/budget, audit log)
+  evals/
+    replay.py                  Flight-recorder session traces (`~/.swax/replays/`), deterministic replay, fork & export-eval
+    runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports
   net/
     identity.py                Ed25519 signing, X25519+ChaCha20Poly1305 E2EE, secret redaction, shared skills
     social.py                  Friends store (TOFU key pinning, blocking), ReplayGuard, AuditLog, reciprocity, Web-of-Trust & PoPV crypto
@@ -112,21 +134,47 @@ swarm/
     relay.py                   swax --relay: visibility rules, greet/verify routing, rate limiting, E2EE offline inbox
     node.py                    SwaxNode: 3-Gate Total Confirm, read-only consultant/verifier sandboxes, Multi-Swax Council & PoPV
   cli/
-    app.py                     Interactive CLI loop, flags, and all /commands
-    runner.py                  Terminal Hub client: auto-save sessions, checkpoints, web cockpit, event rendering
-    gui.py                     Rich terminal cockpit, live tool cards, node topology, HUD pills, prompt_toolkit input
+    app.py                     Interactive CLI loop, flags, and all /commands (with `/<cmd> --describe` support)
+    docs.py                    Detailed `--describe` / `--help` manuals and examples for every slash command
+    oneshot.py                 `swax -p` one-shot mode: plain final answer only (strips `**`), stdin pipe & `--json`
+    runner.py                  Terminal Hub client: live token streaming, USD cost totals, sessions, checkpoints, web cockpit
+    gui.py                     Rich terminal cockpit, live streaming, tool cards, node topology, HUD pills, prompt_toolkit
     popup.py                   Native desktop popups (tkinter) for permissions, friend requests & Total Confirm
     web.py                     swax --web: Live Web Mission Control Cockpit (HTTP + SSE)
-    acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server
-    headless.py                swax --headless: JSONL automation API
-tests/                         13 offline test suites (124 tests)
+    acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server with live chunk streaming
+    headless.py                swax --headless: JSONL automation API over EventBus & MessageBus
+tests/                         17 offline test suites (146 tests)
 ```
+
+---
+
+## Speed & Performance Engine
+
+`swax` is engineered to minimize cold start, search latency, tool round-trips, and Time-To-First-Token (TTFT):
+
+- **0.01 ms lazy sandbox startup:** Defers `docker info` and PATH binary probing until the first shell command or `/sandbox` call.
+- **Persistent mtime-keyed disk caches:** Both the skill catalog (`~/.swax/cache/skills_index.json`, with a fast zero-YAML frontmatter parser) and AST `repo_map` (`~/.swax/cache/repo_map.json`) skip unchanged files across restarts.
+- **Native ripgrep (`rg`) + `os.scandir`:** `grep` auto-uses `rg` when installed (10×–50× faster) and falls back cleanly to `os.scandir`-accelerated Python; `glob` uses `os.scandir` to eliminate redundant Windows `stat()` calls.
+- **Parallel read-batch tools on `main` (up to 6×):** Read-only tools (`read_file`, `grep`, `glob`, `list_dir`, `file_info`, `git_*`, `repo_map`, `web_search`, `web_fetch`, etc.) run concurrently in parallel while mutating/shell tools serialize behind a per-loop write lock so `/steer` interruption stays 100% deterministic.
+- **Live token-by-token streaming:** Both the interactive terminal and `swax --acp` stream tokens as they arrive from the model.
+- **Pooled HTTP keep-alive/HTTP2 + Fast-Model Tier Routing:** Reuses warm TCP/TLS connections across turns and routes `explore` subagents + `/compact` summarization to `FAST_MODEL` when configured.
+- **Built-in profiler:** Run `swax --bench` (or `/bench` inside the CLI) to measure real millisecond latencies on your workspace.
 
 ---
 
 ## Core Features & Commands
 
-### 1. Live Steering (While the Agent Works)
+> Tip: Append `--describe` (or `--help` / `-h`) to **any** slash command inside `swax` (e.g., `/net --describe`, `/guardrails --describe`, `/eval --describe`, `/bench --describe`) for full usage, flags, and examples.
+
+### 1. One-Shot Print Mode (`swax -p`)
+- Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings):
+  ```powershell
+  swax -p "what port does the web cockpit use?"
+  git diff | swax -p "review this diff for security bugs"
+  swax -p "list all API routes" --json
+  ```
+
+### 2. Live Steering (While the Agent Works)
 | Command | Behavior |
 |---|---|
 | `/steer <msg>` | Skips queued unexecuted tools and redirects the agent immediately |
@@ -135,8 +183,12 @@ tests/                         13 offline test suites (124 tests)
 | `/pending` | Shows queued steer, btw, and follow-up messages |
 | `/stop` / `Ctrl+C` | Stops the active turn, subagent, and foreground shell cleanly |
 
-### 2. Ephemeral Subagents (`task` & `/subagent`)
-- **Automatic delegation:** The lead LLM automatically delegates multi-file searches (`mode="explore"`, strictly read-only) or noisy test suites (`mode="verify"`, adds sandboxed shell) to a throwaway subagent (`MAX_TURNS=12`, wall-clock timeout, report cap, inherited sandbox & permissions, cancellation propagation) — aided by automatic `<live_context>` nudges at ≥ 45% context usage or ≥ 3 consecutive read/search steps.
+### 3. Built-in Web Search & Fetch (`web_search`, `web_fetch`)
+- Zero-config `web_search` uses DuckDuckGo HTML out of the box and automatically upgrades to **Tavily**, **Brave**, or **Exa** when their API key is set in `.env`.
+- `web_fetch` strips HTML/scripts/styles to clean text, enforces `SSRFGuard` (blocks loopback, RFC-1918 private networks, and cloud metadata IPs), and routes output through indirect prompt-injection quarantine.
+
+### 4. Ephemeral Subagents (`task` & `/subagent`)
+- **Automatic delegation:** The lead LLM automatically delegates multi-file searches (`mode="explore"`, strictly read-only, 6× parallel reads) or noisy test suites (`mode="verify"`, adds sandboxed shell) to a throwaway subagent (`MAX_TURNS=12`, wall-clock timeout, report cap, inherited sandbox, permissions & guardrails) — aided by automatic `<live_context>` nudges at ≥ 45% context usage or ≥ 3 consecutive read/search steps.
 - **Manual usage:**
   ```text
   /subagent where is authentication handled?
@@ -144,7 +196,7 @@ tests/                         13 offline test suites (124 tests)
   /subagent --keep --model ollama:qwen3:8b map the API routes
   ```
 
-### 3. Parallel Swarm, Git Worktrees, Safe Merge & Shared Blackboard
+### 5. Parallel Swarm, Git Worktrees, Safe Merge & Shared Blackboard
 - **One-shot parallel fan-out:**
   ```text
   /swarm audit auth | check performance | summarize API routes
@@ -171,20 +223,42 @@ tests/                         13 offline test suites (124 tests)
   /autopilot --worktree --verify-peers Build rate-limited /v2/upload endpoint with full tests
   ```
 
-### 4. Execution Sandboxing & 4-Mode Permissions
+### 6. Execution Sandboxing, 4-Mode Permissions & 6-Layer AI Guardrails
 - **Sandbox backends (`--sandbox` / `/sandbox`):**
-  Probes **workspace-local binaries** (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
+  Probes workspace-local binaries (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
   - `auto` (default): `gvisor` → `microvm` (Kata / `SWAX_MICROVM_CMD`) → `docker` → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
   - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks network by default (`/sandbox net on|off`, `/sandbox image <name>`).
 - **Permissions (`--permissions` / `/permissions`):**
-  - `default`: auto-allows safe reads; prompts before edits, shell, HTTP, MCP, or sensitive/outside-workspace paths.
-  - `auto-edit`: auto-allows workspace file edits; still prompts for shell, deletes, and dangerous commands.
-  - `plan`: strict read-only analysis mode.
-  - `yolo`: auto-allows everything except explicit `deny` rules.
+  - `default`, `auto-edit`, `plan` (read-only), `yolo`.
   - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
+- **6-Layer AI Guardrails (`--guardrails` / `/guardrails`):**
+  - Profiles: `relaxed`, `standard` (default), `strict`, `off`.
+  - **Layer 1:** Indirect prompt-injection detection & taint quarantine on untrusted tool outputs (`web_search`, `web_fetch`, `http_request`, MCP tools, files).
+  - **Layer 2:** Outbound & inbound DLP / secret redaction (API keys, private keys, JWTs, cloud creds).
+  - **Layer 3:** `SSRFGuard` blocking loopback, RFC-1918 private IPs, and cloud metadata endpoints (`169.254.169.254`).
+  - **Layer 4:** Data-exfiltration & taint-escalation blocking (blocks shell/HTTP exfiltration after tainted input in `strict` mode).
+  - **Layer 5:** Loop & token-budget circuit breaker.
+  - **Layer 6:** Structured JSONL guardrail audit log (`~/.swax/guardrails_audit.jsonl`).
+  - Inspect & test live: `/guardrails`, `/guardrails strict`, `/guardrails audit`, `/guardrails test <text>`, `/guardrails clear-taint`.
 
-### 5. Global PC Home (`~/.swax`), Persistent Sessions, Checkpoints, Memory, Hooks & Vision
+### 7. Eval Harness & Flight-Recorder Session Replay (`--eval`, `/eval`, `/replay`)
+- **Flight Recorder:** Automatically records every turn (inputs, tool calls, results, guardrail events, and failures) to `~/.swax/replays/`.
+- **Session Replay (`/replay`):**
+  ```text
+  /replay list --failed          # inspect failing production sessions
+  /replay inspect <id>           # view step-by-step trace
+  /replay run <id>               # deterministically reproduce a session offline
+  /replay export-eval <id>       # turn a real failing session into a regression test case
+  ```
+- **Eval Harness (`swax --eval` / `/eval`):**
+  ```powershell
+  swax --eval --offline --suite evals                                # CI gate: 6/6 offline coding + guardrail red-team cases
+  swax --eval --suite evals --models super-vl,ultra --save-baseline base.json
+  swax --eval --suite evals --baseline base.json                     # fail exit code 1 on any regression
+  ```
+
+### 8. Global PC Home (`~/.swax`), Persistent Sessions, Checkpoints, Memory, Hooks & Vision
 - **Global PC home (`~/.swax` / `SWAX_HOME`):** Works from **any folder on your PC** — discovers skills in `<project>/.agent/skills`, `<project>/.skills`, `~/.swax/skills`, `~/.agent/skills`, `~/.skills`, and `~/.agents/skills`; merges global + project `mcp.json`, `permissions.json`, and `hooks.json`; stores prompt history globally.
 - **Persistent sessions:** Auto-saved after every turn under `~/.swax/sessions/<project>/`.
   - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
@@ -192,9 +266,9 @@ tests/                         13 offline test suites (124 tests)
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
 - **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/remember`):** Automatically injected into system prompts for all sessions and subagents. Use `/remember [--global] <rule>` and `/memory [list | forget <idx|text> | path]`.
 - **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. Inspect with `/hooks` / `/hooks reload`.
-- **AST Repo Map & Multimodal Vision:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with incremental mtime caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`) to Vision-Language models.
+- **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/usage`.
 
-### 6. Swax Peer Network, Friends, Multi-Swax Council & PoPV
+### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
 - **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
 - **E2EE Offline Inbox:** Queues opaque encrypted notes and greets on the relay (24h TTL) while friends are offline (`/net inbox`).
@@ -211,9 +285,9 @@ tests/                         13 offline test suites (124 tests)
   ```
   Fans out a redacted E2EE question across `N` peers (prioritizing friends + diverse model families), collects Ed25519-signed Claims, cross-audits via distinct peer verifiers (`APPROVE` | `CORRECT` | `DISPUTE`) inside read-only sandboxes with human Total Confirm, mints an offline-verifiable `VerificationReceipt`, and optionally saves it as a Peer-Verified Skill.
 
-### 7. Live Web Mission Control (`swax --web`), ACP v1 (`swax --acp`) & Headless (`swax --headless`)
+### 10. Live Web Mission Control (`swax --web`), ACP v1 (`swax --acp`) & Headless (`swax --headless`)
 - **Live Web Cockpit (`swax --web [--web-port 8787]` or `/web start`):** Local HTTP + SSE dashboard (`http://127.0.0.1:8787`) displaying live nodes, Swarm Blackboard, real-time tool/event stream, prompt input, and one-click Approve/Deny cards for permissions and Swax Network prompts.
-- **Agent Client Protocol v1 (`swax --acp`):** Bidirectional JSON-RPC 2.0 over stdin/stdout with FD isolation (`initialize`, `authenticate`, `session/new`, `session/load` full replay, `session/prompt`, `session/cancel`, `session/update`, and bidirectional `session/request_permission`). Example **Zed** config:
+- **Agent Client Protocol v1 (`swax --acp`):** Bidirectional JSON-RPC 2.0 over stdin/stdout with FD isolation (`initialize`, `authenticate`, `session/new`, `session/load` full replay, `session/prompt`, `session/cancel`, live `session/update` streaming, and bidirectional `session/request_permission`). Example **Zed** config:
   ```json
   {
     "agent_servers": {
@@ -221,7 +295,7 @@ tests/                         13 offline test suites (124 tests)
     }
   }
   ```
-- **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout (`prompt`, `steer`, `btw`, `followup`, `stop`, `spawn`, `subagent`, `swarm_run`, `merge_agent`, `board_*`, `session_*`, `sandbox_*`, `perm_*`, `mcp_*`, `net_*`, `shutdown`).
+- **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout synchronized via `EventBus` (monotonic `seq` + write lock) and `MessageBus` (per-session mailboxes + futures).
 
 ---
 
@@ -242,10 +316,12 @@ Manage live mid-session without restarting via `/mcp`, `/mcp add <name> <url|cmd
 
 ---
 
-## Testing
+## Testing & CI
 
-All 124 tests run offline with deterministic `FunctionModel` stubs (no API keys or external network required):
+All **146 tests** across **17 test suites** run completely offline with deterministic `FunctionModel` stubs (no API keys or external network required), and GitHub Actions (`.github/workflows/ci.yml`) enforces both `pytest` and the offline Eval Harness on Ubuntu and Windows:
 
 ```powershell
 uv run pytest
+uv run swax --eval --offline --suite evals
+uv run swax --bench
 ```

@@ -568,6 +568,21 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "Set `FAST_MODEL` (or `SWAX_AUTO_FAST=1`) in `.env` to also route `explore` subagents and `/compact` summarization to a fast/mini model tier.",
     },
+    "/update": {
+        "summary": "Check for newer releases of swax on GitHub or self-update swax in place (auto-detects git, uv, pipx, npm, or pip).",
+        "usage": "/update [--check | --method git|uv|pipx|npm|pip]",
+        "options": [
+            ("--check", "Check how many commits behind `OTE22/swax@main` you are without modifying anything."),
+            ("--method <name>", "Force a specific upgrade method: `git`, `uv`, `pipx`, `npm`, or `pip` (default: auto-detect)."),
+        ],
+        "examples": [
+            ("/update --check", "Check whether a newer version of swax is available."),
+            ("/update", "Self-update swax using the detected installation method."),
+            ("/update --method npm", "Upgrade a global npm installation (`npm install -g github:OTE22/swax`)."),
+            ("swax --update", "Run the self-updater directly from your terminal shell."),
+        ],
+        "tips": "Alias: `/upgrade`. Restart swax after updating to load the new code.",
+    },
     "/clear": {
         "summary": "Clear the active conversation history, todos, `plan.md`, and terminal screen, starting a fresh session.",
         "usage": "/clear",

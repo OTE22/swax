@@ -842,13 +842,32 @@ def cmd_sessions(arg):
 
 
 def cmd_resume(arg):
-    target = arg.strip() or "latest"
+    from swarm import paths as _paths
+    from swarm.sessions import last_exchange
+
+    raw = arg.strip()
+    if raw.lower() in ("list", "--list", "-l"):
+        records = runner.list_sessions(all_projects=False)
+        if not records:
+            ui.info("No saved sessions for this folder yet. Use `/sessions --all` to check other folders.")
+            return
+        ui.show_sessions(records, active_id=runner.session_id or "", all_projects=False,
+                         home_dir=str(_paths.sessions_root()))
+        ui.info("[dim]Tip: run `/resume 1` (newest), `/resume <number>`, or `/resume <id-prefix>`.[/]")
+        return
+
+    target = raw or "latest"
     try:
         rec = runner.resume_session(target)
     except FileNotFoundError as exc:
         ui.warn(str(exc))
         return
     ui.ok(f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s), {rec.message_count} messages)")
+    u_txt, a_txt = last_exchange(runner.harness.history)
+    if u_txt:
+        ui.info(f"  [dim]Last prompt:[/] {u_txt}")
+    if a_txt:
+        ui.info(f"  [dim]Last answer:[/] {a_txt}")
     if runner.harness.ce.todos:
         ui.show_todos(runner.harness.ce.todos.to_dicts())
 
@@ -1143,6 +1162,31 @@ def cmd_bench(_):
     _bench.print_benchmark(report)
 
 
+def cmd_update(arg):
+    from swarm import updater as _updater
+
+    words = arg.split()
+    check_only = False
+    method = "auto"
+    i = 0
+    while i < len(words):
+        w = words[i].lower()
+        if w in ("--check", "check", "-c"):
+            check_only = True
+        elif w == "--method" and i + 1 < len(words):
+            method = words[i + 1].lower()
+            i += 1
+        elif w in ("git", "uv", "pipx", "npm", "pip"):
+            method = w
+        i += 1
+    ui.set_status("Checking for updates…" if check_only else "Updating swax…")
+    try:
+        res = _updater.run_update(method=method, check_only=check_only)
+        _updater.print_update_result(res)
+    finally:
+        ui.set_status(None)
+
+
 def cmd_exit(_):
     raise SystemExit
 
@@ -1181,6 +1225,7 @@ COMMANDS = {
     "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
     "/eval":         (cmd_eval,        "Eval Harness: /eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE]]", IDLE),
     "/bench":        (cmd_bench,       "Run local speed benchmark (skills cache, rg, glob, repo_map, parallel reads)", ANY),
+    "/update":       (cmd_update,      "Check or self-update swax: /update [--check | --method git|uv|pipx|npm|pip]", IDLE),
     "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
     "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
     "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
@@ -1193,6 +1238,7 @@ COMMANDS = {
 }
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
            "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
+           "/upgrade": "/update",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 
@@ -1360,9 +1406,18 @@ def parse_args(argv):
                                  "seatbelt", "sandbox-exec", "os", "workspace", "off"),
                         help="execution sandbox mode (default: auto -> gVisor/microVM/Docker/OS native)")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true",
-                        help="resume the most recent saved session for the current folder")
+                        help="resume the most recent saved session for the current folder (works with -p too)")
     parser.add_argument("-r", "--resume", nargs="?", const="latest", metavar="SESSION_ID",
-                        help="resume a saved session by ID/title prefix (defaults to latest)")
+                        help="resume a saved session by index/ID/title prefix (defaults to latest; works with -p too)")
+    parser.add_argument("--session", dest="session_id", default=None, metavar="SESSION_ID",
+                        help="resume a named session if it exists, or start a new persistent session with this ID")
+    parser.add_argument("--update", dest="run_update", action="store_true",
+                        help="self-update swax to the latest version from GitHub and exit")
+    parser.add_argument("--check-update", dest="check_update", action="store_true",
+                        help="check if a newer version of swax is available on GitHub without installing")
+    parser.add_argument("--update-method", dest="update_method", default="auto",
+                        choices=("auto", "git", "uv", "pipx", "npm", "pip"),
+                        help="install method to use with --update (default: auto)")
     parser.add_argument("--permissions", default="default", choices=("default", "auto-edit", "plan", "yolo"),
                         help="tool permission mode (default: default)")
     parser.add_argument("--guardrails", default="standard", choices=("relaxed", "standard", "strict", "off"),
@@ -1383,10 +1438,16 @@ def parse_args(argv):
 def main(argv=None):
     global runner
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.run_update or args.check_update:
+        from swarm import updater as _updater
+        res = _updater.run_update(method=args.update_method, check_only=bool(args.check_update and not args.run_update))
+        _updater.print_update_result(res)
+        sys.exit(0 if res.get("ok") else 1)
     if args.relay:
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
     perm_mode = "yolo" if args.yolo else args.permissions
+    resume_target = args.resume if args.resume is not None else ("latest" if args.continue_last else None)
     if args.print_prompt is not None:
         from swarm.cli import oneshot
         sys.exit(oneshot.main(
@@ -1397,6 +1458,8 @@ def main(argv=None):
             permission_mode=perm_mode,
             guardrail_profile=args.guardrails,
             as_json=args.print_json,
+            resume=resume_target,
+            session_id=args.session_id,
         ))
     if args.run_bench:
         from swarm import bench as _bench
@@ -1432,13 +1495,19 @@ def main(argv=None):
         net_warn = None
         resume_note = None
         resume_warn = None
-        if args.continue_last or args.resume is not None:
-            target = args.resume if args.resume is not None else "latest"
+        if resume_target is not None:
             try:
-                rec = runner.resume_session(target)
+                rec = runner.resume_session(resume_target)
                 resume_note = f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s))"
             except FileNotFoundError as exc:
                 resume_warn = str(exc)
+        elif args.session_id:
+            try:
+                rec = runner.resume_session(args.session_id)
+                resume_note = f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s))"
+            except FileNotFoundError:
+                runner.session_id = args.session_id
+                resume_note = f"Started named session {args.session_id}"
         if args.net:
             tags = [t.strip().lower() for t in args.tags.split(",") if t.strip()]
             vis = args.visibility or ("public" if args.discoverable else "private")

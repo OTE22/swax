@@ -5,13 +5,16 @@ A high-speed, production-grade coding agent in the terminal built on [Pydantic A
 ```powershell
 swax                                                    # interactive CLI (default model super-vl, live token streaming)
 swax -p "explain this repo"                             # one-shot mode (like `claude -p`): prints ONLY the clean final answer (no **)
+swax -p "now add tests" -c                              # resume latest saved session in one-shot mode (or `-r <id>` / `--session <name>`)
 git diff | swax -p "review this diff for bugs"          # pipe stdin directly into `swax -p` (add `--json` for structured JSON)
+swax --update                                           # self-update swax to the latest GitHub version (add `--check-update` to check only)
 swax --bench                                            # run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads)
 swax ultra                                              # nemotron-3-ultra
 swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
 swax --web                                              # launch Live Web Mission Control at http://127.0.0.1:8787
 swax --continue                                         # (-c) resume latest saved session for this folder
-swax --resume <id>                                      # (-r) resume a specific saved session from ~/.swax/sessions/
+swax --resume <id>                                      # (-r) resume a saved session by index (1, 2...), ID, or title
+swax --session <name>                                   # resume a named session if it exists, or start a new one with that ID
 swax --sandbox gvisor                                   # auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
 swax --permissions auto-edit                            # default | auto-edit | plan | yolo (or --yolo)
 swax --guardrails strict                                # 6-layer AI guardrails: relaxed | standard | strict | off
@@ -99,6 +102,7 @@ swarm/
   hooks.py                     Lifecycle hooks engine (.agent/hooks.json & ~/.swax/hooks.json)
   costs.py                     Live USD spend & prompt-cache savings estimator for /usage
   bench.py                     Built-in local speed benchmark (`swax --bench` / `/bench`)
+  updater.py                   Self-updater (`/update`, `swax --update`, `--check-update`) for git/uv/pipx/npm/pip
   providers.py                 Model spec resolver, pooled HTTP keep-alive/HTTP2 client & fast-model tier router
   context/
     engineering.py             ContextEngineering: cache-stable prompt, parallel read-batch / steer-safe write lock,
@@ -166,13 +170,21 @@ tests/                         17 offline test suites (146 tests)
 
 > Tip: Append `--describe` (or `--help` / `-h`) to **any** slash command inside `swax` (e.g., `/net --describe`, `/guardrails --describe`, `/eval --describe`, `/bench --describe`) for full usage, flags, and examples.
 
-### 1. One-Shot Print Mode (`swax -p`)
-- Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings):
+### 1. One-Shot Print Mode (`swax -p`) & Session Resume
+- Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings), and supports persistent session resume (`-c`, `-r <id>`, `--session <name>`):
   ```powershell
   swax -p "what port does the web cockpit use?"
+  swax -p "design the auth module" --session auth-work
+  swax -p "now write pytest tests for it" -c              # resumes the latest session
+  swax -p "add rate limiting" -r auth-work --json         # resumes named session + returns session_id in JSON
   git diff | swax -p "review this diff for security bugs"
-  swax -p "list all API routes" --json
   ```
+- **Self-Update (`/update` / `swax --update`):**
+  ```powershell
+  swax --check-update            # check commits behind OTE22/swax@main
+  swax --update                  # auto-detects git / uv / pipx / npm / pip and upgrades
+  ```
+  Inside the CLI: `/update --check`, `/update`, or `/update --method npm`.
 
 ### 2. Live Steering (While the Agent Works)
 | Command | Behavior |

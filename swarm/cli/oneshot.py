@@ -79,9 +79,12 @@ async def run_oneshot(
     guardrail_profile: str = "standard",
     stream_to: Any = None,
     plain: bool = True,
+    resume: str | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, guardrail_blocks}`."""
+    """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, session_id, guardrail_blocks}`."""
     from swarm.harness import base_prompt
+    from swarm.sessions import SessionStore
 
     _paths.ensure_home_dirs()
     resolved_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
@@ -117,6 +120,22 @@ async def run_oneshot(
         permissions=perms,
         guardrails=gr,
     )
+
+    store = SessionStore()
+    active_sid: str | None = session_id
+    resumed_from: str | None = None
+    if resume:
+        rec = store.restore(h, query=resume, search_all=True)
+        active_sid = rec.session_id
+        resumed_from = rec.session_id
+    elif session_id:
+        try:
+            rec = store.restore(h, query=session_id, search_all=True)
+            active_sid = rec.session_id
+            resumed_from = rec.session_id
+        except FileNotFoundError:
+            active_sid = session_id
+
     async with h:
         output = (await h.turn(prompt)) or ""
 
@@ -130,6 +149,14 @@ async def run_oneshot(
             except Exception:
                 pass
 
+    saved_id = active_sid
+    if h.history:
+        try:
+            saved = store.save(h, session_id=active_sid)
+            saved_id = saved.session_id
+        except Exception:
+            pass
+
     clean_answer = strip_markdown_bold(output.strip()) if plain else output.strip()
     seconds = round(time.perf_counter() - started, 2)
     guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
@@ -139,6 +166,8 @@ async def run_oneshot(
         "steps": h.last_steps,
         "tokens": h.ce.tokens(h.history),
         "seconds": seconds,
+        "session_id": saved_id,
+        "resumed": resumed_from,
         "guardrail_blocks": guardrail_blocks,
         "streamed": streamed[0],
     }
@@ -153,6 +182,8 @@ def main(
     permission_mode: str = "default",
     guardrail_profile: str = "standard",
     as_json: bool = False,
+    resume: str | None = None,
+    session_id: str | None = None,
 ) -> int:
     import warnings
 
@@ -184,6 +215,8 @@ def main(
             permission_mode=permission_mode,
             guardrail_profile=guardrail_profile,
             stream_to=None,   # print ONLY the final answer, never intermediate tool-step thoughts
+            resume=resume,
+            session_id=session_id,
         ))
     except KeyboardInterrupt:
         return 130

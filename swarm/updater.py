@@ -1,0 +1,248 @@
+"""Self-updater for `swax` (`/update` and `swax --update`).
+
+Supports all installation methods cleanly:
+  - git  : editable/local git clone (`git pull --ff-only origin main` + `uv sync` if available)
+  - uv   : `uv tool install --force --upgrade git+https://github.com/OTE22/swax.git`
+  - pipx : `pipx install --force git+https://github.com/OTE22/swax.git`
+  - npm  : `npm install -g github:OTE22/swax`
+  - pip  : `python -m pip install --upgrade git+https://github.com/OTE22/swax.git`
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import urllib.request
+from importlib import metadata as _metadata
+from pathlib import Path
+from typing import Any
+
+REPO_SLUG = "OTE22/swax"
+REPO_HTTPS = f"https://github.com/{REPO_SLUG}.git"
+VALID_METHODS = ("auto", "git", "uv", "pipx", "npm", "pip")
+
+
+def _package_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def package_version() -> str:
+    try:
+        return _metadata.version("swarm-of-agent")
+    except Exception:
+        return "0.1.0"
+
+
+def detect_install_method(repo_root: Path | None = None, *, which_fn=shutil.which) -> str:
+    """Detect how swax was installed so `/update` uses the matching upgrade path."""
+    root = (repo_root or _package_root()).resolve()
+    if (root / ".git").exists():
+        return "git"
+    exe_lower = str(Path(sys.executable).resolve()).lower()
+    if "uv" in exe_lower and "tools" in exe_lower and which_fn("uv"):
+        return "uv"
+    if "pipx" in exe_lower and which_fn("pipx"):
+        return "pipx"
+    if which_fn("uv"):
+        return "uv"
+    if which_fn("pipx"):
+        return "pipx"
+    if which_fn("npm"):
+        return "npm"
+    return "pip"
+
+
+def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120,
+             run_fn=subprocess.run) -> tuple[int, str]:
+    try:
+        proc = run_fn(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+        out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        return proc.returncode, out
+    except FileNotFoundError:
+        return 127, f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"command timed out after {timeout}s: {' '.join(cmd)}"
+    except Exception as exc:
+        return 1, f"{type(exc).__name__}: {exc}"
+
+
+def local_version_info(repo_root: Path | None = None, *, which_fn=shutil.which,
+                       run_fn=subprocess.run) -> dict[str, Any]:
+    root = (repo_root or _package_root()).resolve()
+    method = detect_install_method(root, which_fn=which_fn)
+    sha, branch = "", ""
+    if (root / ".git").exists():
+        rc, out = _run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=root, timeout=10, run_fn=run_fn)
+        if rc == 0:
+            sha = out.splitlines()[0].strip()
+        rc2, out2 = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, timeout=10, run_fn=run_fn)
+        if rc2 == 0:
+            branch = out2.splitlines()[0].strip()
+    return {
+        "version": package_version(),
+        "method": method,
+        "root": str(root),
+        "branch": branch,
+        "sha": sha,
+    }
+
+
+def check_for_updates(
+    repo_root: Path | None = None,
+    *,
+    repo: str = REPO_SLUG,
+    which_fn=shutil.which,
+    run_fn=subprocess.run,
+) -> dict[str, Any]:
+    """Check whether newer commits exist on GitHub without modifying the local install."""
+    info = local_version_info(repo_root, which_fn=which_fn, run_fn=run_fn)
+    root = Path(info["root"])
+    method = info["method"]
+
+    if method == "git" and (root / ".git").exists():
+        rc, err = _run_cmd(["git", "fetch", "--quiet", "origin", "main"], cwd=root, timeout=20, run_fn=run_fn)
+        if rc != 0:
+            return {**info, "ok": False, "up_to_date": None, "behind": 0, "commits": [],
+                    "message": f"Failed to reach origin: {err}"}
+        _, latest_out = _run_cmd(["git", "rev-parse", "--short", "origin/main"], cwd=root, timeout=10, run_fn=run_fn)
+        latest_sha = latest_out.splitlines()[0].strip() if latest_out else ""
+        _, cnt_out = _run_cmd(["git", "rev-list", "--count", "HEAD..origin/main"], cwd=root, timeout=10, run_fn=run_fn)
+        behind = int(cnt_out.strip()) if cnt_out.strip().isdigit() else 0
+        commits: list[str] = []
+        if behind > 0:
+            _, log_out = _run_cmd(
+                ["git", "log", "--oneline", "-n", "8", "HEAD..origin/main"],
+                cwd=root, timeout=10, run_fn=run_fn,
+            )
+            commits = [line.strip() for line in log_out.splitlines() if line.strip()]
+        return {
+            **info,
+            "ok": True,
+            "latest_sha": latest_sha,
+            "behind": behind,
+            "up_to_date": behind == 0,
+            "commits": commits,
+            "message": "Already up to date." if behind == 0 else f"{behind} new commit(s) available on origin/main.",
+        }
+
+    # Non-git install: query GitHub REST API for latest main commit
+    url = f"https://api.github.com/repos/{repo}/commits/main"
+    req = urllib.request.Request(url, headers={"User-Agent": "swax-updater/1.0", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        latest_sha = str(data.get("sha", ""))[:7]
+        commit_msg = str((data.get("commit") or {}).get("message", "")).splitlines()[0][:80]
+        return {
+            **info,
+            "ok": True,
+            "latest_sha": latest_sha,
+            "behind": None,
+            "up_to_date": bool(info["sha"] and info["sha"] == latest_sha),
+            "commits": [f"{latest_sha} {commit_msg}"] if latest_sha else [],
+            "message": f"Latest on {repo}@main: {latest_sha} — {commit_msg}",
+        }
+    except Exception as exc:
+        return {
+            **info,
+            "ok": False,
+            "latest_sha": "",
+            "behind": None,
+            "up_to_date": None,
+            "commits": [],
+            "message": f"Could not check GitHub ({type(exc).__name__}: {exc})",
+        }
+
+
+def build_update_commands(method: str, *, which_fn=shutil.which) -> list[list[str]]:
+    """Return the ordered shell commands to upgrade swax for a given install method."""
+    if method == "git":
+        cmds = [["git", "pull", "--ff-only", "origin", "main"]]
+        if which_fn("uv"):
+            cmds.append(["uv", "sync"])
+        return cmds
+    if method == "uv":
+        return [["uv", "tool", "install", "--force", "--upgrade", f"git+{REPO_HTTPS}"]]
+    if method == "pipx":
+        return [["pipx", "install", "--force", f"git+{REPO_HTTPS}"]]
+    if method == "npm":
+        return [["npm", "install", "-g", f"github:{REPO_SLUG}"]]
+    if method == "pip":
+        return [[sys.executable, "-m", "pip", "install", "--upgrade", f"git+{REPO_HTTPS}"]]
+    raise ValueError(f"Unknown update method {method!r}; choose from {', '.join(VALID_METHODS)}")
+
+
+def run_update(
+    *,
+    method: str = "auto",
+    check_only: bool = False,
+    repo_root: Path | None = None,
+    which_fn=shutil.which,
+    run_fn=subprocess.run,
+) -> dict[str, Any]:
+    """Check for updates or self-update swax in place."""
+    norm = (method or "auto").strip().lower()
+    if norm not in VALID_METHODS:
+        return {"ok": False, "method": norm, "message": f"Invalid method {norm!r}. Use: {', '.join(VALID_METHODS)}"}
+
+    if check_only:
+        return check_for_updates(repo_root, which_fn=which_fn, run_fn=run_fn)
+
+    root = (repo_root or _package_root()).resolve()
+    chosen = detect_install_method(root, which_fn=which_fn) if norm == "auto" else norm
+    cmds = build_update_commands(chosen, which_fn=which_fn)
+    cwd = root if chosen == "git" else None
+
+    outputs: list[str] = []
+    for cmd in cmds:
+        rc, out = _run_cmd(cmd, cwd=cwd, timeout=180, run_fn=run_fn)
+        outputs.append(f"$ {' '.join(cmd)}\n{out}".strip())
+        if rc != 0:
+            return {
+                "ok": False,
+                "method": chosen,
+                "commands": [" ".join(c) for c in cmds],
+                "output": "\n\n".join(outputs),
+                "message": f"Update failed at `{' '.join(cmd)}` (exit {rc}).",
+                "restart_required": False,
+            }
+
+    after = local_version_info(root, which_fn=which_fn, run_fn=run_fn)
+    return {
+        "ok": True,
+        "method": chosen,
+        "version": after["version"],
+        "sha": after["sha"],
+        "commands": [" ".join(c) for c in cmds],
+        "output": "\n\n".join(outputs),
+        "message": f"swax updated cleanly via {chosen}" + (f" ({after['sha']})" if after["sha"] else "") + ". Restart swax to load the new code.",
+        "restart_required": True,
+    }
+
+
+def print_update_result(res: dict[str, Any]) -> None:
+    from rich.console import Console
+    from rich.panel import Panel
+
+    c = Console()
+    ok = bool(res.get("ok"))
+    lines = [res.get("message", "")]
+    if res.get("commits"):
+        lines.append("\nNew commits:")
+        lines.extend(f"  • {line}" for line in res["commits"])
+    if res.get("output"):
+        tail = "\n".join(res["output"].splitlines()[-14:])
+        lines.append(f"\n[dim]{tail}[/]")
+    title = f"⬆ swax update · {res.get('method', 'auto')}"
+    c.print(Panel("\n".join(lines).strip(), title=title, border_style="green" if ok else "red"))

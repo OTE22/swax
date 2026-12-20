@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, TextPart, UserPromptPart
 
 from swarm import paths as _paths
 from swarm.context.todos import Todo
@@ -88,6 +88,28 @@ def _count_turns(messages: list[ModelMessage]) -> int:
         if any(isinstance(p, UserPromptPart) for p in getattr(msg, "parts", ())):
             count += 1
     return count
+
+
+def last_exchange(messages: list[ModelMessage], max_chars: int = 120) -> tuple[str, str]:
+    """Return `(last_user_text, last_assistant_text)` snippets for a concise resume recap."""
+    last_user, last_assistant = "", ""
+    for msg in reversed(messages):
+        parts = getattr(msg, "parts", ())
+        if not last_assistant:
+            for p in reversed(parts):
+                if isinstance(p, TextPart) and (p.content or "").strip():
+                    last_assistant = " ".join(p.content.strip().split())[:max_chars]
+                    break
+        if not last_user:
+            for p in reversed(parts):
+                if isinstance(p, UserPromptPart):
+                    txt = p.content if isinstance(p.content, str) else str(p.content)
+                    if txt.strip():
+                        last_user = " ".join(txt.strip().split())[:max_chars]
+                        break
+        if last_user and last_assistant:
+            break
+    return last_user, last_assistant
 
 
 def _read_meta(file_path: Path) -> SessionRecord | None:
@@ -232,6 +254,12 @@ class SessionStore:
 
         ql = q.lower()
         pools = [local] + ([self.list(all_projects=True, limit=500)] if search_all else [])
+        # 0. 1-based numeric index from /sessions or /resume list
+        if q.isdigit():
+            idx = int(q)
+            for pool in pools:
+                if 1 <= idx <= len(pool):
+                    return pool[idx - 1]
         for pool in pools:
             # 1. Exact ID match
             for rec in pool:

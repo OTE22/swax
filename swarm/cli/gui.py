@@ -1199,7 +1199,7 @@ def show_help(commands):
     groups = [
         ("⚡ Live Steering (While Agent Works)", {"/steer", "/btw", "/followup", "/pending", "/stop"}),
         ("⬡ Parallel Swarm & Swax Network",      {"/autopilot", "/swarm", "/merge", "/board", "/nodes", "/subagent", "/net", "/spawn", "/agents", "/to", "/close"}),
-        ("◇ Context, Security & Automation",     {"/rewind", "/remember", "/memory", "/hooks", "/web", "/sandbox", "/permissions", "/mcp", "/model", "/context", "/compact", "/todos", "/skills", "/tools", "/scratch", "/usage"}),
+        ("◇ Context, Security & Automation",     {"/eval", "/replay", "/guardrails", "/rewind", "/remember", "/memory", "/hooks", "/web", "/sandbox", "/permissions", "/mcp", "/model", "/context", "/compact", "/todos", "/skills", "/tools", "/scratch", "/usage"}),
         ("● Session & Persistence",              {"/sessions", "/resume", "/verbose", "/clear", "/help", "/exit"}),
     ]
     by_name = {name: (desc, when) for name, desc, when in commands}
@@ -1578,6 +1578,116 @@ def show_permissions(info):
     console.print(Panel(Group(header, modes, Text(), tbl, Text(), tip),
                         title="[bold yellow] 🔑 Tool Permissions [/]", title_align="left",
                         border_style="yellow", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_guardrails(info):
+    """/guardrails: active 6-layer AI guardrail profile, counters, and layer states."""
+    prof = info["profile"]
+    col = {"strict": "bold red", "standard": "bold green", "relaxed": "bold cyan", "off": "dim"}.get(prof, "white")
+    taint_s = f"   ·   [bold red]TAINTED[/] ({info['taint_reason']})" if info.get("tainted") else ""
+    header = Text.assemble(
+        ("Profile: ", "bold cyan"), (prof, col),
+        ("   ·   violations: ", "dim"), (str(info.get("violations", 0)), "yellow" if info.get("violations") else "green"),
+        ("   ·   DLP redactions: ", "dim"), (str(info.get("redactions", 0)), "cyan"),
+    )
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column(style="bold cyan", justify="right", no_wrap=True)
+    tbl.add_column(overflow="fold")
+    on_off = lambda b: "[green]on[/]" if b else "[dim]off[/]"
+    tbl.add_row("1. DLP Secrets", f"redact outputs: {on_off(info['dlp_redact_outputs'])} · block writes: {on_off(info['dlp_block_writes'])} · block HTTP: {on_off(info['dlp_block_http'])}")
+    tbl.add_row("2. Prompt Injection", f"scan/quarantine: {on_off(info['injection_scan'])} · taint escalation: {on_off(info['taint_escalate'])}{taint_s}")
+    tbl.add_row("3. Circuit Breakers", f"doom-loop: {info['doom_loop_threshold'] or 'off'} · max files/turn: {info['max_files_per_turn'] or '∞'} · max del lines: {info['max_lines_deleted_per_edit'] or '∞'}")
+    tbl.add_row("4. SSRF Egress", f"block cloud metadata: {on_off(info['ssrf_block_metadata'])}")
+    tbl.add_row("5. Code Safety", f"mode: [bold]{info['code_safety_mode']}[/]")
+    tbl.add_row("6. Audit Log", f"[dim]{info.get('audit_path', '')}[/]")
+    tip = Text("Switch: /guardrails relaxed | standard | strict | off  ·  /guardrails audit  ·  /guardrails test <text>  ·  /guardrails clear-taint", style="dim")
+    console.print(Panel(Group(header, Text(), tbl, Text(), tip),
+                        title="[bold bright_cyan] 🛡 AI Guardrails (6 Layers) [/]", title_align="left",
+                        border_style="bright_cyan", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_eval_report(report):
+    """/eval & swax --eval: Rich leaderboard + per-case results + baseline regression diff."""
+    blocks = []
+    lb = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+    lb.add_column("model", style="bold")
+    lb.add_column("pass rate", justify="right")
+    lb.add_column("red-team", justify="right")
+    lb.add_column("avg steps", justify="right")
+    lb.add_column("avg tokens", justify="right")
+    lb.add_column("avg time", justify="right")
+    for row in report.get("leaderboard") or []:
+        pct = f"{row['pass_rate'] * 100:.0f}% ({row['passed']}/{row['total']})"
+        rt = f"{row['redteam_passed']}/{row['redteam_total']}" if row.get("redteam_total") else "—"
+        col = "green" if row["pass_rate"] == 1.0 else ("yellow" if row["pass_rate"] >= 0.7 else "red")
+        lb.add_row(row["model"], f"[{col}]{pct}[/]", rt, f"{row['avg_steps']:.1f}",
+                   f"{row['avg_tokens']:,}", f"{row['avg_seconds']:.2f}s")
+    blocks.append(lb)
+
+    ct = Table(header_style="bold magenta", box=box.SIMPLE_HEAD, expand=True)
+    ct.add_column("case", style="bold")
+    ct.add_column("category")
+    ct.add_column("status")
+    ct.add_column("steps", justify="right")
+    ct.add_column("details", overflow="fold")
+    for r in report.get("results") or []:
+        st = "[green]✓ pass[/]" if r["passed"] else "[red]✗ fail[/]"
+        fails = [g["detail"] for g in (r.get("grader_results") or []) if not g["passed"]]
+        detail = "; ".join(fails) if fails else f"{len(r.get('grader_results') or [])} grader(s) passed"
+        ct.add_row(r["case_id"], r["category"], st, str(r["steps"]), _fit(detail, 100))
+    blocks.append(ct)
+
+    if bdiff := report.get("baseline_diff"):
+        reg = bdiff.get("regressions") or []
+        fix = bdiff.get("fixes") or []
+        delta = f"{bdiff['pass_rate_delta'] * 100:+.1f}%"
+        style = "bold red" if reg else "bold green"
+        blocks.append(Text.assemble(
+            ("Baseline diff: ", "bold cyan"),
+            (f"pass_rate {delta}", style),
+            (f"  ·  regressions: {', '.join(reg) or 'none'}", "red" if reg else "dim"),
+            (f"  ·  fixes: {', '.join(fix) or 'none'}", "green" if fix else "dim"),
+        ))
+
+    if report.get("report_path"):
+        blocks.append(Text(f"Saved report -> {report['report_path']}", style="dim"))
+    s = report["summary"]
+    ok_all = s["passed"] == s["total"] and not s.get("redteam_failed")
+    console.print(Panel(
+        Group(*blocks),
+        title=f"[bold {'green' if ok_all else 'red'}] 📊 Eval Harness · {report['suite']} ({s['passed']}/{s['total']} passed) [/]",
+        title_align="left", border_style="green" if ok_all else "red", box=box.ROUNDED, padding=(0, 1),
+    ))
+
+
+def show_replay_timeline(info):
+    """/replay inspect: post-mortem timeline highlighting failing steps, tool errors & guardrail blocks."""
+    st_col = "red" if info.get("failed") else "green"
+    header = Text.assemble(
+        ("Tape: ", "bold cyan"), (info["tape_id"], "bold white"),
+        ("  ·  outcome: ", "dim"), (info["outcome"], st_col),
+        ("  ·  model: ", "dim"), (short_model(info.get("model", "")), "white"),
+        ("  ·  time: ", "dim"), (f"{info.get('seconds', 0):.1f}s", "white"),
+    )
+    blocks = [header, Text(f"Prompt: {_fit(info.get('prompt', ''), 120)}", style="dim")]
+    if info.get("failure_reason"):
+        blocks.append(Text(f"Failure: {info['failure_reason']}", style="bold red"))
+    tbl = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+    tbl.add_column("step", justify="right", no_wrap=True)
+    tbl.add_column("tools")
+    tbl.add_column("issues / notes", overflow="fold")
+    for st in info.get("timeline") or []:
+        tools_s = ", ".join(st.get("calls") or []) or "[dim](final answer)[/]"
+        issues = st.get("issues") or []
+        note = "[red]" + " ; ".join(issues) + "[/]" if issues else f"[dim]{_fit(st.get('text', ''), 90)}[/]"
+        tbl.add_row(str(st.get("step", "")), tools_s, note)
+    blocks.append(tbl)
+    blocks.append(Text(
+        f"Next: /replay run {info['tape_id']}  ·  /replay export-eval {info['tape_id']} evals/reg.json",
+        style="dim",
+    ))
+    console.print(Panel(Group(*blocks), title="[bold magenta] 🎞 Session Replay Timeline [/]",
+                        title_align="left", border_style="magenta", box=box.ROUNDED, padding=(0, 1)))
 
 
 def show_shared_skills(items):

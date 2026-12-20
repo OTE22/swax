@@ -1,0 +1,28 @@
+{
+  "name": "swax-cli",
+  "version": "0.1.0",
+  "description": "Production terminal coding agent with parallel swarms, multi-backend sandboxing, 6-layer AI guardrails, ACP v1, Eval Harness, and E2EE PoPV developer network",
+  "bin": {
+    "swax": "bin/swax.js"
+  },
+  "scripts": {
+    "postinstall": "node scripts/npm-postinstall.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OTE22/swax.git"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "cli",
+    "swarm",
+    "mcp",
+    "acp",
+    "pydantic-ai"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

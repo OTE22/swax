@@ -155,7 +155,7 @@ class Hub:
                     parent: str | None = None, allow_messaging: bool = True,
                     allow_subagent: bool = True, allow_board: bool = True, sandboxed: bool = False,
                     include_skills_tool: bool = True, sandbox: Any = None,
-                    permissions: Any = None) -> Session:
+                    permissions: Any = None, guardrails: Any = None) -> Session:
         """Start a session on the running loop.
 
         root=None works in the process's working directory. worktree=True works in a new git
@@ -221,7 +221,8 @@ class Hub:
 
         harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt,
                           listener=listener, sandboxed=sandboxed, include_skills_tool=include_skills_tool,
-                          permissions=permissions, status_provider=None if sandboxed else status_provider)
+                          permissions=permissions, guardrails=guardrails,
+                          status_provider=None if sandboxed else status_provider)
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent
@@ -262,6 +263,7 @@ class Hub:
             parent_sess.harness.model if parent_sess is not None else "super-vl")
         base_sandbox = parent_sess.workspace.sandbox if parent_sess is not None else None
         base_perms = parent_sess.harness.ce.permissions if parent_sess is not None else None
+        base_guardrails = parent_sess.harness.guardrails if parent_sess is not None else None
 
         slots = max(1, agents.MAX_AGENTS - len(self.sessions))
         if len(tasks) > slots:
@@ -316,6 +318,7 @@ class Hub:
                     parent=parent,
                     sandbox=base_sandbox,
                     permissions=base_perms,
+                    guardrails=base_guardrails,
                 )
                 answer = await asyncio.wait_for(
                     self.ask(sess.name, spec["task"], sender=parent),

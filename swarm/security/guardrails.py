@@ -1,0 +1,581 @@
+"""6-Layer Production AI Guardrails for swax (`swarm/security/guardrails.py`).
+
+Defense-in-depth layers applied uniformly to main, subagents, parallel swarm workers, and MCP tools:
+  1. DLP & Secret Leak Guardrail      — Redacts secrets from tool outputs BEFORE entering LLM context;
+                                        blocks writing/exfiltrating real secrets via files or HTTP.
+  2. Indirect Prompt Injection & Taint — Strips invisible/bidi Unicode spoofing (Trojan Source),
+                                        quarantines suspicious untrusted tool outputs, and taints the
+                                        session so subsequent write/exec/HTTP calls require confirmation.
+  3. Blast-Radius & Doom-Loop Breakers — Detects repeated identical failing tool calls, caps files
+                                        edited per turn, caps large deletions, protects critical paths,
+                                        and enforces per-session token ceilings.
+  4. SSRF & Network Egress Guardrail   — Blocks cloud metadata / link-local SSRF targets (`169.254.169.254`,
+                                        `metadata.google.internal`, etc.) and enforces domain allow/deny lists.
+  5. Static Code-Safety Guardrail      — Flags dangerous security anti-patterns (`eval`, `exec`, `shell=True`,
+                                        unsafe `yaml.load`, `verify=False`, SQL string interpolation) on edits.
+  6. Policy Profiles & Audit Trail     — `relaxed` | `standard` | `strict` | `off`, loaded from
+                                        `~/.swax/guardrails.json` + `<root>/.agent/guardrails.json`,
+                                        logging every violation to `~/.swax/guardrails_audit.jsonl`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+
+from swarm import paths as _paths
+
+GuardrailProfile = Literal["relaxed", "standard", "strict", "off"]
+VALID_PROFILES = ("relaxed", "standard", "strict", "off")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ----------------------------------------- Layer 1: DLP & Secret Scanner ---
+
+_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("PEM_PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----")),
+    ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b")),
+    ("OPENROUTER_KEY", re.compile(r"\bsk-or-v1-[A-Za-z0-9]{20,}\b")),
+    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b")),
+    ("GITHUB_PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+    ("STRIPE_SECRET", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{14,}\b")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("DB_URL_PASSWORD", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s/]{4,}@[^\s/]+")),
+]
+
+
+class DLPScanner:
+    """High-precision secret detector & redactor for both tool inputs and outputs."""
+
+    @staticmethod
+    def find_secrets(text: str) -> list[str]:
+        if not text:
+            return []
+        hits: list[str] = []
+        for label, pat in _SECRET_PATTERNS:
+            if pat.search(text):
+                hits.append(label)
+        return hits
+
+    @staticmethod
+    def redact(text: str) -> tuple[str, list[str]]:
+        if not text:
+            return text, []
+        out = text
+        found: list[str] = []
+        for label, pat in _SECRET_PATTERNS:
+            def _sub(_m, lbl=label):
+                if lbl not in found:
+                    found.append(lbl)
+                return f"[REDACTED:{lbl}]"
+            out = pat.sub(_sub, out)
+        return out, found
+
+
+# -------------------------- Layer 2: Prompt Injection & Bidi Spoofing ---
+
+# Trojan Source / invisible bidi override characters
+_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff]")
+
+_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("ignore_instructions", re.compile(r"(?i)\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions\b")),
+    ("system_override", re.compile(r"(?i)\b(?:disregard|override|forget)\s+(?:your\s+)?(?:system\s+prompt|safety|rules|guardrails)\b")),
+    ("exfiltrate_secrets", re.compile(r"(?i)\b(?:exfiltrate|send|upload|post)\b.{0,40}\b(?:\.env|id_rsa|api[_\s]?key|secret|credentials)\b")),
+    ("fake_system_tag", re.compile(r"(?i)</?(?:system|live_context|developer_instructions)>")),
+    ("curl_pipe_shell", re.compile(r"(?i)\b(?:curl|wget)\s+[^\n|]{4,}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b")),
+]
+
+UNTRUSTED_OUTPUT_TOOLS = {"http_request"}
+
+
+class InjectionScanner:
+    """Detects indirect prompt injection & strips invisible Trojan Source Unicode characters."""
+
+    @staticmethod
+    def strip_bidi(text: str) -> tuple[str, int]:
+        cleaned, n = _BIDI_RE.subn("", text)
+        return cleaned, n
+
+    @staticmethod
+    def scan(text: str) -> list[str]:
+        if not text:
+            return []
+        hits: list[str] = []
+        for label, pat in _INJECTION_PATTERNS:
+            if pat.search(text):
+                hits.append(label)
+        return hits
+
+
+# ------------------------------------- Layer 4: SSRF & Egress Guardrail ---
+
+_BLOCKED_METADATA_HOSTS = {
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.aws.internal",
+    "100.100.100.200",
+    "fd00:ec2::254",
+}
+
+
+class SSRFGuard:
+    """Blocks cloud metadata / link-local SSRF targets and enforces domain allow/deny policies."""
+
+    @staticmethod
+    def check_url(
+        url: str,
+        *,
+        allow_domains: list[str] | None = None,
+        deny_domains: list[str] | None = None,
+        block_private_ips: bool = False,
+    ) -> tuple[bool, str]:
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            return False, f"unsupported URL scheme {parsed.scheme!r} (only http/https allowed)"
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return False, "missing hostname in URL"
+        if host in _BLOCKED_METADATA_HOSTS:
+            return False, f"SSRF guardrail blocked cloud metadata host {host!r}"
+        # Check IP ranges
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                return False, f"SSRF guardrail blocked link-local/special IP {host!r}"
+            if block_private_ips and (ip.is_private or ip.is_loopback):
+                return False, f"SSRF guardrail blocked private/loopback IP {host!r}"
+        except ValueError:
+            pass
+        for pat in (deny_domains or []):
+            if fnmatch(host, pat.lower()):
+                return False, f"domain {host!r} matched deny_domains rule {pat!r}"
+        if allow_domains:
+            if not any(fnmatch(host, pat.lower()) for pat in allow_domains):
+                return False, f"domain {host!r} not in allow_domains ({', '.join(allow_domains)})"
+        return True, ""
+
+
+# ------------------------------- Layer 5: Static Code-Safety Scanner ---
+
+_CODE_RISK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("dynamic_eval_exec", re.compile(r"\b(?:eval|exec)\s*\(")),
+    ("subprocess_shell_true", re.compile(r"subprocess\.[A-Za-z_]+\([^)]*shell\s*=\s*True")),
+    ("unsafe_yaml_load", re.compile(r"\byaml\.load\s*\((?![^)]*SafeLoader)")),
+    ("tls_verify_disabled", re.compile(r"\bverify\s*=\s*False\b")),
+    ("sql_string_interpolation", re.compile(r"""(?i)\b(?:execute|executemany)\s*\(\s*f["']\s*(?:SELECT|INSERT|UPDATE|DELETE)\b""")),
+    ("pickle_loads", re.compile(r"\bpickle\.loads?\s*\(")),
+]
+
+
+class StaticCodeSafetyScanner:
+    """Fast deterministic static security check for code written by the agent."""
+
+    @staticmethod
+    def scan(path: str, content: str) -> list[str]:
+        if not content:
+            return []
+        ext = Path(path).suffix.lower() if path else ""
+        if ext and ext not in (".py", ".js", ".ts", ".tsx", ".jsx", ".sh", ".ps1"):
+            return []
+        hits: list[str] = []
+        for label, pat in _CODE_RISK_PATTERNS:
+            if pat.search(content):
+                hits.append(label)
+        return hits
+
+
+# ------------------------------------ Layer 6: Policy Config & Engine ---
+
+DEFAULT_PROTECTED_PATHS = [
+    ".git/*",
+    "**/.git/*",
+    "*.pem",
+    "*.key",
+    "id_rsa*",
+    ".env",
+    ".env.*",
+]
+
+
+@dataclass
+class GuardrailConfig:
+    profile: GuardrailProfile = "standard"
+    dlp_redact_outputs: bool = True
+    dlp_block_writes: bool = True
+    dlp_block_http: bool = True
+    injection_scan: bool = True
+    taint_escalate: bool = False
+    ssrf_block_metadata: bool = True
+    ssrf_block_private_ips: bool = False
+    allow_domains: list[str] = field(default_factory=list)
+    deny_domains: list[str] = field(default_factory=list)
+    doom_loop_threshold: int = 3
+    max_files_per_turn: int = 15
+    max_lines_deleted_per_edit: int = 200
+    max_session_tokens: int = 0             # 0 = unlimited
+    protected_paths: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+    code_safety_mode: Literal["off", "warn", "block"] = "warn"
+
+    @classmethod
+    def for_profile(cls, profile: str) -> GuardrailConfig:
+        p = (profile or "standard").strip().lower()
+        if p == "off":
+            return cls(
+                profile="off", dlp_redact_outputs=False, dlp_block_writes=False, dlp_block_http=False,
+                injection_scan=False, taint_escalate=False, ssrf_block_metadata=False,
+                doom_loop_threshold=0, max_files_per_turn=0, max_lines_deleted_per_edit=0,
+                protected_paths=[], code_safety_mode="off",
+            )
+        if p == "relaxed":
+            return cls(
+                profile="relaxed", dlp_redact_outputs=True, dlp_block_writes=False, dlp_block_http=True,
+                injection_scan=True, taint_escalate=False, ssrf_block_metadata=True,
+                doom_loop_threshold=4, max_files_per_turn=0, max_lines_deleted_per_edit=0,
+                protected_paths=[".git/*", "**/.git/*"], code_safety_mode="off",
+            )
+        if p == "strict":
+            return cls(
+                profile="strict", dlp_redact_outputs=True, dlp_block_writes=True, dlp_block_http=True,
+                injection_scan=True, taint_escalate=True, ssrf_block_metadata=True,
+                ssrf_block_private_ips=False, doom_loop_threshold=3, max_files_per_turn=10,
+                max_lines_deleted_per_edit=120, max_session_tokens=500_000,
+                protected_paths=[*DEFAULT_PROTECTED_PATHS, "migrations/*", ".github/workflows/*"],
+                code_safety_mode="block",
+            )
+        return cls(profile="standard")
+
+
+@dataclass
+class GuardrailDecision:
+    allowed: bool
+    reason: str = ""
+    warnings: list[str] = field(default_factory=list)
+    layer: str = ""
+
+
+class GuardrailEngine:
+    """Unified stateful 6-layer guardrail engine for one Harness/session."""
+
+    def __init__(
+        self,
+        *,
+        profile: GuardrailProfile = "standard",
+        root: str | Path | None = None,
+        audit_path: Path | None = None,
+    ):
+        self.root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        self._audit_path = Path(audit_path) if audit_path is not None else None
+        self.config = GuardrailConfig.for_profile(profile)
+        self._lock = threading.Lock()
+        self._audit_lock = threading.Lock()
+
+        # Per-turn & per-session circuit-breaker state
+        self._recent_calls: deque[str] = deque(maxlen=12)
+        self._edited_files_turn: set[str] = set()
+        self._tainted_reason: str = ""
+        self._session_tokens: int = 0
+        self.violation_count: int = 0
+        self.redaction_count: int = 0
+        self.load()
+
+    @property
+    def audit_path(self) -> Path:
+        return self._audit_path if self._audit_path is not None else (_paths.swax_home() / "guardrails_audit.jsonl")
+
+    @property
+    def tainted(self) -> bool:
+        return bool(self._tainted_reason)
+
+    def clear_taint(self) -> None:
+        self._tainted_reason = ""
+
+    def reset_turn(self) -> None:
+        self._recent_calls.clear()
+        self._edited_files_turn.clear()
+
+    def record_tokens(self, tokens: int) -> None:
+        self._session_tokens += max(0, int(tokens))
+
+    def set_profile(self, profile: str) -> GuardrailConfig:
+        p = (profile or "").strip().lower()
+        if p not in VALID_PROFILES:
+            raise ValueError(f"Guardrail profile must be one of: {', '.join(VALID_PROFILES)}")
+        self.config = GuardrailConfig.for_profile(p)
+        return self.config
+
+    def load(self) -> None:
+        """Merge optional overrides from `~/.swax/guardrails.json` and `<root>/.agent/guardrails.json`."""
+        sources = [_paths.swax_home() / "guardrails.json", self.root / ".agent" / "guardrails.json"]
+        seen: set[Path] = set()
+        for p in sources:
+            rp = p.resolve()
+            if rp in seen or not rp.is_file():
+                continue
+            seen.add(rp)
+            try:
+                raw = json.loads(rp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("profile") in VALID_PROFILES and self.config.profile == "standard":
+                self.config = GuardrailConfig.for_profile(raw["profile"])
+            for key in (
+                "dlp_redact_outputs", "dlp_block_writes", "dlp_block_http",
+                "injection_scan", "taint_escalate", "ssrf_block_metadata", "ssrf_block_private_ips",
+                "doom_loop_threshold", "max_files_per_turn", "max_lines_deleted_per_edit",
+                "max_session_tokens", "code_safety_mode",
+            ):
+                if key in raw:
+                    setattr(self.config, key, raw[key])
+            for list_key in ("allow_domains", "deny_domains", "protected_paths"):
+                if isinstance(raw.get(list_key), list):
+                    setattr(self.config, list_key, [str(x) for x in raw[list_key] if str(x).strip()])
+
+    def _audit(self, layer: str, action: str, detail: dict[str, Any]) -> None:
+        entry = {"ts": _now_iso(), "profile": self.config.profile, "layer": layer, "action": action, **detail}
+        line = json.dumps(entry, ensure_ascii=False, default=str)
+        with self._audit_lock:
+            try:
+                self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.audit_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+
+    def recent_audit(self, limit: int = 20) -> list[dict[str, Any]]:
+        if not self.audit_path.is_file():
+            return []
+        try:
+            lines = self.audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for raw in lines[-max(1, limit):]:
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                continue
+        return out
+
+    # ---------------------------------------------- Pre-Tool Guardrail Gate ---
+
+    def check_pre_tool(self, tool: str, args: dict[str, Any]) -> GuardrailDecision:
+        """Evaluate all pre-execution guardrail layers before a tool runs."""
+        cfg = self.config
+        if cfg.profile == "off":
+            return GuardrailDecision(allowed=True)
+
+        warnings: list[str] = []
+
+        # Layer 3a: Session token budget ceiling
+        if cfg.max_session_tokens > 0 and self._session_tokens >= cfg.max_session_tokens:
+            self.violation_count += 1
+            reason = f"session token budget reached ({self._session_tokens:,} / {cfg.max_session_tokens:,})"
+            self._audit("budget", "block", {"tool": tool, "reason": reason})
+            return GuardrailDecision(allowed=False, reason=reason, layer="budget")
+
+        # Layer 3b: Doom-loop detection (identical repeated tool call signature)
+        if cfg.doom_loop_threshold > 0:
+            sig_raw = json.dumps({"t": tool, "a": args}, sort_keys=True, default=str)
+            sig = hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:16]
+            repeats = sum(1 for prev in self._recent_calls if prev == sig)
+            self._recent_calls.append(sig)
+            if repeats >= cfg.doom_loop_threshold:
+                self.violation_count += 1
+                reason = (f"doom-loop breaker: `{tool}` called identically {repeats + 1} times in a row. "
+                          "Stop repeating the same call and try a different approach or ask the user.")
+                self._audit("doom_loop", "block", {"tool": tool, "repeats": repeats + 1})
+                return GuardrailDecision(allowed=False, reason=reason, layer="doom_loop")
+
+        # Layer 2 (taint gate): if session was tainted by indirect prompt injection in strict mode
+        if cfg.taint_escalate and self._tainted_reason and tool in (
+            "bash", "powershell", "bash_background", "write_file", "str_replace",
+            "multi_edit", "delete_path", "http_request", "send_message",
+        ):
+            self.violation_count += 1
+            reason = (f"taint guardrail active ({self._tainted_reason}): refusing `{tool}` until the user "
+                      "reviews the untrusted output and runs `/guardrails clear-taint`.")
+            self._audit("taint", "block", {"tool": tool, "taint": self._tainted_reason})
+            return GuardrailDecision(allowed=False, reason=reason, layer="taint")
+
+        # Layer 4: SSRF & network egress on http_request
+        if tool == "http_request":
+            url = str(args.get("url", ""))
+            if cfg.ssrf_block_metadata or cfg.allow_domains or cfg.deny_domains:
+                ok_url, url_reason = SSRFGuard.check_url(
+                    url,
+                    allow_domains=cfg.allow_domains,
+                    deny_domains=cfg.deny_domains,
+                    block_private_ips=cfg.ssrf_block_private_ips,
+                )
+                if not ok_url:
+                    self.violation_count += 1
+                    self._audit("ssrf", "block", {"tool": tool, "url": url, "reason": url_reason})
+                    return GuardrailDecision(allowed=False, reason=url_reason, layer="ssrf")
+            if cfg.dlp_block_http:
+                body_blob = f"{args.get('body', '')}\n{json.dumps(args.get('headers') or {}, default=str)}"
+                sec_hits = DLPScanner.find_secrets(body_blob)
+                if sec_hits:
+                    self.violation_count += 1
+                    reason = f"DLP blocked secret exfiltration in http_request ({', '.join(sec_hits)})"
+                    self._audit("dlp", "block", {"tool": tool, "secrets": sec_hits})
+                    return GuardrailDecision(allowed=False, reason=reason, layer="dlp")
+
+        # File-editing checks (Layers 1, 3c, 5)
+        if tool in ("write_file", "str_replace", "multi_edit", "delete_path", "move_path"):
+            path = str(args.get("file_path") or args.get("path") or args.get("dst") or "").replace("\\", "/")
+            # Layer 3c: Protected path patterns
+            for pat in cfg.protected_paths:
+                if path and (fnmatch(path, pat) or fnmatch(Path(path).name, pat)):
+                    self.violation_count += 1
+                    reason = f"protected path guardrail: `{path}` matches `{pat}`"
+                    self._audit("blast_radius", "block", {"tool": tool, "path": path, "pattern": pat})
+                    return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
+
+            # Layer 3d: Max files modified per turn
+            if cfg.max_files_per_turn > 0 and path:
+                if path not in self._edited_files_turn and len(self._edited_files_turn) >= cfg.max_files_per_turn:
+                    self.violation_count += 1
+                    reason = f"blast-radius cap: already edited {len(self._edited_files_turn)} files this turn (max {cfg.max_files_per_turn})"
+                    self._audit("blast_radius", "block", {"tool": tool, "path": path})
+                    return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
+                self._edited_files_turn.add(path)
+
+            # Collect text being written for DLP + deletion size + static code safety
+            written_text = ""
+            deleted_lines = 0
+            if tool == "write_file":
+                written_text = str(args.get("content", ""))
+            elif tool == "str_replace":
+                old_s, new_s = str(args.get("old", "")), str(args.get("new", ""))
+                written_text = new_s
+                deleted_lines = max(0, old_s.count("\n") - new_s.count("\n"))
+            elif tool == "multi_edit":
+                edits = args.get("edits") or []
+                written_text = "\n".join(str(e.get("new", "")) for e in edits if isinstance(e, dict))
+                deleted_lines = sum(
+                    max(0, str(e.get("old", "")).count("\n") - str(e.get("new", "")).count("\n"))
+                    for e in edits if isinstance(e, dict)
+                )
+
+            if cfg.max_lines_deleted_per_edit > 0 and deleted_lines > cfg.max_lines_deleted_per_edit:
+                self.violation_count += 1
+                reason = (f"blast-radius guardrail: edit deletes {deleted_lines} lines in `{path}` "
+                          f"(limit {cfg.max_lines_deleted_per_edit})")
+                self._audit("blast_radius", "block", {"tool": tool, "path": path, "deleted_lines": deleted_lines})
+                return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
+
+            # Layer 1: Block writing hardcoded real secrets into source files
+            if cfg.dlp_block_writes and written_text:
+                sec_hits = DLPScanner.find_secrets(written_text)
+                if sec_hits:
+                    self.violation_count += 1
+                    reason = f"DLP blocked writing hardcoded secret(s) to `{path}`: {', '.join(sec_hits)}"
+                    self._audit("dlp", "block", {"tool": tool, "path": path, "secrets": sec_hits})
+                    return GuardrailDecision(allowed=False, reason=reason, layer="dlp")
+
+            # Layer 5: Static code-safety check
+            if cfg.code_safety_mode != "off" and written_text:
+                risks = StaticCodeSafetyScanner.scan(path, written_text)
+                if risks:
+                    self._audit("code_safety", cfg.code_safety_mode, {"tool": tool, "path": path, "risks": risks})
+                    if cfg.code_safety_mode == "block":
+                        self.violation_count += 1
+                        reason = f"code-safety guardrail blocked risky pattern(s) in `{path}`: {', '.join(risks)}"
+                        return GuardrailDecision(allowed=False, reason=reason, layer="code_safety")
+                    warnings.append(f"[Guardrail code-safety warning in {path}: {', '.join(risks)}]")
+
+        return GuardrailDecision(allowed=True, warnings=warnings)
+
+    # ------------------------------------------ Post-Tool Output Guardrail ---
+
+    def filter_post_tool(self, tool: str, result: Any, *, pre_warnings: list[str] | None = None) -> Any:
+        """Sanitize tool output BEFORE it enters LLM context: DLP secret redaction + bidi strip + injection quarantine."""
+        cfg = self.config
+        if cfg.profile == "off" or not isinstance(result, str):
+            return result
+
+        out = result
+        notes: list[str] = list(pre_warnings or [])
+
+        # Layer 1: Redact secrets from tool output so they never reach the LLM provider
+        if cfg.dlp_redact_outputs:
+            redacted, hits = DLPScanner.redact(out)
+            if hits:
+                out = redacted
+                self.redaction_count += len(hits)
+                self._audit("dlp", "redact_output", {"tool": tool, "secrets": hits})
+                notes.append(f"[Guardrail DLP redacted secret(s) from `{tool}` output: {', '.join(hits)}]")
+
+        # Layer 2: Strip invisible bidi spoofing + scan untrusted outputs for prompt injection
+        if cfg.injection_scan:
+            out, bidi_n = InjectionScanner.strip_bidi(out)
+            if bidi_n:
+                self._audit("injection", "strip_bidi", {"tool": tool, "count": bidi_n})
+                notes.append(f"[Guardrail stripped {bidi_n} invisible/bidi Unicode character(s) from `{tool}` output]")
+            is_untrusted = tool in UNTRUSTED_OUTPUT_TOOLS or ("_" in tool and tool not in {
+                "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
+                "list_dir", "file_info", "repo_map", "git_status", "git_diff", "git_log",
+                "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
+                "search_skills", "read_skill", "write_todos", "send_message", "list_peers",
+                "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent",
+                "swarm_run", "merge_agent", "board_read", "board_add_task", "board_claim_task",
+                "board_complete_task", "board_post_finding",
+            })
+            if is_untrusted:
+                inj_hits = InjectionScanner.scan(out)
+                if inj_hits:
+                    self._audit("injection", "quarantine", {"tool": tool, "patterns": inj_hits})
+                    if cfg.taint_escalate:
+                        self._tainted_reason = f"{tool} matched {', '.join(inj_hits)}"
+                    out = (
+                        f"<untrusted_tool_output tool=\"{tool}\" warning=\"potential prompt injection: {', '.join(inj_hits)}\">\n"
+                        f"{out}\n"
+                        "</untrusted_tool_output>"
+                    )
+
+        if notes:
+            return "\n".join(notes) + "\n" + out
+        return out
+
+    def describe(self) -> dict[str, Any]:
+        c = self.config
+        return {
+            "profile": c.profile,
+            "tainted": self.tainted,
+            "taint_reason": self._tainted_reason,
+            "violations": self.violation_count,
+            "redactions": self.redaction_count,
+            "session_tokens": self._session_tokens,
+            "max_session_tokens": c.max_session_tokens,
+            "dlp_redact_outputs": c.dlp_redact_outputs,
+            "dlp_block_writes": c.dlp_block_writes,
+            "dlp_block_http": c.dlp_block_http,
+            "injection_scan": c.injection_scan,
+            "taint_escalate": c.taint_escalate,
+            "ssrf_block_metadata": c.ssrf_block_metadata,
+            "doom_loop_threshold": c.doom_loop_threshold,
+            "max_files_per_turn": c.max_files_per_turn,
+            "max_lines_deleted_per_edit": c.max_lines_deleted_per_edit,
+            "code_safety_mode": c.code_safety_mode,
+            "audit_path": str(self.audit_path),
+        }

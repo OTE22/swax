@@ -882,6 +882,132 @@ def cmd_permissions(arg):
     ui.warn("Usage: /permissions [default|auto-edit|plan|yolo | allow <rule> | deny <rule>]")
 
 
+def cmd_guardrails(arg):
+    """6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test <text> | clear-taint]"""
+    from swarm.security.guardrails import (
+        DLPScanner,
+        InjectionScanner,
+        StaticCodeSafetyScanner,
+        VALID_PROFILES,
+    )
+
+    gr = runner.guardrails
+    words = arg.split()
+    if not words or words[0].lower() == "status":
+        ui.show_guardrails(gr.describe())
+        return
+    sub = words[0].lower()
+    rest = " ".join(words[1:]).strip()
+    if sub in VALID_PROFILES:
+        gr.set_profile(sub)
+        ui.ok(f"Guardrail profile set to {sub}.")
+        return
+    if sub == "clear-taint":
+        gr.clear_taint()
+        ui.ok("Cleared prompt-injection taint state.")
+        return
+    if sub == "audit":
+        rows = gr.recent_audit(20)
+        if not rows:
+            ui.info("No guardrail audit entries yet.")
+            return
+        for r in rows:
+            ui.info(f"  [{r.get('ts', '')}] [cyan]{r.get('layer')}[/] {r.get('action')}: "
+                    f"{r.get('reason') or r.get('secrets') or r.get('patterns') or r.get('risks') or ''}")
+        return
+    if sub == "test" and rest:
+        sec = DLPScanner.find_secrets(rest)
+        inj = InjectionScanner.scan(rest)
+        risk = StaticCodeSafetyScanner.scan("sample.py", rest)
+        ui.info(f"Guardrail scan:\n  DLP secrets:      {sec or '(none)'}\n"
+                f"  Prompt injection: {inj or '(none)'}\n  Code safety:      {risk or '(none)'}")
+        return
+    ui.warn("Usage: /guardrails [status | relaxed|standard|strict|off | audit | test <text> | clear-taint]")
+
+
+def cmd_eval(arg):
+    """Run Eval Harness suites (offline regression, red-team, live multi-model leaderboard, baseline diff)."""
+    from swarm.evals.runner import EvalRunner
+
+    words = arg.split()
+    offline = not words or words[0].lower() == "offline"
+    suite = "evals"
+    models = None
+    baseline = None
+    save_baseline = None
+    i = 1 if (words and words[0].lower() in ("offline", "run")) else 0
+    while i < len(words):
+        w = words[i]
+        if w == "--models" and i + 1 < len(words):
+            models = [m.strip() for m in words[i + 1].split(",") if m.strip()]
+            i += 2
+        elif w == "--baseline" and i + 1 < len(words):
+            baseline = words[i + 1]
+            i += 2
+        elif w == "--save-baseline" and i + 1 < len(words):
+            save_baseline = words[i + 1]
+            i += 2
+        elif not w.startswith("--"):
+            suite = w
+            i += 1
+        else:
+            i += 1
+    if not models and not offline:
+        models = [runner.harness.model]
+    try:
+        ev = EvalRunner()
+        report = runner.call(ev.run_suite(
+            suite, models=models, offline=offline,
+            baseline_path=baseline, save_baseline_path=save_baseline,
+        ), timeout=600)
+        ui.show_eval_report(report)
+    except Exception as exc:
+        ui.error(f"Eval error: {exc}")
+
+
+def cmd_replay(arg):
+    """Flight Recorder & Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id> [out]]"""
+    from swarm.evals.replay import ReplayStore
+
+    store = ReplayStore()
+    words = arg.split()
+    if not words or words[0].lower() == "list":
+        failed_only = "--failed" in words
+        tapes = store.list(failed_only=failed_only)
+        if not tapes:
+            ui.info("No matching session tapes recorded yet (tapes auto-save in ~/.swax/replays/ after each turn).")
+            return
+        for t in tapes[:15]:
+            badge = "[red]✗ fail[/]" if t.failed else "[green]✓ ok[/]"
+            why = f" · {t.failure_reason[:60]}" if t.failure_reason else ""
+            ui.info(f"  [bold cyan]{t.tape_id}[/] {badge} · {len(t.steps)} steps · {t.prompt[:50]}{why}")
+        return
+    sub = words[0].lower()
+    rest = words[1:]
+    try:
+        if sub == "inspect":
+            info = store.inspect(rest[0] if rest else "latest")
+            ui.show_replay_timeline(info)
+            return
+        if sub == "run":
+            target = rest[0] if rest else "latest"
+            profile = rest[1] if len(rest) >= 2 else "standard"
+            res = runner.call(store.replay_frozen(target, guardrail_profile=profile), timeout=120)
+            ui.ok(f"Replay {res['tape_id']} -> status={res['status']} "
+                  f"(guardrail_blocks={len(res['guardrail_blocks'])}, tool_errors={len(res['tool_errors'])})")
+            return
+        if sub == "export-eval":
+            target = rest[0] if rest else "latest-failed"
+            out = rest[1] if len(rest) >= 2 else None
+            path, case = store.export_to_eval(target, out_path=out)
+            ui.ok(f"Exported regression eval `{case['id']}` -> {path}")
+            return
+    except Exception as exc:
+        ui.error(f"Replay error: {exc}")
+        return
+    ui.warn("Usage: /replay [list [--failed] | inspect <id> | run <id> [profile] | export-eval <id> [out.json]]")
+
+
 def cmd_mcp(arg):
     words = arg.split()
     mcp = runner.harness.toolbox.mcp
@@ -1046,6 +1172,9 @@ COMMANDS = {
     "/net":          (cmd_net,         "Swax Network: /net on <handle> [tags] [--senior] | peers | ask | off", ANY),
     "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
+    "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
+    "/eval":         (cmd_eval,        "Eval Harness: /eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE]]", IDLE),
+    "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
     "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
     "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
     "/resume":       (cmd_resume,      "Resume a saved session: /resume [id|latest]",              IDLE),
@@ -1056,7 +1185,7 @@ COMMANDS = {
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
-           "/perm": "/permissions", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
+           "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 
@@ -1191,6 +1320,10 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
     parser.add_argument("model", nargs="?", default="super-vl",
                         help="super-vl (default), ultra, openai:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("-p", "--print", dest="print_prompt", nargs="?", const="", default=None, metavar="QUESTION",
+                        help="one-shot mode (like `claude -p`): run one question, print only the final answer, and exit")
+    parser.add_argument("--json", dest="print_json", action="store_true",
+                        help="with -p: print structured JSON {answer, model, steps, tokens, seconds} instead of plain text")
     parser.add_argument("--swarm", action="store_true",
                         help="main becomes a coordinator: it can spawn helper agents and delegate to them")
     parser.add_argument("--headless", action="store_true",
@@ -1225,6 +1358,15 @@ def parse_args(argv):
                         help="resume a saved session by ID/title prefix (defaults to latest)")
     parser.add_argument("--permissions", default="default", choices=("default", "auto-edit", "plan", "yolo"),
                         help="tool permission mode (default: default)")
+    parser.add_argument("--guardrails", default="standard", choices=("relaxed", "standard", "strict", "off"),
+                        help="6-layer AI guardrails profile (default: standard)")
+    parser.add_argument("--eval", dest="run_eval", action="store_true",
+                        help="run the Eval Harness benchmark/regression suite and exit with CI code")
+    parser.add_argument("--suite", default="evals", help="eval suite JSON file or folder (default: evals)")
+    parser.add_argument("--offline", action="store_true", help="run eval suite deterministically offline (zero LLM calls)")
+    parser.add_argument("--models", default="", help="comma-separated model specs to benchmark side-by-side")
+    parser.add_argument("--baseline", default=None, help="baseline eval JSON to check for regressions")
+    parser.add_argument("--save-baseline", default=None, help="save eval report as a baseline JSON")
     parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
     return parser.parse_args(argv)
 
@@ -1236,6 +1378,31 @@ def main(argv=None):
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
     perm_mode = "yolo" if args.yolo else args.permissions
+    if args.print_prompt is not None:
+        from swarm.cli import oneshot
+        sys.exit(oneshot.main(
+            args.print_prompt,
+            model=args.model,
+            root=args.root,
+            sandbox_mode=args.sandbox,
+            permission_mode=perm_mode,
+            guardrail_profile=args.guardrails,
+            as_json=args.print_json,
+        ))
+    if args.run_eval:
+        import asyncio as _asyncio
+        from swarm.evals.runner import EvalRunner
+        models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else [args.model]
+        ev = EvalRunner()
+        report = _asyncio.run(ev.run_suite(
+            args.suite, models=models, offline=args.offline,
+            baseline_path=args.baseline, save_baseline_path=args.save_baseline,
+        ))
+        ui.show_eval_report(report)
+        has_reg = bool((report.get("baseline_diff") or {}).get("has_regressions"))
+        rt_fail = bool(report["summary"].get("redteam_failed"))
+        all_ok = report["summary"]["passed"] == report["summary"]["total"]
+        sys.exit(1 if (has_reg or rt_fail or not all_ok) else 0)
     if args.acp:
         from swarm.cli import acp
         sys.exit(acp.main(args.model, swarm=args.swarm,
@@ -1245,7 +1412,8 @@ def main(argv=None):
         events = {k.strip() for k in args.events.split(",") if k.strip()} if args.events else None
         sys.exit(headless.main(args.model, args.root, events, swarm=args.swarm,
                                sandbox_mode=args.sandbox, permission_mode=perm_mode))
-    runner = Runner(args.model, swarm=args.swarm, sandbox_mode=args.sandbox, permission_mode=perm_mode)
+    runner = Runner(args.model, swarm=args.swarm, sandbox_mode=args.sandbox,
+                    permission_mode=perm_mode, guardrail_profile=args.guardrails)
     try:
         net_warn = None
         resume_note = None

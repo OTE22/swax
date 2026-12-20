@@ -28,10 +28,12 @@ SESSION = "main"
 
 class Runner:
     def __init__(self, model: str, swarm: bool = False, *, sandbox_mode: str = "auto",
-                 permission_mode: str = "default"):
+                 permission_mode: str = "default", guardrail_profile: str = "standard"):
         from swarm import paths as _paths
         from swarm.checkpoints import CheckpointManager
         from swarm.cli.popup import DesktopPermissionPrompter
+        from swarm.evals.replay import ReplayRecorder
+        from swarm.security.guardrails import GuardrailEngine
         from swarm.sessions import SessionStore
 
         _paths.ensure_home_dirs()
@@ -55,9 +57,12 @@ class Runner:
             mode=permission_mode, root=Path.cwd(),        # type: ignore[arg-type]
             prompter=DesktopPermissionPrompter(self.hub, allow_gui=ui.INTERACTIVE),
         )
+        self.guardrails = GuardrailEngine(profile=guardrail_profile, root=Path.cwd())  # type: ignore[arg-type]
+        self.recorder = ReplayRecorder(self.hub, session_name=SESSION)
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
         self.session = self.call(self.hub.spawn(
-            SESSION, model, coordinator=swarm, sandbox=self.sandbox, permissions=self.permissions))
+            SESSION, model, coordinator=swarm, sandbox=self.sandbox,
+            permissions=self.permissions, guardrails=self.guardrails))
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
 
@@ -103,6 +108,11 @@ class Runner:
                 pass
 
     def close(self) -> None:
+        if getattr(self, "recorder", None) is not None:
+            try:
+                self.recorder.close()
+            except Exception:
+                pass
         if self.web_cockpit is not None:
             try:
                 self.call(self.web_cockpit.close(), timeout=5)
@@ -349,6 +359,10 @@ class Runner:
         if event.kind == "perm_denied":
             d = event.data
             ui.show_agent_line("perm", "✕", f"denied {d['tool']} ({d['target'][:60]}): {d['reason']}")
+            return
+        if event.kind == "guardrail_blocked":
+            d = event.data
+            ui.show_agent_line("guard", "🛡", f"blocked {d['tool']} [{d['layer']}]: {d['reason']}")
             return
         if event.session == "network":
             try:

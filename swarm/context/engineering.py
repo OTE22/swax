@@ -516,6 +516,7 @@ class ContextEngineering(AbstractCapability[Any]):
     include_skills_tool: bool = True
     include_todos: bool = True                # False for ephemeral subagents: write_todos structurally withheld
     permissions: Any = None                   # optional swarm.security.permissions.PermissionPolicy
+    guardrails: Any = None                    # optional swarm.security.guardrails.GuardrailEngine
     hooks: Any = None                         # optional swarm.hooks.HookManager
     status_provider: Callable[[], list[str]] | None = None   # live environment lines for live_block()
     offload_bytes: int = scratch.OFFLOAD_BYTES
@@ -528,6 +529,7 @@ class ContextEngineering(AbstractCapability[Any]):
     last_report: dict = field(default_factory=dict)
     _explore_streak: int = 0
     _last_tokens: int = 0
+    _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def keep_tokens(self) -> int:
@@ -596,6 +598,9 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.permissions is not None:
             mode = self.permissions.mode
             env_bits.append(f"permissions={mode}" + (" [READ-ONLY]" if mode == "plan" else ""))
+        if self.guardrails is not None and self.guardrails.config.profile != "off":
+            gp = self.guardrails.config.profile
+            env_bits.append(f"guardrails={gp}" + (" [TAINTED]" if self.guardrails.tainted else ""))
         if env_bits:
             lines.append("security: " + " · ".join(env_bits))
         if ws.bg_tasks:
@@ -742,6 +747,9 @@ class ContextEngineering(AbstractCapability[Any]):
                 self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
+        if self.guardrails is not None:
+            pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
+            result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
         out = self.process_tool_result(call.tool_name, args, result)
         if self.hooks is not None:
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
@@ -767,6 +775,13 @@ class ContextEngineering(AbstractCapability[Any]):
             if not allowed:
                 self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason})
                 return f"[Permission denied: {reason}]"
+        if self.guardrails is not None:
+            dec = self.guardrails.check_pre_tool(call.tool_name, args)
+            if not dec.allowed:
+                self._emit("guardrail_blocked", {"tool": call.tool_name, "layer": dec.layer, "reason": dec.reason})
+                return f"[Guardrail blocked ({dec.layer}): {dec.reason}]"
+            if dec.warnings:
+                self._guardrail_warnings[call.tool_call_id] = dec.warnings
         if self.hooks is not None:
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
             h_results = await self.hooks.trigger("PreToolUse", {

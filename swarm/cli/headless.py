@@ -38,6 +38,7 @@ HUB_OPS = {
     "net_connect", "net_disconnect", "net_peers", "net_status", "net_decide",
     "net_discover", "net_greet", "net_friends", "net_block", "net_visibility", "net_inbox", "net_council",
     "sandbox_info", "sandbox_set", "perm_info", "perm_mode", "perm_decide",
+    "guardrails_info", "guardrails_set",
     "mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload",
 }
 
@@ -273,6 +274,24 @@ class Headless:
                     str(msg["req_id"]), str(msg.get("action", "deny")),
                     rule=str(msg.get("rule", "")), reason=str(msg.get("reason", "")))
                 self.reply(rid, ok)
+                return None
+            if kind == "guardrails_info":
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                self.reply(rid, sess.harness.guardrails.describe() if sess.harness.guardrails else {"profile": "off"})
+                return None
+            if kind == "guardrails_set":
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                gr = sess.harness.guardrails
+                if gr is not None:
+                    if "profile" in msg:
+                        gr.set_profile(str(msg["profile"]))
+                    if msg.get("clear_taint"):
+                        gr.clear_taint()
+                self.reply(rid, gr.describe() if gr else {"profile": "off"})
                 return None
             if kind in ("mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload"):
                 sess = self.hub.sessions.get(msg.get("to", "main"))

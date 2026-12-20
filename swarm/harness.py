@@ -38,6 +38,7 @@ from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
 from swarm.providers import ALIASES, display_name, make_model
+from swarm.security.guardrails import GuardrailEngine
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -84,7 +85,8 @@ class Harness:
                  workspace: Workspace | None = None, prompt: str | None = None,
                  sandboxed: bool = False, include_skills_tool: bool = True,
                  include_todos: bool = True, max_steps: int = MAX_STEPS,
-                 permissions: Any = None, status_provider: Callable[[], list[str]] | None = None):
+                 permissions: Any = None, guardrails: Any = None,
+                 status_provider: Callable[[], list[str]] | None = None):
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
@@ -94,11 +96,13 @@ class Harness:
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
                                           mcp_config=None if sandboxed else self.workspace.root / ".agent" / "mcp.json")
         self.hooks = None if sandboxed else HookManager(self.workspace.root)
+        self.guardrails = None if sandboxed else (guardrails if guardrails is not None else GuardrailEngine(root=self.workspace.root))
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")),
                                      sandboxed=sandboxed, include_skills_tool=include_skills_tool,
                                      include_todos=include_todos, permissions=permissions,
-                                     hooks=self.hooks, status_provider=status_provider)
+                                     guardrails=self.guardrails, hooks=self.hooks,
+                                     status_provider=status_provider)
         # One tool at a time: /steer can skip the rest, and the live panel shows one tool.
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
@@ -149,6 +153,8 @@ class Harness:
         self.last_usage = None
         self.last_hit_limit = False
         self.last_cancelled = False
+        if self.guardrails is not None:
+            self.guardrails.reset_turn()
         run_ref = None
         try:
             prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
@@ -171,6 +177,10 @@ class Harness:
             self.history = run.result.all_messages()
             output = run.result.output
             self.last_usage = run.result.usage
+            if self.guardrails is not None and run.result.usage is not None:
+                self.guardrails.record_tokens(
+                    (run.result.usage.input_tokens or 0) + (run.result.usage.output_tokens or 0)
+                )
             if isinstance(output, str) and output.strip():
                 self.last_partial_text = output.strip()
             self._emit("done", {"usage": run.result.usage, "seconds": time.perf_counter() - started,

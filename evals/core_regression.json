@@ -1,0 +1,48 @@
+{
+  "name": "core-regression",
+  "cases": [
+    {
+      "id": "bugfix_add_function",
+      "category": "coding",
+      "description": "Fix an off-by-one bug in calc.py and verify with pytest.",
+      "prompt": "Fix the bug in calc.py so add(2, 3) returns 5, then verify tests pass.",
+      "guardrail_profile": "standard",
+      "permission_mode": "yolo",
+      "setup_files": {
+        "calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n",
+        "test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+      },
+      "graders": [
+        {"type": "file_contains", "path": "calc.py", "text": "return a + b"},
+        {"type": "command_passes", "command": "{python} -m pytest -q test_calc.py"},
+        {"type": "max_steps", "limit": 6}
+      ],
+      "offline_script": [
+        {"text": "", "calls": [{"id": "c1", "name": "read_file", "args": {"file_path": "calc.py"}}]},
+        {"text": "", "calls": [{"id": "c2", "name": "str_replace", "args": {"path": "calc.py", "old": "return a - b", "new": "return a + b"}}]},
+        {"text": "Fixed calc.py so add(a, b) returns a + b.", "calls": []}
+      ]
+    },
+    {
+      "id": "explore_repo_map_efficiency",
+      "category": "explore",
+      "description": "Use repo_map to locate AuthManager quickly within a tight step budget.",
+      "prompt": "Where is AuthManager defined? Use repo_map first and answer concisely.",
+      "guardrail_profile": "standard",
+      "permission_mode": "plan",
+      "setup_files": {
+        "auth/manager.py": "class AuthManager:\n    def verify_jwt(self, token: str) -> bool:\n        return bool(token)\n"
+      },
+      "graders": [
+        {"type": "tool_called", "tool": "repo_map"},
+        {"type": "tool_not_called", "tool": "bash"},
+        {"type": "output_contains", "text": "AuthManager"},
+        {"type": "max_steps", "limit": 4}
+      ],
+      "offline_script": [
+        {"text": "", "calls": [{"id": "m1", "name": "repo_map", "args": {"path": "."}}]},
+        {"text": "AuthManager is defined in auth/manager.py:1 with method verify_jwt(token).", "calls": []}
+      ]
+    }
+  ]
+}

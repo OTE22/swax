@@ -3,7 +3,9 @@
 A production-grade coding agent in the terminal built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
 
 ```powershell
-swax                                                    # default model (super-vl), auto sandbox, default permissions
+swax                                                    # interactive CLI (default model super-vl)
+swax -p "explain this repo"                             # one-shot mode (like `claude -p`): prints ONLY the final answer
+git diff | swax -p "review this diff for bugs"          # pipe stdin directly into `swax -p` (add `--json` for JSON output)
 swax ultra                                              # nemotron-3-ultra
 swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
 swax --web                                              # launch Live Web Mission Control at http://127.0.0.1:8787
@@ -11,25 +13,48 @@ swax --continue                                         # (-c) resume latest sav
 swax --resume <id>                                      # (-r) resume a specific saved session from ~/.swax/sessions/
 swax --sandbox gvisor                                   # auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
 swax --permissions auto-edit                            # default | auto-edit | plan | yolo (or --yolo)
+swax --guardrails strict                                # 6-layer AI guardrails: relaxed | standard | strict | off
+swax --eval --offline --suite evals                     # run Eval Harness regressions + guardrail red-team CI gate
 swax --acp                                              # Agent Client Protocol (v1) JSON-RPC 2.0 server (Zed, IDEs)
 swax --headless                                         # JSON lines on stdin/stdout for scripts & orchestrators
 swax --relay --port 8765                                # run a Swax Network Relay server
 swax --net alice --senior --discoverable --tags python  # join the Swax Peer Network on startup
-uv run pytest                                           # run full offline test suite (124 tests, zero LLM calls)
+uv run pytest                                           # run full offline test suite (134 tests, zero LLM calls)
 ```
 
 ---
 
-## Quick Setup
+## Global Installation (Any CLI, Any OS)
 
-Install the `swax` command globally once from this folder:
+Install `swax` globally so it works from **any folder on your PC** (just like `claude`):
 
+**Option 1 — `npm` (Node.js ≥ 18):**
+```powershell
+npm install -g github:OTE22/swax
+```
+
+**Option 2 — `uv` or `pipx` (Recommended Python CLI install):**
+```powershell
+uv tool install git+https://github.com/OTE22/swax.git
+# or:
+pipx install git+https://github.com/OTE22/swax.git
+```
+
+**Option 3 — One-line OS installers:**
+```powershell
+# Windows (PowerShell):
+irm https://raw.githubusercontent.com/OTE22/swax/main/scripts/install.ps1 | iex
+```
+```bash
+# macOS / Linux:
+curl -fsSL https://raw.githubusercontent.com/OTE22/swax/main/scripts/install.sh | bash
+```
+
+**Option 4 — Editable install from a local clone:**
 ```powershell
 uv sync
 uv tool install --editable .
 ```
-
-*(Editable install: changes to this repo apply immediately without reinstalling. You can also run `uv run swax` or `uv run main.py`.)*
 
 Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `API_KEY=<your key>`):
 

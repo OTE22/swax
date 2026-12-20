@@ -158,6 +158,7 @@ async def run_subagent(
         include_todos=False,                # structurally withholds write_todos!
         max_steps=max_turns,
         permissions=parent.ce.permissions,  # same PermissionPolicy: never a privilege escalation!
+        guardrails=parent.guardrails,       # same GuardrailEngine: never a guardrail bypass!
     )
 
     parent._emit("subagent_start", {

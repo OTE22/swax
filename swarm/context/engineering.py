@@ -501,8 +501,10 @@ class Inbox:
     """Steering state shared between the UI thread and the run."""
     lock: threading.Lock = field(default_factory=threading.Lock)
     run: Any = None                                  # the AgentRun while one is going
+    accepting: bool = False                          # True from turn start until detach (buffers pre-attach steers)
     skip_tools: bool = False                         # set by steer, cleared at the next model request
     queued: dict[str, tuple[str, str]] = field(default_factory=dict)   # enqueue_id -> (kind, text)
+    early: list[tuple[str, str, str, str]] = field(default_factory=list)  # (kind, text, wrapped, priority) before attach
 
 
 # ------------------------------------------------------------- capability ---
@@ -825,28 +827,49 @@ class ContextEngineering(AbstractCapability[Any]):
             for path in command_paths(cmd_text):
                 self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
 
-    def attach(self, run) -> None:
-        """Call right after `async with agent.iter(...) as run:`."""
+    def begin_turn(self) -> None:
+        """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
         with self.inbox.lock:
-            self.inbox.run, self.inbox.skip_tools = run, False
+            self.inbox.accepting = True
+
+    def attach(self, run) -> None:
+        """Call right after `async with agent.iter(...) as run:`. Flushes any early buffered messages."""
+        with self.inbox.lock:
+            self.inbox.run = run
+            self.inbox.accepting = True
+            self.inbox.skip_tools = False
+            early = list(self.inbox.early)
+            self.inbox.early.clear()
+            for kind, text, wrapped, priority in early:
+                enqueue_id = run.enqueue(wrapped, priority=priority)
+                if enqueue_id:
+                    self.inbox.queued[enqueue_id] = (kind, text)
+                if kind == "steer":
+                    self.inbox.skip_tools = True
 
     def detach(self) -> list[tuple[str, str]]:
         """Call when the run ends. Returns follow-ups that were never delivered, to start the next run with."""
         with self.inbox.lock:
-            left = list(self.inbox.queued.values())
-            self.inbox.run, self.inbox.skip_tools = None, False
+            left = list(self.inbox.queued.values()) + [(k, t) for k, t, _, _ in self.inbox.early]
+            self.inbox.run, self.inbox.accepting, self.inbox.skip_tools = None, False, False
             self.inbox.queued.clear()
+            self.inbox.early.clear()
         return left
 
     @property
     def busy(self) -> bool:
-        return self.inbox.run is not None
+        return self.inbox.run is not None or self.inbox.accepting
 
     def _enqueue(self, kind: str, text: str, wrapped: str, priority: str) -> bool:
         with self.inbox.lock:
             run = self.inbox.run
             if run is None:
-                return False
+                if not self.inbox.accepting:
+                    return False
+                self.inbox.early.append((kind, text, wrapped, priority))
+                if kind == "steer":
+                    self.inbox.skip_tools = True
+                return True
             enqueue_id = run.enqueue(wrapped, priority=priority)
             if enqueue_id:
                 self.inbox.queued[enqueue_id] = (kind, text)
@@ -878,7 +901,7 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def pending(self) -> list[tuple[str, str]]:
         with self.inbox.lock:
-            return list(self.inbox.queued.values())
+            return list(self.inbox.queued.values()) + [(k, t) for k, t, _, _ in self.inbox.early]
 
     async def on_event(self, ctx, *, event) -> None:
         if isinstance(event, EnqueuedMessagesEvent):

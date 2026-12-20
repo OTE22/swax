@@ -173,6 +173,7 @@ class Harness:
         self.last_cancelled = False
         if self.guardrails is not None:
             self.guardrails.reset_turn()
+        self.ce.begin_turn()
         run_ref = None
         try:
             prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)

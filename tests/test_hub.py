@@ -133,6 +133,34 @@ def test_a_steer_reaches_only_its_target(tmp_path):
     assert all("use the other plan" not in prompts(m) for m in b.seen)
 
 
+def test_early_steer_before_attach_is_buffered_and_delivered(tmp_path):
+    """A /steer arriving after begin_turn() but before attach(run) is buffered and flushed cleanly."""
+    from swarm.context.engineering import ContextEngineering
+
+    ce = ContextEngineering()
+    assert ce.steer("ignored when idle") is False
+
+    ce.begin_turn()
+    assert ce.steer("switch to pytest") is True
+    assert ce.btw("db is sqlite") is True
+    assert ce.pending() == [("steer", "switch to pytest"), ("btw", "db is sqlite")]
+
+    enqueued = []
+
+    class FakeRun:
+        def enqueue(self, text, priority="asap"):
+            enqueued.append((text, priority))
+            return f"id-{len(enqueued)}"
+
+    ce.attach(FakeRun())
+    assert len(enqueued) == 2
+    assert "switch to pytest" in enqueued[0][0] and enqueued[0][1] == "asap"
+    assert "db is sqlite" in enqueued[1][0] and enqueued[1][1] == "asap"
+    assert ce.inbox.skip_tools is True
+    left = ce.detach()
+    assert len(left) == 2 and ce.busy is False
+
+
 def test_prompt_while_busy_is_rejected_and_unknown_sessions_fail(tmp_path):
     gate = asyncio.Event()
 

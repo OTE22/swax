@@ -12,8 +12,8 @@ function tryRun(cmd, args) {
   return !res.error && res.status === 0;
 }
 
-// Prefer `uv sync` (fast, manages Python 3.14 automatically)
-if (tryRun("uv", ["sync"])) {
+// Prefer `uv sync --no-dev` (fast, manages Python 3.14 automatically)
+if (tryRun("uv", ["sync", "--no-dev"])) {
   process.exit(0);
 }
 

@@ -1,10 +1,22 @@
 {
   "name": "swax-cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Production terminal coding agent with parallel swarms, multi-backend sandboxing, 6-layer AI guardrails, ACP v1, Eval Harness, and E2EE PoPV developer network",
   "bin": {
     "swax": "bin/swax.js"
   },
+  "files": [
+    "bin/swax.js",
+    "scripts/npm-postinstall.js",
+    "swarm/",
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "evals/",
+    "main.py",
+    "pyproject.toml",
+    "uv.lock",
+    "README.md"
+  ],
   "scripts": {
     "postinstall": "node scripts/npm-postinstall.js"
   },

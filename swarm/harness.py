@@ -149,7 +149,7 @@ class Harness:
 
     def clear(self) -> None:
         self.history = []
-        self.ce.freshness.seen.clear()
+        self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
 
 
 async def _demo(prompt: str) -> None:

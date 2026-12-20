@@ -55,6 +55,7 @@ legacy/                 the first harness, kept for comparison only
 
 - **Stable system prompt**: rules, scratchpad, project skills. The same text every request, so it can be cached.
 - **Live block**: time, git branch, context use, files changed since read, top of `plan.md`. Sent with one request only.
+- **Outside changes**: before each request, `git status` and `HEAD` find files someone else changed. The agent's own edits are told apart by modification time. Files the agent has read get an exact diff against the text it saw; other files are named with their +/- counts; a branch switch or pull shows as `HEAD moved`. Each change is reported once, as a note that stays in the history (diffs capped at 40 lines a file, 120 in total).
 - **Just-in-time retrieval**: `search_skills`/`read_skill`, `grep`/`glob`.
 - **Offload**: tool outputs over 4 KB go to the scratchpad; the history keeps a preview and the path.
 - **Trim** at 60% of the budget: old tool outputs become stubs pointing to scratch files.

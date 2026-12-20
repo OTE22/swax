@@ -90,6 +90,11 @@ class Runner:
             except Exception as exc:          # a drawing bug must never break the agent run
                 ui.warn(f"(display error in {kind}: {exc})")
 
+    def _on_outside_changes(self, d):
+        first = d["text"].splitlines()[1:]
+        names = [line.split(" (")[0].split(":")[0] for line in first if line and not line.startswith(" ")]
+        ui.info("changed outside the agent: " + ", ".join(names[:6]) + (" …" if len(names) > 6 else ""))
+
     def _on_thinking(self, d):
         ui.set_status(f"Thinking… (step {d['step']})")
 

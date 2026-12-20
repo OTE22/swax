@@ -61,6 +61,11 @@ FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace"
 LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills"}
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
 MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
+MAX_COPY_BYTES = 200_000    # files the agent sees are kept as text up to this size, to diff later
+DIFF_LINES_PER_FILE = 40    # outside-change diffs are cut at this many lines per file
+DIFF_LINES_TOTAL = 120      # ... and this many in one notice
+MAX_GIT_ENTRIES = 200       # git status entries looked at before each request
+GIT_TIMEOUT = 3             # seconds
 TRIM_MIN_CHARS = 400        # smaller tool results are not worth a stub
 TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than this is trimmed
 MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
@@ -77,6 +82,11 @@ TRANSCRIPT_TAG = register_tag("session_transcript")
 @dataclass(kw_only=True)
 class LiveContextPart(InstructionCapabilityPart, namespace="swarm", name="live_context"):
     """Time, branch, context use, stale files, top of plan.md. Seen by one request only."""
+
+
+@dataclass(kw_only=True)
+class OutsideChangesPart(InstructionCapabilityPart, namespace="swarm", name="outside_changes"):
+    """Files someone else changed since the last step, with diffs. Stays in the history, sent once."""
 
 
 # ---------------------------------------------------------------- summary ---
@@ -213,17 +223,36 @@ class Meter:
 
 @dataclass
 class Freshness:
-    """Files the agent has seen, so it hears when someone else changes them."""
+    """Files the agent has seen, and what changed in the work tree without the agent.
+
+    seen      path -> mtime when the agent last knew the whole file (or its own edit)
+    copies    path -> the text as the agent last saw it, to diff an outside edit against
+    known     path -> mtime of every dirty or untracked git file at the last check
+    head      the commit HEAD pointed at, at the last check
+    """
     seen: dict[str, float] = field(default_factory=dict)
+    copies: dict[str, str] = field(default_factory=dict)
+    known: dict[str, float | None] | None = None      # None until the first check
+    head: str = ""
+    root: str | None = None                           # git top level; "" = not a repo
+    reported: dict[str, float | None] = field(default_factory=dict)   # path -> mtime already reported
     _branch: tuple[float, str] = (0.0, "")
 
     def note(self, path: str) -> None:
-        """The agent now knows this file as it is: remember its current modification time."""
+        """The agent now knows this file as it is: remember its modification time and text."""
         try:
-            full = str(Path(path).resolve())
-            self.seen[full] = Path(full).stat().st_mtime
+            full = Path(path).resolve()
+            stat = full.stat()
         except OSError:
-            pass
+            return
+        self.seen[str(full)] = stat.st_mtime
+        if self.known is not None and str(full) in self.known:
+            self.known[str(full)] = stat.st_mtime
+        text = _read_copy(full, stat.st_size)
+        if text is None:
+            self.copies.pop(str(full), None)
+        else:
+            self.copies[str(full)] = text
 
     def note_new(self, path: str) -> None:
         """The agent saw part of this file (a grep match): track it, but never hide an older change."""
@@ -242,6 +271,7 @@ class Freshness:
         """After a bash command: files it changed were changed by the agent, so they are not stale.
 
         A file that was already stale before the command stays stale. One the command deleted is dropped.
+        New dirty git files the command made are taken in silently, so they aren't reported as outside edits.
         """
         for path, old in before.items():
             now = _mtime(path)
@@ -249,8 +279,19 @@ class Freshness:
                 continue
             if now is None:
                 self.seen.pop(path, None)
+                self.copies.pop(path, None)
+            elif old == self.seen.get(path):
+                self.note(path)                      # it was fresh, the agent changed it
             else:
-                self.seen[path] = now
+                self.seen[path] = now                # stale before: still unknown content
+                self.copies.pop(path, None)
+        if self.known is not None:
+            entries, head = self._git_state()
+            if entries is not None:
+                for path in entries:
+                    if path not in self.seen:
+                        self.known[path] = _mtime(path)
+                self.head = head or self.head
 
     def stale(self) -> list[str]:
         out = []
@@ -262,11 +303,137 @@ class Freshness:
                 out.append(scratch.rel(path) + " (deleted)")
         return out
 
-    def git_branch(self) -> str:
+    # ------------------------------------------------ outside changes ---
+
+    def _git(self, *args: str) -> str | None:
+        import subprocess
+        try:
+            r = subprocess.run(["git", *args], capture_output=True, timeout=GIT_TIMEOUT,
+                               stdin=subprocess.DEVNULL, cwd=self.root or None)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+    def _git_state(self) -> tuple[dict[str, str] | None, str]:
+        """Dirty and untracked files (absolute path -> git status code) and HEAD. None outside git."""
+        if self.root is None:
+            top = self._git("rev-parse", "--show-toplevel")
+            self.root = str(Path(top.strip()).resolve()) if top else ""
+        if not self.root:
+            return None, ""
+        out = self._git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        if out is None:
+            return None, ""
+        head = (self._git("rev-parse", "HEAD") or "").strip()
+        entries: dict[str, str] = {}
+        items = out.split("\0")
+        i = 0
+        while i < len(items) and len(entries) < MAX_GIT_ENTRIES:
+            item = items[i]
+            i += 1
+            if len(item) < 4:
+                continue
+            code, rel = item[:2], item[3:]
+            if "R" in code or "C" in code:
+                i += 1                               # the old name follows a rename
+            entries[str((Path(self.root) / rel).resolve())] = code
+        return entries, head
+
+    def check(self) -> str:
+        """Everything changed outside the agent since the last check, as one notice ("" = nothing).
+
+        git status finds changed files anywhere in the repo; the mtimes in `seen` tell the agent's own
+        edits from someone else's; the stored copies give the exact diff. A change is reported once.
+        """
+        entries, head = self._git_state()
+        first = self.known is None
+        if first:
+            self.known = {path: _mtime(path) for path in entries or {}}
+            self.head = head
+        lines: list[str] = []
+        budget = [DIFF_LINES_TOTAL]
+        if head and self.head and head != self.head:
+            branch = self.git_branch(refresh=True)
+            lines.append(f"HEAD moved: {self.head[:7]} -> {head[:7]}" + (f" (branch {branch})" if branch else ""))
+        if head:
+            self.head = head
+
+        candidates: list[str] = [p for p, m in self.seen.items() if _mtime(p) != m]
+        if not first:
+            for path, code in (entries or {}).items():
+                now = _mtime(path)
+                if path in self.seen or now == self.known.get(path, "unset"):
+                    continue
+                candidates.append(path)
+            for path in list(self.known):                         # dirty before, clean now (reverted)
+                if entries is not None and path not in entries and path not in self.seen:
+                    self.known.pop(path)
+        for path in dict.fromkeys(candidates):
+            now = _mtime(path)
+            if path in self.reported and self.reported[path] == now:
+                continue                                          # told already, nothing new since
+            self.reported[path] = now
+            line = self._describe(path, (entries or {}).get(path, ""), budget)
+            if line:
+                lines.append(line)
+            if self.known is not None and entries is not None and path in entries:
+                self.known[path] = _mtime(path)
+        if not lines:
+            return ""
+        return "[Changed outside the agent since the last step]\n" + "\n".join(lines)
+
+    def _describe(self, path: str, code: str, budget: list[int]) -> str:
+        import difflib
+        rel = scratch.rel(path)
+        now = _mtime(path)
+        if now is None:
+            if path in self.seen:
+                self.seen.pop(path)
+                self.copies.pop(path, None)
+                return f"{rel}: deleted"
+            return f"{rel}: deleted" if code.strip() == "D" else ""
+        when = datetime.fromtimestamp(now).strftime("%H:%M")
+        if path in self.copies:
+            try:
+                new = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                new = None
+            if new is not None:
+                old = self.copies[path]
+                diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1))[2:]
+                added = sum(1 for d in diff if d.startswith("+"))
+                removed = sum(1 for d in diff if d.startswith("-"))
+                if not diff:
+                    self.seen[path] = now                 # touched, same text
+                    return ""
+                shown = diff[:min(DIFF_LINES_PER_FILE, max(budget[0], 0))]
+                budget[0] -= len(shown)
+                head = f"{rel} (changed {when}, +{added} -{removed})"
+                if len(shown) == len(diff):
+                    self.seen[path] = now                 # the agent now knows the new text
+                    self.copies[path] = new
+                    return head + ":\n" + "\n".join("  " + d for d in shown)
+                rest = f"\n  ... {len(diff) - len(shown)} more diff lines: read the file again"
+                return head + (":\n" + "\n".join("  " + d for d in shown) if shown else "") + rest
+        if path in self.seen:
+            return f"{rel} (changed {when}): read it again before editing"
+        if code == "??":
+            try:
+                count = len(Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
+                return f"{rel}: new file, {count} lines"
+            except OSError:
+                return f"{rel}: new file"
+        stat = self._git("diff", "--numstat", "HEAD", "--", path) or ""
+        parts = stat.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            return f"{rel} (changed {when}, +{parts[0]} -{parts[1]} vs HEAD)"
+        return f"{rel} (changed {when})"
+
+    def git_branch(self, refresh: bool = False) -> str:
         import subprocess
         import time
         now = time.monotonic()
-        if self._branch[0] and now - self._branch[0] < 10:
+        if not refresh and self._branch[0] and now - self._branch[0] < 10:
             return self._branch[1]
         try:
             r = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True,
@@ -276,6 +443,15 @@ class Freshness:
             branch = ""
         self._branch = (now, branch)
         return branch
+
+
+def _read_copy(path: Path, size: int) -> str | None:
+    if size > MAX_COPY_BYTES:
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 @dataclass
@@ -357,6 +533,9 @@ class ContextEngineering(AbstractCapability[Any]):
     async def before_model_request(self, ctx: RunContext[Any], request_context):
         with self.inbox.lock:
             self.inbox.skip_tools = False      # the steer text is delivered with this request
+        if notice := self.freshness.check():
+            ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
+            self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
         ctx.enqueue(LiveContextPart(content=self.live_block(self.usage_line(tokens)),
                                     source=OperatorSource(), scope="request"))

@@ -22,7 +22,8 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.context import scratch
-from swarm.context.engineering import SKIPPED, STUB_PREFIX, ContextEngineering, LiveContextPart, Meter, trim
+from swarm.context.engineering import (SKIPPED, STUB_PREFIX, ContextEngineering, LiveContextPart, Meter,
+                                      OutsideChangesPart, trim)
 from swarm.harness import Harness
 from swarm.tools.toolbox import Toolbox
 
@@ -189,12 +190,13 @@ def test_grep_results_are_tracked_but_never_hide_an_older_change(tmp_path):
         return calls(("grep", {"pattern": "def ", "path": str(tmp_path)}))
 
     script = Script(calls(("read_file", {"file_path": str(b)})), edit_b_then_grep, text("ok"))
-    Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
 
     assert str(a.resolve()) in ce.freshness.seen           # seen through grep only
-    assert ce.freshness.stale() == [scratch.rel(b)]        # the grep did not hide b's change
+    notices = _notices(result.all_messages())              # the grep did not hide b's change:
+    assert len(notices) == 1 and "+def beta(): return 1" in notices[0]   # it arrived as a diff
     _outside_edit(a)
-    assert sorted(ce.freshness.stale()) == sorted([scratch.rel(a), scratch.rel(b)])
+    assert ce.freshness.stale() == [scratch.rel(a)]
 
 
 def test_the_agents_own_bash_edits_are_not_stale_but_outside_edits_stay(tmp_path):
@@ -209,11 +211,12 @@ def test_the_agents_own_bash_edits_are_not_stale_but_outside_edits_stay(tmp_path
         return calls(("bash", {"command": f'echo more>> "{mine}" && del "{gone}"'}))
 
     script = Script(*reads, outside_then_bash, text("ok"))
-    Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
 
     assert "more" in mine.read_text() and not gone.exists()
-    assert ce.freshness.stale() == [scratch.rel(theirs)]   # mine: the agent's edit; gone: dropped
-    assert str(gone.resolve()) not in ce.freshness.seen
+    notices = _notices(result.all_messages())              # theirs only: mine is the agent's edit
+    assert len(notices) == 1 and "theirs.txt" in notices[0] and "mine.txt" not in notices[0]
+    assert "gone.txt" not in notices[0] and str(gone.resolve()) not in ce.freshness.seen
 
 
 def test_mcp_file_tools_are_tracked_by_their_arguments(tmp_path):
@@ -253,6 +256,98 @@ def test_mcp_paths_are_found_under_any_argument_name(tmp_path):
     ce.track_files("docs_open", {"target_file": str(a), "content": "line1\nline2 " + str(c)}, "ok")
     ce.track_files("docs_index", {"options": {"items": [{"uri": f"file://{b}"}]}}, "ok")
     assert {str(a.resolve()), str(b.resolve())} == set(ce.freshness.seen)   # c is inside content: skipped
+
+
+def _git_repo(path, monkeypatch, **files):
+    """A small committed repo, made the working directory."""
+    import subprocess
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                       cwd=path, check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    for name, content in files.items():
+        (path / name).write_text(content)
+    git("add", "-A")
+    git("commit", "-q", "-m", "start")
+    monkeypatch.chdir(path)
+    return git
+
+
+def _notices(messages):
+    return [p.content for p in parts(messages, OutsideChangesPart)]
+
+
+def _seen_text(request):
+    return "\n".join(str(p.content) for p in parts(request, UserPromptPart))
+
+
+def test_an_outside_edit_while_the_agent_works_arrives_once_as_a_diff(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "import os\nMAX = 40\nprint(MAX)\n"})
+    app = tmp_path / "app.py"
+    ce = ContextEngineering()
+
+    def edit_then_wait(messages, info):
+        _outside_edit(app, "import os\nMAX = 60\nprint(MAX)\n")
+        return calls(("glob", {"pattern": "*.py"}))
+
+    script = Script(calls(("read_file", {"file_path": str(app)})), edit_then_wait,
+                    calls(("glob", {"pattern": "*.md"})), text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+
+    notices = _notices(result.all_messages())
+    assert len(notices) == 1                                   # once, not on every request after
+    assert "app.py (changed" in notices[0] and "+1 -1" in notices[0]
+    assert "-MAX = 40" in notices[0] and "+MAX = 60" in notices[0]
+    assert "+MAX = 60" in _seen_text(script.seen[2]) and "+MAX = 60" in _seen_text(script.seen[3])
+    assert ce.freshness.stale() == []                          # the diff told it everything
+
+
+def test_a_new_untracked_file_is_reported(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    ce = ContextEngineering()
+
+    def someone_adds_notes(messages, info):
+        (tmp_path / "notes.md").write_text("# todo\n- one\n")
+        return calls(("glob", {"pattern": "*"}))
+
+    script = Script(someone_adds_notes, text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    notices = _notices(result.all_messages())
+    assert len(notices) == 1 and "notes.md: new file, 2 lines" in notices[0]
+
+
+def test_a_branch_switch_is_reported(tmp_path, monkeypatch):
+    git = _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    git("checkout", "-q", "-b", "feature")
+    (tmp_path / "app.py").write_text("x = 2\n")
+    git("commit", "-q", "-am", "feature work")
+    git("checkout", "-q", "main")
+    ce = ContextEngineering()
+
+    def switch_branch(messages, info):
+        git("checkout", "-q", "feature")
+        return calls(("glob", {"pattern": "*"}))
+
+    script = Script(switch_branch, text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    notices = _notices(result.all_messages())
+    assert len(notices) == 1 and "HEAD moved:" in notices[0] and "(branch feature)" in notices[0]
+
+
+def test_the_agents_own_edits_are_never_reported(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    app, new, made = tmp_path / "app.py", tmp_path / "new.py", tmp_path / "made.txt"
+    ce = ContextEngineering()
+    script = Script(calls(("read_file", {"file_path": str(app)})),
+                    calls(("str_replace", {"path": str(app), "old_str": "x = 1", "new_str": "x = 2"})),
+                    calls(("write_file", {"file_path": str(new), "content": "y = 1\n"})),
+                    calls(("bash", {"command": f'echo hi> "{made}"'})),
+                    calls(("bash", {"command": f'echo more>> "{app}"'})),
+                    text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    assert made.exists() and "more" in app.read_text()
+    assert _notices(result.all_messages()) == []
+    assert ce.freshness.stale() == []
 
 
 # ---------------------------------------------------------------- 5 inject ---

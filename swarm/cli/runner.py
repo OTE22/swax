@@ -28,6 +28,7 @@ class Runner:
         self.totals = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0}
         self._calls: dict[str, tuple[int, int]] = {}      # tool_call_id -> (index, total) of this step
         self._tool: tuple[str, int, int, float] | None = None
+        self.active: str | None = None                    # the in_progress todo, for the status line
         self._future = None
 
         self.loop = asyncio.new_event_loop()
@@ -104,7 +105,13 @@ class Runner:
         ui.info("changed outside the agent: " + ", ".join(names[:6]) + (" …" if len(names) > 6 else ""))
 
     def _on_thinking(self, d):
-        ui.set_status(f"Thinking… (step {d['step']})")
+        doing = self.active or "Thinking"
+        ui.set_status(f"{doing}… (step {d['step']})")
+
+    def _on_todos(self, d):
+        self.active = d["active"]
+        if d["todos"]:
+            ui.show_todos(d["todos"])
 
     def _on_step(self, d):
         calls = d["calls"]
@@ -127,6 +134,8 @@ class Runner:
         ui.tool_finished()
         _, index, total, started = self._tool or ("", 1, 1, time.perf_counter())
         self._tool = None
+        if d["tool"] == "write_todos" and not self.verbose and not str(d["result"]).startswith("Error"):
+            return                            # the todos panel already shows the new list
         ui.show_tool_call(d["tool"], d["args"], d["result"], time.perf_counter() - started,
                           verbose=self.verbose, index=index, total=total)
 

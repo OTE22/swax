@@ -238,3 +238,23 @@ def test_a_missing_key_names_the_variable(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         providers.make_model("openai:gpt-4.1-mini")
+
+
+def test_each_session_keeps_its_own_todo_list(tmp_path):
+    plan = lambda who: {"todos": [{"content": f"{who} task", "activeForm": f"Doing {who}", "status": "in_progress"}]}
+
+    async def main():
+        hub = Hub()
+        events = []
+        hub.events.subscribe(events.append, kinds={"todos"})
+        for who in ("a", "b"):
+            await hub.spawn(who, model(calls(("write_todos", plan(who))), text("ok")), root=tmp_path,
+                            toolbox=Toolbox(local=False, mcp_config=None))
+        await asyncio.gather(hub.ask("a", "go"), hub.ask("b", "go"))
+        lists = {n: s.harness.ce.todos.prompt() for n, s in hub.sessions.items()}
+        await hub.close()
+        return lists, events
+
+    lists, events = run(main())
+    assert lists == {"a": "[~] a task", "b": "[~] b task"}
+    assert {(e.session, e.data["active"]) for e in events} == {("a", "Doing a"), ("b", "Doing b")}

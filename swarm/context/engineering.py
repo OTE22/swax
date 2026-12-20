@@ -57,9 +57,11 @@ from pydantic_ai.usage import RequestUsage
 
 from swarm import workspace
 from swarm.context import scratch, skills
+from swarm.context.todos import Todo, TodoList
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
-LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills"}
+LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills",
+               "write_todos"}
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
 MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
 MAX_COPY_BYTES = 200_000    # files the agent sees are kept as text up to this size, to diff later
@@ -82,7 +84,7 @@ TRANSCRIPT_TAG = register_tag("session_transcript")
 
 @dataclass(kw_only=True)
 class LiveContextPart(InstructionCapabilityPart, namespace="swarm", name="live_context"):
-    """Time, branch, context use, stale files, top of plan.md. Seen by one request only."""
+    """Time, branch, context use, stale files, the todo list, top of plan.md. Seen by one request only."""
 
 
 @dataclass(kw_only=True)
@@ -134,6 +136,12 @@ def _as_text(value) -> str:
         return json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         return str(value)
+
+
+def _plain_args(args: Any) -> Any:
+    """Tool arguments for events: validated models (a Todo) become plain JSON values."""
+    from pydantic_core import to_jsonable_python
+    return to_jsonable_python(args, fallback=str)
 
 
 def _mtime(path: str) -> float | None:
@@ -482,6 +490,7 @@ class ContextEngineering(AbstractCapability[Any]):
     meter: Meter = field(default_factory=Meter)
     freshness: Freshness = field(default_factory=Freshness)
     inbox: Inbox = field(default_factory=Inbox)
+    todos: TodoList = field(default_factory=TodoList)
     last_report: dict = field(default_factory=dict)
 
     @property
@@ -505,6 +514,8 @@ class ContextEngineering(AbstractCapability[Any]):
             "Search first, then read_file only the files you need.",
             "Before using a skill, call read_skill with its name and follow its instructions. "
             "If none of the skills listed below fits, call search_skills with a few keywords first.",
+            "For a task with more than 3 steps, call write_todos first with the whole plan. Keep exactly one "
+            "task in_progress, mark each one done as soon as it is finished, and always send the whole list.",
             "A message marked live_context is refreshed before every request: trust it over older messages.",
             scratch.prompt_text(),
             "Available skills:\n" + skills.skills_prompt(),
@@ -522,8 +533,10 @@ class ContextEngineering(AbstractCapability[Any]):
             lines.append(f"context: {context_line}")
         if stale := self.freshness.stale():
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
+        if self.todos:
+            lines.append("todos (update with write_todos):\n" + self.todos.prompt())
         if plan := scratch.plan_top():
-            lines.append(f"plan ({scratch.rel(scratch.plan_file())}, top lines):\n{plan}")
+            lines.append(f"notes ({scratch.rel(scratch.plan_file())}, top lines):\n{plan}")
         return neutralize_tags("\n".join(lines))
 
     def usage_line(self, tokens: int) -> str:
@@ -546,8 +559,28 @@ class ContextEngineering(AbstractCapability[Any]):
     # ======================================================== 2. RETRIEVE ===
 
     def get_toolset(self):
-        """Just-in-time retrieval of skills. Code search (grep/glob) is in the Toolbox."""
-        return FunctionToolset([search_skills, read_skill], id="skills")
+        """Context tools: skills (just-in-time retrieval) and the todo list. Code search is in the Toolbox."""
+        ce = self
+
+        def write_todos(todos: list[Todo]) -> str:
+            """Record the plan for a multi-step task. Send the whole list every time.
+            Keep exactly one task in_progress and update it as you go.
+
+            Args:
+                todos: Every task, in order, with its current status.
+            """
+            return ce.set_todos(todos)
+
+        return FunctionToolset([search_skills, read_skill, write_todos], id="context")
+
+    def set_todos(self, todos: list[Todo]) -> str:
+        text = self.todos.replace(todos)          # raises ModelRetry on two in_progress tasks
+        self._emit("todos", self.todos.event())
+        return text
+
+    def clear_todos(self) -> None:
+        self.todos = TodoList()
+        self._emit("todos", self.todos.event())
 
     # ========================================================== 3. FILTER ===
 
@@ -555,7 +588,7 @@ class ContextEngineering(AbstractCapability[Any]):
         """What of a tool result enters the history. Works the same for local and MCP tools."""
         self.track_files(name, args, result)
         text = result if isinstance(result, str) else _as_text(result)
-        self._emit("tool_result", {"tool": name, "args": args, "result": text})   # the screen gets it all
+        self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text})   # the screen gets it all
         content, info = scratch.offload(name, text)
         if info is None:
             return result
@@ -599,9 +632,9 @@ class ContextEngineering(AbstractCapability[Any]):
         with self.inbox.lock:
             skip = self.inbox.skip_tools
         if skip:
-            self._emit("skipped", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
+            self._emit("skipped", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return SKIPPED
-        self._emit("tool_start", {"tool": call.tool_name, "args": args, "id": call.tool_call_id})
+        self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name != "bash":
             return await handler(args)
         before = self.freshness.snapshot()       # what bash itself changes is not an outside change

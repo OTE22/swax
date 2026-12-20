@@ -101,11 +101,15 @@ def cmd_skills(arg):
 
 
 def cmd_tools(_):
-    ui.show_tools(runner.harness.toolbox.describe(), ["search_skills", "read_skill"])
+    ui.show_tools(runner.harness.toolbox.describe(), ["search_skills", "read_skill", "write_todos"])
 
 
 def cmd_usage(_):
     ui.show_usage(runner.totals, len(runner.harness.history))
+
+
+def cmd_todos(_):
+    ui.show_todos(runner.ce.todos.to_dicts())
 
 
 def cmd_verbose(_):
@@ -170,7 +174,8 @@ COMMANDS = {
     "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
-    "/scratch":  (cmd_scratch,  "Saved outputs and plan.md (/scratch clear-plan)",        ANY),
+    "/todos":    (cmd_todos,    "The agent's todo list: done, in progress, still to do",   ANY),
+    "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
     "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
     "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
@@ -209,7 +214,7 @@ def tool_names():
     names = []
     for source in runner.harness.toolbox.describe():
         names += source["tools"] if source["kind"] == "local" else [f"{source['name']}_* (MCP)"]
-    return names + ["search_skills", "read_skill"]
+    return names + ["search_skills", "read_skill", "write_todos"]
 
 
 def show_banner():

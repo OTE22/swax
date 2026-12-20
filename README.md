@@ -28,7 +28,8 @@ swarm/
   providers.py          "ultra", "openai:gpt-4.1-mini", "ollama:qwen3:8b" ... -> a model
   context/              what the model SEES
     engineering.py      ContextEngineering: prompt, live block, offload, trim, summary, steering
-    scratch.py          .agent/scratch/<session>/: big tool outputs and plan.md
+    scratch.py          .agent/scratch/<session>/: big tool outputs and plan.md (notes)
+    todos.py            the plan: write_todos, one list per session
     skills.py           skill discovery and search (.agent/skills, ~/.agents/skills)
   tools/                what the model can CALL
     toolbox.py          local tools + MCP servers (stdio and http, .agent/mcp.json)
@@ -113,7 +114,8 @@ session and exits with 0. `swax --headless test` uses an offline fake model, for
 `ContextEngineering` is one Pydantic AI capability. It applies to every tool, local or MCP:
 
 - **Stable system prompt**: rules, scratchpad, project skills. The same text every request, so it can be cached.
-- **Live block**: time, git branch, context use, files changed since read, top of `plan.md`. Sent with one request only.
+- **Live block**: time, git branch, context use, files changed since read, the todo list, top of `plan.md`. Sent with one request only.
+- **Todos**: for tasks with more than 3 steps the model calls `write_todos` with the whole list (exactly one task `in_progress`; two get a retry). The list lives in the session, not the transcript, and is rebuilt into the live block before every request, so compaction can't lose it. The CLI shows a checklist when it changes and the active task in the status line (`/todos` shows it again); headless clients get `todos` events. `plan.md` is for notes and key facts only.
 - **Outside changes**: before each request, `git status` and `HEAD` find files someone else changed. The agent's own edits are told apart by modification time. Files the agent has read get an exact diff against the text it saw; other files are named with their +/- counts; a branch switch or pull shows as `HEAD moved`. Each change is reported once, as a note that stays in the history (diffs capped at 40 lines a file, 120 in total).
 - **Just-in-time retrieval**: `search_skills`/`read_skill`, `grep`/`glob`.
 - **Offload**: tool outputs over 4 KB go to the scratchpad; the history keeps a preview and the path.

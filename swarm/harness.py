@@ -48,6 +48,7 @@ Listener = Callable[[str, dict], None]
 def base_prompt(root) -> str:
     return f"""You are a coding agent. Your job is to code.
 Your tools: bash (cmd.exe on Windows), read_file, write_file, str_replace, grep, glob, read_skill, search_skills,
+write_todos,
 plus any MCP server tools, whose names start with the server name.
 Your working directory is {root}. Relative paths are resolved against it."""
 
@@ -151,6 +152,7 @@ class Harness:
     def clear(self) -> None:
         self.history = []
         self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
+        self.ce.clear_todos()
 
 
 async def _demo(prompt: str) -> None:

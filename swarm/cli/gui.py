@@ -235,6 +235,7 @@ TOOL_STYLES = {
     "search_skills": {"icon": "⌕", "colour": "green"},
     "grep":        {"icon": "⌕", "colour": "bright_blue"},
     "glob":        {"icon": "⁂", "colour": "bright_blue"},
+    "write_todos": {"icon": "☑", "colour": "yellow"},
     "_":           {"icon": "◆", "colour": "white"},
 }
 LEXERS = {"py": "python", "js": "javascript", "mjs": "javascript", "ts": "typescript",
@@ -484,6 +485,24 @@ def show_thought(content):
 def show_answer(content):
     console.print(Panel(Markdown(content), title="[bold green]Agent[/]", title_align="left",
                         border_style="green", padding=(1, 2)))
+
+
+def show_todos(todos):
+    """The agent's plan: done, the one in progress, still to do."""
+    if not todos:
+        info("No todo list. The agent makes one with write_todos for tasks with more than 3 steps.")
+        return
+    done = sum(1 for t in todos if t["status"] == "done")
+    lines = []
+    for t in todos:
+        if t["status"] == "done":
+            lines.append(Text.assemble(("  ✓ ", "green"), (t["content"], "dim strike")))
+        elif t["status"] == "in_progress":
+            lines.append(Text.assemble(("  ◐ ", "bold yellow"), (t["activeForm"] or t["content"], "bold yellow")))
+        else:
+            lines.append(Text.assemble(("  ○ ", "dim"), t["content"]))
+    console.print(Panel(Group(*lines), title=f" ☑ todos · {done}/{len(todos)} done ", title_align="left",
+                        border_style="yellow", box=box.ROUNDED, padding=(0, 1)))
 
 
 def show_steer_queued(text):

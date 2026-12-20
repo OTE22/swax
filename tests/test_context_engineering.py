@@ -525,6 +525,64 @@ async def test_compact_while_idle_keeps_the_current_task_word_for_word():
     assert_valid(new)
 
 
+# ----------------------------------------------------------------- todos ---
+
+PLAN = [{"content": "Read the test", "activeForm": "Reading the test", "status": "completed"},
+        {"content": "Fix the parser", "activeForm": "Fixing the parser", "status": "in_progress"},
+        {"content": "Run the tests", "activeForm": "Running the tests", "status": "later"}]
+
+
+def _live(request_messages):
+    return parts(request_messages[-1:], UserPromptPart)[-1].content
+
+
+def test_write_todos_shows_in_the_next_request_and_emits_an_event():
+    events = []
+    ce = ContextEngineering(listener=lambda kind, data: events.append((kind, data)))
+    script = Script(calls(("write_todos", {"todos": PLAN})), text("ok"))
+    result = Agent(fm(script), capabilities=[ce]).run_sync("fix it")
+
+    assert "write_todos" in {t.name for t in script.infos[0].function_tools}
+    live = _live(script.seen[1])
+    assert "[x] Read the test\n[~] Fix the parser\n[ ] Run the tests" in live    # completed -> done, unknown -> pending
+    assert "todos" not in _live(script.seen[0])
+    todos = [d for k, d in events if k == "todos"]
+    assert todos == [{"todos": [{**PLAN[0], "status": "done"}, PLAN[1], {**PLAN[2], "status": "pending"}],
+                      "active": "Fixing the parser", "done": 1, "total": 3}]
+    assert parts(result.all_messages(), ToolReturnPart)[0].content.startswith("[x] Read the test")
+    start = next(d for k, d in events if k == "tool_start")
+    import json
+    assert json.loads(json.dumps(start["args"]))["todos"][1]["activeForm"] == "Fixing the parser"   # plain JSON
+
+
+def test_two_tasks_in_progress_get_a_retry_and_keep_the_old_list():
+    ce = ContextEngineering()
+    ce.set_todos([])
+    two = [{**PLAN[1]}, {**PLAN[2], "status": "in_progress"}]
+    script = Script(calls(("write_todos", {"todos": two})), calls(("write_todos", {"todos": PLAN})), text("ok"))
+    result = Agent(fm(script), capabilities=[ce]).run_sync("go")
+    retry = [p for p in parts(result.all_messages(), ToolReturnPart) if p.outcome == "retried"]   # 2.83: not RetryPromptPart
+    assert len(retry) == 1 and "Only one may be" in str(retry[0].content)
+    assert ce.todos.active_form() == "Fixing the parser" and len(ce.todos.items) == 3
+
+
+@pytest.mark.anyio
+async def test_todos_survive_compaction_and_clear_empties_them():
+    ce = ContextEngineering(summary_model=summarizer())
+    script = Script(text("x"))
+    agent = Agent(fm(script), capabilities=[ce])
+    ce.set_todos([__import__("swarm.context.todos", fromlist=["Todo"]).Todo(**t) for t in PLAN])
+    history = await ce.compact_idle(agent, _history(6, size=1500), "names")
+    assert parts(history, CompactionPart)
+    await agent.run("next", message_history=history)
+    assert "[~] Fix the parser" in _live(script.seen[-1])        # rebuilt from state, not from the history
+
+    harness = Harness(fm(Script(text("x"))), toolbox=Toolbox(local=False, mcp_config=None))
+    harness.ce.set_todos(ce.todos.items)
+    harness.clear()
+    assert not harness.ce.todos and "todos" not in harness.ce.live_block()
+
+
 def test_meter_calibrates_from_reported_usage():
     from pydantic_ai.usage import RequestUsage
     m = Meter(fixed_chars=0)

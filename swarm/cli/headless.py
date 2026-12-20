@@ -111,7 +111,8 @@ class Headless:
                 return "shutdown"
             if kind == "sessions":
                 self.reply(rid, [{"name": s.name, "model": s.harness.model_name, "busy": s.busy,
-                                  "root": str(s.workspace.root)} for s in self.hub.sessions.values()])
+                                  "root": str(s.workspace.root), "active": s.harness.ce.todos.active_form(),
+                                  "todos": s.harness.ce.todos.to_dicts()} for s in self.hub.sessions.values()])
                 return None
             if kind == "spawn":
                 session = await self.hub.spawn(msg["name"], msg.get("model", "super-vl"), root=msg.get("root"),

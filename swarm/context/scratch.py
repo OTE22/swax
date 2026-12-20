@@ -3,9 +3,9 @@
 1. Offload: a tool result bigger than OFFLOAD_BYTES is saved in full to a file.
    The history keeps only a preview (first and last PREVIEW_LINES lines) plus the
    path, so the agent can grep or read_file the rest when it needs it.
-2. plan.md: the agent keeps its goal, steps and key facts there. The top
-   PLAN_LINES lines go in the live block of every request (see context.py), so
-   long tasks stay on track and the plan survives compaction.
+2. plan.md: the agent's notes: the goal and key facts it found (the steps go in
+   write_todos). The top PLAN_LINES lines go in the live block of every request,
+   so they survive compaction.
 
 Folder:  .agent/scratch/<YYYYmmdd-HHMMSS>[-<session>]/   (the last KEEP_SESSIONS are kept)
 
@@ -135,7 +135,7 @@ def prompt_text():
     return (f"Scratchpad folder (outside your context): {rel(session_dir())}\n"
             f"- Tool outputs over {OFFLOAD_BYTES // 1024} KB are saved there; you get a preview and the "
             "path. Use grep on that file, or read_file with offset/limit, to see more.\n"
-            f"- For tasks with more than 3 steps, keep a plan in {rel(plan_file())}: the goal, the steps "
-            "as '- [ ]' / '- [x]', and key facts you found. Create it with write_file and update it with "
-            f"str_replace as you go. Its top {PLAN_LINES} lines are shown to you before every model call, "
-            "so keep the most important lines at the top.")
+            f"- For long tasks, keep notes in {rel(plan_file())}: the goal and key facts you found "
+            "(file names, decisions, errors). The steps go in write_todos, not here. Its top "
+            f"{PLAN_LINES} lines are shown to you before every model call, so keep the most important "
+            "lines at the top.")

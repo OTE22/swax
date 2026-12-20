@@ -97,7 +97,8 @@ def cmd_skills(arg):
     if arg.strip():
         ui.show_skill_search(skills.search_skills(arg.strip(), limit=15))
     else:
-        ui.show_skills({n: skills.SKILLS[n] for n in skills.PROJECT_SKILLS}, total=len(skills.SKILLS))
+        cat = skills.catalog()
+        ui.show_skills({n: cat.skills[n] for n in cat.project}, total=len(cat.skills))
 
 
 def cmd_tools(_):
@@ -221,7 +222,7 @@ def show_banner():
     removed = scratch.cleanup_old_sessions()
     if removed:
         ui.info(f"Removed {removed} old scratch folder(s); keeping the last {scratch.KEEP_SESSIONS}.")
-    ui.banner(runner.harness.model_name, os.getcwd(), tool_names(), len(skills.SKILLS), len(skills.PROJECT_SKILLS))
+    ui.banner(runner.harness.model_name, os.getcwd(), tool_names(), len(skills.catalog().skills), len(skills.catalog().project))
 
 
 def pending_counts():

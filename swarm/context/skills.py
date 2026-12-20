@@ -1,17 +1,27 @@
+"""Skill discovery and search, per project.
+
+Each session's project skills come from <its root>/.agent/skills, so a session
+spawned on another repo (or swax --headless --root DIR) sees that repo's skills.
+Home skills (~/.agents/skills, often 1,000+) are parsed once and shared.
+"""
+
 import math
+import os
 import re
+import threading
 import warnings
+from pathlib import Path
 
 import yaml
 
-from pathlib import Path
+from swarm import workspace
 
-import os
+HOME_SKILLS = Path.home() / ".agents" / "skills"
 
-SKILL_DIRS = [Path.cwd() / ".agent" / "skills"]
-# Set INCLUDE_HOME_SKILLS=0 in .env to load only this project's skills (much smaller prompt)
-if os.environ.get("INCLUDE_HOME_SKILLS", "1") != "0":
-    SKILL_DIRS.append(Path.home() / ".agents" / "skills")
+
+def _include_home():
+    # Set INCLUDE_HOME_SKILLS=0 in .env to load only the project's skills (much smaller prompt)
+    return os.environ.get("INCLUDE_HOME_SKILLS", "1") != "0"
 
 
 def parse_frontmatter(text):
@@ -25,37 +35,52 @@ def parse_frontmatter(text):
     return None
 
 
-def find_skills():
-    skills = {}
-    paths = {}
-    sources = {}
-    for skill_dir in SKILL_DIRS:
-        if not skill_dir.is_dir():
+def _scan(skill_dir):
+    """{name: (frontmatter, SKILL.md path)} for one folder of skills."""
+    found = {}
+    if not skill_dir.is_dir():
+        return found
+    for skill_file in sorted(skill_dir.glob("*/SKILL.md")):
+        try:
+            data = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            warnings.warn(f"Skipping {skill_file}: {exc}", RuntimeWarning, stacklevel=2)
             continue
-        for skill_file in skill_dir.glob("*/SKILL.md"):
-            try:
-                skill_data = parse_frontmatter(skill_file.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-                warnings.warn(f"Skipping {skill_file}: {exc}", RuntimeWarning, stacklevel=2)
-                continue
-            if skill_data is None:
-                warnings.warn(
-                    f"Skipping {skill_file}: missing or invalid frontmatter",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
-            name = skill_file.parent.name
-            if name in skills:  # earlier dirs (project .agent/skills) take priority
-                continue
-            skills[name] = skill_data
-            paths[name] = skill_file
-            sources[name] = "project" if skill_dir == SKILL_DIRS[0] else "home"
-    return skills, paths, sources
+        if data is None:
+            warnings.warn(f"Skipping {skill_file}: missing or invalid frontmatter", RuntimeWarning, stacklevel=2)
+            continue
+        found[skill_file.parent.name] = (data, skill_file)
+    return found
 
 
-SKILLS, SKILL_PATHS, SKILL_SOURCE = find_skills()
-PROJECT_SKILLS = [n for n, src in SKILL_SOURCE.items() if src == "project"]
+class Catalog:
+    """The skills one project sees: its own first, then the home skills."""
+
+    def __init__(self, project_dir, home):
+        self.skills, self.paths, self.sources = {}, {}, {}
+        for source, entries in (("project", _scan(project_dir)), ("home", home)):
+            for name, (data, path) in entries.items():
+                if name not in self.skills:        # the project's own skill wins
+                    self.skills[name], self.paths[name], self.sources[name] = data, path, source
+        self.project = [n for n, src in self.sources.items() if src == "project"]
+        self.index = {}                            # name -> (name words, description words), on first search
+
+
+_lock = threading.Lock()
+_home = None
+_catalogs = {}
+
+
+def catalog(root=None):
+    """The skills of the project at `root` (default: the current session's root). Cached per root."""
+    global _home
+    root = Path(root or workspace.current().root).resolve()
+    with _lock:
+        if _home is None:
+            _home = _scan(HOME_SKILLS) if _include_home() else {}
+        if root not in _catalogs:
+            _catalogs[root] = Catalog(root / ".agent" / "skills", _home)
+        return _catalogs[root]
 
 
 def skills_prompt():
@@ -64,8 +89,9 @@ def skills_prompt():
     Only project skills are listed in full. The others (often 1,000+) would cost
     ~70k tokens per request, so the model finds them with search_skills instead.
     """
-    lines = [f"- {name}: {SKILLS[name].get('description', '')}" for name in PROJECT_SKILLS]
-    others = len(SKILLS) - len(PROJECT_SKILLS)
+    cat = catalog()
+    lines = [f"- {name}: {cat.skills[name].get('description', '')}" for name in cat.project]
+    others = len(cat.skills) - len(cat.project)
     if others:
         lines.append(f"(+ {others} more skills not listed here. Call search_skills with a few "
                      "keywords to find one, then read_skill to load it.)")
@@ -88,23 +114,20 @@ def _words(text):
     return words
 
 
-_INDEX = {}  # name -> (name words, description words), built on first search
-
-
-def _index():
-    if not _INDEX:
-        for name, data in SKILLS.items():
-            _INDEX[name] = (_words(name.replace("-", " ")), _words(data.get("description", "")))
-    return _INDEX
+def _index(cat):
+    if not cat.index:
+        for name, data in cat.skills.items():
+            cat.index[name] = (_words(name.replace("-", " ")), _words(data.get("description", "")))
+    return cat.index
 
 
 def _prefix(q, words):
     return len(q) >= 4 and any(len(w) >= 4 and (w.startswith(q) or q.startswith(w)) for w in words)
 
 
-def _score(query_words, name, idf):
+def _score(cat, query_words, name, idf):
     """Rare words count more; a skill matching more of the query ranks higher."""
-    name_words, desc_words = _index()[name]
+    name_words, desc_words = _index(cat)[name]
     total, matched = 0.0, 0
     for q in query_words:
         if q in name_words:
@@ -122,13 +145,13 @@ def _score(query_words, name, idf):
     if not matched:
         return 0.0
     total *= matched / len(query_words)
-    if SKILL_SOURCE.get(name) == "project":
+    if cat.sources.get(name) == "project":
         total *= 1.2  # prefer this project's own skills
     return total
 
 
-def _idf(query_words):
-    index = _index()
+def _idf(cat, query_words):
+    index = _index(cat)
     n = len(index) or 1
     out = {}
     for q in query_words:
@@ -142,9 +165,10 @@ def search_skills(query: str, limit: int = 10) -> str:
     query_words = _words(query)
     if not query_words:
         return "Give a few keywords, e.g. search_skills('pdf extract tables')."
-    idf = _idf(query_words)
+    cat = catalog()
+    idf = _idf(cat, query_words)
     ranked = sorted(
-        ((_score(query_words, n, idf), n) for n in SKILLS),
+        ((_score(cat, query_words, n, idf), n) for n in cat.skills),
         key=lambda pair: (-pair[0], pair[1]),
     )
     hits = [(s, n) for s, n in ranked if s > 0][: max(1, min(int(limit), 25))]
@@ -152,17 +176,18 @@ def search_skills(query: str, limit: int = 10) -> str:
         return f"No skills match '{query}'. Try other or fewer keywords."
     out = [f"{len(hits)} skills match '{query}' (best first). Call read_skill with a name to load it."]
     for _, name in hits:
-        desc = " ".join(str(SKILLS[name].get("description", "")).split())
-        out.append(f"- {name} [{SKILL_SOURCE[name]}]: {desc[:220]}")
+        desc = " ".join(str(cat.skills[name].get("description", "")).split())
+        out.append(f"- {name} [{cat.sources[name]}]: {desc[:220]}")
     return "\n".join(out)
 
 
 
 def read_skill(name: str) -> str:
     """Open a skill and return its full instructions."""
-    if name not in SKILL_PATHS:
+    paths = catalog().paths
+    if name not in paths:
         raise KeyError(f"Unknown skill: {name}")
-    skill_file = SKILL_PATHS[name]
+    skill_file = paths[name]
     try:
         return skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:

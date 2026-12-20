@@ -339,15 +339,76 @@ def test_the_agents_own_edits_are_never_reported(tmp_path, monkeypatch):
     app, new, made = tmp_path / "app.py", tmp_path / "new.py", tmp_path / "made.txt"
     ce = ContextEngineering()
     script = Script(calls(("read_file", {"file_path": str(app)})),
-                    calls(("str_replace", {"path": str(app), "old_str": "x = 1", "new_str": "x = 2"})),
+                    calls(("str_replace", {"path": str(app), "old": "x = 1", "new": "x = 2"})),
                     calls(("write_file", {"file_path": str(new), "content": "y = 1\n"})),
                     calls(("bash", {"command": f'echo hi> "{made}"'})),
                     calls(("bash", {"command": f'echo more>> "{app}"'})),
                     text("ok"))
     result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
-    assert made.exists() and "more" in app.read_text()
+    assert made.exists() and app.read_text().startswith("x = 2") and "more" in app.read_text()   # str_replace ran
     assert _notices(result.all_messages()) == []
     assert ce.freshness.stale() == []
+
+
+def test_a_new_untracked_folder_is_one_line(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    ce = ContextEngineering()
+
+    def someone_adds_a_folder(messages, info):
+        (tmp_path / "docs").mkdir()
+        for name in ("a.md", "b.md"):
+            (tmp_path / "docs" / name).write_text("x\n")
+        return calls(("glob", {"pattern": "*"}))
+
+    result = Agent(fm(Script(someone_adds_a_folder, text("ok"))), toolsets=Toolbox(mcp_config=None).toolsets(),
+                   capabilities=[ce]).run_sync("go")
+    notices = _notices(result.all_messages())
+    assert len(notices) == 1 and "docs/: new folder, 2 files" in notices[0]
+
+
+def test_git_state_comes_from_one_status_call_off_the_event_loop(tmp_path, monkeypatch):
+    import threading
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    ce = ContextEngineering()
+    git_calls, threads = [], []
+    real_git, real_check = ce.freshness._git, ce.freshness.check
+    monkeypatch.setattr(ce.freshness, "_git", lambda *a: git_calls.append(a[0]) or real_git(*a))
+    monkeypatch.setattr(ce.freshness, "check", lambda: threads.append(threading.current_thread()) or real_check())
+    Agent(fm(Script(calls(("glob", {"pattern": "*"})), text("ok"))), toolsets=Toolbox(mcp_config=None).toolsets(),
+          capabilities=[ce]).run_sync("go")
+    assert git_calls.count("rev-parse") == 1 and git_calls.count("branch") == 0   # top level once, nothing else
+    assert git_calls.count("status") == 2                                         # one per request
+    assert threads and all(t is not threading.main_thread() for t in threads)
+    assert ce.freshness.git_branch() == "main"
+
+
+def test_read_file_has_a_ceiling(tmp_path):
+    from swarm.tools import local
+    big = tmp_path / "big.txt"
+    big.write_text("\n".join(f"line {i}" for i in range(1, 5001)))
+    out = local.read_file(str(big))
+    assert out.splitlines()[-2] == "line 2000" and "offset=2001" in out
+    wide = tmp_path / "wide.txt"
+    wide.write_text("\n".join("y" * 1500 for _ in range(200)))
+    out = local.read_file(str(wide), 1, 200)                                    # an explicit limit is capped too
+    assert len(out.encode()) < 105_000 and "stopped at" in out
+    small = tmp_path / "small.txt"
+    small.write_text("a\nb\n")
+    assert local.read_file(str(small)) == "a\nb\n"                                # unchanged when it fits
+
+
+def test_each_project_root_has_its_own_skills(tmp_path):
+    from swarm import workspace
+    from swarm.context import skills
+    for name in ("one", "two"):
+        folder = tmp_path / name / ".agent" / "skills" / f"{name}-skill"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}-skill\ndescription: the {name} skill\n---\nbody {name}")
+    for name, other in (("one", "two"), ("two", "one")):
+        with workspace.use(workspace.Workspace(tmp_path / name, name)):
+            assert f"- {name}-skill: the {name} skill" in skills.skills_prompt()
+            assert f"{other}-skill" not in skills.skills_prompt()
+            assert skills.read_skill(f"{name}-skill").endswith(f"body {name}")
 
 
 # ---------------------------------------------------------------- 5 inject ---

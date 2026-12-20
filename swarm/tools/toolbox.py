@@ -56,7 +56,7 @@ def bash(command: str) -> str:
 
 
 def read_file(file_path: str, offset: int | None = None, limit: int | None = None) -> str:
-    """Read a text file. For big files, read only the lines you need.
+    """Read a text file. Without a limit, at most 2000 lines / 100 KB are returned. For big files, read only the lines you need.
 
     Args:
         file_path: Path of the file, relative to the working directory or absolute.

@@ -82,19 +82,41 @@ def bash(command: str):
     return output
 
 
+MAX_READ_LINES = 2000       # read_file without offset/limit stops here...
+MAX_READ_BYTES = 100_000    # ...or here (~25k tokens): one read must never fill the context
+MAX_LINE_CHARS = 2000       # minified lines are cut
+
+
 def read_file(file_path: str, offset: int = None, limit: int = None):
-    """Read a file. offset = first line (1-based), limit = number of lines."""
+    """Read a file. offset = first line (1-based), limit = number of lines.
+
+    One read returns at most MAX_READ_BYTES, and without a limit at most
+    MAX_READ_LINES lines, with a note saying how to read the rest.
+    """
     with open(workspace.current().path(file_path), "r", encoding="utf-8", errors="replace") as file:
         text = file.read()
-    if offset is None and limit is None:
-        return text
     lines = text.splitlines()
     start = max(1, int(offset or 1))
-    end = len(lines) if limit is None else min(len(lines), start - 1 + max(1, int(limit)))
-    if start > len(lines):
+    if start > max(len(lines), 1):
         return f"Error: {file_path} has only {len(lines)} lines (asked for line {start})"
-    part = "\n".join(lines[start - 1:end])
-    if start > 1 or end < len(lines):
+    wanted = len(lines) if limit is None else min(len(lines), start - 1 + max(1, int(limit)))
+    end, size, cut = start - 1, 0, False
+    out = []
+    for line in lines[start - 1:wanted]:
+        if len(line) > MAX_LINE_CHARS:
+            line, cut = line[:MAX_LINE_CHARS] + " …[line cut]", True
+        size += len(line.encode("utf-8")) + 1
+        if (limit is None and len(out) >= MAX_READ_LINES) or size > MAX_READ_BYTES:
+            break
+        out.append(line)
+        end += 1
+    if offset is None and limit is None and end == len(lines) and not cut:
+        return text                                    # the whole file, unchanged
+    part = "\n".join(out)
+    if end < wanted:
+        part += (f"\n[lines {start}-{end} of {len(lines)}: stopped at {MAX_READ_LINES} lines / "
+                 f"{MAX_READ_BYTES // 1000} KB. Read the rest with offset={end + 1} and limit, or grep the file.]")
+    elif start > 1 or end < len(lines):
         part += f"\n[lines {start}-{end} of {len(lines)}]"
     return part
 

@@ -24,6 +24,7 @@ AgentRun.enqueue / request_compaction / cancel are safe to call from there.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -324,29 +325,48 @@ class Freshness:
         return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
     def _git_state(self) -> tuple[dict[str, str] | None, str]:
-        """Dirty and untracked files (absolute path -> git status code) and HEAD. None outside git."""
+        """Dirty and untracked files (absolute path -> status code) and HEAD, from ONE git call.
+
+        git status --porcelain=v2 --branch gives the commit and branch in its header, so no
+        rev-parse or branch call is needed per request. Untracked folders come as one entry.
+        Blocking: callers on the event loop run it in a thread (see before_model_request).
+        """
+        import time
         if self.root is None:
-            top = self._git("rev-parse", "--show-toplevel")
+            top = self._git("rev-parse", "--show-toplevel")          # once per session
             self.root = str(Path(top.strip()).resolve()) if top else ""
         if not self.root:
             return None, ""
-        out = self._git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        out = self._git("status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal")
         if out is None:
             return None, ""
-        head = (self._git("rev-parse", "HEAD") or "").strip()
-        entries: dict[str, str] = {}
-        items = out.split("\0")
-        i = 0
-        while i < len(items) and len(entries) < MAX_GIT_ENTRIES:
-            item = items[i]
-            i += 1
-            if len(item) < 4:
+        head, branch, entries = "", "", {}
+        items = iter(out.split("\0"))
+        for item in items:
+            if item.startswith("# branch.oid "):
+                head = item[13:].strip()
+                head = "" if head == "(initial)" else head
+            elif item.startswith("# branch.head "):
+                branch = item[14:].strip()
+            elif len(entries) >= MAX_GIT_ENTRIES or not item or item[0] == "#":
                 continue
-            code, rel = item[:2], item[3:]
-            if "R" in code or "C" in code:
-                i += 1                               # the old name follows a rename
-            entries[str((Path(self.root) / rel).resolve())] = code
+            elif item[0] == "1":
+                fields = item.split(" ", 8)
+                entries[self._abs(fields[8])] = fields[1].replace(".", " ")
+            elif item[0] == "2":
+                fields = item.split(" ", 9)
+                entries[self._abs(fields[9])] = fields[1].replace(".", " ")
+                next(items, None)                                    # the old name of a rename
+            elif item[0] == "u":
+                fields = item.split(" ", 10)
+                entries[self._abs(fields[10])] = "UU"
+            elif item[0] == "?":
+                entries[self._abs(item[2:])] = "??"
+        self._branch = (time.monotonic(), branch)
         return entries, head
+
+    def _abs(self, rel: str) -> str:
+        return str((Path(self.root) / rel.rstrip("/")).resolve())
 
     def check(self) -> str:
         """Everything changed outside the agent since the last check, as one notice ("" = nothing).
@@ -362,7 +382,7 @@ class Freshness:
         lines: list[str] = []
         budget = [DIFF_LINES_TOTAL]
         if head and self.head and head != self.head:
-            branch = self.git_branch(refresh=True)
+            branch = self._branch[1]
             lines.append(f"HEAD moved: {self.head[:7]} -> {head[:7]}" + (f" (branch {branch})" if branch else ""))
         if head:
             self.head = head
@@ -426,6 +446,9 @@ class Freshness:
                 return head + (":\n" + "\n".join("  " + d for d in shown) if shown else "") + rest
         if path in self.seen:
             return f"{rel} (changed {when}): read it again before editing"
+        if code == "??" and Path(path).is_dir():
+            count = sum(1 for p in Path(path).rglob("*") if p.is_file())
+            return f"{rel}/: new folder, {count} file{'s' if count != 1 else ''}"
         if code == "??":
             try:
                 count = len(Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
@@ -438,20 +461,14 @@ class Freshness:
             return f"{rel} (changed {when}, +{parts[0]} -{parts[1]} vs HEAD)"
         return f"{rel} (changed {when})"
 
-    def git_branch(self, refresh: bool = False) -> str:
-        import subprocess
+    def git_branch(self) -> str:
+        """The branch from the last git status (each request runs one). Asks git only if that is old."""
         import time
-        now = time.monotonic()
-        if not refresh and self._branch[0] and now - self._branch[0] < 10:
+        if self._branch[0] and time.monotonic() - self._branch[0] < 10:
             return self._branch[1]
-        try:
-            r = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True,
-                               timeout=5, stdin=subprocess.DEVNULL, cwd=workspace.current().root)
-            branch = (r.stdout.strip() or "(detached)") if r.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError):
-            branch = ""
-        self._branch = (now, branch)
-        return branch
+        branch = (self._git("branch", "--show-current") or "").strip()
+        self._branch = (time.monotonic(), branch or ("(detached)" if self._git("rev-parse", "HEAD") else ""))
+        return self._branch[1]
 
 
 def _read_copy(path: Path, size: int) -> str | None:
@@ -547,7 +564,8 @@ class ContextEngineering(AbstractCapability[Any]):
     async def before_model_request(self, ctx: RunContext[Any], request_context):
         with self.inbox.lock:
             self.inbox.skip_tools = False      # the steer text is delivered with this request
-        if notice := self.freshness.check():
+        # git status and file reads block: run them off the loop that other sessions share.
+        if notice := await asyncio.to_thread(self.freshness.check):
             ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
             self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
@@ -641,7 +659,7 @@ class ContextEngineering(AbstractCapability[Any]):
         try:
             return await handler(args)
         finally:
-            self.freshness.absorb(before)
+            await asyncio.to_thread(self.freshness.absorb, before)
             for path in command_paths(str(args.get("command", ""))):
                 self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
 

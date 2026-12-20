@@ -138,8 +138,9 @@ def test_oneshot_streams_tokens_live(tmp_path, monkeypatch):
     monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
 
     async def stream_fn(messages, info):
-        yield "Fast "
-        yield "streaming!"
+        yield "*"
+        yield "*Fast*"
+        yield "* streaming! 2 * 3 = **6**"
 
     buf = io.StringIO()
     res = asyncio.run(oneshot.run_oneshot(
@@ -149,8 +150,8 @@ def test_oneshot_streams_tokens_live(tmp_path, monkeypatch):
         stream_to=buf,
     ))
     assert res["streamed"] is True
-    assert buf.getvalue() == "Fast streaming!"
-    assert res["answer"] == "Fast streaming!"
+    assert buf.getvalue() == "Fast streaming! 2 * 3 = 6"
+    assert res["answer"] == "Fast streaming! 2 * 3 = 6"
 
 
 def test_fast_model_tier_routing_and_pooled_http_client(monkeypatch):

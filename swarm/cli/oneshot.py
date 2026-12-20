@@ -27,6 +27,33 @@ from swarm.security.sandbox import Sandbox
 from swarm.workspace import Workspace
 
 
+def strip_markdown_bold(text: str) -> str:
+    """Remove raw Markdown bold markers (`**`) while preserving single `*` bullets/math."""
+    return (text or "").replace("**", "")
+
+
+class _PlainStreamFilter:
+    """Zero-latency streaming stripper for `**` across arbitrary token chunk boundaries."""
+
+    def __init__(self) -> None:
+        self._carry = ""
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        buf = (self._carry + delta).replace("**", "")
+        if buf.endswith("*"):
+            self._carry = "*"
+            return buf[:-1]
+        self._carry = ""
+        return buf
+
+    def flush(self) -> str:
+        out = self._carry
+        self._carry = ""
+        return out
+
+
 def _combine_prompt_and_stdin(prompt: str, stdin_text: str) -> str:
     p = (prompt or "").strip()
     s = (stdin_text or "").strip()
@@ -44,6 +71,7 @@ async def run_oneshot(
     permission_mode: str = "default",
     guardrail_profile: str = "standard",
     stream_to: Any = None,
+    plain: bool = True,
 ) -> dict[str, Any]:
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, guardrail_blocks}`."""
     _paths.ensure_home_dirs()
@@ -55,12 +83,15 @@ async def run_oneshot(
 
     events: list[tuple[str, dict]] = []
     streamed = [False]
+    stream_filter = _PlainStreamFilter() if plain else None
     started = time.perf_counter()
 
     def _on_event(kind: str, data: dict) -> None:
         events.append((kind, data))
         if stream_to is not None and kind == "text_delta":
             delta = data.get("delta", "")
+            if stream_filter is not None:
+                delta = stream_filter.feed(delta)
             if delta:
                 try:
                     stream_to.write(delta)
@@ -79,10 +110,21 @@ async def run_oneshot(
     async with h:
         output = (await h.turn(prompt)) or ""
 
+    if stream_to is not None and stream_filter is not None:
+        tail = stream_filter.flush()
+        if tail:
+            try:
+                stream_to.write(tail)
+                stream_to.flush()
+                streamed[0] = True
+            except Exception:
+                pass
+
+    clean_answer = strip_markdown_bold(output.strip()) if plain else output.strip()
     seconds = round(time.perf_counter() - started, 2)
     guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
     return {
-        "answer": output.strip(),
+        "answer": clean_answer,
         "model": h.model_name,
         "steps": h.last_steps,
         "tokens": h.ce.tokens(h.history),

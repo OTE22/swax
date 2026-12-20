@@ -6,6 +6,7 @@ Nemotron models through OpenRouter.
 ```
 swax                      # nemotron-3.5-super-vl (default), works on the folder you start it in
 swax ultra                # nemotron-3-ultra
+swax --headless           # no screen: JSON lines in and out, for scripts and other programs
 uv run pytest             # tests, no model calls
 ```
 
@@ -36,6 +37,7 @@ swarm/
   cli/                  what YOU see
     app.py              input loop and /commands
     runner.py           the terminal as one Hub client: commands in, events → panels
+    headless.py         swax --headless: the Hub over JSON lines on stdin/stdout
     gui.py              rich panels, live tool panel, prompt_toolkit input line
 tests/                  FunctionModel tests and a tiny MCP server
 scripts/install-ego.ps1 installs the ego-browser used by the ego-browser skill
@@ -67,6 +69,26 @@ await hub.close()
 Each session's tools, bash, scratch folder and `/stop` stay inside its own `root`. Two sessions on
 the same folder will edit the same files, so give parallel coders separate folders or git worktrees.
 
+### swax --headless
+
+`swax --headless [model] [--root DIR] [--events kind,kind]` reads one JSON command per line on stdin
+and writes one JSON object per line on stdout: events, and a reply to every command. Nothing else is
+written to stdout; errors go to stderr. A line that isn't JSON is a prompt to `main`.
+
+```
+in   {"id": "1", "kind": "prompt", "text": "fix the failing test"}          "to" defaults to "main"
+in   {"id": "2", "kind": "steer", "text": "use pytest"}                     btw followup stop compact clear model close
+in   {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "root": "E:/copy"}
+in   {"id": "4", "to": "scout", "kind": "prompt", "text": "list the TODOs"}
+in   {"id": "5", "kind": "sessions"}        {"kind": "shutdown"}
+out  {"type": "event", "session": "main", "kind": "tool_output", "seq": 7, "time": ..., "data": {"line": "..."}}
+out  {"type": "reply", "id": "1", "ok": true, "result": "the final answer"}
+out  {"type": "reply", "id": "2", "ok": false, "error": "SessionBusy: main is still working on a turn"}
+```
+
+A prompt's reply comes when its turn ends. When stdin ends, swax waits for running turns, closes every
+session and exits with 0. `swax --headless test` uses an offline fake model, for trying the protocol.
+
 | Model spec                      | Provider     | Needs in `.env`                         |
 |---------------------------------|--------------|-----------------------------------------|
 | `super-vl`, `ultra`, `nvidia/...` | OpenRouter | `API_KEY` or `OPENROUTER_API_KEY`       |
@@ -74,6 +96,7 @@ the same folder will edit the same files, so give parallel coders separate folde
 | `ollama:<model>`                | local Ollama | `OLLAMA_BASE_URL` (default localhost:11434) |
 | `compat:<model>`                | any OpenAI-compatible server | `BASE_URL` and `API_KEY` |
 | `anthropic:<model>`, `groq:<model>` ... | anything Pydantic AI knows | its key, and `uv add "pydantic-ai-slim[<provider>]"` |
+| `test`, `test:<answer>`         | offline fake | nothing                                 |
 
 ## While the agent works
 

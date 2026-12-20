@@ -7,6 +7,7 @@
     make_model("ollama:qwen3:8b")                         a local Ollama, OLLAMA_BASE_URL
     make_model("compat:my-model")                         any OpenAI-compatible server: BASE_URL + API_KEY
     make_model("anthropic:claude-sonnet-5-5")             anything else Pydantic AI knows (needs its extra)
+    make_model("test") / make_model("test:some answer")   offline fake: answers at once, calls no tools
 
 Keys come from the environment or .env. They are only read, never printed.
 """
@@ -31,6 +32,8 @@ def resolve(spec: str) -> tuple[str, str]:
     spec = ALIASES.get(spec.strip(), spec.strip())
     if not spec:
         raise ValueError("empty model name")
+    if spec == "test":
+        return "test", "ok"
     match = _PREFIX.match(spec)
     if match and "/" not in match.group(1):
         return match.group(1), match.group(2)
@@ -54,6 +57,9 @@ def make_model(spec: str):
 
     load_dotenv()
     provider, model = resolve(spec)
+    if provider == "test":
+        from pydantic_ai.models.test import TestModel
+        return TestModel(call_tools=[], custom_output_text=model)
     if provider == "openrouter":
         from pydantic_ai.providers.openrouter import OpenRouterProvider
         return OpenAIChatModel(model, provider=OpenRouterProvider(

@@ -269,10 +269,26 @@ def main_interactive():
             start_task(line)                 # the prompt refuses plain text while busy
 
 
+def parse_args(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
+    parser.add_argument("model", nargs="?", default="super-vl",
+                        help="super-vl (default), ultra, openai:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("--headless", action="store_true",
+                        help="no screen: JSON commands on stdin, JSON events and replies on stdout")
+    parser.add_argument("--root", help="headless: the folder the main session works in (default: here)")
+    parser.add_argument("--events", help="headless: only these event kinds, comma separated")
+    return parser.parse_args(argv)
+
+
 def main(argv=None):
     global runner
-    argv = sys.argv[1:] if argv is None else argv
-    runner = Runner(argv[0] if argv else "super-vl")
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.headless:
+        from swarm.cli import headless
+        events = {k.strip() for k in args.events.split(",") if k.strip()} if args.events else None
+        sys.exit(headless.main(args.model, args.root, events))
+    runner = Runner(args.model)
     try:
         show_banner()
         main_interactive() if ui.INTERACTIVE else main_piped()

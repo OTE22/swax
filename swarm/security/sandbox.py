@@ -1,0 +1,612 @@
+"""OS-aware execution sandbox for shell commands:
+gVisor, microVM, Docker, Bubblewrap, Apple Seatbelt, Firejail, Unshare, and Windows Job Object.
+
+Selectable modes (`--sandbox` or `/sandbox`):
+    auto        Strongest available isolation automatically:
+                gVisor (Docker+runsc) -> microVM (Kata/SWAX_MICROVM_CMD) -> Docker -> OS native -> workspace
+    gvisor      gVisor user-space kernel (`docker --runtime=runsc` / `runsc`)
+    microvm     Hardware-virtualized microVM (Kata Containers, Firecracker, Cloud Hypervisor, Lima, Multipass, WSL2)
+    docker      Hardened ephemeral Docker container (--read-only, --cap-drop ALL, --network none)
+    bubblewrap  Linux Bubblewrap (`bwrap`) user/mount/network namespace sandbox (alias: `bwrap`)
+    seatbelt    macOS Apple Seatbelt (`sandbox-exec`) SBPL profile (alias: `sandbox-exec`)
+    os          Host OS default native sandbox (Seatbelt on macOS, Bubblewrap/Firejail/Unshare on Linux, Win32 Job on Windows)
+    workspace   Workspace cwd + scrubbed secret env + process-tree termination
+    off         No sandbox wrapping
+
+Binary discovery checks BOTH the user's workspace (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`)
+AND global PC dirs (`~/.swax/bin`, `~/.agent/bin`) AND system `PATH`, reporting exactly where each engine lives.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from swarm import paths as _paths
+
+SandboxMode = Literal["auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off"]
+VALID_SANDBOX_MODES = ("auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off")
+_MODE_ALIASES = {"bwrap": "bubblewrap", "sandbox-exec": "seatbelt", "runsc": "gvisor", "vm": "microvm"}
+
+DEFAULT_DOCKER_IMAGE = os.environ.get("SWAX_DOCKER_IMAGE", "python:3.12-slim")
+
+# Environment variables scrubbed from sandboxed child processes so shells can't exfiltrate keys
+_SECRET_ENV_RE = re.compile(
+    r"(?i)(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH)(?:$|_)"
+)
+
+
+def os_kind(platform_name: str | None = None) -> Literal["windows", "macos", "linux", "other"]:
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        return "windows"
+    if plat == "darwin":
+        return "macos"
+    if plat.startswith("linux"):
+        return "linux"
+    return "other"
+
+
+def _workspace_bin_dirs(workspace_root: Path | None) -> list[Path]:
+    if workspace_root is None:
+        return []
+    r = Path(workspace_root).resolve()
+    return [r / ".agent" / "bin", r / "bin", r / "tools", r]
+
+
+def _find_binary(
+    name: str,
+    *,
+    workspace_root: Path | None = None,
+    which_fn=shutil.which,
+    extra_system_paths: tuple[str, ...] = (),
+) -> tuple[str | None, str]:
+    """Locate a sandbox binary in (1) workspace, (2) ~/.swax/bin, (3) system PATH.
+
+    Returns (resolved_path_or_None, source) where source is 'workspace' | 'home' | 'system' | ''.
+    """
+    exts = ("", ".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+    for folder in _workspace_bin_dirs(workspace_root):
+        if not folder.is_dir():
+            continue
+        for ext in exts:
+            cand = folder / f"{name}{ext}"
+            if cand.is_file():
+                return str(cand), "workspace"
+
+    for folder in _paths.global_bin_dirs():
+        if not folder.is_dir():
+            continue
+        for ext in exts:
+            cand = folder / f"{name}{ext}"
+            if cand.is_file():
+                return str(cand), "home"
+
+    found = which_fn(name)
+    if found:
+        return str(found), "system"
+    for p in extra_system_paths:
+        if Path(p).is_file():
+            return p, "system"
+    return None, ""
+
+
+def _docker_daemon_info(which_fn=shutil.which, run_fn=subprocess.run,
+                        workspace_root: Path | None = None) -> tuple[bool, str, set[str], str | None]:
+    """Return (ready, detail, runtimes, docker_exe) for Docker availability + registered OCI runtimes."""
+    exe, _ = _find_binary("docker", workspace_root=workspace_root, which_fn=which_fn)
+    if not exe:
+        return False, "not installed", set(), None
+    try:
+        r = run_fn([exe, "info", "--format", "{{.ServerVersion}}"],
+                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=3)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return False, "installed (daemon not running)", set(), exe
+        version = r.stdout.strip()
+        runtimes: set[str] = set()
+        try:
+            rt = run_fn([exe, "info", "--format", "{{json .Runtimes}}"],
+                        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=3)
+            if rt.returncode == 0 and (rt.stdout or "").strip().startswith("{"):
+                parsed = json.loads(rt.stdout.strip())
+                if isinstance(parsed, dict):
+                    runtimes = {str(k).lower() for k in parsed.keys()}
+        except Exception:
+            pass
+        return True, f"running (v{version})", runtimes, exe
+    except Exception:
+        return False, "installed (daemon unreachable)", set(), exe
+
+
+def _detect_microvm(
+    kind: str,
+    *,
+    docker_ready: bool,
+    docker_runtimes: set[str],
+    workspace_root: Path | None,
+    which_fn=shutil.which,
+) -> dict[str, Any]:
+    """Probe hardware-virtualized microVM engines across workspace, ~/.swax/bin, and system PATH."""
+    custom_cmd = os.environ.get("SWAX_MICROVM_CMD", "").strip()
+    if custom_cmd:
+        return {
+            "available": True, "executable": True, "engine": "custom",
+            "kind": "microvm", "source": "env", "path": custom_cmd,
+            "detail": f"custom template via SWAX_MICROVM_CMD ({custom_cmd[:48]})",
+        }
+
+    # 1. Kata Containers via Docker runtime (`--runtime=kata` or `kata-runtime`)
+    kata_rt = next((rt for rt in ("kata", "kata-runtime", "kata-qemu", "kata-fc") if rt in docker_runtimes), None)
+    if docker_ready and kata_rt:
+        return {
+            "available": True, "executable": True, "engine": "kata",
+            "runtime": kata_rt, "kind": "microvm", "source": "system", "path": f"docker --runtime={kata_rt}",
+            "detail": f"Kata Containers microVM via Docker (--runtime={kata_rt})",
+        }
+
+    # 2. Lima (`limactl`) microVM (macOS / Linux)
+    lima_path, lima_src = _find_binary("limactl", workspace_root=workspace_root, which_fn=which_fn)
+    if lima_path:
+        inst = os.environ.get("SWAX_LIMA_INSTANCE", "default")
+        return {
+            "available": True, "executable": True, "engine": "lima",
+            "kind": "microvm", "source": lima_src, "path": lima_path,
+            "detail": f"Lima microVM ({lima_src}: {lima_path}, instance={inst})",
+        }
+
+    # 3. Multipass microVM (Windows / macOS / Linux)
+    mp_path, mp_src = _find_binary("multipass", workspace_root=workspace_root, which_fn=which_fn)
+    if mp_path:
+        inst = os.environ.get("SWAX_MULTIPASS_INSTANCE", "primary")
+        return {
+            "available": True, "executable": True, "engine": "multipass",
+            "kind": "microvm", "source": mp_src, "path": mp_path,
+            "detail": f"Multipass microVM ({mp_src}: {mp_path}, instance={inst})",
+        }
+
+    # 4. Firecracker / Cloud Hypervisor / Kata binary (detected in workspace or system)
+    for bin_name, label in (
+        ("firecracker", "Firecracker"),
+        ("cloud-hypervisor", "Cloud Hypervisor"),
+        ("kata-runtime", "Kata Runtime"),
+    ):
+        bp, bsrc = _find_binary(bin_name, workspace_root=workspace_root, which_fn=which_fn)
+        if bp:
+            return {
+                "available": True, "executable": False, "engine": bin_name,
+                "kind": "microvm", "source": bsrc, "path": bp,
+                "detail": f"{label} found ({bsrc}: {bp}) — set SWAX_MICROVM_CMD or Docker kata runtime to execute",
+            }
+
+    # 5. Windows WSL2 lightweight Hyper-V utility VM
+    if kind == "windows":
+        wsl_path, wsl_src = _find_binary("wsl", workspace_root=workspace_root, which_fn=which_fn)
+        if wsl_path:
+            return {
+                "available": True, "executable": True, "engine": "wsl",
+                "kind": "microvm", "source": wsl_src, "path": wsl_path,
+                "detail": f"WSL2 Hyper-V utility microVM ({wsl_src}: {wsl_path})",
+            }
+
+    return {
+        "available": False, "executable": False, "engine": "",
+        "kind": "microvm", "source": "", "path": "",
+        "detail": "not installed (install Kata/Firecracker/Lima/Multipass or set SWAX_MICROVM_CMD)",
+    }
+
+
+def detect_backends(
+    *,
+    platform_name: str | None = None,
+    workspace_root: str | Path | None = None,
+    which_fn=shutil.which,
+    run_fn=subprocess.run,
+    check_docker: bool = True,
+) -> dict[str, Any]:
+    """Probe workspace, ~/.swax/bin, and host OS for gVisor, microVM, Docker, Bubblewrap, Seatbelt, and native tools."""
+    kind = os_kind(platform_name)
+    ws_root = Path(workspace_root).resolve() if workspace_root is not None else None
+    backends: dict[str, dict[str, Any]] = {}
+
+    if check_docker:
+        d_ok, d_detail, d_runtimes, d_exe = _docker_daemon_info(
+            which_fn=which_fn, run_fn=run_fn, workspace_root=ws_root)
+    else:
+        d_ok, d_detail, d_runtimes, d_exe = False, "skipped", set(), None
+    backends["docker"] = {
+        "available": d_ok, "kind": "container", "detail": d_detail,
+        "source": "system" if d_exe else "", "path": d_exe or "",
+    }
+
+    # gVisor (`runsc` via Docker runtime OR standalone binary in workspace/system)
+    runsc_path, runsc_src = _find_binary("runsc", workspace_root=workspace_root, which_fn=which_fn)
+    gvisor_docker = d_ok and ("runsc" in d_runtimes or "gvisor" in d_runtimes)
+    gvisor_rt = "runsc" if "runsc" in d_runtimes else ("gvisor" if "gvisor" in d_runtimes else "")
+    if gvisor_docker:
+        gv_detail = f"Docker --runtime={gvisor_rt}" + (f" ({runsc_src}: {runsc_path})" if runsc_path else "")
+        backends["gvisor"] = {
+            "available": True, "executable": True, "runtime": gvisor_rt,
+            "kind": "user-kernel", "source": runsc_src or "system", "path": runsc_path or f"docker --runtime={gvisor_rt}",
+            "detail": gv_detail,
+        }
+    elif runsc_path:
+        backends["gvisor"] = {
+            "available": True, "executable": False, "runtime": "",
+            "kind": "user-kernel", "source": runsc_src, "path": runsc_path,
+            "detail": f"runsc found ({runsc_src}: {runsc_path}); register with Docker (--runtime=runsc) to execute",
+        }
+    else:
+        backends["gvisor"] = {
+            "available": False, "executable": False, "runtime": "",
+            "kind": "user-kernel", "source": "", "path": "",
+            "detail": "not installed (install gVisor `runsc` + Docker runtime)",
+        }
+
+    # microVM (Kata / Firecracker / Cloud Hypervisor / Lima / Multipass / WSL2 / SWAX_MICROVM_CMD)
+    backends["microvm"] = _detect_microvm(
+        kind, docker_ready=d_ok, docker_runtimes=d_runtimes,
+        workspace_root=ws_root, which_fn=which_fn,
+    )
+
+    # Apple Seatbelt (`sandbox-exec`) — always probed so users can inspect/select `seatbelt` explicitly
+    sb_extra = ("/usr/bin/sandbox-exec",) if kind == "macos" else ()
+    sb_path, sb_src = _find_binary("sandbox-exec", workspace_root=ws_root, which_fn=which_fn,
+                                   extra_system_paths=sb_extra)
+    backends["sandbox-exec"] = {
+        "available": bool(sb_path), "kind": "os-native",
+        "source": sb_src, "path": sb_path or "",
+        "detail": f"{sb_src}: {sb_path}" if sb_path else ("not found" if kind == "macos" else "macOS only"),
+    }
+
+    # Linux Bubblewrap (`bwrap`) — always probed (including workspace `<root>/bin/bwrap`!)
+    bw_path, bw_src = _find_binary("bwrap", workspace_root=ws_root, which_fn=which_fn)
+    backends["bwrap"] = {
+        "available": bool(bw_path), "kind": "os-native",
+        "source": bw_src, "path": bw_path or "",
+        "detail": f"{bw_src}: {bw_path}" if bw_path else ("not installed" if kind == "linux" else "Linux only"),
+    }
+
+    if kind == "macos":
+        native_default = "sandbox-exec" if sb_path else "workspace"
+    elif kind == "linux":
+        fj_path, fj_src = _find_binary("firejail", workspace_root=ws_root, which_fn=which_fn)
+        un_path, un_src = _find_binary("unshare", workspace_root=ws_root, which_fn=which_fn)
+        backends["firejail"] = {
+            "available": bool(fj_path), "kind": "os-native",
+            "source": fj_src, "path": fj_path or "", "detail": fj_path or "not installed",
+        }
+        backends["unshare"] = {
+            "available": bool(un_path), "kind": "os-native",
+            "source": un_src, "path": un_path or "", "detail": un_path or "not installed",
+        }
+        native_default = "bwrap" if bw_path else ("firejail" if fj_path else ("unshare" if un_path else "workspace"))
+    elif kind == "windows":
+        wsb_path, wsb_src = _find_binary("WindowsSandbox", workspace_root=ws_root, which_fn=which_fn)
+        wsl_path, wsl_src = _find_binary("wsl", workspace_root=ws_root, which_fn=which_fn)
+        backends["win-job"] = {
+            "available": True, "kind": "os-native", "source": "system", "path": "kernel32.dll",
+            "detail": "Win32 Job Object tree isolation + env scrubbing",
+        }
+        backends["windows-sandbox"] = {
+            "available": bool(wsb_path), "kind": "os-vm",
+            "source": wsb_src, "path": wsb_path or "", "detail": wsb_path or "not enabled",
+        }
+        backends["wsl"] = {
+            "available": bool(wsl_path), "kind": "os-vm",
+            "source": wsl_src, "path": wsl_path or "", "detail": wsl_path or "not installed",
+        }
+        native_default = "win-job"
+    else:
+        native_default = "workspace"
+
+    backends["workspace"] = {
+        "available": True, "kind": "fallback", "source": "built-in", "path": "",
+        "detail": "workspace cwd + scrubbed env + process tree kill",
+    }
+    return {
+        "os": kind,
+        "workspace_root": str(ws_root) if ws_root is not None else "",
+        "backends": backends,
+        "native_default": native_default,
+        "docker_ready": d_ok,
+        "gvisor_ready": bool(backends["gvisor"].get("executable")),
+        "microvm_auto_ready": bool(
+            backends["microvm"].get("executable")
+            and backends["microvm"].get("engine") in ("kata", "custom")
+        ),
+    }
+
+
+def scrub_env(env: dict[str, str] | None = None, *, extra_allow: set[str] | None = None) -> dict[str, str]:
+    """Return a copy of env with secret/API-key variables removed from child shells."""
+    src = dict(os.environ if env is None else env)
+    allow = extra_allow or set()
+    return {k: v for k, v in src.items() if k in allow or not _SECRET_ENV_RE.search(k)}
+
+
+def _seatbelt_profile(root: Path, allow_network: bool) -> str:
+    """macOS sandbox-exec SBPL profile: read system, read/write workspace + /tmp, control network."""
+    esc = str(root.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    net_rule = "(allow network*)" if allow_network else "(deny network*)"
+    return (
+        "(version 1)\n"
+        "(deny default)\n"
+        "(allow process*)\n"
+        "(allow sysctl-read)\n"
+        "(allow file-read*)\n"
+        f'(allow file-write* (subpath "{esc}") (subpath "/tmp") (subpath "/private/tmp") (subpath "/dev/null"))\n'
+        f"{net_rule}\n"
+    )
+
+
+@dataclass
+class PreparedCommand:
+    """How subprocess.Popen should launch a sandboxed command."""
+    args: Any
+    shell: bool
+    cwd: Path
+    env: dict[str, str] | None
+    backend: str
+
+
+@dataclass
+class Sandbox:
+    """Active execution sandbox for one Workspace/session."""
+
+    mode: SandboxMode = "auto"
+    allow_network: bool = False
+    docker_image: str = DEFAULT_DOCKER_IMAGE
+    platform_name: str | None = None
+    workspace_root: Path | None = None
+    _probe: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        m = _MODE_ALIASES.get(str(self.mode).strip().lower(), str(self.mode).strip().lower())
+        if m in VALID_SANDBOX_MODES:
+            self.mode = m  # type: ignore[assignment]
+        if not self._probe:
+            self.refresh()
+
+    def refresh(self, *, which_fn=shutil.which, run_fn=subprocess.run, check_docker: bool = True) -> dict[str, Any]:
+        self._probe = detect_backends(
+            platform_name=self.platform_name, workspace_root=self.workspace_root,
+            which_fn=which_fn, run_fn=run_fn, check_docker=check_docker,
+        )
+        return self._probe
+
+    @property
+    def os(self) -> str:
+        return self._probe["os"]
+
+    @property
+    def active_backend(self) -> str:
+        """Resolve which concrete backend will wrap commands for the current mode."""
+        b = self._probe.get("backends", {})
+        if self.mode == "off":
+            return "off"
+        if self.mode == "workspace":
+            return "workspace"
+        if self.mode == "gvisor":
+            return "gvisor" if b.get("gvisor", {}).get("executable") else self._probe["native_default"]
+        if self.mode == "microvm":
+            return "microvm" if b.get("microvm", {}).get("executable") else self._probe["native_default"]
+        if self.mode == "docker":
+            return "docker" if self._probe.get("docker_ready") else self._probe["native_default"]
+        if self.mode == "bubblewrap":
+            return "bwrap" if b.get("bwrap", {}).get("available") else self._probe["native_default"]
+        if self.mode == "seatbelt":
+            return "sandbox-exec" if b.get("sandbox-exec", {}).get("available") else self._probe["native_default"]
+        if self.mode == "os":
+            return self._probe["native_default"]
+        # mode == "auto": strongest available isolation automatically
+        if self._probe.get("gvisor_ready"):
+            return "gvisor"
+        if self._probe.get("microvm_auto_ready"):
+            return "microvm"
+        if self._probe.get("docker_ready"):
+            return "docker"
+        return self._probe["native_default"]
+
+    def set_mode(self, mode: str) -> str:
+        raw = mode.strip().lower()
+        m = _MODE_ALIASES.get(raw, raw)
+        if m not in VALID_SANDBOX_MODES:
+            raise ValueError(f"Sandbox mode must be one of: {', '.join(VALID_SANDBOX_MODES)}")
+        b = self._probe.get("backends", {})
+        if m == "gvisor" and not b.get("gvisor", {}).get("executable"):
+            self.refresh()
+            b = self._probe["backends"]
+            if not b.get("gvisor", {}).get("executable"):
+                detail = b.get("gvisor", {}).get("detail", "unavailable")
+                raise RuntimeError(f"gVisor sandbox unavailable ({detail}).")
+        elif m == "microvm" and not b.get("microvm", {}).get("executable"):
+            self.refresh()
+            b = self._probe["backends"]
+            if not b.get("microvm", {}).get("executable"):
+                detail = b.get("microvm", {}).get("detail", "unavailable")
+                raise RuntimeError(f"microVM sandbox unavailable ({detail}).")
+        elif m == "docker" and not self._probe.get("docker_ready"):
+            self.refresh()
+            if not self._probe.get("docker_ready"):
+                detail = self._probe["backends"]["docker"]["detail"]
+                raise RuntimeError(f"Docker sandbox unavailable ({detail}). Start Docker or use /sandbox os.")
+        elif m == "bubblewrap" and not b.get("bwrap", {}).get("available"):
+            self.refresh()
+            b = self._probe["backends"]
+            if not b.get("bwrap", {}).get("available"):
+                detail = b.get("bwrap", {}).get("detail", "unavailable")
+                raise RuntimeError(f"Bubblewrap (bwrap) unavailable ({detail}).")
+        elif m == "seatbelt" and not b.get("sandbox-exec", {}).get("available"):
+            self.refresh()
+            b = self._probe["backends"]
+            if not b.get("sandbox-exec", {}).get("available"):
+                detail = b.get("sandbox-exec", {}).get("detail", "unavailable")
+                raise RuntimeError(f"Apple Seatbelt (sandbox-exec) unavailable ({detail}).")
+        self.mode = m  # type: ignore[assignment]
+        return self.active_backend
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "os": self.os,
+            "mode": self.mode,
+            "active": self.active_backend,
+            "allow_network": self.allow_network,
+            "docker_image": self.docker_image,
+            "workspace_root": self._probe.get("workspace_root", ""),
+            "backends": self._probe["backends"],
+        }
+
+    def _docker_container_args(
+        self, command: str, resolved_root: Path, *, kind: Literal["bash", "powershell"],
+        runtime: str | None = None,
+    ) -> list[str]:
+        docker_args = ["docker", "run", "--rm", "-i"]
+        if runtime:
+            docker_args.extend(["--runtime", runtime])
+        docker_args.extend([
+            "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--pids-limit", "128",
+            "--memory", "1g",
+            "-v", f"{resolved_root}:/workspace:rw",
+            "-w", "/workspace",
+        ])
+        if not self.allow_network:
+            docker_args.extend(["--network", "none"])
+        docker_args.append(self.docker_image)
+        if kind == "powershell":
+            docker_args.extend(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command])
+        else:
+            docker_args.extend(["sh", "-c", command])
+        return docker_args
+
+    def prepare(self, command: str, root: Path, *, kind: Literal["bash", "powershell"] = "bash",
+                ps_exe: str | None = None) -> PreparedCommand:
+        """Wrap a shell command for the active sandbox backend."""
+        backend = self.active_backend
+        resolved_root = Path(root).resolve()
+
+        if backend == "off":
+            if kind == "powershell":
+                return PreparedCommand(args=self._ps_argv(command, ps_exe), shell=False,
+                                       cwd=resolved_root, env=None, backend="off")
+            return PreparedCommand(args=command, shell=True, cwd=resolved_root, env=None, backend="off")
+
+        clean_env = scrub_env()
+        backends = self._probe.get("backends", {})
+
+        if backend == "gvisor":
+            rt = backends.get("gvisor", {}).get("runtime") or "runsc"
+            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt)
+            return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="gvisor")
+
+        if backend == "microvm":
+            mv = backends.get("microvm", {})
+            engine = mv.get("engine", "")
+            if engine == "kata":
+                rt = mv.get("runtime") or "kata"
+                args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt)
+                return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="microvm")
+            if engine == "custom":
+                tmpl = mv.get("path", "")
+                rendered = tmpl.replace("{root}", str(resolved_root)).replace("{cmd}", command)
+                return PreparedCommand(args=shlex.split(rendered), shell=False,
+                                       cwd=resolved_root, env=clean_env, backend="microvm")
+            if engine == "lima":
+                exe = mv["path"] if mv.get("source") in ("workspace", "home") else "limactl"
+                inst = os.environ.get("SWAX_LIMA_INSTANCE", "default")
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                return PreparedCommand(
+                    args=[exe, "shell", "--workdir", str(resolved_root), inst, "--", *inner],
+                    shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
+                )
+            if engine == "multipass":
+                exe = mv["path"] if mv.get("source") in ("workspace", "home") else "multipass"
+                inst = os.environ.get("SWAX_MULTIPASS_INSTANCE", "primary")
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                return PreparedCommand(
+                    args=[exe, "exec", inst, "--", *inner],
+                    shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
+                )
+            if engine == "wsl":
+                exe = mv["path"] if mv.get("source") in ("workspace", "home") else "wsl"
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                return PreparedCommand(
+                    args=[exe, "--cd", str(resolved_root), "--", *inner],
+                    shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
+                )
+
+        if backend == "docker":
+            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=None)
+            return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="docker")
+
+        if backend == "sandbox-exec":
+            sb_info = backends.get("sandbox-exec", {})
+            exe = sb_info["path"] if sb_info.get("source") in ("workspace", "home") else "sandbox-exec"
+            profile = _seatbelt_profile(resolved_root, self.allow_network)
+            inner = self._ps_argv(command, ps_exe) if kind == "powershell" else ["/bin/sh", "-c", command]
+            return PreparedCommand(args=[exe, "-p", profile, *inner], shell=False,
+                                   cwd=resolved_root, env=clean_env, backend="sandbox-exec")
+
+        if backend == "bwrap":
+            bw_info = backends.get("bwrap", {})
+            exe = bw_info["path"] if bw_info.get("source") in ("workspace", "home") else "bwrap"
+            bwrap_args = [
+                exe,
+                "--ro-bind", "/", "/",
+                "--bind", str(resolved_root), str(resolved_root),
+                "--tmpfs", "/tmp",
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--chdir", str(resolved_root),
+                "--die-with-parent",
+                "--new-session",
+            ]
+            if not self.allow_network:
+                bwrap_args.append("--unshare-net")
+            inner = self._ps_argv(command, ps_exe) if kind == "powershell" else ["/bin/sh", "-c", command]
+            return PreparedCommand(args=[*bwrap_args, "--", *inner], shell=False,
+                                   cwd=resolved_root, env=clean_env, backend="bwrap")
+
+        if backend == "firejail":
+            fj_args = ["firejail", "--quiet", "--noprofile", f"--whitelist={resolved_root}"]
+            if not self.allow_network:
+                fj_args.append("--net=none")
+            inner = self._ps_argv(command, ps_exe) if kind == "powershell" else ["/bin/sh", "-c", command]
+            return PreparedCommand(args=[*fj_args, "--", *inner], shell=False,
+                                   cwd=resolved_root, env=clean_env, backend="firejail")
+
+        if backend == "unshare":
+            u_args = ["unshare", "--user", "--map-root-user"]
+            if not self.allow_network:
+                u_args.append("--net")
+            inner = self._ps_argv(command, ps_exe) if kind == "powershell" else ["/bin/sh", "-c", command]
+            return PreparedCommand(args=[*u_args, "--", *inner], shell=False,
+                                   cwd=resolved_root, env=clean_env, backend="unshare")
+
+        # win-job or workspace fallback: run directly in workspace root with scrubbed env
+        # (local.py attaches a Win32 Job Object on Windows for kernel-level tree termination)
+        if kind == "powershell":
+            return PreparedCommand(args=self._ps_argv(command, ps_exe), shell=False,
+                                   cwd=resolved_root, env=clean_env, backend=backend)
+        return PreparedCommand(args=command, shell=True, cwd=resolved_root, env=clean_env, backend=backend)
+
+    @staticmethod
+    def _ps_argv(script: str, ps_exe: str | None) -> list[str]:
+        exe = ps_exe or shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        wrapped = (
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$ErrorActionPreference = 'Continue'; "
+            + script
+        )
+        return [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped]

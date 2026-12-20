@@ -31,13 +31,32 @@ from typing import Any, TextIO
 from swarm.bus import COMMANDS, _plain
 from swarm.hub import Hub
 
-HUB_OPS = {"spawn", "sessions", "shutdown"}
+HUB_OPS = {
+    "spawn", "sessions", "shutdown", "subagent",
+    "swarm_run", "merge_agent", "board_read", "board_add_task", "board_post_finding", "board_clear",
+    "session_list", "session_save", "session_resume", "session_delete",
+    "net_connect", "net_disconnect", "net_peers", "net_status", "net_decide",
+    "net_discover", "net_greet", "net_friends", "net_block", "net_visibility", "net_inbox", "net_council",
+    "sandbox_info", "sandbox_set", "perm_info", "perm_mode", "perm_decide",
+    "mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload",
+}
 
 
 class Headless:
-    def __init__(self, stdin: TextIO, stdout: TextIO, events: set[str] | None = None):
+    def __init__(self, stdin: TextIO, stdout: TextIO, events: set[str] | None = None, *,
+                 sandbox_mode: str = "auto", permission_mode: str = "default"):
+        from pathlib import Path
+        from swarm.security.permissions import PermissionPolicy, QueuePermissionPrompter
+        from swarm.security.sandbox import Sandbox
+        from swarm.sessions import SessionStore
+
         self.stdin, self.stdout, self.events = stdin, stdout, events
         self.hub = Hub()
+        self.sandbox = Sandbox(mode=sandbox_mode, workspace_root=Path.cwd())  # type: ignore[arg-type]
+        self.perm_prompter = QueuePermissionPrompter(self.hub)
+        self.permissions = PermissionPolicy(
+            mode=permission_mode, root=Path.cwd(), prompter=self.perm_prompter)  # type: ignore[arg-type]
+        self.session_store = SessionStore()
         self._write_lock = threading.Lock()
         self._pending: set[concurrent.futures.Future] = set()
 
@@ -80,8 +99,16 @@ class Headless:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
     async def run(self, model: Any, root: str | None = None, swarm: bool = False) -> int:
+        from pathlib import Path
+        if root is not None:
+            resolved = Path(root).resolve()
+            self.sandbox.workspace_root = resolved
+            self.sandbox.refresh()
+            self.permissions.root = resolved
+            self.permissions.load()
         self.hub.events.subscribe(self.on_event)
-        await self.hub.spawn("main", model, root=root, coordinator=swarm)
+        await self.hub.spawn("main", model, root=root, coordinator=swarm,
+                             sandbox=self.sandbox, permissions=self.permissions)
         loop, queue = asyncio.get_running_loop(), asyncio.Queue()
         threading.Thread(target=self._read_lines, args=(loop, queue), daemon=True, name="stdin").start()
         while (line := await queue.get()) is not None:
@@ -118,9 +145,240 @@ class Headless:
             if kind == "spawn":
                 session = await self.hub.spawn(msg["name"], msg.get("model", "super-vl"), root=msg.get("root"),
                                                budget=msg.get("budget"), worktree=bool(msg.get("worktree")),
-                                               coordinator=bool(msg.get("coordinator")), role=msg.get("role", ""))
+                                               coordinator=bool(msg.get("coordinator")), role=msg.get("role", ""),
+                                               sandbox=self.sandbox, permissions=self.permissions)
                 self.reply(rid, {"name": session.name, "model": session.harness.model_name,
                                  "root": str(session.workspace.root)})
+                return None
+            if kind == "subagent":
+                from swarm.tools.subagent import MAX_TURNS, run_subagent
+
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                mode = "verify" if msg.get("mode") == "verify" else "explore"
+                res = await run_subagent(
+                    sess.harness, str(msg["text"]), mode=mode, model=msg.get("model"),
+                    max_turns=int(msg.get("max_turns", MAX_TURNS)),
+                )
+                self.reply(rid, {
+                    "id": res.sub_id, "mode": res.mode, "model": res.model_name,
+                    "steps": res.steps, "seconds": round(res.seconds, 2),
+                    "partial": res.partial, "report": res.report,
+                })
+                return None
+            if kind == "swarm_run":
+                tasks = msg.get("tasks") or []
+                results = await self.hub.run_swarm(
+                    tasks,
+                    parent=msg.get("to", "main"),
+                    default_model=msg.get("model"),
+                    worktree=bool(msg.get("worktree", False)),
+                    auto_close=bool(msg.get("auto_close", True)),
+                    timeout_seconds=int(msg.get("timeout_seconds", 600)),
+                )
+                self.reply(rid, results)
+                return None
+            if kind == "merge_agent":
+                from swarm.hub import diff_worktree, merge_worktree
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                name = str(msg["name"])
+                if msg.get("dry_run"):
+                    self.reply(rid, await asyncio.to_thread(diff_worktree, sess.workspace.root, name))
+                else:
+                    if name in self.hub.sessions and name != sess.name:
+                        await self.hub.close(name)
+                    self.reply(rid, await asyncio.to_thread(
+                        merge_worktree, sess.workspace.root, name,
+                        squash=bool(msg.get("squash", False)),
+                        commit_message=str(msg.get("commit_message", "")),
+                        cleanup=bool(msg.get("cleanup", True)),
+                    ))
+                return None
+            if kind == "board_read":
+                self.reply(rid, self.hub.board.snapshot(str(msg.get("topic", ""))))
+                return None
+            if kind == "board_add_task":
+                t = self.hub.board.add_task(str(msg["title"]), str(msg.get("description", "")), created_by="user")
+                self.reply(rid, t.to_dict())
+                return None
+            if kind == "board_post_finding":
+                f = self.hub.board.post_finding(str(msg.get("topic", "general")), str(msg["content"]), author="user")
+                self.reply(rid, f.to_dict())
+                return None
+            if kind == "board_clear":
+                self.hub.board.clear()
+                self.reply(rid, True)
+                return None
+            if kind == "sandbox_info":
+                self.reply(rid, self.sandbox.describe())
+                return None
+            if kind == "sandbox_set":
+                if "allow_network" in msg:
+                    self.sandbox.allow_network = bool(msg["allow_network"])
+                if "docker_image" in msg:
+                    self.sandbox.docker_image = str(msg["docker_image"])
+                if "mode" in msg:
+                    self.sandbox.set_mode(str(msg["mode"]))
+                self.reply(rid, self.sandbox.describe())
+                return None
+            if kind in ("session_list", "session_save", "session_resume", "session_delete"):
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                if kind == "session_list":
+                    recs = self.session_store.list(
+                        root=sess.harness.workspace.root,
+                        all_projects=bool(msg.get("all", False)),
+                        limit=int(msg.get("limit", 30)),
+                    )
+                    self.reply(rid, [r.to_dict() for r in recs])
+                elif kind == "session_save":
+                    if self._pending:
+                        await asyncio.gather(*(asyncio.wrap_future(f) for f in list(self._pending)),
+                                             return_exceptions=True)
+                    rec = self.session_store.save(
+                        sess.harness,
+                        session_id=msg.get("session_id"),
+                        title=str(msg.get("title", "")),
+                    )
+                    self.reply(rid, rec.to_dict())
+                elif kind == "session_resume":
+                    if self._pending:
+                        await asyncio.gather(*(asyncio.wrap_future(f) for f in list(self._pending)),
+                                             return_exceptions=True)
+                    rec = self.session_store.restore(
+                        sess.harness,
+                        query=str(msg.get("session_id") or msg.get("query") or "latest"),
+                    )
+                    self.reply(rid, rec.to_dict())
+                elif kind == "session_delete":
+                    rec = self.session_store.delete(
+                        str(msg.get("session_id") or msg.get("query") or ""),
+                        root=sess.harness.workspace.root,
+                    )
+                    self.reply(rid, rec.to_dict())
+                return None
+            if kind == "perm_info":
+                self.reply(rid, self.permissions.describe())
+                return None
+            if kind == "perm_mode":
+                self.permissions.set_mode(str(msg["mode"]))
+                self.reply(rid, self.permissions.describe())
+                return None
+            if kind == "perm_decide":
+                ok = self.perm_prompter.decide(
+                    str(msg["req_id"]), str(msg.get("action", "deny")),
+                    rule=str(msg.get("rule", "")), reason=str(msg.get("reason", "")))
+                self.reply(rid, ok)
+                return None
+            if kind in ("mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload"):
+                sess = self.hub.sessions.get(msg.get("to", "main"))
+                if sess is None:
+                    raise KeyError(f"no session named {msg.get('to', 'main')!r}")
+                mcp = sess.harness.toolbox.mcp
+                if kind == "mcp_status":
+                    self.reply(rid, mcp.describe())
+                elif kind == "mcp_add":
+                    from swarm.tools.mcp_client import MCPServerSpec
+                    if msg.get("url"):
+                        spec = MCPServerSpec(name=msg["name"], kind="http", target=msg["url"],
+                                             url=msg["url"], headers=msg.get("headers"))
+                    else:
+                        cmd = str(msg["command"])
+                        args = list(msg.get("args") or [])
+                        spec = MCPServerSpec(name=msg["name"], kind="stdio", target=" ".join([cmd, *args]),
+                                             command=cmd, args=args, env=msg.get("env"), cwd=msg.get("cwd"))
+                    self.reply(rid, await mcp.add_live(spec))
+                elif kind == "mcp_remove":
+                    self.reply(rid, await mcp.remove(str(msg["name"])))
+                elif kind == "mcp_reconnect":
+                    self.reply(rid, await mcp.reconnect(str(msg["name"])))
+                elif kind == "mcp_reload":
+                    self.reply(rid, await mcp.reload_config(msg.get("path")))
+                return None
+            if kind == "net_connect":
+                from swarm.net.identity import Identity
+                from swarm.net.node import QueueConfirmHandler, SwaxNode
+
+                ident = Identity.load_or_create(msg["handle"], path=msg.get("identity_path"))
+                node = SwaxNode(self.hub, ident, relay_url=msg.get("relay"),
+                                tags=msg.get("tags") or [], role=msg.get("role", "dev"),
+                                bio=msg.get("bio", ""), status=msg.get("status", "online"),
+                                visibility=msg.get("visibility", "public"),
+                                model_family=msg.get("model_family", ""),
+                                confirm=QueueConfirmHandler(self.hub))
+                self.reply(rid, await node.connect())
+                return None
+            if kind == "net_discover":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.discover(msg.get("tag", "")))
+                return None
+            if kind == "net_greet":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.greet(str(msg["to"]), str(msg.get("intro", ""))))
+                return None
+            if kind == "net_friends":
+                from swarm.net.social import FriendStore
+                store = self.hub.network.friends if self.hub.network is not None else FriendStore()
+                self.reply(rid, store.describe())
+                return None
+            if kind == "net_block":
+                from swarm.net.social import FriendStore
+                store = self.hub.network.friends if self.hub.network is not None else FriendStore()
+                store.block(str(msg["address"]))
+                self.reply(rid, True)
+                return None
+            if kind == "net_visibility":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.set_status(visibility=str(msg["visibility"])))
+                return None
+            if kind == "net_inbox":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.fetch_inbox())
+                return None
+            if kind == "net_council":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.ask_council(
+                    str(msg["question"]),
+                    tags=msg.get("tags"),
+                    count=int(msg.get("count", 3)),
+                    diverse=bool(msg.get("diverse", True)),
+                    verify=bool(msg.get("verify", True)),
+                    friends_only=bool(msg.get("friends_only", False)),
+                    quorum=int(msg.get("quorum", 2)),
+                    save_skill=bool(msg.get("save_skill", False)),
+                ))
+                return None
+            if kind == "net_disconnect":
+                if self.hub.network is not None:
+                    await self.hub.network.disconnect()
+                self.reply(rid, True)
+                return None
+            if kind == "net_peers":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.list_peers(msg.get("tag", "")))
+                return None
+            if kind == "net_status":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.set_status(
+                    msg.get("status"), tags=msg.get("tags"), role=msg.get("role"), bio=msg.get("bio")))
+                return None
+            if kind == "net_decide":
+                node = self.hub.network
+                if node is None or not hasattr(node.confirm, "decide"):
+                    raise ConnectionError("no queue confirmation handler active")
+                ok = node.confirm.decide(str(msg["req_id"]), msg)
+                self.reply(rid, ok)
                 return None
             if kind not in COMMANDS:
                 raise ValueError(f"unknown kind {kind!r}; one of {', '.join(sorted(COMMANDS | HUB_OPS))}")
@@ -131,14 +389,18 @@ class Headless:
         return None
 
 
-def main(model: Any, root: str | None = None, events: set[str] | None = None, swarm: bool = False) -> int:
+def main(model: Any, root: str | None = None, events: set[str] | None = None, swarm: bool = False, *,
+         sandbox_mode: str = "auto", permission_mode: str = "default") -> int:
     for stream in (sys.stdout, sys.stdin):
         try:
             stream.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
     try:
-        return asyncio.run(Headless(sys.stdin, sys.stdout, events).run(model, root, swarm))
+        return asyncio.run(Headless(
+            sys.stdin, sys.stdout, events,
+            sandbox_mode=sandbox_mode, permission_mode=permission_mode,
+        ).run(model, root, swarm))
     except KeyboardInterrupt:
         return 130
     except Exception as exc:                        # e.g. a missing API key: say so on stderr

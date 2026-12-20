@@ -127,11 +127,41 @@ def cmd_spawn(arg):
 def cmd_agents(_):
     rows = []
     for s in runner.hub.sessions.values():
+        if s.sandboxed:
+            continue
         active = s.harness.ce.todos.active_form()
         state = ("working" + (f": {active}" if active else "")) if s.busy else f"idle {s.last_outcome}".strip()
         rows.append({"name": s.name + (" (you talk to it)" if s.name == "main" else ""),
                      "model": s.harness.model_name, "state": state, "root": str(s.workspace.root)})
     ui.show_agents(rows)
+
+
+def cmd_nodes(_):
+    local_sessions = []
+    for s in runner.hub.sessions.values():
+        if s.sandboxed:
+            continue
+        active = s.harness.ce.todos.active_form()
+        state = ("working: " + active) if (s.busy and active) else ("working" if s.busy else f"idle ({s.last_outcome or 'ready'})")
+        local_sessions.append({
+            "name": s.name,
+            "model": s.harness.model_name,
+            "busy": s.busy,
+            "state": state,
+            "root": str(s.workspace.root),
+            "coordinator": "agents" in s.harness.toolbox.sources,
+            "worktree": ".agent" in s.workspace.root.parts and "worktrees" in s.workspace.root.parts,
+        })
+    net_info, peers = None, []
+    node = runner.network
+    if node is not None and node.connected:
+        net_info = {"connected": True, "address": node.identity.address, "role": node.role,
+                    "status": node.status, "relay": node.relay_url, "tags": node.tags}
+        try:
+            peers = runner.net_peers()
+        except Exception:
+            peers = []
+    ui.show_nodes(local_sessions, net_info=net_info, peers=peers)
 
 
 TO_KINDS = {"/steer": "steer", "/btw": "btw", "/followup": "followup", "/stop": "stop"}
@@ -174,6 +204,763 @@ def cmd_close(arg):
         ui.error(str(exc))
 
 
+def cmd_swarm(arg):
+    """Launch N parallel workers in one shot!
+
+    Usage: /swarm [--worktree] [--keep-open] [--model <spec>] <task1> | <task2> [| <task3> ...]
+    Optional worker naming: /swarm --worktree api: build /health | tests: write health tests
+    """
+    raw = arg.strip()
+    if not raw:
+        ui.info(
+            "Run parallel workers in one shot:\n"
+            "  /swarm <task 1> | <task 2> | <task 3>\n"
+            "  /swarm --worktree api: add auth route | tests: write auth tests\n"
+            "  /swarm --model ollama:qwen3:8b audit security | check perf\n"
+            "Tip: Start swax with `swax --swarm` to let the lead LLM call `swarm_run` & `merge_agent` autonomously."
+        )
+        return
+    worktree = False
+    auto_close = True
+    model = None
+    tokens = raw.split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--worktree":
+            worktree = True
+            idx += 1
+        elif tok == "--keep-open":
+            auto_close = False
+            idx += 1
+        elif tok == "--model" and idx + 1 < len(tokens):
+            model = tokens[idx + 1]
+            idx += 2
+        else:
+            break
+    body = " ".join(tokens[idx:]).strip()
+    chunks = [c.strip() for c in body.split("|") if c.strip()]
+    if not chunks:
+        ui.warn("Provide at least one task separated by `|`, e.g. `/swarm audit auth | check tests`.")
+        return
+
+    tasks = []
+    for n, chunk in enumerate(chunks, 1):
+        name = f"worker{n}"
+        task_text = chunk
+        if ":" in chunk:
+            maybe_name, _, rest_text = chunk.partition(":")
+            cand = maybe_name.strip()
+            if cand and " " not in cand and len(cand) <= 20 and rest_text.strip():
+                name, task_text = cand, rest_text.strip()
+        tasks.append({"name": name, "task": task_text})
+
+    ui.info(f"[magenta]Launching {len(tasks)} parallel worker(s)[/]" + (" (git worktrees)" if worktree else "") + "…")
+    try:
+        results = runner.run_swarm(tasks, worktree=worktree, model=model, auto_close=auto_close)
+    except Exception as exc:
+        ui.error(f"Swarm error: {exc}")
+        return
+    ui.show_swarm_results(results)
+
+
+def cmd_merge(arg):
+    """Preview or safely merge a helper agent's git worktree branch (`swax/<name>`) into main.
+
+    Usage: /merge <agent> [--dry-run | --diff] [--squash] [--keep]
+    """
+    words = arg.split()
+    if not words:
+        ui.warn("Usage: /merge <agent> [--dry-run | --diff] [--squash] [--keep]")
+        return
+    name = words[0].strip()
+    flags = {w.lower() for w in words[1:]}
+    dry_run = bool(flags & {"--dry-run", "--diff", "diff", "preview"})
+    squash = "--squash" in flags
+    cleanup = "--keep" not in flags
+
+    if dry_run:
+        try:
+            info = runner.diff_agent(name)
+        except Exception as exc:
+            ui.error(str(exc))
+            return
+        lines = [f"[bold cyan]Branch {info['branch']}[/]"]
+        if info["commits"]:
+            lines.append("Commits:\n" + "\n".join(f"  · {c}" for c in info["commits"]))
+        if info["dirty"]:
+            lines.append("Uncommitted edits:\n" + "\n".join(f"  · {d}" for d in info["dirty"]))
+        if info["stat"]:
+            lines.append(info["stat"])
+        if info["diff"]:
+            lines.append(info["diff"])
+        ui.info("\n\n".join(lines))
+        return
+
+    try:
+        res = runner.merge_agent(name, squash=squash, cleanup=cleanup)
+    except Exception as exc:
+        ui.error(f"Merge failed: {exc}")
+        return
+    if not res["merged"]:
+        ui.info(f"Branch {res['branch']} had no new commits to merge." + (" Cleaned up." if res["cleaned"] else ""))
+        return
+    how = "Squashed" if res["squash"] else "Merged"
+    tail = " (worktree + branch cleaned up)" if res["cleaned"] else f" (branch {res['branch']} kept)"
+    ui.ok(f"{how} {len(res['commits'])} commit(s) from {res['branch']} into main{tail}.")
+
+
+def cmd_board(arg):
+    """Inspect or write to the shared Swarm Blackboard.
+
+    Usage: /board [add <title> | post <topic> <note> | clear]
+    """
+    board = runner.hub.board
+    words = arg.split()
+    if not words:
+        ui.show_board(board.snapshot())
+        return
+    sub = words[0].lower()
+    if sub == "add" and len(words) >= 2:
+        task = board.add_task(" ".join(words[1:]), created_by="user")
+        ui.ok(f"Added board task {task.task_id}: {task.title}")
+        return
+    if sub == "post" and len(words) >= 3:
+        finding = board.post_finding(words[1], " ".join(words[2:]), author="user")
+        ui.ok(f"Posted {finding.finding_id} [{finding.topic}] to swarm board.")
+        return
+    if sub == "clear":
+        board.clear()
+        ui.ok("Cleared swarm board.")
+        return
+    ui.warn("Usage: /board [add <title> | post <topic> <note> | clear]")
+
+
+def cmd_rewind(arg):
+    """Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]"""
+    cp = runner.checkpoints
+    words = arg.split()
+    if not words or words[0].lower() == "list":
+        recs = cp.list()
+        if not recs:
+            ui.info("No checkpoints yet. One is captured automatically before each turn, or run `/rewind save [label]`.")
+            return
+        for r in recs[:15]:
+            ui.info(f"  [bold cyan]{r.cp_id}[/] · {r.label} · {r.file_count} files · {r.message_count} msgs · {r.created_at}")
+        ui.info("[dim]Restore with `/rewind <cp_id>` or preview changes with `/rewind diff <cp_id>`[/]")
+        return
+    sub = words[0].lower()
+    rest = " ".join(words[1:]).strip()
+    if sub == "save":
+        rec = cp.create(runner.harness, label=rest or "manual")
+        ui.ok(f"Saved checkpoint {rec.cp_id} ({rec.file_count} files, {rec.message_count} msgs).")
+        return
+    if sub == "diff":
+        try:
+            d = cp.diff(rest or "latest")
+        except FileNotFoundError as exc:
+            ui.warn(str(exc))
+            return
+        ui.info(f"Diff vs {d['cp_id']} ({d['label']}):\n"
+                f"  added since:    {', '.join(d['added_since']) or '(none)'}\n"
+                f"  modified since: {', '.join(d['modified_since']) or '(none)'}\n"
+                f"  deleted since:  {', '.join(d['deleted_since']) or '(none)'}")
+        return
+    try:
+        res = cp.rewind(words[0], runner.harness)
+        ui.ok(f"Rewound to {res['cp_id']} ({res['label']}): "
+              f"restored {res['files_restored']} file(s), removed {res['files_removed']} new file(s), "
+              f"history={res['message_count']} msgs.")
+    except FileNotFoundError as exc:
+        ui.warn(str(exc))
+
+
+def cmd_remember(arg):
+    """Save a durable project (or --global) memory rule loaded automatically in future sessions."""
+    from swarm.context import memory as _memory
+
+    words = arg.split()
+    global_scope = False
+    if words and words[0] == "--global":
+        global_scope = True
+        words = words[1:]
+    rule = " ".join(words).strip()
+    if not rule:
+        ui.warn("Usage: /remember [--global] <rule or convention to remember>")
+        return
+    path = _memory.remember(runner.harness.workspace.root, rule, global_scope=global_scope)
+    scope = "global" if global_scope else "project"
+    ui.ok(f"Saved {scope} memory -> {path}")
+
+
+def cmd_memory(arg):
+    """Inspect or forget durable memories: /memory [list | forget <idx|text> | path]"""
+    from swarm.context import memory as _memory
+
+    root = runner.harness.workspace.root
+    words = arg.split()
+    if not words or words[0].lower() == "list":
+        mem = _memory.list_memories(root)
+        if not mem["project"] and not mem["global"]:
+            ui.info("No saved memories yet. Use `/remember <rule>` or create `SWAX.md` in your repo root.")
+            return
+        if mem["project"]:
+            ui.info("[bold cyan]Project memories:[/]")
+            for idx, item in enumerate(mem["project"], 1):
+                ui.info(f"  {idx}. {item}")
+        if mem["global"]:
+            ui.info("[bold magenta]Global memories:[/]")
+            for idx, item in enumerate(mem["global"], 1):
+                ui.info(f"  {idx}. {item}")
+        return
+    sub = words[0].lower()
+    rest = " ".join(words[1:]).strip()
+    if sub == "forget" and rest:
+        g = rest.startswith("--global ")
+        q = rest[9:].strip() if g else rest
+        ok = _memory.forget_memory(root, q, global_scope=g)
+        ui.ok("Memory removed.") if ok else ui.warn(f"No memory matching {q!r}.")
+        return
+    if sub in ("path", "paths"):
+        ui.info(f"Project memory: {_memory.project_memory_path(root)}\nGlobal memory:  {_memory.global_memory_path()}")
+        return
+    ui.warn("Usage: /memory [list | forget [--global] <idx|text> | path]")
+
+
+def cmd_hooks(arg):
+    """Inspect or reload lifecycle hooks (.agent/hooks.json & ~/.swax/hooks.json)."""
+    hm = runner.harness.hooks
+    if hm is None:
+        ui.info("Hooks are disabled in sandboxed mode.")
+        return
+    sub = arg.strip().lower()
+    if sub == "reload":
+        n = hm.reload()
+        ui.ok(f"Reloaded {n} lifecycle hook(s).")
+        return
+    rows = hm.describe()
+    if not rows:
+        ui.info("No lifecycle hooks configured. Add `.agent/hooks.json` or `~/.swax/hooks.json` "
+                "(events: PreToolUse, PostToolUse, PostEdit, OnTurnDone, OnSwarmDone, OnPoPVVerified).")
+        return
+    for r in rows:
+        blk = " [red][block][/]" if r["block_on_fail"] else ""
+        ui.info(f"  [bold cyan]{r['event']}[/] ({r['matcher']}){blk} -> {r['command']}")
+
+
+def cmd_web(arg):
+    """Start or stop the Live Web Mission Control Cockpit (`http://127.0.0.1:8787`)."""
+    words = arg.split()
+    sub = words[0].lower() if words else "start"
+    if sub == "stop":
+        ui.ok("Stopped Web Mission Control.") if runner.stop_web() else ui.info("Web Mission Control is not running.")
+        return
+    if sub == "status":
+        wc = runner.web_cockpit
+        ui.info(f"Web Mission Control running at {wc.url}" if wc else "Web Mission Control is not running. Use `/web start`.")
+        return
+    port = int(words[1]) if len(words) >= 2 and words[1].isdigit() else 8787
+    try:
+        url = runner.start_web(port=port)
+        ui.ok(f"Web Mission Control live at {url}")
+    except Exception as exc:
+        ui.error(f"Could not start Web Mission Control: {exc}")
+
+
+def cmd_autopilot(arg):
+    """Guided autonomous pipeline: Spec -> Parallel Swarm -> Verify Subagent -> Optional PoPV Peer Review.
+
+    Usage: /autopilot [--worktree] [--verify-peers] <goal>
+    """
+    words = arg.split()
+    worktree = "--worktree" in words
+    verify_peers = "--verify-peers" in words
+    goal = " ".join(w for w in words if w not in ("--worktree", "--verify-peers")).strip()
+    if not goal:
+        ui.warn("Usage: /autopilot [--worktree] [--verify-peers] <goal>")
+        return
+    runner.checkpoints.create(runner.harness, label=f"autopilot: {goal[:48]}")
+    t = runner.hub.board.add_task(f"Autopilot goal: {goal[:72]}", goal, created_by="user")
+    ui.info(f"[bold magenta]⚡ Autopilot started[/] (checkpoint saved · board task {t.task_id})")
+    guidance = (
+        f"AUTOPILOT GOAL: {goal}\n\n"
+        "Follow this structured pipeline:\n"
+        "1. Call `repo_map` / `task` to understand the codebase quickly and lay out your plan with `write_todos`.\n"
+        + ("2. Execute independent coding subtasks in parallel using `swarm_run(..., worktree=True)` and review/merge with `merge_agent`.\n"
+           if worktree and runner.swarm else "2. Implement the changes cleanly step by step.\n")
+        + "3. Run verification using `task(description='Run tests and report any failures', mode='verify')` until green.\n"
+        + ("4. Ask the Swax Network peers for a review if connected.\n" if verify_peers else "")
+        + "5. Summarize changed files, verification results, and remaining risks."
+    )
+    start_task(guidance)
+
+
+def cmd_net(arg):
+    from swarm.net.identity import list_shared_skills
+
+    words = arg.split()
+    sub = words[0].lower() if words else "status"
+    rest = words[1:]
+
+    if sub == "on":
+        if not rest:
+            ui.warn("Usage: /net on <handle> [tag1,tag2] [--senior] [--discoverable] [--relay ws://...] [--no-popup]")
+            return
+        handle = rest[0]
+        relay_url, tags, role, popup, visibility = None, [], "dev", True, "private"
+        i = 1
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--senior":
+                role = "senior"
+            elif tok == "--discoverable":
+                visibility = "public"
+            elif tok == "--fof":
+                visibility = "friends-of-friends"
+            elif tok == "--no-popup":
+                popup = False
+            elif tok == "--relay" and i + 1 < len(rest):
+                relay_url = rest[i + 1]
+                i += 1
+            elif not tok.startswith("--"):
+                tags += [t.strip().lower() for t in tok.split(",") if t.strip()]
+            i += 1
+        try:
+            info = runner.net_connect(handle, relay_url=relay_url, tags=tags, role=role,
+                                      visibility=visibility, popup=popup)
+            mode = "desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else "CLI /net fallback"
+            inbox_note = f" · {info['inbox_count']} offline msg(s) (/net inbox)" if info.get("inbox_count") else ""
+            ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
+                  f"· {info['peers_online']} online{inbox_note}")
+        except Exception as exc:
+            ui.error(f"Could not join Swax Network: {exc}")
+        return
+
+    if sub == "off":
+        if runner.net_disconnect():
+            ui.ok("Disconnected from Swax Network.")
+        else:
+            ui.info("Not connected to Swax Network.")
+        return
+
+    if sub == "skills":
+        ui.show_shared_skills(list_shared_skills())
+        return
+
+    if sub == "peers":
+        tag = rest[0] if rest else ""
+        try:
+            peers = runner.net_peers(tag)
+            node = runner.network
+            ui.show_net_peers(node.identity.address, node.relay_url, node.status, peers)
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "status":
+        node = runner.network
+        if node is None or not node.connected:
+            ui.info("Swax Network: offline. Join with /net on <handle> [tags] [--senior] [--relay ws://...]")
+            return
+        if rest:
+            try:
+                runner.net_status(rest[0])
+                ui.ok(f"Swax Network status set to {rest[0]}.")
+            except Exception as exc:
+                ui.error(str(exc))
+            return
+        ui.info(f"Swax Network: [green]online[/] as [bold]{node.identity.address}[/] "
+                f"({node.role}, status={node.status}, tags={', '.join(node.tags) or 'general'}) -> {node.relay_url}")
+        return
+
+    if sub == "ask":
+        if len(rest) < 2:
+            ui.warn("Usage: /net ask <@handle|?tags> <question>")
+            return
+        to, question = rest[0], " ".join(rest[1:])
+        try:
+            fut = runner.net_ask(to, question)
+            def _done(f):
+                try:
+                    ui.show_answer(f.result())
+                except Exception as exc:
+                    ui.error(f"Swax Net ask failed: {exc}")
+            fut.add_done_callback(_done)
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub in ("approve", "draft", "decline", "reply"):
+        if not rest:
+            ui.warn(f"Usage: /net {sub} <req_id> [answer text]")
+            return
+        req_id = rest[0]
+        extra = " ".join(rest[1:]).strip()
+        if sub == "approve":
+            dec = {"approved": True, "answer": extra, "question": extra}
+        elif sub == "draft":
+            dec = {"action": "draft"}
+        elif sub == "reply":
+            dec = {"action": "manual", "answer": extra}
+        else:
+            dec = {"approved": False, "action": "decline"}
+        ok = runner.net_decide(req_id, dec)
+        ui.ok(f"Recorded '{sub}' for {req_id}.") if ok else ui.warn(f"No pending Swax Net request {req_id!r}.")
+        return
+
+    if sub == "discover":
+        tag = rest[0] if rest else ""
+        try:
+            peers = runner.net_discover(tag)
+            node = runner.network
+            ui.show_net_peers(node.identity.address, node.relay_url, f"{node.status} · {node.visibility}", peers)
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub in ("discoverable", "visibility"):
+        if not rest:
+            node = runner.network
+            ui.info(f"Current visibility: {node.visibility if node else 'disconnected'} "
+                    "(use /net discoverable on|off|fof)")
+            return
+        val = rest[0].lower()
+        vis = {"on": "public", "public": "public", "off": "private", "private": "private",
+               "fof": "friends-of-friends", "friends-of-friends": "friends-of-friends"}.get(val)
+        if not vis:
+            ui.warn("Usage: /net discoverable on | off | fof")
+            return
+        try:
+            runner.net_visibility(vis)
+            ui.ok(f"Swax Network visibility set to: {vis}.")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "greet":
+        if not rest:
+            ui.warn("Usage: /net greet @handle[#fp] [intro message]")
+            return
+        target = rest[0]
+        intro = " ".join(rest[1:]).strip()
+        try:
+            res = runner.net_greet(target, intro)
+            st = res.get("status")
+            if res.get("ok") and st == "accepted":
+                ui.ok(f"You and {res.get('from', target)} are now friends (keys pinned in ~/.swax/friends.json)!")
+            elif st == "queued_offline":
+                ui.info(f"{target} is offline — your signed greeting was queued in their E2EE inbox.")
+            else:
+                ui.warn(f"Greet to {target}: {res.get('reason') or st}")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "accept-friend" and rest:
+        ok = runner.net_decide(rest[0], {"accepted": True})
+        ui.ok(f"Accepted friend request {rest[0]}.") if ok else ui.warn(f"No pending request {rest[0]}.")
+        return
+
+    if sub == "friends":
+        node = runner.network
+        from swarm.net.social import FriendStore
+        store = node.friends if node is not None else FriendStore()
+        rows = store.describe()
+        if not rows:
+            ui.info("No friends yet. Run `/net discover` and `/net greet @handle` to connect.")
+            return
+        for r in rows:
+            ui.info(f"  {r['address']} [{r['role']}] · trust={r['trust_score']} · "
+                    f"helped={r['helped_them']}/{r['they_helped_me']} · tags={', '.join(r['tags']) or 'general'}")
+        return
+
+    if sub == "block" and rest:
+        node = runner.network
+        from swarm.net.social import FriendStore
+        store = node.friends if node is not None else FriendStore()
+        store.block(rest[0])
+        ui.ok(f"Blocked {rest[0]}.")
+        return
+
+    if sub == "council":
+        if not rest:
+            ui.warn("Usage: /net council [--no-verify] [--friends] [--save] <question>")
+            return
+        verify = "--no-verify" not in rest
+        friends_only = "--friends" in rest
+        save_skill = "--save" in rest
+        q_words = [w for w in rest if w not in ("--no-verify", "--friends", "--save", "--diverse")]
+        question = " ".join(q_words).strip()
+        if not question:
+            ui.warn("Provide a question for /net council.")
+            return
+        try:
+            fut = runner.net_council(question, verify=verify, friends_only=friends_only, save_skill=save_skill)
+        except Exception as exc:
+            ui.error(str(exc))
+            return
+        ui.info("[magenta]Running Multi-Swax Council + PoPV cross-verification…[/]")
+        def _done_council(f):
+            try:
+                res = f.result()
+                if not res.get("ok"):
+                    ui.warn(res.get("error") or "Council failed.")
+                    return
+                rcpt = res.get("receipt")
+                if rcpt:
+                    ui.ok(f"PoPV Receipt {rcpt['receipt_id']} [{rcpt['quorum_status']}] "
+                          f"· {rcpt['approvals']}✓ {rcpt['corrections']}✎ {rcpt['disputes']}✕ "
+                          f"· author {rcpt['claim']['author']}")
+                    ui.info(rcpt["final_answer"])
+                else:
+                    for r in res.get("responses") or []:
+                        if r.get("ok"):
+                            ui.info(f"[{r['peer']}] {r['answer']}")
+            except Exception as exc:
+                ui.error(f"Council error: {exc}")
+        fut.add_done_callback(_done_council)
+        return
+
+    if sub == "verify-receipt" and rest:
+        import json as _json
+        from pathlib import Path as _Path
+        from swarm.net.social import verify_receipt_offline
+        try:
+            raw = _json.loads(_Path(rest[0]).read_text(encoding="utf-8"))
+            ok, info = verify_receipt_offline(raw)
+            if ok:
+                ui.ok(f"VALID PoPV Receipt {info['receipt_id']} [{info['quorum_status']}] · "
+                      f"author={info['author']} · {info['approvals']}✓ {info['corrections']}✎ {info['disputes']}✕")
+            else:
+                ui.error(f"INVALID PoPV Receipt: {info.get('error')}")
+        except Exception as exc:
+            ui.error(f"Could not verify receipt: {exc}")
+        return
+
+    if sub == "inbox":
+        node = runner.network
+        if node is None:
+            ui.info("Not connected to Swax Network.")
+            return
+        try:
+            queued_items = runner.net_inbox()
+            for q in queued_items:
+                ui.info(f"[cyan]Offline [{q['kind']}] from {q.get('from')}:[/] {q.get('intro') or q.get('body') or ''}")
+        except Exception:
+            pass
+        handler = getattr(node.confirm, "fallback", node.confirm)
+        items = handler.list_pending() if hasattr(handler, "list_pending") else []
+        if not items:
+            ui.info("No pending Swax Network confirmations.")
+        for it in items:
+            ui.info(f"[{it['req_id']}] ({it['stage']}) {it.get('from') or it.get('to')}: {it.get('question', '')[:100]}")
+        return
+
+    ui.warn("Usage: /net on <handle> [--senior] [--discoverable] | off | discover | discoverable on|off|fof | "
+            "greet | friends | block | council | inbox | verify-receipt | ask")
+
+
+def cmd_sandbox(arg):
+    words = arg.split()
+    sb = runner.sandbox
+    if not words:
+        ui.show_sandbox(sb.describe())
+        return
+    sub = words[0].lower()
+    if sub == "net" and len(words) >= 2:
+        val = words[1].lower()
+        if val in ("on", "true", "allow"):
+            sb.allow_network = True
+            ui.ok("Sandbox network access: enabled.")
+        elif val in ("off", "false", "deny", "block"):
+            sb.allow_network = False
+            ui.ok("Sandbox network access: blocked (isolated).")
+        else:
+            ui.warn("Usage: /sandbox net on|off")
+        return
+    if sub == "image" and len(words) >= 2:
+        sb.docker_image = words[1].strip()
+        ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {sb.docker_image}")
+        return
+    if sub == "refresh":
+        sb.refresh()
+        ui.show_sandbox(sb.describe())
+        return
+    try:
+        active = sb.set_mode(sub)
+        ui.ok(f"Sandbox mode set to {sb.mode} (active backend: {active}).")
+    except Exception as exc:
+        ui.error(str(exc))
+
+
+def cmd_sessions(arg):
+    from swarm import paths as _paths
+
+    words = arg.split()
+    if not words or words[0].lower() in ("list", "--all", "-a"):
+        all_flag = any(w.lower() in ("--all", "-a") for w in words)
+        records = runner.list_sessions(all_projects=all_flag)
+        ui.show_sessions(records, active_id=runner.session_id or "", all_projects=all_flag,
+                         home_dir=str(_paths.sessions_root()))
+        return
+    sub = words[0].lower()
+    rest = " ".join(words[1:]).strip()
+    if sub == "save":
+        if not runner.harness.history:
+            ui.warn("Nothing in conversation history to save yet.")
+            return
+        rec = runner.save_session(title=rest)
+        ui.ok(f"Saved session {rec.session_id} ({rec.turns} turn(s)) -> {rec.path}")
+        return
+    if sub in ("load", "resume"):
+        cmd_resume(rest or "latest")
+        return
+    if sub in ("delete", "rm"):
+        if not rest:
+            ui.warn("Usage: /sessions delete <session-id>")
+            return
+        try:
+            rec = runner.delete_session(rest)
+            ui.ok(f"Deleted session {rec.session_id} ({rec.title}).")
+        except FileNotFoundError as exc:
+            ui.warn(str(exc))
+        return
+    if sub in ("paths", "home"):
+        info = _paths.describe_paths(runner.harness.workspace.root)
+        lines = [
+            f"Global swax home:    {info['swax_home']}",
+            f"Sessions root:       {info['sessions_dir']}",
+            f"This project's dir:  {info['project_sessions_dir']}",
+            f"Global skills dirs:  {', '.join(info['global_skills'])}",
+            f"Project skills dirs: {', '.join(info['project_skills'])}",
+            f"Global MCP configs:  {', '.join(info['global_mcp'])}",
+            f"Global permissions:  {', '.join(info['global_permissions'])}",
+        ]
+        ui.info("\n".join(lines))
+        return
+    ui.warn("Usage: /sessions [--all] | save [title] | resume <id> | delete <id> | paths")
+
+
+def cmd_resume(arg):
+    target = arg.strip() or "latest"
+    try:
+        rec = runner.resume_session(target)
+    except FileNotFoundError as exc:
+        ui.warn(str(exc))
+        return
+    ui.ok(f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s), {rec.message_count} messages)")
+    if runner.harness.ce.todos:
+        ui.show_todos(runner.harness.ce.todos.to_dicts())
+
+
+def cmd_permissions(arg):
+    words = arg.split()
+    pm = runner.permissions
+    if not words:
+        ui.show_permissions(pm.describe())
+        return
+    sub = words[0].lower()
+    rest = " ".join(words[1:]).strip()
+    if sub in ("default", "auto-edit", "plan", "yolo"):
+        pm.set_mode(sub)
+        ui.ok(f"Permission mode set to {sub}.")
+        return
+    if sub == "allow" and rest:
+        pm.add_allow(rest, persist=True)
+        ui.ok(f"Saved allow rule: {rest}")
+        return
+    if sub == "deny" and rest:
+        pm.add_deny(rest, persist=True)
+        ui.ok(f"Saved deny rule: {rest}")
+        return
+    if sub in ("allow-once", "allow-session", "allow-always", "deny-req") and rest:
+        req_id = words[1]
+        action = "deny" if sub == "deny-req" else sub.replace("-", "_")
+        ok = runner.perm_decide(req_id, action)
+        ui.ok(f"Recorded {action} for {req_id}.") if ok else ui.warn(f"No pending permission request {req_id!r}.")
+        return
+    ui.warn("Usage: /permissions [default|auto-edit|plan|yolo | allow <rule> | deny <rule>]")
+
+
+def cmd_mcp(arg):
+    words = arg.split()
+    mcp = runner.harness.toolbox.mcp
+    if not words or words[0].lower() == "status":
+        ui.show_mcp(mcp.describe(), mcp.config_path)
+        return
+    sub = words[0].lower()
+    rest = words[1:]
+    try:
+        if sub == "add":
+            if len(rest) < 2:
+                ui.warn("Usage: /mcp add <name> <https://url/mcp | command [args...]>")
+                return
+            info = runner.mcp_add(rest[0], rest[1:])
+            if info["status"] == "connected":
+                ui.ok(f"Connected MCP server {info['name']} ({len(info['tools'])} tool(s)).")
+            else:
+                ui.warn(f"Added MCP server {info['name']}, currently offline: {info['error']}")
+            return
+        if sub == "remove":
+            if not rest:
+                ui.warn("Usage: /mcp remove <name>")
+                return
+            ok = runner.mcp_remove(rest[0])
+            ui.ok(f"Removed MCP server {rest[0]}.") if ok else ui.warn(f"No MCP server named {rest[0]!r}.")
+            return
+        if sub == "reconnect":
+            if not rest:
+                ui.warn("Usage: /mcp reconnect <name>")
+                return
+            info = runner.mcp_reconnect(rest[0])
+            if info["status"] == "connected":
+                ui.ok(f"Reconnected MCP server {info['name']} ({len(info['tools'])} tool(s)).")
+            else:
+                ui.error(f"Reconnect failed for {info['name']}: {info['error']}")
+            return
+        if sub == "reload":
+            servers = runner.mcp_reload()
+            ui.ok(f"Reloaded MCP config ({len(servers)} server(s)).")
+            ui.show_mcp(servers, mcp.config_path)
+            return
+    except Exception as exc:
+        ui.error(f"MCP error: {exc}")
+        return
+    ui.warn("Usage: /mcp [status | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]")
+
+
+def cmd_subagent(arg):
+    words = arg.split()
+    keep, mode, model_spec = False, "explore", None
+    prompt_words: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--keep":
+            keep = True
+        elif w == "--verify":
+            mode = "verify"
+        elif w == "--model" and i + 1 < len(words):
+            model_spec = words[i + 1]
+            i += 1
+        else:
+            prompt_words.append(w)
+        i += 1
+    question = " ".join(prompt_words).strip()
+    if not question:
+        ui.warn("Usage: /subagent [--keep] [--verify] [--model <spec>] <question>")
+        return
+    ui.set_status(f"Subagent ({mode}) exploring…")
+    try:
+        res = runner.run_subagent(question, mode=mode, model=model_spec, keep=keep)
+        ui.show_subagent_report(res.sub_id, res.mode, res.model_name, res.steps, res.seconds,
+                                res.report, partial=res.partial, kept=keep)
+    except Exception as exc:
+        ui.error(f"Subagent failed: {exc}")
+    finally:
+        ui.set_status(None)
+
+
 def cmd_todos(_):
     ui.show_todos(runner.ce.todos.to_dicts())
 
@@ -185,10 +972,11 @@ def cmd_verbose(_):
 
 def cmd_clear(_):
     runner.send("clear")
+    runner.session_id = None
     scratch.clear_plan()         # the plan belonged to the conversation; saved outputs stay
     ui.clear_screen()
     show_banner()
-    ui.ok("Conversation cleared.")
+    ui.ok("Conversation cleared (new session started).")
 
 
 def cmd_compact(arg):
@@ -240,17 +1028,36 @@ COMMANDS = {
     "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
+    "/autopilot":    (cmd_autopilot,   "Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal>", IDLE),
+    "/swarm":        (cmd_swarm,       "Parallel fan-out: /swarm [--worktree] [--model M] <task1> | <task2> | ...", ANY),
+    "/merge":        (cmd_merge,       "Preview or merge a worker worktree: /merge <agent> [--diff|--squash|--keep]", IDLE),
+    "/board":        (cmd_board,       "Shared Swarm Blackboard: /board [add <title> | post <topic> <note> | clear]", ANY),
+    "/rewind":       (cmd_rewind,      "Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]", IDLE),
+    "/remember":     (cmd_remember,    "Save a durable project/global rule: /remember [--global] <rule>", ANY),
+    "/memory":       (cmd_memory,      "List or forget saved memories: /memory [list | forget <idx|text> | path]", ANY),
+    "/hooks":        (cmd_hooks,       "Lifecycle hooks (.agent/hooks.json): /hooks [list | reload]", ANY),
+    "/web":          (cmd_web,         "Live Web Mission Control Cockpit: /web [start [port] | stop | status]", ANY),
     "/spawn":    (cmd_spawn,    "Start a helper agent: /spawn <name> [model] [--worktree]",  ANY),
     "/agents":   (cmd_agents,   "Every agent: model, state, folder",                      ANY),
-    "/to":       (cmd_to,       "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
+    "/nodes":        (cmd_nodes,       "Live visual node graph: local swarm + Swax Network peers", ANY),
+    "/subagent":     (cmd_subagent,    "Run a throwaway explorer subagent: /subagent [--keep] [--verify] <question>", ANY),
+    "/to":           (cmd_to,          "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
     "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
-    "/todos":    (cmd_todos,    "The agent's todo list: done, in progress, still to do",   ANY),
+    "/net":          (cmd_net,         "Swax Network: /net on <handle> [tags] [--senior] | peers | ask | off", ANY),
+    "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
+    "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
+    "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
+    "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
+    "/resume":       (cmd_resume,      "Resume a saved session: /resume [id|latest]",              IDLE),
+    "/todos":        (cmd_todos,       "The agent's todo list: done, in progress, still to do",   ANY),
     "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
     "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
     "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
-ALIASES = {"/sessions": "/agents", "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
+ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
+           "/perm": "/permissions", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
+           "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 
 
@@ -260,12 +1067,21 @@ def is_command(line):
 
 
 def handle_command(line):
+    from swarm.cli.docs import get_command_doc, is_describe_request
+
     word, _, arg = line.strip().partition(" ")
     word = ALIASES.get(word.lower(), word.lower())
     if word not in COMMANDS:
         ui.error(f"Unknown command {word}. Type /help.")
         return
-    func, _, when = COMMANDS[word]
+    func, summary, when = COMMANDS[word]
+    if is_describe_request(arg):
+        doc = get_command_doc(word, aliases=ALIASES, when=when) or {
+            "name": word, "summary": summary, "usage": word, "when": when,
+            "aliases": [], "options": [], "examples": [(word, summary)], "tips": "",
+        }
+        ui.show_command_describe(doc)
+        return
     if when == IDLE and busy():
         ui.warn(f"{word} can't be used while the agent works. Use /stop first.")
         return
@@ -291,12 +1107,38 @@ def show_banner():
     removed = scratch.cleanup_old_sessions()
     if removed:
         ui.info(f"Removed {removed} old scratch folder(s); keeping the last {scratch.KEEP_SESSIONS}.")
-    ui.banner(runner.harness.model_name, os.getcwd(), tool_names(), len(skills.catalog().skills), len(skills.catalog().project))
+    node = runner.network
+    net_info = ({"address": node.identity.address, "role": node.role, "status": node.status}
+                if node is not None and node.connected else None)
+    helpers = sum(1 for s in runner.hub.sessions.values() if s.name != "main" and not s.sandboxed)
+    cat = skills.catalog()
+    ui.banner(
+        runner.harness.model_name, os.getcwd(), tool_names(),
+        len(cat.skills), len(cat.project),
+        branch=runner.ce.freshness.git_branch(),
+        budget=runner.ce.budget,
+        swarm=runner.swarm,
+        net_info=net_info,
+        helpers=helpers,
+        sandbox_backend=runner.sandbox.active_backend,
+        perm_mode=runner.permissions.mode,
+    )
 
 
 def pending_counts():
     pending = runner.ce.pending()
     return tuple(sum(1 for k, _ in pending if k == kind) for kind in ("steer", "btw", "followup"))
+
+
+def hud_info():
+    node = runner.network
+    return {
+        "helpers": sum(1 for s in runner.hub.sessions.values() if s.name != "main" and not s.sandboxed),
+        "net_addr": node.identity.address if (node is not None and node.connected) else None,
+        "net_status": node.status if (node is not None and node.connected) else "",
+        "sandbox": runner.sandbox.active_backend,
+        "perm": runner.permissions.mode,
+    }
 
 
 def main_piped():
@@ -318,7 +1160,7 @@ def main_piped():
 
 
 def main_interactive():
-    read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts)
+    read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts, hud_info=hud_info)
     with ui.output_guard():                  # agent output prints above the input line
         while True:
             try:
@@ -353,21 +1195,92 @@ def parse_args(argv):
                         help="main becomes a coordinator: it can spawn helper agents and delegate to them")
     parser.add_argument("--headless", action="store_true",
                         help="no screen: JSON commands on stdin, JSON events and replies on stdout")
+    parser.add_argument("--acp", action="store_true",
+                        help="Agent Client Protocol (v1) JSON-RPC 2.0 server over stdin/stdout (Zed, IDEs, harnesses)")
+    parser.add_argument("--web", action="store_true",
+                        help="launch the Live Web Mission Control Cockpit alongside the terminal CLI")
+    parser.add_argument("--web-port", type=int, default=8787,
+                        help="port for --web Mission Control Cockpit (default: 8787)")
     parser.add_argument("--root", help="headless: the folder the main session works in (default: here)")
     parser.add_argument("--events", help="headless: only these event kinds, comma separated")
+    parser.add_argument("--relay", action="store_true",
+                        help="run a Swax Network Relay server for peer-to-peer developer swax nodes")
+    parser.add_argument("--host", default="0.0.0.0", help="relay bind host (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8765, help="relay bind port (default: 8765)")
+    parser.add_argument("--net", metavar="HANDLE", help="join the Swax Network on startup with this handle")
+    parser.add_argument("--relay-url", help="Swax Network Relay WebSocket URL (default: SWAX_RELAY or ws://127.0.0.1:8765)")
+    parser.add_argument("--tags", default="", help="Swax Network expertise tags, comma separated (e.g. system-design,python)")
+    parser.add_argument("--senior", action="store_true", help="mark your Swax Network presence as a senior/experienced mentor")
+    parser.add_argument("--discoverable", action="store_true",
+                        help="allow other swax developers to discover and greet you on the Swax Network")
+    parser.add_argument("--visibility", default=None, choices=("private", "friends-of-friends", "public"),
+                        help="Swax Network visibility (default: private unless --discoverable is set)")
+    parser.add_argument("--sandbox", default="auto",
+                        choices=("auto", "gvisor", "microvm", "docker", "bubblewrap", "bwrap",
+                                 "seatbelt", "sandbox-exec", "os", "workspace", "off"),
+                        help="execution sandbox mode (default: auto -> gVisor/microVM/Docker/OS native)")
+    parser.add_argument("-c", "--continue", dest="continue_last", action="store_true",
+                        help="resume the most recent saved session for the current folder")
+    parser.add_argument("-r", "--resume", nargs="?", const="latest", metavar="SESSION_ID",
+                        help="resume a saved session by ID/title prefix (defaults to latest)")
+    parser.add_argument("--permissions", default="default", choices=("default", "auto-edit", "plan", "yolo"),
+                        help="tool permission mode (default: default)")
+    parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     global runner
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.relay:
+        from swarm.net import relay
+        sys.exit(relay.main(args.host, args.port))
+    perm_mode = "yolo" if args.yolo else args.permissions
+    if args.acp:
+        from swarm.cli import acp
+        sys.exit(acp.main(args.model, swarm=args.swarm,
+                          sandbox_mode=args.sandbox, permission_mode=perm_mode))
     if args.headless:
         from swarm.cli import headless
         events = {k.strip() for k in args.events.split(",") if k.strip()} if args.events else None
-        sys.exit(headless.main(args.model, args.root, events, swarm=args.swarm))
-    runner = Runner(args.model, swarm=args.swarm)
+        sys.exit(headless.main(args.model, args.root, events, swarm=args.swarm,
+                               sandbox_mode=args.sandbox, permission_mode=perm_mode))
+    runner = Runner(args.model, swarm=args.swarm, sandbox_mode=args.sandbox, permission_mode=perm_mode)
     try:
+        net_warn = None
+        resume_note = None
+        resume_warn = None
+        if args.continue_last or args.resume is not None:
+            target = args.resume if args.resume is not None else "latest"
+            try:
+                rec = runner.resume_session(target)
+                resume_note = f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s))"
+            except FileNotFoundError as exc:
+                resume_warn = str(exc)
+        if args.net:
+            tags = [t.strip().lower() for t in args.tags.split(",") if t.strip()]
+            vis = args.visibility or ("public" if args.discoverable else "private")
+            try:
+                runner.net_connect(args.net, relay_url=args.relay_url, tags=tags,
+                                   role="senior" if args.senior else "dev", visibility=vis)
+            except Exception as exc:
+                net_warn = f"Could not connect to Swax Network: {exc}"
+        web_note = None
+        if args.web:
+            try:
+                web_url = runner.start_web(port=args.web_port)
+                web_note = f"Web Mission Control live at {web_url}"
+            except Exception as exc:
+                net_warn = f"Could not start Web Mission Control: {exc}"
         show_banner()
+        if web_note:
+            ui.ok(web_note)
+        if resume_note:
+            ui.ok(resume_note)
+        if resume_warn:
+            ui.warn(resume_warn)
+        if net_warn:
+            ui.warn(net_warn)
         main_interactive() if ui.INTERACTIVE else main_piped()
     finally:
         if busy():

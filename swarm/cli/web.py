@@ -1,0 +1,397 @@
+"""Live Web Mission Control Cockpit (`swax --web [--web-port 8787]`).
+
+Pure-stdlib asyncio HTTP + Server-Sent Events (SSE) server attached directly to `Hub.events`:
+  - GET  /                Dark-mode Mission Control dashboard (nodes, blackboard, live stream, approvals)
+  - GET  /api/state       Live JSON snapshot (sessions, board, sandbox, permissions, network, pending approvals)
+  - GET  /api/events      Real-time Server-Sent Events (`text/event-stream`) of every Hub event
+  - POST /api/prompt      Send prompt / steer / btw / stop to any session
+  - POST /api/perm        Approve or deny a pending permission request
+  - POST /api/net_decide  Approve or decline a pending Swax Network confirmation
+  - POST /api/board       Add a task or post a finding to the shared Swarm Blackboard
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import deque
+from typing import TYPE_CHECKING, Any
+
+from swarm.bus import _plain
+
+if TYPE_CHECKING:
+    from swarm.hub import Hub
+
+DEFAULT_WEB_PORT = 8787
+
+
+_DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>SWAX · Mission Control</title>
+<style>
+  :root { --bg:#0b0f17; --card:#121826; --border:#1f2937; --fg:#e5e7eb; --muted:#94a3b8;
+          --cyan:#38bdf8; --green:#22c55e; --mag:#c084fc; --yellow:#facc15; --red:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Inter,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px;
+           border-bottom:1px solid var(--border); background:#0f1623; }
+  header h1 { margin:0; font-size:16px; letter-spacing:1px; color:var(--cyan); }
+  .pills { display:flex; gap:8px; flex-wrap:wrap; font-size:12px; }
+  .pill { background:#1e293b; border:1px solid var(--border); padding:4px 10px; border-radius:999px; color:var(--muted); }
+  .pill strong { color:var(--fg); }
+  main { display:grid; grid-template-columns:1.1fr 1.5fr 1.1fr; gap:14px; padding:16px; max-width:1600px; margin:0 auto; }
+  @media (max-width: 1000px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .card h2 { margin:0; font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--cyan); }
+  .item { background:#0d1320; border:1px solid var(--border); border-radius:8px; padding:9px 11px; font-size:13px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .badge { display:inline-block; padding:2px 7px; border-radius:6px; font-size:11px; font-weight:600; }
+  .ok { background:#052e16; color:#86efac; } .warn { background:#422006; color:#fde047; }
+  .err { background:#450a0a; color:#fca5a5; } .info { background:#0c4a6e; color:#7dd3fc; }
+  #events { height:420px; overflow-y:auto; font-family:ui-monospace,Consolas,monospace; font-size:12px; display:flex; flex-direction:column; gap:6px; }
+  form.row { display:flex; gap:8px; }
+  input, button { font:inherit; border-radius:8px; border:1px solid var(--border); padding:8px 10px; }
+  input { flex:1; background:#0b1120; color:var(--fg); }
+  button { background:#0ea5e9; color:#fff; font-weight:600; cursor:pointer; border:none; }
+  button.sec { background:#334155; } button.okbtn { background:var(--green); } button.nobtn { background:var(--red); }
+  .btnrow { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>✦ SWAX MISSION CONTROL</h1>
+  <div class="pills" id="pills"></div>
+</header>
+<main>
+  <section class="card">
+    <h2>⬡ Nodes &amp; Swax Network</h2>
+    <div id="nodes"></div>
+    <h2>🔑 Pending Approvals</h2>
+    <div id="approvals"></div>
+  </section>
+  <section class="card">
+    <h2>⚡ Live Event &amp; Tool Stream</h2>
+    <div id="events"></div>
+    <form class="row" id="promptForm">
+      <input id="promptInput" placeholder="Send prompt to main session..." autocomplete="off" />
+      <button type="submit">Send</button>
+      <button type="button" class="nobtn" onclick="sendStop()">Stop</button>
+    </form>
+  </section>
+  <section class="card">
+    <h2>▦ Swarm Blackboard</h2>
+    <div id="board"></div>
+    <form class="row" id="boardForm">
+      <input id="boardInput" placeholder="Add shared board task..." autocomplete="off" />
+      <button type="submit" class="sec">Add</button>
+    </form>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+function esc(s){ return String(s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+async function post(url, body){
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  return r.json();
+}
+function renderState(s){
+  $('pills').innerHTML = [
+    `<span class="pill">sandbox <strong>${esc(s.sandbox?.active||'off')}</strong></span>`,
+    `<span class="pill">perm <strong>${esc(s.permissions?.mode||'default')}</strong></span>`,
+    `<span class="pill">sessions <strong>${(s.sessions||[]).length}</strong></span>`,
+    `<span class="pill">net <strong>${esc(s.network?.address||'offline')}</strong></span>`
+  ].join('');
+  $('nodes').innerHTML = (s.sessions||[]).map(n => `
+    <div class="item">
+      <div><strong>${esc(n.name)}</strong> <span class="badge ${n.busy?'warn':'ok'}">${n.busy?'working':'idle'}</span></div>
+      <div class="muted">${esc(n.model)} · ${esc(n.root)}</div>
+    </div>`).join('') || '<div class="muted">No active sessions.</div>';
+  const perms = (s.pending_permissions||[]).map(p => `
+    <div class="item">
+      <div><span class="badge warn">PERM</span> <strong>${esc(p.tool)}</strong> ${esc(p.target)}</div>
+      <div class="muted">${esc(p.reason)}</div>
+      <div class="btnrow">
+        <button class="okbtn" onclick="decidePerm('${esc(p.req_id)}','allow_once')">Allow Once</button>
+        <button class="sec" onclick="decidePerm('${esc(p.req_id)}','allow_session')">Session</button>
+        <button class="nobtn" onclick="decidePerm('${esc(p.req_id)}','deny')">Deny</button>
+      </div>
+    </div>`);
+  const nets = (s.pending_network||[]).map(n => `
+    <div class="item">
+      <div><span class="badge info">NET ${esc(n.stage)}</span> <strong>${esc(n.from||n.to||'')}</strong></div>
+      <div class="muted">${esc((n.question||'').slice(0,140))}</div>
+      <div class="btnrow">
+        <button class="okbtn" onclick="decideNet('${esc(n.req_id)}',true)">Approve</button>
+        <button class="nobtn" onclick="decideNet('${esc(n.req_id)}',false)">Decline</button>
+      </div>
+    </div>`);
+  $('approvals').innerHTML = [...perms, ...nets].join('') || '<div class="muted">No pending approvals.</div>';
+  const tasks = (s.board?.tasks||[]).map(t => `<div class="item"><strong>${esc(t.task_id)}</strong> <span class="badge info">${esc(t.status)}</span> ${esc(t.title)} <span class="muted">${esc(t.owner?'@'+t.owner:'')}</span></div>`);
+  const finds = (s.board?.findings||[]).map(f => `<div class="item"><strong>${esc(f.finding_id)}</strong> [${esc(f.topic)}] ${esc(f.content)}</div>`);
+  $('board').innerHTML = [...tasks, ...finds].join('') || '<div class="muted">Board is empty.</div>';
+}
+function appendEvent(e){
+  const el = document.createElement('div');
+  el.className = 'item';
+  el.innerHTML = `<span class="badge info">${esc(e.session)}</span> <strong>${esc(e.kind)}</strong> <span class="muted">${esc(JSON.stringify(e.data||{}).slice(0,180))}</span>`;
+  const box = $('events');
+  box.appendChild(el);
+  while(box.children.length > 150) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+async function refresh(){ const r = await fetch('/api/state'); renderState(await r.json()); }
+async function decidePerm(id, action){ await post('/api/perm', {req_id:id, action}); refresh(); }
+async function decideNet(id, ok){ await post('/api/net_decide', {req_id:id, approved:ok, accepted:ok, action: ok?'draft':'decline'}); refresh(); }
+async function sendStop(){ await post('/api/prompt', {to:'main', kind:'stop', text:''}); }
+$('promptForm').addEventListener('submit', async ev => {
+  ev.preventDefault(); const v = $('promptInput').value.trim(); if(!v) return;
+  $('promptInput').value = ''; await post('/api/prompt', {to:'main', kind:'prompt', text:v}); refresh();
+});
+$('boardForm').addEventListener('submit', async ev => {
+  ev.preventDefault(); const v = $('boardInput').value.trim(); if(!v) return;
+  $('boardInput').value = ''; await post('/api/board', {action:'add_task', title:v}); refresh();
+});
+refresh();
+const es = new EventSource('/api/events');
+es.onmessage = ev => { try { appendEvent(JSON.parse(ev.data)); refresh(); } catch(_){} };
+</script>
+</body>
+</html>
+"""
+
+
+class WebCockpit:
+    """Zero-dependency asyncio HTTP + SSE Mission Control server for a running Hub."""
+
+    def __init__(
+        self,
+        hub: "Hub",
+        *,
+        host: str = "127.0.0.1",
+        port: int = DEFAULT_WEB_PORT,
+        sandbox: Any = None,
+        permissions: Any = None,
+    ):
+        self.hub = hub
+        self.host = host
+        self.port = port
+        self.sandbox = sandbox
+        self.permissions = permissions
+        self._server: asyncio.Server | None = None
+        self._recent: deque[dict[str, Any]] = deque(maxlen=150)
+        self._sse_queues: set[asyncio.Queue[str]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._unsub = self.hub.events.subscribe(self._on_event)
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def _on_event(self, event) -> None:
+        payload = _plain(event.to_dict())
+        self._recent.append(payload)
+        data = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        for q in list(self._sse_queues):
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, data)
+            except Exception:
+                pass
+
+    def state_snapshot(self) -> dict[str, Any]:
+        sessions = [
+            {
+                "name": s.name,
+                "model": s.harness.model_name,
+                "root": str(s.workspace.root),
+                "busy": s.busy,
+                "last_outcome": s.last_outcome,
+                "parent": s.parent,
+                "sandboxed": s.sandboxed,
+            }
+            for s in self.hub.sessions.values()
+        ]
+        net = self.hub.network
+        net_info = (
+            {
+                "connected": net.connected,
+                "address": net.identity.address,
+                "role": net.role,
+                "status": net.status,
+                "visibility": getattr(net, "visibility", "public"),
+                "relay": net.relay_url,
+            }
+            if net is not None and net.connected else None
+        )
+        pending_perms: list[dict] = []
+        if self.permissions is not None and self.permissions.prompter is not None:
+            handler = getattr(self.permissions.prompter, "fallback", self.permissions.prompter)
+            if hasattr(handler, "list_pending"):
+                pending_perms = handler.list_pending()
+        pending_net: list[dict] = []
+        if net is not None:
+            handler = getattr(net.confirm, "fallback", net.confirm)
+            if hasattr(handler, "list_pending"):
+                pending_net = handler.list_pending()
+        return {
+            "sessions": sessions,
+            "board": self.hub.board.snapshot(),
+            "sandbox": self.sandbox.describe() if self.sandbox is not None else None,
+            "permissions": self.permissions.describe() if self.permissions is not None else None,
+            "network": net_info,
+            "pending_permissions": pending_perms,
+            "pending_network": pending_net,
+            "recent_events": list(self._recent)[-40:],
+        }
+
+    async def start(self) -> WebCockpit:
+        self._loop = asyncio.get_running_loop()
+        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        sock = self._server.sockets[0]
+        self.port = int(sock.getsockname()[1])
+        return self
+
+    async def close(self) -> None:
+        if self._unsub:
+            self._unsub()
+            self._unsub = None
+        for q in list(self._sse_queues):
+            try:
+                q.put_nowait("")
+            except Exception:
+                pass
+        self._sse_queues.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _send_http(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 500: "Internal Server Error"}.get(status, "OK")
+        headers = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(headers + body)
+        await writer.drain()
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if not req_line:
+                return
+            parts = req_line.decode("utf-8", errors="replace").strip().split()
+            if len(parts) < 2:
+                return
+            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
+
+            headers: dict[str, str] = {}
+            while True:
+                h_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if not h_line or h_line in (b"\r\n", b"\n"):
+                    break
+                k, _, v = h_line.decode("utf-8", errors="replace").partition(":")
+                headers[k.strip().lower()] = v.strip()
+
+            content_len = int(headers.get("content-length") or 0)
+            body_bytes = await reader.readexactly(content_len) if content_len > 0 else b""
+
+            if method == "GET" and path == "/":
+                await self._send_http(writer, 200, "text/html; charset=utf-8", _DASHBOARD_HTML.encode("utf-8"))
+                return
+            if method == "GET" and path == "/api/state":
+                raw = json.dumps(_plain(self.state_snapshot()), ensure_ascii=False).encode("utf-8")
+                await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
+                return
+            if method == "GET" and path == "/api/events":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Cache-Control: no-cache\r\n"
+                    b"Connection: keep-alive\r\n\r\n"
+                )
+                await writer.drain()
+                q: asyncio.Queue[str] = asyncio.Queue(maxsize=200)
+                self._sse_queues.add(q)
+                try:
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(q.get(), timeout=20.0)
+                        except asyncio.TimeoutError:
+                            writer.write(b": keepalive\n\n")
+                            await writer.drain()
+                            continue
+                        if not chunk:
+                            break
+                        writer.write(chunk.encode("utf-8"))
+                        await writer.drain()
+                finally:
+                    self._sse_queues.discard(q)
+                return
+            if method == "POST" and path.startswith("/api/"):
+                payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+                res = await self._handle_post(path, payload)
+                raw = json.dumps(_plain(res), ensure_ascii=False).encode("utf-8")
+                await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
+                return
+            await self._send_http(writer, 404, "application/json", b'{"error":"not found"}')
+        except Exception as exc:
+            try:
+                err = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}).encode("utf-8")
+                await self._send_http(writer, 500, "application/json", err)
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _handle_post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if path == "/api/prompt":
+            to = str(body.get("to") or "main")
+            kind = str(body.get("kind") or "prompt")
+            text = str(body.get("text") or "")
+            self.hub.send(to, kind, text, sender="web")
+            return {"ok": True}
+        if path == "/api/perm":
+            if self.permissions is None or self.permissions.prompter is None:
+                return {"ok": False, "error": "no permission prompter"}
+            handler = getattr(self.permissions.prompter, "fallback", self.permissions.prompter)
+            ok = handler.decide(str(body["req_id"]), str(body.get("action", "deny")),
+                                rule=str(body.get("rule", "")))
+            return {"ok": ok}
+        if path == "/api/net_decide":
+            net = self.hub.network
+            if net is None:
+                return {"ok": False, "error": "not connected to Swax Network"}
+            handler = getattr(net.confirm, "fallback", net.confirm)
+            ok = handler.decide(str(body["req_id"]), body) if hasattr(handler, "decide") else False
+            return {"ok": ok}
+        if path == "/api/board":
+            action = str(body.get("action") or "add_task")
+            if action == "add_task":
+                t = self.hub.board.add_task(str(body["title"]), str(body.get("description", "")), created_by="web")
+                return {"ok": True, "task": t.to_dict()}
+            if action == "post_finding":
+                f = self.hub.board.post_finding(str(body.get("topic", "general")), str(body["content"]), author="web")
+                return {"ok": True, "finding": f.to_dict()}
+            if action == "clear":
+                self.hub.board.clear()
+                return {"ok": True}
+        return {"ok": False, "error": f"unknown endpoint {path}"}

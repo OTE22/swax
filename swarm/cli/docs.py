@@ -1,0 +1,540 @@
+"""Detailed interactive documentation (`/<command> --describe`) for every swax slash command.
+
+Every command in `swarm.cli.app.COMMANDS` has an entry here with:
+  - summary:  Clear explanation of what the command does and why to use it
+  - usage:    Exact syntax pattern(s)
+  - options:  List of (flag_or_subcommand, description)
+  - examples: List of (example_command, what_it_does)
+  - tips:     Optional extra guidance, env vars, or related commands
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+DESCRIBE_FLAGS = {"--describe", "--help", "-h"}
+
+
+def is_describe_request(arg: str) -> bool:
+    """True when the user asks to describe a command (e.g. `/net --describe` or `/swarm --help`)."""
+    words = (arg or "").strip().split()
+    return len(words) == 1 and words[0].lower() in DESCRIBE_FLAGS
+
+
+COMMAND_DOCS: dict[str, dict[str, Any]] = {
+    "/help": {
+        "summary": "Show all available swax commands grouped by category (Steering, Swarm & Network, Security & Automation, Session).",
+        "usage": "/help",
+        "options": [],
+        "examples": [
+            ("/help", "Display the categorized command overview panel."),
+            ("/net --describe", "Get detailed help and examples for any specific command."),
+        ],
+        "tips": "You can append `--describe` (or `--help`) to ANY slash command, even while the agent is busy.",
+    },
+    "/steer": {
+        "summary": "Redirect the agent immediately while it is working. Any remaining queued tool calls from the current step are skipped so the agent reads your new instruction right away.",
+        "usage": "/steer <new direction>",
+        "options": [("<new direction>", "The updated instruction or constraint to apply immediately.")],
+        "examples": [
+            ("/steer use pytest instead of unittest", "Skips pending tools and switches the agent to pytest."),
+            ("/steer stop refactoring auth.py and only fix the null check on line 42", "Narrows the agent's focus mid-turn."),
+        ],
+        "tips": "Only works while the agent is busy. If you want to add context WITHOUT skipping queued tools, use `/btw`.",
+    },
+    "/btw": {
+        "summary": "Send extra information to a running agent without interrupting or skipping its currently queued tool calls.",
+        "usage": "/btw <extra context>",
+        "options": [("<extra context>", "Helpful fact or reminder delivered at the next model step.")],
+        "examples": [
+            ("/btw the database in tests is SQLite, not Postgres", "Agent keeps running current tools and uses this fact next step."),
+            ("/btw remember to keep Python 3.12 compatibility", "Adds a gentle constraint without cancelling in-flight work."),
+        ],
+        "tips": "Only works while the agent is busy. Use `/pending` to see queued steer/btw/followup messages.",
+    },
+    "/followup": {
+        "summary": "Queue a follow-up prompt that runs automatically as soon as the agent finishes its current turn (or immediately if idle).",
+        "usage": "/followup <next prompt>",
+        "options": [("<next prompt>", "Task to execute right after the current turn completes.")],
+        "examples": [
+            ("/followup now write unit tests for the new endpoint", "Automatically starts writing tests once implementation ends."),
+            ("/fu update README.md with the new CLI flags", "Uses the `/fu` alias to queue a docs pass."),
+        ],
+        "tips": "Alias: `/fu`. Check queued follow-ups with `/pending`.",
+    },
+    "/pending": {
+        "summary": "Show all steer, btw, and follow-up messages currently queued for the running turn.",
+        "usage": "/pending",
+        "options": [],
+        "examples": [
+            ("/pending", "Lists every queued message waiting to be delivered to the agent."),
+        ],
+        "tips": "The bottom HUD toolbar also displays live counters when messages are queued.",
+    },
+    "/stop": {
+        "summary": "Cancel the currently running turn, kill any active foreground shell command, and cancel any in-flight subagent. Conversation history stays valid so you can continue immediately.",
+        "usage": "/stop",
+        "options": [],
+        "examples": [
+            ("/stop", "Immediately halts the active turn and any running bash/subagent."),
+        ],
+        "tips": "Pressing `Ctrl+C` while busy does the exact same thing.",
+    },
+    "/model": {
+        "summary": "List built-in model aliases or switch the active model mid-session (supports OpenRouter, OpenAI, Ollama, OpenAI-compatible, or Pydantic AI specs).",
+        "usage": "/model [model_spec]",
+        "options": [
+            ("(no args)", "Show the table of configured model aliases and the active model."),
+            ("<model_spec>", "Alias (`super-vl`, `ultra`) or provider spec (`openai:gpt-4.1-mini`, `ollama:qwen3:8b`, `compat:...`)."),
+        ],
+        "examples": [
+            ("/model", "List available aliases and see which model is active."),
+            ("/model ultra", "Switch to `nemotron-3-ultra`."),
+            ("/model ollama:qwen3:8b", "Switch to a local Ollama model without restarting your session."),
+            ("/model openai:gpt-4.1-mini", "Switch to OpenAI (uses `OPENAI_API_KEY` from `.env`)."),
+        ],
+        "tips": "Your conversation history is preserved when switching models.",
+    },
+    "/skills": {
+        "summary": "List project skills (always visible in the system prompt) or search across all global PC skills (`~/.swax/skills`, `~/.agent/skills`, `~/.skills`, `~/.agents/skills`).",
+        "usage": "/skills [keywords]",
+        "options": [
+            ("(no args)", "Show skills installed in this project's `.agent/skills` and `.skills`."),
+            ("<keywords>", "Keyword search across both project and global PC skills."),
+        ],
+        "examples": [
+            ("/skills", "Show this repository's local skills."),
+            ("/skills pdf tables", "Search global + project skills matching PDF table extraction."),
+            ("/skills postgres migration", "Find database migration skills available on your PC."),
+        ],
+        "tips": "Project skills win over global skills on duplicate names. Set `INCLUDE_HOME_SKILLS=0` in `.env` to disable global skill scanning.",
+    },
+    "/tools": {
+        "summary": "Display every tool available to the agent: all 23 built-in local tools, connected MCP servers & their discovered tools, and context skill tools.",
+        "usage": "/tools",
+        "options": [],
+        "examples": [
+            ("/tools", "Show local tools, MCP servers (with online/offline status), and skill tools."),
+        ],
+        "tips": "Use `/mcp` to add, reconnect, or reload MCP servers live.",
+    },
+    "/usage": {
+        "summary": "Show cumulative token and model-call statistics for this session (including rolled-up subagent usage).",
+        "usage": "/usage",
+        "options": [],
+        "examples": [
+            ("/usage", "Display model calls, input/output/reasoning/cached tokens, and message count."),
+        ],
+        "tips": "Use `/context` to see what is currently filling the context window.",
+    },
+    "/compact": {
+        "summary": "Compress older conversation messages into one structured summary while preserving recent steps, active todos, and `plan.md`. Can run while idle or queued while busy.",
+        "usage": "/compact [focus]",
+        "options": [("[focus]", "Optional topic/constraint telling the summarizer what details to keep verbatim.")],
+        "examples": [
+            ("/compact", "Summarize older turns to reclaim context window space."),
+            ("/compact keep all API routes and SQL schema decisions", "Compact history while preserving specific details."),
+        ],
+        "tips": "Automatic trimming triggers at 60% budget and automatic compaction at 80% budget (`CONTEXT_BUDGET`).",
+    },
+    "/context": {
+        "summary": "Inspect a token breakdown of what is filling your context window (system prompt, tool schemas, prompts, tool results, stubs, summary) plus the current `<live_context>` block.",
+        "usage": "/context",
+        "options": [],
+        "examples": [
+            ("/context", "View exact token breakdown and the live context injected on every request."),
+        ],
+        "tips": "Great for debugging context pressure or checking active sandbox/permission/board lines in `<live_context>`.",
+    },
+    "/autopilot": {
+        "summary": "Run a guided end-to-end engineering pipeline: saves a `/rewind` checkpoint, posts the goal to `SwarmBoard`, explores with `repo_map`, plans with `write_todos`, implements (optionally in parallel worktrees), verifies with a sandboxed subagent, and summarizes results.",
+        "usage": "/autopilot [--worktree] [--verify-peers] <goal>",
+        "options": [
+            ("--worktree", "In `--swarm` mode, instructs the lead to execute independent subtasks in parallel git worktrees."),
+            ("--verify-peers", "Instructs the lead to request a peer review over the Swax Network when connected."),
+            ("<goal>", "Clear description of the feature, refactor, or bug fix to complete."),
+        ],
+        "examples": [
+            ("/autopilot Add rate limiting to /api/login with pytest coverage", "Runs checkpoint -> plan -> implement -> verify pipeline."),
+            ("/autopilot --worktree Refactor auth middleware and update all tests", "Uses parallel worktree workers + safe merge (when started with `swax --swarm`)."),
+            ("/autopilot --verify-peers Design and implement webhook signature verification", "Includes Swax Network peer review step."),
+        ],
+        "tips": "Always creates an automatic `/rewind` checkpoint before starting so you can roll back cleanly.",
+    },
+    "/swarm": {
+        "summary": "One-shot parallel fan-out: spawn N workers concurrently in one command, run all tasks simultaneously via `asyncio.gather`, track them on `/board`, and show a unified results panel.",
+        "usage": "/swarm [--worktree] [--keep-open] [--model <spec>] <task1> | <task2> [| <task3> ...]",
+        "options": [
+            ("--worktree", "Give each worker its own isolated git worktree & branch `swax/<name>` so parallel coders never collide."),
+            ("--keep-open", "Keep workers alive after finishing so you can continue talking to them with `/to`."),
+            ("--model <spec>", "Run all workers on a specific model (e.g. `ollama:qwen3:8b` or `ultra`)."),
+            ("name: task", "Optional prefix before `:` to name a worker (e.g. `api: build /health | tests: write tests`)."),
+        ],
+        "examples": [
+            ("/swarm audit auth.py | check SQL queries | summarize API routes", "Runs 3 read-only workers in parallel."),
+            ("/swarm --worktree api: add /health endpoint | tests: write health tests", "Runs 2 coding workers on isolated branches `swax/api` and `swax/tests`."),
+            ("/swarm --model ollama:qwen3:8b review logs | inspect Dockerfile", "Fans out parallel tasks onto a fast local model."),
+        ],
+        "tips": "After `--worktree` runs finish, preview and merge each worker branch with `/merge <worker> --diff` and `/merge <worker>`.",
+    },
+    "/merge": {
+        "summary": "Preview or safely merge a parallel worker's git worktree branch (`swax/<agent>`) into your main branch. Auto-commits dirty worktree edits, aborts cleanly on conflicts, and optionally cleans up the worktree & branch.",
+        "usage": "/merge <agent> [--diff | --dry-run] [--squash] [--keep]",
+        "options": [
+            ("<agent>", "Worker name (corresponds to branch `swax/<agent>`)."),
+            ("--diff / --dry-run", "Preview commits, dirty files, diff stat, and unified diff without modifying main."),
+            ("--squash", "Squash all worker commits into a single commit on main."),
+            ("--keep", "Keep the worktree folder and `swax/<agent>` branch after merging instead of deleting them."),
+        ],
+        "examples": [
+            ("/merge api --diff", "Review what the `api` worker changed before merging."),
+            ("/merge api", "Merge `swax/api` into main and clean up the worktree + branch."),
+            ("/merge tests --squash --keep", "Squash-merge `swax/tests` and retain the branch."),
+        ],
+        "tips": "Requires a clean main working tree so merges never clobber your uncommitted work.",
+    },
+    "/board": {
+        "summary": "Inspect or update the shared Swarm Blackboard & atomic task queue shared across all parallel agents in this Hub.",
+        "usage": "/board [add <title> | post <topic> <note> | clear]",
+        "options": [
+            ("(no args)", "Show the Rich panel of all shared tasks (open/claimed/done/blocked) and posted findings."),
+            ("add <title>", "Add an open task to the queue for parallel workers to claim atomically."),
+            ("post <topic> <note>", "Post a shared discovery, schema, or contract visible to every worker."),
+            ("clear", "Clear all tasks and findings from the board."),
+        ],
+        "examples": [
+            ("/board", "Inspect all shared tasks and agent findings."),
+            ("/board add Audit OAuth callback validation", "Add a task to the shared swarm queue."),
+            ("/board post api-contract GET /v2/health returns {status: 'ok'}", "Share an API contract across parallel workers."),
+            ("/board clear", "Reset the blackboard."),
+        ],
+        "tips": "Whenever the board has items, every agent automatically sees a live summary in `<live_context>`.",
+    },
+    "/rewind": {
+        "summary": "Time-travel checkpoints: list, save, diff, or rewind BOTH your workspace files AND conversation history + todos back to an earlier snapshot (works in both git and non-git folders).",
+        "usage": "/rewind [cp_id | list | diff <cp_id> | save [label]]",
+        "options": [
+            ("(no args) / list", "List recent checkpoints for this folder (`~/.swax/checkpoints/`)."),
+            ("save [label]", "Manually capture a checkpoint right now with an optional label."),
+            ("diff [cp_id|latest]", "Show files added, modified, or deleted since that checkpoint."),
+            ("<cp_id|latest>", "Restore modified/deleted files, remove files added after the checkpoint, and rewind history + todos."),
+        ],
+        "examples": [
+            ("/rewind", "List all saved checkpoints for this project."),
+            ("/rewind save before-db-refactor", "Create a named checkpoint before a risky change."),
+            ("/rewind diff latest", "See which files changed since the last turn."),
+            ("/rewind cp-131502-a1b2c3", "Rewind both code and chat history to that exact checkpoint."),
+        ],
+        "tips": "A checkpoint is automatically captured before every prompt turn and every `/autopilot` run.",
+    },
+    "/remember": {
+        "summary": "Save a durable project (or global PC) rule/lesson that is automatically injected into the system prompt of all future sessions and subagents.",
+        "usage": "/remember [--global] <rule>",
+        "options": [
+            ("--global", "Save to `~/.swax/memory/global.md` (applies across ALL folders on this PC)."),
+            ("<rule>", "Convention, preference, or lesson to remember permanently."),
+        ],
+        "examples": [
+            ("/remember Always run tests with `uv run pytest -q`", "Saved to this project's memory in `~/.swax/memory/`."),
+            ("/remember --global Prefer pathlib.Path over os.path in Python", "Applied globally in every repo on your PC."),
+        ],
+        "tips": "Also automatically loads `SWAX.md`, `AGENTS.md`, and `CLAUDE.md` if present in your repo root. Manage with `/memory`.",
+    },
+    "/memory": {
+        "summary": "List, locate, or forget saved durable project and global memories created with `/remember`.",
+        "usage": "/memory [list | forget [--global] <index|text> | path]",
+        "options": [
+            ("(no args) / list", "Show numbered project memories and global memories."),
+            ("forget <idx|text>", "Delete a project memory by its 1-based number or matching text."),
+            ("forget --global <idx|text>", "Delete a global memory entry."),
+            ("path", "Print the exact file paths of project and global memory files."),
+        ],
+        "examples": [
+            ("/memory", "List all saved project and global rules."),
+            ("/memory forget 1", "Remove project memory #1."),
+            ("/memory forget --global pathlib", "Remove the global memory mentioning `pathlib`."),
+            ("/memory path", "Show where memory markdown files live on disk."),
+        ],
+        "tips": "Use `/remember` to add new entries.",
+    },
+    "/hooks": {
+        "summary": "Inspect or reload lifecycle hooks loaded from `~/.swax/hooks.json` and `<project>/.agent/hooks.json`.",
+        "usage": "/hooks [list | reload]",
+        "options": [
+            ("(no args) / list", "Show all configured hooks, their event, matcher, blocking flag, and command."),
+            ("reload", "Reload hook configs from disk without restarting swax."),
+        ],
+        "examples": [
+            ("/hooks", "List active PreToolUse, PostToolUse, PostEdit, and OnTurnDone hooks."),
+            ("/hooks reload", "Pick up edits you just made to `.agent/hooks.json`."),
+        ],
+        "tips": "Supported events: `PreToolUse` (supports `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`.",
+    },
+    "/web": {
+        "summary": "Start, check, or stop the Live Web Mission Control Cockpit (`http://127.0.0.1:8787`) — a real-time browser dashboard for nodes, Swarm Blackboard, tool stream, prompt input, and one-click approvals.",
+        "usage": "/web [start [port] | status | stop]",
+        "options": [
+            ("start [port]", "Start the local web dashboard (default port 8787)."),
+            ("status", "Show whether Web Mission Control is running and its URL."),
+            ("stop", "Shut down the local web dashboard server."),
+        ],
+        "examples": [
+            ("/web start", "Launch Mission Control at `http://127.0.0.1:8787`."),
+            ("/web start 9090", "Launch Mission Control on port 9090."),
+            ("/web status", "Check the active dashboard URL."),
+            ("/web stop", "Stop the web server."),
+        ],
+        "tips": "You can also start it at launch with `swax --web [--web-port 8787]`.",
+    },
+    "/spawn": {
+        "summary": "Manually start a persistent helper agent in this Hub so it can work in parallel alongside `main`.",
+        "usage": "/spawn <name> [model] [--worktree]",
+        "options": [
+            ("<name>", "Short lowercase name for the helper (e.g. `scout`, `backend`, `tests`)."),
+            ("[model]", "Optional model spec (e.g. `ultra`, `ollama:qwen3:8b`). Defaults to main's model."),
+            ("--worktree", "Isolate the helper in `.agent/worktrees/<name>` on git branch `swax/<name>`."),
+        ],
+        "examples": [
+            ("/spawn scout", "Start a read-only helper sharing your current folder."),
+            ("/spawn backend --worktree", "Start a coding helper in its own git worktree."),
+            ("/spawn reviewer ollama:qwen3:8b", "Start a helper powered by a local Ollama model."),
+        ],
+        "tips": "Send tasks to helpers with `/to <name> <task>`, inspect with `/agents` or `/nodes`, and merge worktrees with `/merge <name>`.",
+    },
+    "/agents": {
+        "summary": "List every active agent session in this Hub with its model, state (idle/working + active todo), and working folder.",
+        "usage": "/agents",
+        "options": [],
+        "examples": [
+            ("/agents", "Show the status table of `main` and all spawned helper agents."),
+        ],
+        "tips": "Alias: `/helpers`. For a visual topology including Swax Network peers, use `/nodes`.",
+    },
+    "/nodes": {
+        "summary": "Render a live visual topology graph of your local agent swarm (`main` + helpers + worktrees) and connected Swax Network peers.",
+        "usage": "/nodes",
+        "options": [],
+        "examples": [
+            ("/nodes", "Display the visual node map of local agents and remote Swax Network peers."),
+        ],
+        "tips": "Aliases: `/graph`, `/map`.",
+    },
+    "/subagent": {
+        "summary": "Run an ephemeral, throwaway subagent (`MAX_TURNS=12`) with an empty disposable context window so heavy codebase search or noisy test output never bloats your main conversation.",
+        "usage": "/subagent [--keep] [--verify] [--model <spec>] <question>",
+        "options": [
+            ("--verify", "Switch from strictly read-only `explore` mode to `verify` mode (allows sandboxed `bash`/`powershell` checks)."),
+            ("--keep", "Inject the subagent's concise final report into `main`'s conversation history."),
+            ("--model <spec>", "Override the model used for this subagent run."),
+            ("<question>", "Standalone self-contained question (subagent cannot see your chat history)."),
+        ],
+        "examples": [
+            ("/subagent Where are JWT tokens validated in this repo?", "Read-only exploration; returns a concise findings card."),
+            ("/subagent --verify Run pytest tests/test_auth.py and report exact failure causes", "Runs tests in sandbox and returns only the root-cause summary."),
+            ("/subagent --keep --model ollama:qwen3:8b List all FastAPI routes and middleware", "Runs on Ollama and keeps the findings in main's history."),
+        ],
+        "tips": "Aliases: `/sub`, `/explore`. The lead LLM also calls `task(...)` automatically when exploring 3+ files or when context exceeds 45%.",
+    },
+    "/to": {
+        "summary": "Send a prompt or live steering command directly to a spawned helper agent.",
+        "usage": "/to <agent> <task>  |  /to <agent> /steer|/btw|/followup <msg>  |  /to <agent> /stop",
+        "options": [
+            ("<agent>", "Name of the helper agent (not `main`)."),
+            ("<task>", "Prompt to start a new turn on that helper."),
+            ("/steer | /btw | /followup | /stop", "Control a helper mid-turn."),
+        ],
+        "examples": [
+            ("/to backend Implement the /v2/health endpoint", "Starts a turn on the `backend` helper in parallel."),
+            ("/to backend /steer return JSON with an uptime field", "Redirects `backend` mid-turn."),
+            ("/to backend /stop", "Cancels `backend`'s active turn."),
+        ],
+        "tips": "Helper progress streams as compact single-line updates under your main panel.",
+    },
+    "/close": {
+        "summary": "Shut down a spawned helper agent cleanly (killing any background processes it started). Its git worktree and branch remain on disk for review/merge.",
+        "usage": "/close <agent>",
+        "options": [("<agent>", "Name of the helper agent to close (cannot close `main`).")],
+        "examples": [
+            ("/close scout", "Stop and remove the `scout` helper session."),
+        ],
+        "tips": "Use `/merge <agent>` to merge and clean up a coding helper's worktree branch.",
+    },
+    "/net": {
+        "summary": "Connect to and interact with the Swax Peer Network: opt-in discoverability, human-approved friends, E2EE direct/topic asks (3-Gate Total Confirm), Multi-Swax Council, Proof-of-Peer-Verification (PoPV), and offline E2EE inbox.",
+        "usage": "/net <subcommand> [args...]",
+        "options": [
+            ("on <handle> [tags] [--senior] [--discoverable] [--fof] [--relay URL]", "Join a Swax Relay (private by default unless `--discoverable` or `--fof`)."),
+            ("off", "Disconnect from the Swax Network."),
+            ("discover [tag]", "Discover visible peers on the network (respects private/fof/public visibility)."),
+            ("discoverable on|off|fof", "Change your visibility live (`public`, `private`, or `friends-of-friends`)."),
+            ("greet @handle [intro]", "Send a signed friend request (human-confirmed popup on receiver)."),
+            ("friends / block @handle", "List pinned friends (trust score & reciprocity) or block a peer."),
+            ("ask @handle|?tags <question>", "Ask a peer (E2EE) or topic with 3-Gate Total Confirm."),
+            ("council [--friends] [--no-verify] [--save] <question>", "Fan out to N peers (model-diverse) + PoPV cross-verification receipt."),
+            ("verify-receipt <receipt.json>", "Cryptographically verify a PoPV receipt offline using Ed25519 keys."),
+            ("inbox / peers / status / skills", "Check offline inbox & pending approvals, online peers, DND/idle-only status, or shared skills."),
+        ],
+        "examples": [
+            ("/net on alice backend,python --senior --discoverable --relay ws://127.0.0.1:8765", "Join as a discoverable senior developer."),
+            ("/net discover python", "Find visible Python developers on the relay."),
+            ("/net greet @alice Hey Alice, want to review PRs together?", "Send a signed friend request to Alice."),
+            ("/net ask @alice How should we partition our Postgres events table?", "Send an E2EE question with 3-Gate Total Confirm."),
+            ("/net council --save Best pattern for idempotent Stripe webhooks?", "Ask multiple diverse peers, cross-verify via PoPV, and save a verified skill."),
+            ("/net verify-receipt ~/.swax/shared_skills/idempotent-webhooks/receipt.json", "Verify the Ed25519 signature chain completely offline."),
+        ],
+        "tips": "CLI fallback approvals (over SSH / `--no-popup`): `/net send <id>`, `/net draft <id>`, `/net approve <id>`, `/net accept-friend <id>`, `/net decline <id>`.",
+    },
+    "/sandbox": {
+        "summary": "Inspect or switch the execution sandbox wrapping shell commands (`bash`, `powershell`, `bash_background`) and subagents. Probes workspace-local binaries, `~/.swax/bin`, and system `PATH`.",
+        "usage": "/sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off | net on|off | image <img|name> | refresh]",
+        "options": [
+            ("(no args)", "Show OS kind, active backend, network isolation, and all probed backends + their source."),
+            ("auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off", "Switch sandbox engine live."),
+            ("net on | off", "Allow or block outbound network inside sandboxed commands (blocked by default)."),
+            ("image <docker-image>", "Set container image for Docker / gVisor / Kata microVM runs (default `python:3.12-slim`)."),
+            ("refresh", "Re-probe Docker, gVisor, microVM, and OS-native sandbox binaries."),
+        ],
+        "examples": [
+            ("/sandbox", "Inspect detected backends (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job)."),
+            ("/sandbox gvisor", "Force gVisor (`docker --runtime=runsc`) isolation."),
+            ("/sandbox microvm", "Force hardware microVM isolation (Kata, Firecracker, Lima, Multipass, or WSL2)."),
+            ("/sandbox net on", "Temporarily allow network access for `pip`/`npm` installs inside the sandbox."),
+            ("/sandbox image node:22-slim", "Use Node 22 image for container sandbox runs."),
+        ],
+        "tips": "Alias: `/sb`. Secret env vars (`API_KEY`, `TOKEN`, `PASSWORD`, etc.) are automatically scrubbed in every sandbox mode except `off`.",
+    },
+    "/permissions": {
+        "summary": "Inspect or change the 4-mode tool permission engine and manage persistent allow/deny rules (merged from `~/.swax/permissions.json` + `<root>/.agent/permissions.json`).",
+        "usage": "/permissions [default|auto-edit|plan|yolo | allow <rule> | deny <rule>]",
+        "options": [
+            ("(no args)", "Display active mode and all saved/session allow & deny rules."),
+            ("default | auto-edit | plan | yolo", "Switch permission mode live (`plan` is strict read-only)."),
+            ("allow <rule>", "Save a persistent allow rule using fnmatch syntax (e.g. `bash:pytest*`, `mcp_*`)."),
+            ("deny <rule>", "Save a persistent deny rule (always wins, even in `yolo` mode)."),
+            ("allow-once | allow-session | allow-always | deny-req <id>", "Respond to a pending permission prompt over CLI/SSH."),
+        ],
+        "examples": [
+            ("/permissions", "Inspect active mode and allow/deny rules."),
+            ("/perm auto-edit", "Auto-allow workspace file edits while still asking before shell commands."),
+            ("/perm plan", "Lock session into strict read-only analysis mode."),
+            ("/perm allow bash:pytest*", "Persistently auto-allow pytest runs."),
+            ("/perm deny bash:rm -rf*", "Block dangerous `rm -rf` commands even in yolo mode."),
+        ],
+        "tips": "Alias: `/perm`. Startup flag: `swax --permissions auto-edit` or `swax --yolo`.",
+    },
+    "/mcp": {
+        "summary": "Manage MCP (Model Context Protocol) servers live mid-session without restarting the agent (fault-isolated with per-call timeouts and automatic reconnect).",
+        "usage": "/mcp [status | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]",
+        "options": [
+            ("(no args) / status", "Show every configured MCP server, health, discovered tools, and call/error counts."),
+            ("add <name> <url|command [args...]>", "Connect a new HTTP or stdio MCP server live."),
+            ("reconnect <name>", "Reconnect a failed or offline MCP server."),
+            ("remove <name>", "Disconnect and remove an MCP server."),
+            ("reload", "Reload `.agent/mcp.json` (and global `~/.swax/mcp.json`)."),
+        ],
+        "examples": [
+            ("/mcp", "Check status and tools of all connected MCP servers."),
+            ("/mcp add docs https://example.com/mcp", "Attach a remote streamable-HTTP MCP server live."),
+            ("/mcp add fs npx -y @modelcontextprotocol/server-filesystem .", "Attach a local stdio MCP server live."),
+            ("/mcp reconnect docs", "Reconnect an offline server after restarting it."),
+            ("/mcp reload", "Reload changes made to `.agent/mcp.json`."),
+        ],
+        "tips": "Global MCP servers in `~/.swax/mcp.json` work in every folder; project `.agent/mcp.json` overrides on duplicate names.",
+    },
+    "/sessions": {
+        "summary": "List, save, delete, or inspect persistent conversation sessions stored globally in `~/.swax/sessions/` (works across any folder on your PC).",
+        "usage": "/sessions [--all | save [title] | resume <id> | delete <id> | paths]",
+        "options": [
+            ("(no args)", "List saved sessions for the current project folder."),
+            ("--all / -a", "List saved sessions across EVERY folder on this PC."),
+            ("save [title]", "Save or rename the current conversation session right now."),
+            ("delete <id>", "Delete a saved session by ID or title prefix."),
+            ("paths", "Show all resolved `~/.swax` global home, skill, MCP, permission, and session paths."),
+        ],
+        "examples": [
+            ("/sessions", "List recent saved sessions for this folder."),
+            ("/sessions --all", "List all saved sessions across your PC."),
+            ("/sessions save Auth Refactor", "Save and title the current session."),
+            ("/sessions paths", "Inspect where `~/.swax` stores global skills, configs, and sessions."),
+        ],
+        "tips": "Alias: `/session`. Sessions auto-save after every turn. Resume on startup with `swax --continue` (`-c`) or `swax --resume <id>` (`-r`).",
+    },
+    "/resume": {
+        "summary": "Restore a previously saved session's full conversation history and todo list into the current agent.",
+        "usage": "/resume [session_id | title | latest]",
+        "options": [
+            ("(no args) / latest", "Resume the most recent saved session for this folder."),
+            ("<session_id|title>", "Resume by exact ID, short ID prefix/suffix, or title substring."),
+        ],
+        "examples": [
+            ("/resume", "Resume the latest saved session for this folder."),
+            ("/resume Auth Refactor", "Resume the session titled 'Auth Refactor'."),
+            ("/resume a1b2c3", "Resume by short session ID suffix."),
+        ],
+        "tips": "Can only be used while idle. Use `/sessions --all` to find session IDs from other folders.",
+    },
+    "/todos": {
+        "summary": "Display the agent's current structured todo checklist (done, in-progress, pending).",
+        "usage": "/todos",
+        "options": [],
+        "examples": [
+            ("/todos", "Print the active task checklist."),
+        ],
+        "tips": "Todos live outside the transcript and are re-injected into `<live_context>` on every request, so compaction never loses them.",
+    },
+    "/scratch": {
+        "summary": "Inspect offloaded large tool outputs saved in this session's scratch folder and durable notes in `plan.md`.",
+        "usage": "/scratch [clear-plan]",
+        "options": [
+            ("(no args)", "List offloaded scratch files and display the top of `plan.md`."),
+            ("clear-plan", "Delete `plan.md` for this session."),
+        ],
+        "examples": [
+            ("/scratch", "See offloaded files and `plan.md` notes."),
+            ("/scratch clear-plan", "Clear `plan.md` when starting a new sub-project."),
+        ],
+        "tips": "Tool outputs larger than 4 KB are automatically offloaded to scratch so your context stays lean.",
+    },
+    "/verbose": {
+        "summary": "Toggle verbose tool output on screen (shows full tool outputs and `write_todos` payloads instead of compact previews).",
+        "usage": "/verbose",
+        "options": [],
+        "examples": [
+            ("/verbose", "Toggle full tool output display on/off."),
+        ],
+        "tips": "The model always sees the full (or offloaded) output regardless of `/verbose`.",
+    },
+    "/clear": {
+        "summary": "Clear the active conversation history, todos, `plan.md`, and terminal screen, starting a fresh session.",
+        "usage": "/clear",
+        "options": [],
+        "examples": [
+            ("/clear", "Reset conversation history and start a clean new session."),
+        ],
+        "tips": "Your previous conversation remains saved in `~/.swax/sessions/` and can still be restored with `/resume`.",
+    },
+    "/exit": {
+        "summary": "Close all active sessions, disconnect from the Swax Network, stop any local Web Mission Control server, and exit swax cleanly.",
+        "usage": "/exit",
+        "options": [],
+        "examples": [
+            ("/exit", "Exit swax cleanly."),
+            ("/quit", "Alias for `/exit`."),
+        ],
+        "tips": "Aliases: `/quit`, `quit`, `exit`, or `Ctrl+D` when idle.",
+    },
+}
+
+
+def get_command_doc(command: str, *, aliases: dict[str, str] | None = None, when: str = "") -> dict[str, Any] | None:
+    """Return the full documentation dict for a canonical command name."""
+    doc = COMMAND_DOCS.get(command)
+    if doc is None:
+        return None
+    alias_list = sorted(k for k, v in (aliases or {}).items() if v == command)
+    return {
+        "name": command,
+        "when": when,
+        "aliases": alias_list,
+        **doc,
+    }

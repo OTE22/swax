@@ -60,9 +60,18 @@ from swarm import workspace
 from swarm.context import scratch, skills
 from swarm.context.todos import Todo, TodoList
 
-FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path"}
-LOCAL_TOOLS = {"bash", "read_file", "write_file", "str_replace", "grep", "glob", "read_skill", "search_skills",
-               "write_todos", "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent"}
+FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
+LOCAL_TOOLS = {
+    "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
+    "list_dir", "repo_map", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
+    "grep", "glob", "git_status", "git_diff", "git_log", "http_request",
+    "read_skill", "search_skills", "write_todos", "send_message", "list_peers", "task",
+    "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent", "swarm_run", "merge_agent",
+    "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
+}
+EXPLORE_STREAK_TOOLS = {"grep", "glob", "list_dir", "repo_map", "file_info", "read_file"}
+SUBAGENT_PRESSURE_AT = 0.45
+SUBAGENT_STREAK_AT = 3
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
 MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
 MAX_COPY_BYTES = 200_000    # files the agent sees are kept as text up to this size, to diff later
@@ -503,12 +512,22 @@ class ContextEngineering(AbstractCapability[Any]):
     base_prompt: str = ""                     # the agent's own rules, put before the generated sections
     listener: Callable[[str, dict], None] | None = None   # UI events: trimmed, compacted, offloaded, ...
     id: str | None = "context_engineering"
+    sandboxed: bool = False                   # True for Swax Network consultant: zero git/repo/scratch leakage
+    include_skills_tool: bool = True
+    include_todos: bool = True                # False for ephemeral subagents: write_todos structurally withheld
+    permissions: Any = None                   # optional swarm.security.permissions.PermissionPolicy
+    hooks: Any = None                         # optional swarm.hooks.HookManager
+    status_provider: Callable[[], list[str]] | None = None   # live environment lines for live_block()
+    offload_bytes: int = scratch.OFFLOAD_BYTES
+    max_tool_chars: int = scratch.MAX_HARD_TOOL_CHARS
 
     meter: Meter = field(default_factory=Meter)
     freshness: Freshness = field(default_factory=Freshness)
     inbox: Inbox = field(default_factory=Inbox)
     todos: TodoList = field(default_factory=TodoList)
     last_report: dict = field(default_factory=dict)
+    _explore_streak: int = 0
+    _last_tokens: int = 0
 
     @property
     def keep_tokens(self) -> int:
@@ -524,16 +543,35 @@ class ContextEngineering(AbstractCapability[Any]):
     # ======================================================== 1. ASSEMBLE ===
 
     def system_prompt(self) -> str:
-        """Stable text: the agent's rules, the scratchpad, the project skills. Same bytes every request."""
-        return "\n".join(filter(None, [
+        """Stable text: the agent's rules, project memory, task/todo protocol, scratchpad, and project skills."""
+        from swarm.context import memory as _memory
+
+        if self.sandboxed:
+            return self.base_prompt.strip()
+        mem_block = _memory.load_memory_prompt(workspace.current().root)
+        if not self.include_todos:
+            # Ephemeral subagent: compact focused prompt + project memory + skills only
+            return "\n\n".join(filter(None, [
+                self.base_prompt.strip(),
+                mem_block,
+                "Available skills:\n" + skills.skills_prompt() if self.include_skills_tool else "",
+            ]))
+        return "\n\n".join(filter(None, [
             self.base_prompt.strip(),
-            "To find code or files, use grep and glob, not dir/findstr in bash. "
-            "Search first, then read_file only the files you need.",
-            "Before using a skill, call read_skill with its name and follow its instructions. "
-            "If none of the skills listed below fits, call search_skills with a few keywords first.",
-            "For a task with more than 3 steps, call write_todos first with the whole plan. Keep exactly one "
-            "task in_progress, mark each one done as soon as it is finished, and always send the whole list.",
-            "A message marked live_context is refreshed before every request: trust it over older messages.",
+            mem_block,
+            "## Task & Todo Management (`write_todos`)\n"
+            "- For any multi-step, multi-file, debugging, or feature task (3+ steps), call `write_todos` FIRST to lay out the complete plan before making edits. Skip it only for trivial 1-step answers.\n"
+            "- Always pass the FULL ordered list on every `write_todos` call (it replaces the entire list).\n"
+            "- Keep EXACTLY ONE item `in_progress` at a time with a clear present-continuous `activeForm` (e.g. 'Fixing auth middleware') — the user sees it live in their status bar.\n"
+            "- Mark each item `done` immediately once completed and verified, advancing the next item to `in_progress` in the same call; never batch updates at the end.\n"
+            "- If the user sends `/steer`, `/btw`, or you discover new work or blockers, update `write_todos` immediately so the plan stays accurate.\n"
+            "- Before finishing your final answer, ensure every task is `done` (or clearly state what remains blocked).\n"
+            "- Keep actionable steps in `write_todos` and durable notes/decisions/key facts in `plan.md` — both are re-injected in `<live_context>` every request and survive context compaction.",
+            "## Live Steering, Outside Edits & Skills\n"
+            "- A `<live_context>` block is refreshed before every model request: trust it over older messages.\n"
+            "- `[Changed outside the agent]` notes show exact diffs of files edited by the user or git outside your tools; re-read stale files before editing them.\n"
+            "- If the user sends a `/steer` message mid-turn, previously queued tools are skipped — follow the new direction immediately and adjust your todos.\n"
+            "- Before using any skill, call `read_skill` with its exact name and follow its instructions. If none of the project skills listed below fits, call `search_skills` with keywords first.",
             scratch.prompt_text(),
             "Available skills:\n" + skills.skills_prompt(),
         ]))
@@ -544,14 +582,53 @@ class ContextEngineering(AbstractCapability[Any]):
     def live_block(self, context_line: str = "") -> str:
         """Fresh facts for this request only. Never in the system prompt, so the prefix stays cached."""
         lines = [f"time: {datetime.now():%Y-%m-%d %H:%M}"]
+        if self.sandboxed:
+            if context_line:
+                lines.append(f"context: {context_line}")
+            return neutralize_tags("\n".join(lines))
         if branch := self.freshness.git_branch():
             lines.append(f"git branch: {branch}")
+        ws = workspace.current()
+        env_bits: list[str] = []
+        if ws.sandbox is not None:
+            net_s = "net=on" if ws.sandbox.allow_network else "net=blocked"
+            env_bits.append(f"sandbox={ws.sandbox.active_backend} ({net_s})")
+        if self.permissions is not None:
+            mode = self.permissions.mode
+            env_bits.append(f"permissions={mode}" + (" [READ-ONLY]" if mode == "plan" else ""))
+        if env_bits:
+            lines.append("security: " + " · ".join(env_bits))
+        if ws.bg_tasks:
+            active_bg = [f"{t.task_id} ({'running' if t.running else f'exit {t.exit_code}'})"
+                         for t in ws.bg_tasks.values()]
+            lines.append("background tasks: " + ", ".join(active_bg[:6]))
+        if self.status_provider is not None:
+            try:
+                for extra in self.status_provider():
+                    if extra:
+                        lines.append(extra)
+            except Exception:
+                pass
         if context_line:
             lines.append(f"context: {context_line}")
+        if self.include_todos:
+            pct = (self._last_tokens / self.budget) if self.budget else 0.0
+            if pct >= SUBAGENT_PRESSURE_AT:
+                lines.append(
+                    f"subagent hint: context is at {pct:.0%} — delegate further repo search or test runs "
+                    "to task(description) so only a short report enters this window."
+                )
+            elif self._explore_streak >= SUBAGENT_STREAK_AT:
+                lines.append(
+                    f"subagent hint: {self._explore_streak} consecutive search/read steps — consider delegating "
+                    "the rest of the search to task(description) so only findings enter this history."
+                )
         if stale := self.freshness.stale():
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
         if self.todos:
-            lines.append("todos (update with write_todos):\n" + self.todos.prompt())
+            done = sum(1 for t in self.todos.items if t.status == "done")
+            total = len(self.todos.items)
+            lines.append(f"todos ({done}/{total} done · update with write_todos):\n" + self.todos.prompt())
         if plan := scratch.plan_top():
             lines.append(f"notes ({scratch.rel(scratch.plan_file())}, top lines):\n{plan}")
         return neutralize_tags("\n".join(lines))
@@ -564,11 +641,13 @@ class ContextEngineering(AbstractCapability[Any]):
     async def before_model_request(self, ctx: RunContext[Any], request_context):
         with self.inbox.lock:
             self.inbox.skip_tools = False      # the steer text is delivered with this request
-        # git status and file reads block: run them off the loop that other sessions share.
-        if notice := await asyncio.to_thread(self.freshness.check):
-            ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
-            self._emit("outside_changes", {"text": notice})
+        if not self.sandboxed:
+            # git status and file reads block: run them off the loop that other sessions share.
+            if notice := await asyncio.to_thread(self.freshness.check):
+                ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
+                self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
+        self._last_tokens = tokens
         ctx.enqueue(LiveContextPart(content=self.live_block(self.usage_line(tokens)),
                                     source=OperatorSource(), scope="request"))
         self._emit("usage", {"tokens": tokens, "budget": self.budget})
@@ -578,18 +657,25 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def get_toolset(self):
         """Context tools: skills (just-in-time retrieval) and the todo list. Code search is in the Toolbox."""
-        ce = self
+        if self.sandboxed:
+            return None
+        tools: list[Any] = []
+        if self.include_skills_tool:
+            tools.extend([search_skills, read_skill])
+        if self.include_todos:
+            ce = self
 
-        def write_todos(todos: list[Todo]) -> str:
-            """Record the plan for a multi-step task. Send the whole list every time.
-            Keep exactly one task in_progress and update it as you go.
+            def write_todos(todos: list[Todo]) -> str:
+                """Record the plan for a multi-step task. Send the whole list every time.
+                Keep exactly one task in_progress and update it as you go.
 
-            Args:
-                todos: Every task, in order, with its current status.
-            """
-            return ce.set_todos(todos)
+                Args:
+                    todos: Every task, in order, with its current status.
+                """
+                return ce.set_todos(todos)
 
-        return FunctionToolset([search_skills, read_skill, write_todos], id="context")
+            tools.append(write_todos)
+        return FunctionToolset(tools, id="context") if tools else None
 
     def set_todos(self, todos: list[Todo]) -> str:
         text = self.todos.replace(todos)          # raises ModelRetry on two in_progress tasks
@@ -604,10 +690,15 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def process_tool_result(self, name: str, args: dict, result: Any) -> Any:
         """What of a tool result enters the history. Works the same for local and MCP tools."""
+        if name in EXPLORE_STREAK_TOOLS:
+            self._explore_streak += 1
+        elif name != "write_todos":
+            self._explore_streak = 0
         self.track_files(name, args, result)
         text = result if isinstance(result, str) else _as_text(result)
         self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text})   # the screen gets it all
-        content, info = scratch.offload(name, text)
+        content, info = scratch.offload(
+            name, text, offload_bytes=self.offload_bytes, max_hard_chars=self.max_tool_chars)
         if info is None:
             return result
         self._emit("offloaded", {"tool": name, **info})
@@ -627,10 +718,21 @@ class ContextEngineering(AbstractCapability[Any]):
         if name in FILE_TOOLS:
             self.freshness.note(str(args.get(FILE_TOOLS[name], "")))
             return
+        if name == "move_path":
+            src = str(workspace.current().path(str(args.get("src", ""))).resolve())
+            self.freshness.seen.pop(src, None)
+            self.freshness.copies.pop(src, None)
+            self.freshness.note(str(args.get("dst", "")))
+            return
+        if name == "delete_path":
+            target = str(workspace.current().path(str(args.get("path", ""))).resolve())
+            self.freshness.seen.pop(target, None)
+            self.freshness.copies.pop(target, None)
+            return
         if name == "grep" and isinstance(result, str):
             for path in grep_files(result):
                 self.freshness.note_new(path)
-        if name == "bash":
+        if name in ("bash", "powershell"):
             return                              # wrap_tool_execute handles it, around the command
         whole = name not in LOCAL_TOOLS and any(word in name for word in ("read", "write", "edit"))
         for path in arg_paths(args):
@@ -640,7 +742,14 @@ class ContextEngineering(AbstractCapability[Any]):
                 self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
-        return self.process_tool_result(call.tool_name, args, result)
+        out = self.process_tool_result(call.tool_name, args, result)
+        if self.hooks is not None:
+            path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
+            payload = {"tool": call.tool_name, "path": path_arg, "args": _plain_args(args)}
+            await self.hooks.trigger("PostToolUse", payload)
+            if call.tool_name in ("write_file", "str_replace", "multi_edit", "move_path", "delete_path"):
+                await self.hooks.trigger("PostEdit", payload)
+        return out
 
     # ========================================================== 5. INJECT ===
     # (before 4 because it shares the tool hook)
@@ -652,15 +761,31 @@ class ContextEngineering(AbstractCapability[Any]):
         if skip:
             self._emit("skipped", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return SKIPPED
+        if self.permissions is not None:
+            allowed, reason, assessment = await self.permissions.authorize(
+                call.tool_name, args, workspace.current().root)
+            if not allowed:
+                self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason})
+                return f"[Permission denied: {reason}]"
+        if self.hooks is not None:
+            path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
+            h_results = await self.hooks.trigger("PreToolUse", {
+                "tool": call.tool_name, "path": path_arg, "args": _plain_args(args),
+            })
+            for hr in h_results:
+                if hr.blocked:
+                    self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output})
+                    return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
-        if call.tool_name != "bash":
+        if call.tool_name not in ("bash", "powershell"):
             return await handler(args)
-        before = self.freshness.snapshot()       # what bash itself changes is not an outside change
+        before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
         try:
             return await handler(args)
         finally:
             await asyncio.to_thread(self.freshness.absorb, before)
-            for path in command_paths(str(args.get("command", ""))):
+            cmd_text = str(args.get("command") or args.get("script") or "")
+            for path in command_paths(cmd_text):
                 self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
 
     def attach(self, run) -> None:

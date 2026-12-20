@@ -1,8 +1,11 @@
-"""Skill discovery and search, per project.
+"""Skill discovery and search, across both project and global system-PC skill folders.
 
-Each session's project skills come from <its root>/.agent/skills, so a session
-spawned on another repo (or swax --headless --root DIR) sees that repo's skills.
-Home skills (~/.agents/skills, often 1,000+) are parsed once and shared.
+Search order (highest priority first — project skills win on duplicate names):
+  1. Project skills:   <project>/.agent/skills and <project>/.skills
+  2. Global PC skills: ~/.swax/skills, ~/.agent/skills, ~/.skills, and ~/.agents/skills
+
+Because global skills live in the user's PC home directory, running `swax` from ANY
+folder on the machine automatically has access to all installed global skills.
 """
 
 import math
@@ -14,6 +17,7 @@ from pathlib import Path
 
 import yaml
 
+from swarm import paths as _paths
 from swarm import workspace
 
 HOME_SKILLS = Path.home() / ".agents" / "skills"
@@ -53,12 +57,24 @@ def _scan(skill_dir):
     return found
 
 
-class Catalog:
-    """The skills one project sees: its own first, then the home skills."""
+def _scan_dirs(dirs):
+    """Scan an ordered list of skill folders; earlier folders win on duplicate skill names."""
+    merged = {}
+    for folder in dirs:
+        for name, entry in _scan(Path(folder)).items():
+            if name not in merged:
+                merged[name] = entry
+    return merged
 
-    def __init__(self, project_dir, home):
+
+class Catalog:
+    """The skills one project sees: its own (.agent/skills, .skills) first, then global PC skills."""
+
+    def __init__(self, project_dirs, home):
         self.skills, self.paths, self.sources = {}, {}, {}
-        for source, entries in (("project", _scan(project_dir)), ("home", home)):
+        if isinstance(project_dirs, (str, Path)):
+            project_dirs = [project_dirs]
+        for source, entries in (("project", _scan_dirs(project_dirs)), ("home", home)):
             for name, (data, path) in entries.items():
                 if name not in self.skills:        # the project's own skill wins
                     self.skills[name], self.paths[name], self.sources[name] = data, path, source
@@ -68,18 +84,33 @@ class Catalog:
 
 _lock = threading.Lock()
 _home = None
+_home_key = None
 _catalogs = {}
+
+
+def reset_cache() -> None:
+    """Clear cached skill catalogs (used after installing skills or changing SWAX_HOME in tests)."""
+    global _home, _home_key
+    with _lock:
+        _home = None
+        _home_key = None
+        _catalogs.clear()
 
 
 def catalog(root=None):
     """The skills of the project at `root` (default: the current session's root). Cached per root."""
-    global _home
+    global _home, _home_key
     root = Path(root or workspace.current().root).resolve()
+    inc_home = _include_home()
+    global_dirs = tuple(_paths.global_skill_dirs()) if inc_home else ()
+    key = (inc_home, global_dirs)
     with _lock:
-        if _home is None:
-            _home = _scan(HOME_SKILLS) if _include_home() else {}
+        if _home is None or _home_key != key:
+            _home = _scan_dirs(global_dirs) if inc_home else {}
+            _home_key = key
+            _catalogs.clear()
         if root not in _catalogs:
-            _catalogs[root] = Catalog(root / ".agent" / "skills", _home)
+            _catalogs[root] = Catalog(_paths.project_skill_dirs(root), _home)
         return _catalogs[root]
 
 

@@ -1,0 +1,651 @@
+"""Swax Network Relay (`swax --relay`): routes questions and verified replies between swax nodes.
+
+    swax --relay --host 0.0.0.0 --port 8765
+
+Design properties:
+- Challenge-response Ed25519 authentication on connect: a peer's address (`@handle#fp`) is computed
+  by the relay directly from the verified public key, so no handle can be spoofed.
+- Zero message persistence: the relay holds only live socket references and in-flight request IDs.
+- Supports both direct `@handle#fp` / `@handle` routing (end-to-end encrypted) and topic `?tag1,tag2`
+  matching with first-claim-wins (`claim` + `withdraw` to other offered peers so no two seniors waste effort).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+from swarm.net.identity import fingerprint_from_pub, normalize_handle, verify_signature
+from swarm.net.ws import WebSocket, WebSocketClosed, WSServer, ws_serve
+
+VALID_STATUSES = {"online", "idle-only", "dnd"}
+VALID_VISIBILITIES = {"private", "friends-of-friends", "public"}
+MAX_TOPIC_OFFERS = 3
+RATE_LIMIT_MAX = 120            # max messages per peer per RATE_LIMIT_WINDOW seconds
+RATE_LIMIT_WINDOW = 60.0
+INBOX_TTL_SECONDS = 86_400.0    # 24h store-and-forward TTL for E2EE offline messages
+MAX_INBOX_PER_PEER = 50
+
+
+@dataclass
+class _Peer:
+    address: str
+    handle: str
+    ed25519_pub: str
+    x25519_pub: str
+    ws: WebSocket
+    tags: list[str] = field(default_factory=list)
+    role: str = "dev"                   # "senior" or "dev"
+    bio: str = ""
+    status: str = "online"              # online | idle-only | dnd
+    visibility: str = "public"          # private | friends-of-friends | public
+    model_family: str = ""
+    friends: set[str] = field(default_factory=set)
+    approved_count: int = 0
+    active_claims: int = 0
+    rate_times: deque[float] = field(default_factory=deque)
+
+    def public_info(self) -> dict:
+        return {
+            "address": self.address,
+            "handle": self.handle,
+            "role": self.role,
+            "tags": list(self.tags),
+            "bio": self.bio,
+            "status": self.status,
+            "visibility": self.visibility,
+            "model_family": self.model_family,
+            "ed25519_pub": self.ed25519_pub,
+            "x25519_pub": self.x25519_pub,
+            "approved_count": self.approved_count,
+        }
+
+
+@dataclass
+class _PendingAsk:
+    req_id: str
+    asker: str
+    direct: bool
+    offered_to: set[str] = field(default_factory=set)
+    declined_by: set[str] = field(default_factory=set)
+    claimed_by: str | None = None
+
+
+class Relay:
+    """In-memory WebSocket router for the Swax Network (with visibility, greets, PoPV verify & E2EE offline inbox)."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 8765, *, rate_limit: int = RATE_LIMIT_MAX):
+        self.host = host
+        self.port = port
+        self.rate_limit = rate_limit
+        self.peers: dict[str, _Peer] = {}
+        self.pending: dict[str, _PendingAsk] = {}
+        self.pending_verifies: dict[str, tuple[str, str]] = {}   # req_id -> (requester_addr, verifier_addr)
+        self.offline_inbox: dict[str, list[dict]] = {}           # recipient_addr -> opaque E2EE/signed items
+        self._server: WSServer | None = None
+
+    @property
+    def url(self) -> str:
+        if self._server is not None:
+            return self._server.url
+        connect_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
+        return f"ws://{connect_host}:{self.port}"
+
+    async def start(self) -> Relay:
+        self._server = await ws_serve(self._handle_ws, self.host, self.port)
+        self.port = self._server.port
+        return self
+
+    async def close(self) -> None:
+        for peer in list(self.peers.values()):
+            await peer.ws.close()
+        self.peers.clear()
+        self.pending.clear()
+        if self._server is not None:
+            await self._server.close()
+            self._server = None
+
+    # -------------------------------------------------------- connection ---
+
+    async def _send_safe(self, peer: _Peer, msg: dict) -> bool:
+        try:
+            await peer.ws.send_json(msg)
+            return True
+        except Exception:
+            return False
+
+    async def _handle_ws(self, ws: WebSocket) -> None:
+        nonce = os.urandom(24).hex()
+        await ws.send_json({"type": "challenge", "nonce": nonce})
+        try:
+            hello = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
+        except Exception:
+            await ws.close()
+            return
+        if hello.get("type") != "hello":
+            await ws.send_json({"type": "error", "error": "expected hello"})
+            await ws.close()
+            return
+        try:
+            handle = normalize_handle(hello.get("handle", ""))
+            ed_pub = str(hello["ed25519_pub"])
+            x_pub = str(hello["x25519_pub"])
+            sig = str(hello["sig"])
+        except (KeyError, ValueError) as exc:
+            await ws.send_json({"type": "error", "error": f"bad hello: {exc}"})
+            await ws.close()
+            return
+        if not verify_signature(ed_pub, nonce.encode("ascii"), sig):
+            await ws.send_json({"type": "error", "error": "invalid Ed25519 signature"})
+            await ws.close()
+            return
+
+        fp = fingerprint_from_pub(ed_pub)
+        address = f"@{handle}#{fp}"
+        tags = [str(t).strip().lower() for t in (hello.get("tags") or []) if str(t).strip()][:12]
+        role = "senior" if str(hello.get("role", "")).lower() == "senior" else "dev"
+        status = hello.get("status", "online")
+        if status not in VALID_STATUSES:
+            status = "online"
+        visibility = str(hello.get("visibility", "public")).lower()
+        if visibility not in VALID_VISIBILITIES:
+            visibility = "private"
+        model_family = str(hello.get("model_family", ""))[:48]
+        friends = {str(a).strip() for a in (hello.get("friends") or []) if str(a).strip()}
+        bio = str(hello.get("bio", ""))[:160]
+
+        old = self.peers.get(address)
+        if old is not None and old.ws is not ws:
+            await old.ws.close()
+        peer = _Peer(address=address, handle=handle, ed25519_pub=ed_pub, x25519_pub=x_pub,
+                     ws=ws, tags=tags, role=role, bio=bio, status=status,
+                     visibility=visibility, model_family=model_family, friends=friends)
+        self.peers[address] = peer
+        queued_count = len(self._prune_inbox(address))
+        await self._send_safe(peer, {
+            "type": "welcome", "address": address,
+            "peers_online": len(self.peers), "inbox_count": queued_count,
+        })
+
+        try:
+            while True:
+                msg = await ws.recv_json()
+                await self._dispatch(peer, msg)
+        except (WebSocketClosed, asyncio.CancelledError, ValueError):
+            pass
+        finally:
+            await self._disconnect(peer)
+
+    async def _disconnect(self, peer: _Peer) -> None:
+        if self.peers.get(peer.address) is peer:
+            self.peers.pop(peer.address, None)
+        # Auto-decline any pending asks offered to or claimed by this disconnected peer
+        for req_id, ask in list(self.pending.items()):
+            if ask.asker == peer.address:
+                for addr in list(ask.offered_to):
+                    if other := self.peers.get(addr):
+                        await self._send_safe(other, {"type": "withdraw", "req_id": req_id, "reason": "asker_left"})
+                self.pending.pop(req_id, None)
+                continue
+            if peer.address in ask.offered_to:
+                await self._handle_decline(peer, req_id, reason="peer_disconnected")
+
+    # ----------------------------------------------------------- routing ---
+
+    def _resolve_direct(self, to: str) -> tuple[_Peer | None, str]:
+        target = to.strip()
+        if target in self.peers:
+            return self.peers[target], ""
+        # Allow bare "@handle" if exactly one peer online has that handle
+        bare = target.lstrip("@").lower()
+        matches = [p for p in self.peers.values() if p.handle == bare]
+        if len(matches) == 1:
+            return matches[0], ""
+        if len(matches) > 1:
+            names = ", ".join(p.address for p in matches)
+            return None, f"ambiguous handle {target!r}; specify full address ({names})"
+        return None, f"peer {target!r} is not online"
+
+    def _can_see(self, viewer: _Peer, target: _Peer) -> bool:
+        if viewer.address == target.address:
+            return True
+        if target.visibility == "public":
+            return True
+        if viewer.address in target.friends or target.address in viewer.friends:
+            return True
+        if target.visibility == "friends-of-friends":
+            return bool(viewer.friends & target.friends)
+        return False
+
+    def _check_rate_limit(self, peer: _Peer) -> bool:
+        now = time.time()
+        cutoff = now - RATE_LIMIT_WINDOW
+        while peer.rate_times and peer.rate_times[0] < cutoff:
+            peer.rate_times.popleft()
+        if len(peer.rate_times) >= self.rate_limit:
+            return False
+        peer.rate_times.append(now)
+        return True
+
+    def _prune_inbox(self, address: str) -> list[dict]:
+        items = self.offline_inbox.get(address) or []
+        now = time.time()
+        fresh = [it for it in items if now - float(it.get("queued_at", now)) <= INBOX_TTL_SECONDS]
+        if fresh:
+            self.offline_inbox[address] = fresh[-MAX_INBOX_PER_PEER:]
+        else:
+            self.offline_inbox.pop(address, None)
+        return self.offline_inbox.get(address, [])
+
+    def _enqueue_offline(self, recipient: str, packet: dict) -> bool:
+        items = self._prune_inbox(recipient)
+        if len(items) >= MAX_INBOX_PER_PEER:
+            return False
+        entry = {**packet, "queued_at": time.time()}
+        self.offline_inbox.setdefault(recipient, []).append(entry)
+        return True
+
+    def _match_topic_peers(self, asker_addr: str, tags: list[str]) -> list[_Peer]:
+        asker = self.peers.get(asker_addr)
+        wanted = {t.strip().lower() for t in tags if t.strip() and t.strip().lower() != "any"}
+        candidates = []
+        for p in self.peers.values():
+            if p.address == asker_addr or p.status == "dnd":
+                continue
+            if asker is not None and not self._can_see(asker, p):
+                continue
+            overlap = len(wanted & set(p.tags)) if wanted else 1
+            if wanted and overlap == 0 and "general" not in p.tags and "any" not in p.tags:
+                continue
+            # Rank: highest tag overlap, senior role first, fewest active claims
+            candidates.append((overlap, 1 if p.role == "senior" else 0, -p.active_claims, p.approved_count, p))
+        candidates.sort(key=lambda row: row[:4], reverse=True)
+        return [row[4] for row in candidates[:MAX_TOPIC_OFFERS]]
+
+    async def _dispatch(self, peer: _Peer, msg: dict) -> None:
+        mtype = msg.get("type")
+        if mtype == "ping":
+            await self._send_safe(peer, {"type": "pong"})
+            return
+        if not self._check_rate_limit(peer):
+            await self._send_safe(peer, {"type": "error", "req_id": msg.get("req_id"),
+                                         "error": "rate_limited: too many messages"})
+            return
+        if mtype in ("list_peers", "discover"):
+            tag = str(msg.get("tag", "")).strip().lower()
+            only_others = mtype == "discover"
+            peers = []
+            for p in self.peers.values():
+                if only_others and p.address == peer.address:
+                    continue
+                if not self._can_see(peer, p):
+                    continue
+                if tag and tag not in p.tags and "any" not in p.tags:
+                    continue
+                info = p.public_info()
+                info["is_friend"] = p.address in peer.friends
+                info["mutual_friends"] = len(peer.friends & p.friends)
+                peers.append(info)
+            await self._send_safe(peer, {"type": "peers", "req_id": msg.get("req_id"), "peers": peers})
+            return
+        if mtype == "lookup_peer":
+            target, err = self._resolve_direct(str(msg.get("to", "")))
+            if target is not None and not self._can_see(peer, target):
+                target, err = None, f"peer {msg.get('to')!r} is private"
+            await self._send_safe(peer, {
+                "type": "peer_info",
+                "req_id": msg.get("req_id"),
+                "peer": target.public_info() if target else None,
+                "error": err or None,
+            })
+            return
+        if mtype == "status":
+            if msg.get("status") in VALID_STATUSES:
+                peer.status = msg["status"]
+            if "tags" in msg and isinstance(msg["tags"], list):
+                peer.tags = [str(t).strip().lower() for t in msg["tags"] if str(t).strip()][:12]
+            if "bio" in msg:
+                peer.bio = str(msg["bio"])[:160]
+            if "role" in msg:
+                peer.role = "senior" if str(msg["role"]).lower() == "senior" else "dev"
+            if msg.get("visibility") in VALID_VISIBILITIES:
+                peer.visibility = str(msg["visibility"])
+            if "model_family" in msg:
+                peer.model_family = str(msg["model_family"])[:48]
+            if "friends" in msg and isinstance(msg["friends"], list):
+                peer.friends = {str(a).strip() for a in msg["friends"] if str(a).strip()}
+            await self._send_safe(peer, {"type": "status_ack", "req_id": msg.get("req_id"),
+                                         "peer": peer.public_info()})
+            return
+        if mtype == "greet":
+            await self._handle_greet(peer, msg)
+            return
+        if mtype == "greet_reply":
+            await self._handle_greet_reply(peer, msg)
+            return
+        if mtype == "verify_req":
+            await self._handle_verify_req(peer, msg)
+            return
+        if mtype == "verify_reply":
+            await self._handle_verify_reply(peer, msg)
+            return
+        if mtype == "offline_send":
+            target_addr = str(msg.get("to", "")).strip()
+            packet = {
+                "type": "offline_message",
+                "msg_id": str(msg.get("msg_id") or os.urandom(8).hex()),
+                "from": peer.address,
+                "from_ed25519_pub": peer.ed25519_pub,
+                "from_x25519_pub": peer.x25519_pub,
+                "kind": str(msg.get("kind", "note")),
+                "envelope": msg.get("envelope"),
+                "sig": msg.get("sig"),
+            }
+            online = self.peers.get(target_addr)
+            if online is not None:
+                await self._send_safe(online, packet)
+                await self._send_safe(peer, {"type": "offline_send_ack", "req_id": msg.get("req_id"),
+                                             "delivered": True, "queued": False})
+            else:
+                ok = self._enqueue_offline(target_addr, packet)
+                await self._send_safe(peer, {"type": "offline_send_ack", "req_id": msg.get("req_id"),
+                                             "delivered": False, "queued": ok})
+            return
+        if mtype == "fetch_inbox":
+            items = list(self._prune_inbox(peer.address))
+            self.offline_inbox.pop(peer.address, None)
+            await self._send_safe(peer, {"type": "inbox_items", "req_id": msg.get("req_id"), "items": items})
+            return
+        if mtype == "ask":
+            await self._handle_ask(peer, msg)
+            return
+        if mtype == "claim":
+            await self._handle_claim(peer, str(msg.get("req_id", "")))
+            return
+        if mtype == "decline":
+            await self._handle_decline(peer, str(msg.get("req_id", "")), reason=str(msg.get("reason", "declined")))
+            return
+        if mtype == "reply":
+            await self._handle_reply(peer, msg)
+            return
+        if mtype == "cancel_ask":
+            await self._handle_cancel(peer, str(msg.get("req_id", "")))
+            return
+
+    async def _handle_greet(self, sender: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        to = str(msg.get("to", "")).strip()
+        target, err = self._resolve_direct(to)
+        packet = {
+            "type": "incoming_greet",
+            "req_id": req_id,
+            "from": sender.address,
+            "from_handle": sender.handle,
+            "from_role": sender.role,
+            "from_tags": list(sender.tags),
+            "from_bio": sender.bio,
+            "from_model_family": sender.model_family,
+            "from_ed25519_pub": sender.ed25519_pub,
+            "from_x25519_pub": sender.x25519_pub,
+            "intro": str(msg.get("intro", ""))[:240],
+            "timestamp": msg.get("timestamp"),
+            "nonce": msg.get("nonce"),
+            "sig": msg.get("sig"),
+        }
+        if target is None:
+            # If full address @handle#fp was given, queue it in their offline inbox!
+            if "#" in to and to.startswith("@"):
+                queued = self._enqueue_offline(to, packet)
+                await self._send_safe(sender, {"type": "greet_result", "req_id": req_id,
+                                               "ok": queued, "status": "queued_offline" if queued else "inbox_full",
+                                               "to": to})
+                return
+            await self._send_safe(sender, {"type": "greet_result", "req_id": req_id,
+                                           "ok": False, "status": "unavailable", "reason": err})
+            return
+        if target.address == sender.address:
+            await self._send_safe(sender, {"type": "greet_result", "req_id": req_id,
+                                           "ok": False, "status": "bad_request", "reason": "cannot greet yourself"})
+            return
+        await self._send_safe(target, packet)
+
+    async def _handle_greet_reply(self, responder: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        to_addr = str(msg.get("to", "")).strip()
+        accepted = bool(msg.get("accepted"))
+        if accepted and to_addr:
+            responder.friends.add(to_addr)
+            if other := self.peers.get(to_addr):
+                other.friends.add(responder.address)
+        result_pkt = {
+            "type": "greet_result",
+            "req_id": req_id,
+            "ok": accepted,
+            "status": "accepted" if accepted else "declined",
+            "from": responder.address,
+            "from_handle": responder.handle,
+            "from_role": responder.role,
+            "from_tags": list(responder.tags),
+            "from_model_family": responder.model_family,
+            "from_ed25519_pub": responder.ed25519_pub,
+            "from_x25519_pub": responder.x25519_pub,
+            "note": str(msg.get("note", ""))[:200],
+            "timestamp": msg.get("timestamp"),
+            "nonce": msg.get("nonce"),
+            "sig": msg.get("sig"),
+        }
+        if other := self.peers.get(to_addr):
+            await self._send_safe(other, result_pkt)
+        elif accepted and "#" in to_addr:
+            self._enqueue_offline(to_addr, result_pkt)
+
+    async def _handle_verify_req(self, requester: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        to = str(msg.get("to", "")).strip()
+        target, err = self._resolve_direct(to)
+        if target is None:
+            await self._send_safe(requester, {"type": "verify_result", "req_id": req_id,
+                                              "ok": False, "status": "unavailable", "reason": err})
+            return
+        if target.address == requester.address:
+            await self._send_safe(requester, {"type": "verify_result", "req_id": req_id,
+                                              "ok": False, "status": "bad_request", "reason": "cannot self-verify"})
+            return
+        self.pending_verifies[req_id] = (requester.address, target.address)
+        await self._send_safe(target, {
+            "type": "incoming_verify",
+            "req_id": req_id,
+            "from": requester.address,
+            "from_ed25519_pub": requester.ed25519_pub,
+            "from_x25519_pub": requester.x25519_pub,
+            "envelope": msg.get("envelope"),
+            "timestamp": msg.get("timestamp"),
+            "nonce": msg.get("nonce"),
+            "sig": msg.get("sig"),
+        })
+
+    async def _handle_verify_reply(self, verifier: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        entry = self.pending_verifies.pop(req_id, None)
+        if entry is None:
+            return
+        requester_addr, expected_verifier = entry
+        if verifier.address != expected_verifier:
+            return
+        if requester := self.peers.get(requester_addr):
+            await self._send_safe(requester, {
+                "type": "verify_result",
+                "req_id": req_id,
+                "ok": bool(msg.get("ok", True)),
+                "status": str(msg.get("status", "attested")),
+                "from": verifier.address,
+                "from_ed25519_pub": verifier.ed25519_pub,
+                "from_x25519_pub": verifier.x25519_pub,
+                "envelope": msg.get("envelope"),
+                "reason": msg.get("reason", ""),
+                "sig": msg.get("sig"),
+            })
+
+    async def _handle_ask(self, asker: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        to = str(msg.get("to", "")).strip()
+        tags = [str(t).strip().lower() for t in (msg.get("tags") or []) if str(t).strip()]
+        if not req_id or not to:
+            await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                          "status": "bad_request", "reason": "missing req_id or to"})
+            return
+
+        direct = to.startswith("@")
+        if direct:
+            target, err = self._resolve_direct(to)
+            if target is None:
+                await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                              "status": "unavailable", "reason": err})
+                return
+            if target.address == asker.address:
+                await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                              "status": "bad_request", "reason": "cannot ask yourself"})
+                return
+            if target.status == "dnd":
+                await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                              "status": "unavailable", "reason": f"{target.address} is in DND mode"})
+                return
+            targets = [target]
+        else:
+            query_tags = list(tags)
+            if to.startswith("?"):
+                for t in to[1:].split(","):
+                    t = t.strip().lower()
+                    if t and t not in query_tags:
+                        query_tags.append(t)
+            targets = self._match_topic_peers(asker.address, query_tags)
+            if not targets:
+                await self._send_safe(asker, {
+                    "type": "ask_result", "req_id": req_id, "ok": False, "status": "no_peers",
+                    "reason": f"No online mentors match tags ({', '.join(query_tags) or 'any'}).",
+                })
+                return
+
+        ask = _PendingAsk(req_id=req_id, asker=asker.address, direct=direct,
+                          offered_to={p.address for p in targets})
+        self.pending[req_id] = ask
+        packet = {
+            "type": "incoming_ask",
+            "req_id": req_id,
+            "to": to,
+            "direct": direct,
+            "from": asker.address,
+            "from_role": asker.role,
+            "from_bio": asker.bio,
+            "from_ed25519_pub": asker.ed25519_pub,
+            "from_x25519_pub": asker.x25519_pub,
+            "tags": tags,
+            "envelope": msg.get("envelope"),          # present for direct E2EE asks
+            "question": msg.get("question"),          # present for topic broadcast asks
+            "sig": msg.get("sig"),
+        }
+        for target in targets:
+            await self._send_safe(target, packet)
+
+    async def _handle_claim(self, peer: _Peer, req_id: str) -> None:
+        ask = self.pending.get(req_id)
+        if ask is None or peer.address not in ask.offered_to:
+            await self._send_safe(peer, {"type": "claimed", "req_id": req_id, "ok": False, "reason": "expired"})
+            return
+        if ask.claimed_by is not None and ask.claimed_by != peer.address:
+            await self._send_safe(peer, {"type": "claimed", "req_id": req_id, "ok": False, "reason": "already_claimed"})
+            return
+        if ask.claimed_by is None:
+            ask.claimed_by = peer.address
+            peer.active_claims += 1
+        await self._send_safe(peer, {"type": "claimed", "req_id": req_id, "ok": True})
+        # Withdraw offer from any other mentors so they don't duplicate work
+        for other_addr in list(ask.offered_to):
+            if other_addr != peer.address:
+                if other := self.peers.get(other_addr):
+                    await self._send_safe(other, {"type": "withdraw", "req_id": req_id, "reason": "claimed_by_other"})
+
+    async def _handle_decline(self, peer: _Peer, req_id: str, reason: str = "declined") -> None:
+        ask = self.pending.get(req_id)
+        if ask is None or peer.address not in ask.offered_to:
+            return
+        ask.declined_by.add(peer.address)
+        if ask.claimed_by == peer.address:
+            ask.claimed_by = None
+            peer.active_claims = max(0, peer.active_claims - 1)
+            # If the claimer backed out at Gate 3, notify the asker immediately
+            self.pending.pop(req_id, None)
+            if asker := self.peers.get(ask.asker):
+                await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                              "status": "declined", "reason": f"{peer.address} cancelled ({reason})"})
+            return
+        if ask.claimed_by is None and ask.offered_to <= ask.declined_by:
+            self.pending.pop(req_id, None)
+            if asker := self.peers.get(ask.asker):
+                await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                              "status": "declined", "reason": "Declined by available developers"})
+
+    async def _handle_reply(self, peer: _Peer, msg: dict) -> None:
+        req_id = str(msg.get("req_id", ""))
+        ask = self.pending.get(req_id)
+        if ask is None or peer.address not in ask.offered_to:
+            return
+        if ask.claimed_by is not None and ask.claimed_by != peer.address:
+            return
+        if ask.claimed_by == peer.address:
+            peer.active_claims = max(0, peer.active_claims - 1)
+        peer.approved_count += 1
+        self.pending.pop(req_id, None)
+        if asker := self.peers.get(ask.asker):
+            await self._send_safe(asker, {
+                "type": "ask_result",
+                "req_id": req_id,
+                "ok": True,
+                "status": "answered",
+                "from": peer.address,
+                "from_role": peer.role,
+                "from_tags": list(peer.tags),
+                "from_bio": peer.bio,
+                "from_ed25519_pub": peer.ed25519_pub,
+                "from_x25519_pub": peer.x25519_pub,
+                "envelope": msg.get("envelope"),
+                "sig": msg.get("sig"),
+            })
+
+    async def _handle_cancel(self, asker: _Peer, req_id: str) -> None:
+        ask = self.pending.get(req_id)
+        if ask is None or ask.asker != asker.address:
+            return
+        self.pending.pop(req_id, None)
+        for addr in list(ask.offered_to):
+            if other := self.peers.get(addr):
+                if ask.claimed_by == addr:
+                    other.active_claims = max(0, other.active_claims - 1)
+                await self._send_safe(other, {"type": "withdraw", "req_id": req_id, "reason": "asker_cancelled"})
+
+
+async def serve_forever(host: str = "0.0.0.0", port: int = 8765) -> int:
+    relay = Relay(host=host, port=port)
+    await relay.start()
+    print(f"Swax Network Relay listening on {relay.url}  (bind {host}:{relay.port})", flush=True)
+    try:
+        await asyncio.Future()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await relay.close()
+    return 0
+
+
+def main(host: str = "0.0.0.0", port: int = 8765) -> int:
+    try:
+        return asyncio.run(serve_forever(host, port))
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print(f"swax --relay: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1

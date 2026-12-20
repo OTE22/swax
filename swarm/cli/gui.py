@@ -23,10 +23,16 @@ from rich.rule import Rule
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
+from rich.tree import Tree
 
 APP_NAME = "swax"
 PREVIEW_LINES = 12      # tool output lines shown on screen (the model always gets the full output)
-HISTORY_FILE = Path(".agent") / "history.txt"
+def _history_file() -> Path:
+    from swarm import paths as _paths
+    return _paths.swax_home() / "history.txt"
+
+
+HISTORY_FILE = _history_file()
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
 
 # force_terminal keeps colours when prompt_toolkit's patch_stdout wraps stdout.
@@ -143,45 +149,340 @@ def _live_panel():
     return out
 
 
-def _toolbar(pending):
-    """Bottom area: live tool panel (while a tool runs) + status + queue counts + hints."""
+def _toolbar(pending, hud_info=None):
+    """Bottom HUD bar: live tool panel (while a tool runs) + status + swarm/network pills + hints."""
     steers, notes, followups = pending()
+    hud = hud_info() if hud_info else {}
+    helpers = int(hud.get("helpers", 0))
+    net_addr = hud.get("net_addr")
+    net_status = hud.get("net_status", "")
+
+    def _pills():
+        items = []
+        if sb := hud.get("sandbox"):
+            sb_col = "bold ansigreen" if sb != "off" else "bold ansired"
+            items.append((sb_col, f" 🛡 {sb} "))
+        if pm := hud.get("perm"):
+            pm_col = "bold ansiyellow" if pm in ("default", "plan") else ("bold ansired" if pm == "yolo" else "bold ansicyan")
+            items.append((pm_col, f" 🔑 {pm} "))
+        if helpers:
+            items.append(("bold ansimagenta", f" ◈ {helpers} helper{'s' if helpers != 1 else ''} "))
+        if net_addr:
+            st = f" ({net_status})" if net_status and net_status != "online" else ""
+            items.append(("bold ansicyan", f" ⬡ {net_addr}{st} "))
+        else:
+            items.append(("ansigray", " ⬡ net:off "))
+        return items
+
     if _status:
         frame = _SPIN[int(time.time() * 10) % len(_SPIN)]
         parts = _live_panel() if _live is not None else []
         parts += [("bold ansimagenta", f" {frame} {_status} "),
                   ("ansigray", f"{time.time() - _status_since:.0f}s ")]
+        parts += _pills()
         if steers:
-            parts.append(("bold ansiyellow", f" ⇢ {steers} steer queued "))
+            parts.append(("bold ansiyellow", f" ⇢ {steers} steer "))
         if notes:
-            parts.append(("bold ansigreen", f" ✚ {notes} note queued "))
+            parts.append(("bold ansigreen", f" ✚ {notes} btw "))
         if followups:
-            parts.append(("bold ansicyan", f" ↪ {followups} follow-up queued "))
-        parts.append(("ansigray", " │ /steer · /btw · /followup <msg> · /stop "))
+            parts.append(("bold ansicyan", f" ↪ {followups} followup "))
+        parts.append(("ansigray", " │ /steer · /btw · /followup · /stop "))
         return parts
-    parts = [("ansigreen", " ● ready ")]
+    parts = [("bold ansigreen", " ● ready ")]
+    parts += _pills()
     if followups:  # notes/steers are always empty when idle (they become follow-ups)
-        parts.append(("bold ansicyan", f" ↪ {followups} follow-up queued "))
-    parts.append(("ansigray", " │ /help for commands · /exit to quit "))
+        parts.append(("bold ansicyan", f" ↪ {followups} followup "))
+    parts.append(("ansigray", " │ /nodes · /net · /help · /exit "))
     return parts
 
 
 # ------------------------------------------------------------------ banner ---
 
-def banner(model, cwd, tools, skills_count, listed=None):
-    grid = Table.grid(padding=(0, 2))
-    grid.add_column(style="bold cyan", justify="right")
-    grid.add_column()
-    grid.add_row("model", short_model(model))
-    grid.add_row("cwd", cwd)
-    grid.add_row("tools", ", ".join(tools))
-    grid.add_row("skills", f"{listed} in prompt · {skills_count - listed} by search_skills" if listed is not None and listed < skills_count else f"{skills_count} loaded")
-    tip = Text("While the agent works: /steer <msg> changes its course now · /btw <msg> adds "
-               "info without interrupting · /followup <msg> runs after the final answer · "
-               "/stop or Ctrl+C stops it", style="dim")
-    console.print(Panel(Group(grid, Text(), tip),
-                        title=f"[bold magenta]{APP_NAME}[/]", title_align="left",
-                        border_style="magenta", padding=(1, 2)))
+_LOGO_LINES = [
+    (" ███████╗██╗    ██╗ █████╗ ██╗  ██╗", "bold bright_cyan"),
+    (" ██╔════╝██║    ██║██╔══██╗╚██╗██╔╝", "bold cyan"),
+    (" ███████╗██║ █╗ ██║███████║ ╚███╔╝ ", "bold bright_blue"),
+    (" ╚════██║██║███╗██║██╔══██║ ██╔██╗ ", "bold magenta"),
+    (" ███████║╚███╔███╔╝██║  ██║██╔╝ ██╗", "bold bright_magenta"),
+]
+
+
+def _pill(label, style):
+    return Text.assemble((" ", ""), (f" {label} ", style))
+
+
+def _mini_node_map(model, swarm=False, net_info=None, helpers=0):
+    """Compact 54-col visual node graph: CLI -> main -> Swax Network + local tools & swarm."""
+    m = _fit(short_model(model), 12)
+    net_connected = bool(net_info and net_info.get("address"))
+    net_label = _fit(net_info["address"], 13) if net_connected else "offline (/net)"
+    net_col = "bright_cyan" if net_connected else "dim"
+    net_dot = "●" if net_connected else "○"
+    swarm_label = f"{helpers} active" if helpers else ("coordinator" if swarm else "/spawn · /to")
+    swarm_col = "bright_magenta" if (swarm or helpers) else "dim"
+    link_col = "bright_cyan" if net_connected else "dim"
+    link_arrow = "━▶" if net_connected else "┄▶"
+
+    t = Text(no_wrap=True)
+    # Total width: 12 + 4 + 16 + 4 + 17 = 53 chars
+    t.append("╭──────────╮    ╭──────────────╮    ╭───────────────╮\n", style="dim")
+    t.append("│ ", style="dim")
+    t.append("● YOU   ", style="bold green")
+    t.append(" │ ", style="dim")
+    t.append("━▶", style="bold cyan")
+    t.append(" │ ", style="dim")
+    t.append("◆ main swax ", style="bold bright_magenta")
+    t.append(" │ ", style="dim")
+    t.append(link_arrow, style=f"bold {link_col}")
+    t.append(" │ ", style="dim")
+    t.append(f"{net_dot} Swax Net   ", style=f"bold {net_col}")
+    t.append(" │\n", style="dim")
+
+    t.append("│ ", style="dim")
+    t.append("/steer  ", style="dim")
+    t.append(" │    │ ", style="dim")
+    t.append(m.ljust(12), style="cyan")
+    t.append(" │", style="dim")
+    t.append("E2EE" if net_connected else "    ", style="bold green" if net_connected else "dim")
+    t.append("│ ", style="dim")
+    t.append(net_label.ljust(13), style=net_col)
+    t.append(" │\n", style="dim")
+
+    t.append("╰──────────╯    ╰──────┬───────╯    ╰───────────────╯\n", style="dim")
+    t.append("                       │\n", style="dim")
+    t.append("          ┌────────────┴────────────┐\n", style="dim")
+    t.append("          ▼                         ▼\n", style="dim")
+
+    t.append("  ╭───────────────╮         ╭───────────────╮\n", style="dim")
+    t.append("  │ ", style="dim")
+    t.append("◇ local tools ", style="bold blue")
+    t.append("│         │ ", style="dim")
+    t.append("◈ swarm nodes ", style=f"bold {swarm_col}")
+    t.append("│\n", style="dim")
+
+    t.append("  │ ", style="dim")
+    t.append("bash · files  ", style="dim")
+    t.append("│         │ ", style="dim")
+    t.append(swarm_label.ljust(13), style=swarm_col)
+    t.append(" │\n", style="dim")
+    t.append("  ╰───────────────╯         ╰───────────────╯", style="dim")
+    return t
+
+
+def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64000,
+           swarm=False, net_info=None, helpers=0, sandbox_backend="", perm_mode=""):
+    # Top brand header + status pills
+    logo = Text()
+    for i, (line, st) in enumerate(_LOGO_LINES):
+        logo.append(line, style=st)
+        if i < len(_LOGO_LINES) - 1:
+            logo.append("\n")
+
+    badges = Text()
+    badges.append(" SWARM CODING AGENT ", style="bold white on magenta")
+    if swarm:
+        badges.append("  ")
+        badges.append(" ● SWARM ON ", style="bold black on bright_cyan")
+    if net_info and net_info.get("address"):
+        badges.append("  ")
+        badges.append(f" ⬡ {net_info['address']} ", style="bold black on green")
+    else:
+        badges.append("  ")
+        badges.append(" ○ NET OFFLINE ", style="dim on grey23")
+    if sandbox_backend:
+        sb_st = "bold black on green" if sandbox_backend != "off" else "bold white on red"
+        badges.append("  ")
+        badges.append(f" 🛡 {sandbox_backend} ", style=sb_st)
+    if perm_mode:
+        pm_st = "bold black on yellow" if perm_mode in ("default", "plan") else ("bold white on red" if perm_mode == "yolo" else "bold black on cyan")
+        badges.append("  ")
+        badges.append(f" 🔑 {perm_mode} ", style=pm_st)
+    if branch:
+        badges.append("  ")
+        badges.append(f" ⎇ {branch} ", style="bold cyan on grey19")
+
+    header = Table.grid(expand=True)
+    header.add_column(ratio=1)
+    header.add_column(justify="right", vertical="bottom")
+    header.add_row(logo, badges)
+
+    # Session info table
+    local_count = sum(1 for t in tools if t in (
+        "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
+        "list_dir", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
+        "grep", "glob", "git_status", "git_diff", "git_log", "http_request",
+    ))
+    mcp_tools = [t for t in tools if "(MCP)" in t]
+    info_grid = Table.grid(padding=(0, 2))
+    info_grid.add_column(style="bold cyan", justify="right", no_wrap=True)
+    info_grid.add_column(overflow="fold")
+    info_grid.add_row("model", Text(short_model(model), style="bold white"))
+    info_grid.add_row("workspace", Text(_fit(cwd, 52), style="dim"))
+    tool_summary_txt = f"{local_count} local · send_message · list_peers · write_todos"
+    if swarm:
+        tool_summary_txt += " · 5 swarm"
+    if mcp_tools:
+        tool_summary_txt += f" · {len(mcp_tools)} MCP"
+    info_grid.add_row("tools", Text(tool_summary_txt, style="white"))
+    skills_txt = (f"{listed} in prompt · {skills_count - listed} via search_skills"
+                  if listed is not None and listed < skills_count else f"{skills_count} loaded")
+    info_grid.add_row("skills", Text(skills_txt, style="green"))
+    info_grid.add_row("context", Text(f"{budget // 1000}k budget · trim 60% · summary 80%", style="dim"))
+
+    info_card = Panel(info_grid, title="[bold cyan] ◆ Session [/]", title_align="left",
+                      border_style="grey37", box=box.ROUNDED, padding=(0, 1))
+
+    # Node topology card (auto-adapts to terminal width)
+    node_card = Panel(_mini_node_map(model, swarm=swarm, net_info=net_info, helpers=helpers),
+                      title="[bold bright_magenta] ⬡ Live Node Topology [/]",
+                      subtitle="[dim] /nodes for live map [/]", subtitle_align="right",
+                      title_align="left", border_style="grey37", box=box.ROUNDED, padding=(0, 1))
+
+    # How to Ask Another Swax quick-start card
+    howto = Table.grid(padding=(0, 2), expand=True)
+    howto.add_column(style="bold bright_cyan", no_wrap=True)
+    howto.add_column()
+    howto.add_row("1. Connect", Text.assemble(
+        ("/net on <handle> [tags] [--senior]", "bold white"),
+        ("   or host a relay: ", "dim"), ("swax --relay", "cyan")))
+    howto.add_row("2. Discover", Text.assemble(
+        ("/net peers", "bold white"),
+        ("  ·  ", "dim"), ("/nodes", "bold white"),
+        ("   see online senior devs, expertise tags & local helpers", "dim")))
+    howto.add_row("3. Ask a Swax", Text.assemble(
+        ("/net ask ?system-design,python <question>", "bold white"),
+        ("   or ask ", "dim"), ("@handle#fp", "bold green"),
+        ("  ·  or just tell your agent!", "dim")))
+    shield = Text.assemble(
+        ("🔒 Total Confirm: ", "bold green"),
+        ("Gate 1 ", "bold cyan"), ("Redact+Confirm", "dim"),
+        (" ━▶ ", "dim"),
+        ("Gate 2 ", "bold yellow"), ("Senior Popup", "dim"),
+        (" ━▶ ", "dim"),
+        ("0-Tool Sandbox", "bold magenta"),
+        (" ━▶ ", "dim"),
+        ("Gate 3 ", "bold green"), ("Edit & Send (E2EE)", "dim"),
+    )
+    howto_card = Panel(Group(howto, Text(), shield),
+                       title="[bold bright_cyan] ⬡ Ask Another Swax (Swax Network) [/]",
+                       title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
+
+    tip = Text.assemble(
+        ("  Live steering: ", "bold"),
+        ("/steer <msg>", "yellow"), (" redirect · ", "dim"),
+        ("/btw <msg>", "green"), (" note · ", "dim"),
+        ("/followup <msg>", "cyan"), (" next · ", "dim"),
+        ("/stop", "red"), (" cancel · ", "dim"),
+        ("/nodes", "bright_cyan"), (" map · ", "dim"),
+        ("/help", "bold white"), (" commands", "dim"),
+    )
+
+    body = [header, Text()]
+    if console.width >= 112:
+        split = Table.grid(expand=True, padding=(0, 1))
+        split.add_column(ratio=4)
+        split.add_column(ratio=5)
+        split.add_row(info_card, node_card)
+        body.append(split)
+    else:
+        body.append(info_card)
+        body.append(node_card)
+    body.extend([howto_card, tip])
+
+    console.print(Panel(Group(*body), border_style="bright_magenta", box=box.ROUNDED, padding=(1, 2)))
+
+
+def show_nodes(local_sessions, net_info=None, peers=None):
+    """/nodes: rich visual node topology of local Hub sessions + Swax Network peers + 3-Gate flow."""
+    # 1. Local Hub Tree
+    local_tree = Tree(Text.assemble(("◆ Local Hub ", "bold bright_magenta"),
+                                    (f"({len(local_sessions)} session{'s' if len(local_sessions) != 1 else ''})", "dim")))
+    for s in local_sessions:
+        dot = ("◐ ", "bold yellow") if s["busy"] else ("● ", "bold green")
+        role_tag = " [coordinator]" if s.get("coordinator") else (" [worktree]" if s.get("worktree") else "")
+        label = Text.assemble(
+            dot,
+            (s["name"], f"bold {_agent_colour(s['name'])}"),
+            (role_tag, "magenta"),
+            ("  ·  ", "dim"), (short_model(s["model"]), "cyan"),
+            ("  ·  ", "dim"), (s["state"], "yellow" if s["busy"] else "dim"),
+        )
+        branch = local_tree.add(label)
+        branch.add(Text(f"root: {_fit(s['root'], 72)}", style="dim"))
+
+    # 2. Swax Network Tree
+    if net_info and net_info.get("connected"):
+        me = net_info["address"]
+        net_tree = Tree(Text.assemble(
+            ("⬡ Swax Network ", "bold bright_cyan"),
+            (f"● connected as {me} ", "bold green"),
+            (f"({net_info.get('role', 'dev')}, {net_info.get('status', 'online')})", "cyan"),
+            ("  ⇄  ", "dim"), (net_info.get("relay", ""), "dim"),
+        ))
+        others = [p for p in (peers or []) if p.get("address") != me]
+        if not others:
+            net_tree.add(Text("○ No other developers online on this relay yet — share relay URL or run another swax!", style="dim"))
+        else:
+            for p in others:
+                is_senior = p.get("role") == "senior"
+                icon = ("★ ", "bold yellow") if is_senior else ("● ", "bold green")
+                tags_s = ", ".join(p.get("tags") or []) or "general"
+                st = p.get("status", "online")
+                st_style = "green" if st == "online" else "yellow" if st == "idle-only" else "red"
+                node_label = Text.assemble(
+                    icon,
+                    (p["address"], "bold bright_cyan" if is_senior else "bold white"),
+                    (" [senior]", "bold magenta") if is_senior else (" [dev]", "dim"),
+                    (f" · {st}", st_style),
+                    (f" · tags: {tags_s}", "cyan"),
+                    (f" · {p.get('approved_count', 0)} helped", "dim"),
+                )
+                child = net_tree.add(node_label)
+                child.add(Text.assemble(
+                    ("ask directly: ", "dim"),
+                    (f"/net ask {p['address']} <your question>", "white"),
+                    ("  [E2EE]", "bold green"),
+                ))
+    else:
+        net_tree = Tree(Text.assemble(("⬡ Swax Network ", "bold dim"), ("○ offline", "dim")))
+        net_tree.add(Text.assemble(("Join now: ", "dim"), ("/net on <handle> system-design,python --senior", "bold cyan")))
+        net_tree.add(Text.assemble(("Or start a relay: ", "dim"), ("swax --relay --port 8765", "cyan")))
+
+    # 3. 3-Gate Total Confirm visual node chain (responsive to terminal width)
+    if console.width >= 114:
+        gates = Text.assemble(
+            ("  ╭─ Gate 1 ────────╮     ╭─ Relay ────╮     ╭─ Gate 2 ──────╮     ╭─ Sandbox ────╮     ╭─ Gate 3 ──────────╮\n", "dim"),
+            ("  │ ", "dim"), ("You Confirm     ", "bold cyan"), ("│ ", "dim"), ("━━▶", "bold cyan"),
+            (" │ ", "dim"), ("Match Tags ", "bold white"), ("│ ", "dim"), ("━━▶", "bold yellow"),
+            (" │ ", "dim"), ("Senior Popup  ", "bold yellow"), ("│ ", "dim"), ("━━▶", "bold magenta"),
+            (" │ ", "dim"), ("0-Tool Draft ", "bold magenta"), ("│ ", "dim"), ("━━▶", "bold green"),
+            (" │ ", "dim"), ("Total Confirm E2EE", "bold green"), ("│\n", "dim"),
+            ("  │ ", "dim"), ("Secrets Redacted", "dim"), ("│     │ ", "dim"), ("or @handle ", "dim"),
+            ("│     │ ", "dim"), ("Draft/Manual  ", "dim"), ("│     │ ", "dim"), ("No Repo/Bash ", "dim"),
+            ("│     │ ", "dim"), ("Edit & Send +Skill", "dim"), ("│\n", "dim"),
+            ("  ╰─────────────────╯     ╰────────────╯     ╰───────────────╯     ╰──────────────╯     ╰───────────────────╯", "dim"),
+        )
+    else:
+        gates = Text.assemble(
+            ("1. Gate 1 ", "bold cyan"), ("Redact secrets & You confirm\n", "dim"),
+            ("   ▼ ", "dim"), ("Relay matches @handle or ?tags\n", "white"),
+            ("2. Gate 2 ", "bold yellow"), ("Senior sees popup -> Draft / Manual / Decline\n", "dim"),
+            ("   ▼ ", "dim"), ("0-Tool Consultant Sandbox drafts (no repo / no bash)\n", "magenta"),
+            ("3. Gate 3 ", "bold green"), ("Senior edits & approves -> E2EE reply (+ optional shared skill)", "dim"),
+        )
+
+    console.print(Panel(
+        Group(
+            Panel(local_tree, title="[bold bright_magenta] Local Swarm Nodes [/]", title_align="left",
+                  border_style="magenta", box=box.ROUNDED, padding=(0, 1)),
+            Panel(net_tree, title="[bold bright_cyan] Swax Network Nodes [/]", title_align="left",
+                  border_style="cyan", box=box.ROUNDED, padding=(0, 1)),
+            Panel(gates, title="[bold green] 🔒 How Asking Another Swax Works (3-Gate E2EE) [/]", title_align="left",
+                  border_style="green", box=box.ROUNDED, padding=(0, 1)),
+        ),
+        title="[bold white] ⬡ SWAX LIVE TOPOLOGY [/]", title_align="left",
+        border_style="bright_cyan", box=box.ROUNDED, padding=(0, 1),
+    ))
 
 
 # ------------------------------------------------------------- agent output ---
@@ -201,6 +502,43 @@ def _tool_label(name, args):
     """One readable line describing a tool call."""
     if name == "bash":
         return args.get("command", "")
+    if name == "powershell":
+        first = str(args.get("script", "")).splitlines()[0] if args.get("script") else ""
+        return first
+    if name == "bash_background":
+        lbl = f"[{args['name']}] " if args.get("name") else ""
+        return lbl + str(args.get("command", ""))
+    if name in ("bash_status", "bash_kill"):
+        return str(args.get("task_id", ""))
+    if name == "bash_input":
+        return f"{args.get('task_id', '')} ⇐ {args.get('text', '')!r}"
+    if name == "bash_list":
+        return "background processes"
+    if name == "env_check":
+        bins = args.get("binaries")
+        return ", ".join(bins) if bins else "OS & dev CLI binaries"
+    if name == "list_dir":
+        return f"{_short_path(args.get('path', '.'))} (depth {args.get('depth', 2)})"
+    if name == "repo_map":
+        return f"AST symbols in {_short_path(args.get('path', '.'))}"
+    if name in ("file_info", "delete_path"):
+        extra = " (recursive)" if args.get("recursive") else ""
+        return _short_path(args.get("path", "")) + extra
+    if name == "multi_edit":
+        edits = args.get("edits") or []
+        return f"{_short_path(args.get('path', ''))} ({len(edits)} edits)"
+    if name == "move_path":
+        return f"{_short_path(args.get('src', ''))} → {_short_path(args.get('dst', ''))}"
+    if name == "git_status":
+        return "working tree"
+    if name == "git_diff":
+        bits = [b for b in (args.get("base"), "--staged" if args.get("staged") else "", args.get("path")) if b]
+        return " ".join(bits) or "working tree"
+    if name == "git_log":
+        p = f" ({args['path']})" if args.get("path") else ""
+        return f"last {args.get('limit', 15)} commits{p}"
+    if name == "http_request":
+        return f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}"
     if name == "read_file":
         label = _short_path(args.get("file_path", ""))
         if args.get("offset") or args.get("limit"):
@@ -222,21 +560,93 @@ def _tool_label(name, args):
         return args.get("pattern", "") + (f"  in {where}" if where != "." else "")
     if name == "search_skills":
         return f"\"{args.get('query', '')}\""
+    if name == "send_message":
+        to = args.get("to", "")
+        tags = f" [{args['tags']}]" if args.get("tags") else ""
+        mode = " · wait" if args.get("wait") else ""
+        return f"→ {to}{tags}{mode}"
+    if name == "list_peers":
+        return f"tag: {args['tag']}" if args.get("tag") else "local + Swax Network"
+    if name == "spawn_agent":
+        wt = "worktree" if args.get("worktree", True) else "shared folder"
+        m = f" · {args['model']}" if args.get("model") else ""
+        return f"{args.get('name', '')} ({wt}{m})"
+    if name == "message_agent":
+        return f"→ {args.get('name', '')} [{args.get('kind', 'prompt')}]"
+    if name == "wait_for_agents":
+        names = args.get("names") or []
+        return ", ".join(str(n) for n in names)
+    if name == "close_agent":
+        return args.get("name", "")
+    if name == "list_agents":
+        return "swarm status"
+    if name == "task":
+        mode = args.get("mode", "explore")
+        return f"[{mode}] {_fit(str(args.get('description', '')), 60)}"
+    if name == "swarm_run":
+        tasks = args.get("tasks") or []
+        wt = " · worktree" if args.get("worktree") else ""
+        return f"{len(tasks)} parallel worker(s){wt}"
+    if name == "merge_agent":
+        mode = "preview" if args.get("dry_run") else ("squash" if args.get("squash") else "merge")
+        return f"{mode} swax/{args.get('name', '')}"
+    if name == "board_read":
+        return f"topic: {args['topic']}" if args.get("topic") else "all tasks & findings"
+    if name == "board_add_task":
+        return _fit(str(args.get("title", "")), 60)
+    if name == "board_claim_task":
+        return args.get("task_id") or "next open task"
+    if name == "board_complete_task":
+        return f"{args.get('task_id', '')} → {args.get('status', 'done')}"
+    if name == "board_post_finding":
+        return f"[{args.get('topic', 'general')}] {_fit(str(args.get('content', '')), 50)}"
     return json.dumps(args, ensure_ascii=False)
 
 
 # Look of each tool: icon and colour (rich names; the live panel turns bright_blue into ansibrightblue).
 TOOL_STYLES = {
-    "bash":        {"icon": "❯", "colour": "blue"},
-    "read_file":   {"icon": "◧", "colour": "cyan"},
-    "write_file":  {"icon": "✎", "colour": "magenta"},
-    "str_replace": {"icon": "⇄", "colour": "yellow"},
-    "read_skill":  {"icon": "✦", "colour": "green"},
-    "search_skills": {"icon": "⌕", "colour": "green"},
-    "grep":        {"icon": "⌕", "colour": "bright_blue"},
-    "glob":        {"icon": "⁂", "colour": "bright_blue"},
-    "write_todos": {"icon": "☑", "colour": "yellow"},
-    "_":           {"icon": "◆", "colour": "white"},
+    "bash":            {"icon": "❯", "colour": "blue"},
+    "powershell":      {"icon": "❯", "colour": "bright_blue"},
+    "bash_background": {"icon": "▶", "colour": "blue"},
+    "bash_status":     {"icon": "◉", "colour": "blue"},
+    "bash_input":      {"icon": "↵", "colour": "blue"},
+    "bash_kill":       {"icon": "■", "colour": "red"},
+    "bash_list":       {"icon": "≡", "colour": "blue"},
+    "env_check":       {"icon": "⚙", "colour": "cyan"},
+    "list_dir":        {"icon": "▤", "colour": "cyan"},
+    "repo_map":        {"icon": "❖", "colour": "bright_cyan"},
+    "file_info":       {"icon": "ⓘ", "colour": "cyan"},
+    "read_file":       {"icon": "◧", "colour": "cyan"},
+    "write_file":      {"icon": "✎", "colour": "magenta"},
+    "str_replace":     {"icon": "⇄", "colour": "yellow"},
+    "multi_edit":      {"icon": "⇄", "colour": "yellow"},
+    "move_path":       {"icon": "↦", "colour": "yellow"},
+    "delete_path":     {"icon": "✕", "colour": "red"},
+    "read_skill":      {"icon": "✦", "colour": "green"},
+    "search_skills":   {"icon": "⌕", "colour": "green"},
+    "grep":            {"icon": "⌕", "colour": "bright_blue"},
+    "glob":            {"icon": "⁂", "colour": "bright_blue"},
+    "git_status":      {"icon": "⎇", "colour": "green"},
+    "git_diff":        {"icon": "±", "colour": "yellow"},
+    "git_log":         {"icon": "◎", "colour": "green"},
+    "http_request":    {"icon": "⇅", "colour": "bright_cyan"},
+    "write_todos":     {"icon": "☑", "colour": "yellow"},
+    "send_message":    {"icon": "⬡", "colour": "bright_cyan"},
+    "list_peers":      {"icon": "◈", "colour": "bright_cyan"},
+    "task":            {"icon": "↳", "colour": "bright_cyan"},
+    "spawn_agent":     {"icon": "✚", "colour": "bright_magenta"},
+    "message_agent":   {"icon": "⟫", "colour": "bright_magenta"},
+    "wait_for_agents": {"icon": "⧗", "colour": "bright_magenta"},
+    "list_agents":     {"icon": "◉", "colour": "bright_magenta"},
+    "close_agent":     {"icon": "■", "colour": "bright_magenta"},
+    "swarm_run":       {"icon": "⚡", "colour": "bright_magenta"},
+    "merge_agent":     {"icon": "⎇", "colour": "green"},
+    "board_read":      {"icon": "▦", "colour": "cyan"},
+    "board_add_task":  {"icon": "✚", "colour": "yellow"},
+    "board_claim_task":{"icon": "◈", "colour": "yellow"},
+    "board_complete_task": {"icon": "✓", "colour": "green"},
+    "board_post_finding":  {"icon": "✎", "colour": "bright_cyan"},
+    "_":               {"icon": "◆", "colour": "white"},
 }
 LEXERS = {"py": "python", "js": "javascript", "mjs": "javascript", "ts": "typescript",
           "md": "markdown", "json": "json", "toml": "toml", "yml": "yaml", "yaml": "yaml",
@@ -272,7 +682,7 @@ def _tool_body(name, args, result, verbose):
     failed = result.startswith(("Tool error", "Unknown tool", "Error", "Command timed out"))
     body, badge = [], None
 
-    if name == "bash":
+    if name in ("bash", "powershell"):
         code_match = _EXIT_RE.search(result)
         output = _EXIT_RE.sub("", result)
         if code_match:
@@ -283,7 +693,10 @@ def _tool_body(name, args, result, verbose):
             failed, badge = True, _badge("timeout", "red")
         else:
             badge = _badge("exit 0", "green")
-        body.append(Syntax(f"$ {args.get('command', '')}", "bash", theme="monokai",
+        cmd_str = args.get("command", "") if name == "bash" else args.get("script", "")
+        lang = "bash" if name == "bash" else "powershell"
+        prompt_sym = "$ " if name == "bash" else "PS> "
+        body.append(Syntax(f"{prompt_sym}{cmd_str}", lang, theme="monokai",
                            word_wrap=True, background_color="default"))
         text, hidden = _head(output, verbose)
         if text:
@@ -409,6 +822,58 @@ def _tool_body(name, args, result, verbose):
         else:
             body.append(Text(result, style="yellow"))
 
+    elif name == "git_diff" and not failed:
+        if result == "(no diff)":
+            badge = _badge("clean", "green")
+            body.append(Text(result, style="dim"))
+        else:
+            added = sum(1 for l in result.splitlines() if l.startswith("+") and not l.startswith("+++"))
+            removed = sum(1 for l in result.splitlines() if l.startswith("-") and not l.startswith("---"))
+            badge = _badge(f"+{added} -{removed}", "dark_orange")
+            text, hidden = _head(result, verbose)
+            body.append(Syntax(text, "diff", theme="monokai", word_wrap=True, background_color="default"))
+            if hidden:
+                body.append(_more(hidden))
+
+    elif name == "http_request" and not failed:
+        m = re.match(r"HTTP (\d+)", result)
+        code = int(m.group(1)) if m else 200
+        badge = _badge(f"HTTP {code}", "green" if code < 400 else "red")
+        text, hidden = _head(result, verbose)
+        body.append(Text(text, style="cyan" if code < 400 else "red"))
+        if hidden:
+            body.append(_more(hidden))
+
+    elif name == "send_message" and not failed:
+        if result.startswith("[Swax Network · Confirmed Reply"):
+            header, _, reply_md = result.partition("\n")
+            badge = _badge("E2EE · Senior Confirmed", "green")
+            body.append(Text(header.strip("[]"), style="bold green"))
+            body.append(Markdown(reply_md.strip()))
+        elif result.startswith("## Reply from "):
+            badge = _badge("peer reply", "dark_cyan")
+            body.append(Markdown(result))
+        elif result.startswith(("Cancelled", "Swax Network (")):
+            badge = _badge("not sent", "yellow")
+            body.append(Text(result, style="yellow"))
+        else:
+            badge = _badge("delivered", "dark_cyan")
+            body.append(Text(result, style="dim"))
+
+    elif name == "task" and not failed:
+        mode = args.get("mode", "explore")
+        is_partial = result.startswith("(stopped after ") or result.startswith("(subagent timed out")
+        badge = _badge(f"subagent · {mode}" + (" (partial)" if is_partial else ""),
+                       "yellow" if is_partial else "dark_cyan")
+        body.append(Markdown(result))
+
+    elif name in ("wait_for_agents", "list_peers", "list_agents") and not failed:
+        badge = _badge("done", "dark_magenta" if name != "list_peers" else "dark_cyan")
+        text, hidden = _head(result, verbose)
+        body.append(Markdown(text) if name == "wait_for_agents" else Text(text, style="cyan" if name == "list_peers" else "white"))
+        if hidden:
+            body.append(_more(hidden))
+
     else:
         text, hidden = _head(result, verbose)
         body.append(Text(text or "(no output)", style="red" if failed else "dim"))
@@ -483,8 +948,16 @@ def show_thought(content):
 
 
 def show_answer(content):
-    console.print(Panel(Markdown(content), title="[bold green]Agent[/]", title_align="left",
-                        border_style="green", padding=(1, 2)))
+    if content.startswith("[Swax Network · Confirmed Reply"):
+        header, _, reply_md = content.partition("\n")
+        console.print(Panel(Markdown(reply_md.strip()),
+                            title=f"[bold green] ⬡ {header.strip('[]')} [/]",
+                            subtitle="[bold green] 🔒 E2EE · Total Confirmed [/]",
+                            title_align="left", subtitle_align="right",
+                            border_style="bright_green", box=box.ROUNDED, padding=(1, 2)))
+        return
+    console.print(Panel(Markdown(content), title="[bold bright_green] ✦ swax [/]", title_align="left",
+                        border_style="green", box=box.ROUNDED, padding=(1, 2)))
 
 
 _AGENT_COLOURS = ["cyan", "green", "magenta", "yellow", "bright_blue", "bright_red"]
@@ -497,6 +970,19 @@ def _agent_colour(name):
 def tool_summary(name, args):
     style = TOOL_STYLES.get(name, TOOL_STYLES["_"])
     return f"{style['icon']} {name}  {_fit(_tool_label(name, args), 70)}"
+
+
+def show_subagent_report(sub_id, mode, model_name, steps, seconds, report, *, partial=False, kept=False):
+    tag = " (partial)" if partial else ""
+    extra = " · added to main context" if kept else " · main context untouched"
+    subtitle = f" {short_model(model_name)} · {steps} step{'s' if steps != 1 else ''} · {seconds:.1f}s{extra} "
+    console.print(Panel(
+        Markdown(report),
+        title=f"[bold bright_cyan] ↳ subagent {sub_id} · {mode}{tag} [/]",
+        subtitle=f"[dim]{subtitle}[/]",
+        title_align="left", subtitle_align="right",
+        border_style="yellow" if partial else "cyan", box=box.ROUNDED, padding=(0, 1),
+    ))
 
 
 def show_agent_line(name, icon, text, dim=False):
@@ -709,14 +1195,93 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 # ----------------------------------------------------------- command output ---
 
 def show_help(commands):
-    """commands: list of (name, description, when) tuples."""
-    table = Table(show_header=False, box=None, padding=(0, 2))
-    table.add_column(style="bold cyan")
-    table.add_column()
-    table.add_column(style="dim")
-    for name, text, when in commands:
-        table.add_row(name, text, when)
-    console.print(Panel(table, title="[bold]Commands[/]", title_align="left", border_style="cyan"))
+    """commands: list of (name, description, when) tuples, rendered in categorized sections."""
+    groups = [
+        ("⚡ Live Steering (While Agent Works)", {"/steer", "/btw", "/followup", "/pending", "/stop"}),
+        ("⬡ Parallel Swarm & Swax Network",      {"/autopilot", "/swarm", "/merge", "/board", "/nodes", "/subagent", "/net", "/spawn", "/agents", "/to", "/close"}),
+        ("◇ Context, Security & Automation",     {"/rewind", "/remember", "/memory", "/hooks", "/web", "/sandbox", "/permissions", "/mcp", "/model", "/context", "/compact", "/todos", "/skills", "/tools", "/scratch", "/usage"}),
+        ("● Session & Persistence",              {"/sessions", "/resume", "/verbose", "/clear", "/help", "/exit"}),
+    ]
+    by_name = {name: (desc, when) for name, desc, when in commands}
+    sections = []
+    seen = set()
+    for heading, names in groups:
+        rows = [(n, *by_name[n]) for n, _, _ in commands if n in names]
+        if not rows:
+            continue
+        seen.update(n for n, _, _ in rows)
+        tbl = Table(show_header=False, box=None, padding=(0, 2), expand=True)
+        tbl.add_column(style="bold bright_cyan", width=12, no_wrap=True)
+        tbl.add_column(ratio=1)
+        tbl.add_column(style="dim", justify="right", no_wrap=True)
+        for name, desc, when in rows:
+            tbl.add_row(name, Text(desc), when)
+        sections.append(Text(heading, style="bold bright_magenta"))
+        sections.append(tbl)
+        sections.append(Text())
+
+    extra = [(n, d, w) for n, d, w in commands if n not in seen]
+    if extra:
+        tbl = Table(show_header=False, box=None, padding=(0, 2), expand=True)
+        tbl.add_column(style="bold bright_cyan", width=12, no_wrap=True)
+        tbl.add_column(ratio=1)
+        tbl.add_column(style="dim", justify="right", no_wrap=True)
+        for name, desc, when in extra:
+            tbl.add_row(name, Text(desc), when)
+        sections.append(tbl)
+
+    net_examples = Text.assemble(
+        ("Tip: ", "bold cyan"),
+        ("run ", "dim"), ("/<command> --describe", "bold white"),
+        (" on any command for detailed usage, flags & examples  ·  e.g. ", "dim"),
+        ("/net --describe", "white"), (" · ", "dim"), ("/swarm --describe", "white"),
+    )
+    sections.append(net_examples)
+    console.print(Panel(Group(*sections), title="[bold white] ✦ SWAX COMMANDS [/]",
+                        title_align="left", border_style="cyan", box=box.ROUNDED, padding=(1, 2)))
+
+
+def show_command_describe(doc):
+    """Render a detailed `--describe` guide card (summary, usage, flags, examples, tips) for one slash command."""
+    blocks = []
+    when_badge = f"  [{doc['when']}]" if doc.get("when") else ""
+    alias_str = f"  ·  aliases: {', '.join(doc['aliases'])}" if doc.get("aliases") else ""
+    blocks.append(Text.assemble((doc["summary"], "white")))
+    blocks.append(Text())
+    blocks.append(Text.assemble(("Usage: ", "bold cyan"), (doc["usage"], "bold bright_white"), (when_badge, "dim"), (alias_str, "dim")))
+
+    if doc.get("options"):
+        blocks.append(Text())
+        blocks.append(Text("Options & Subcommands", style="bold bright_magenta"))
+        opt_tbl = Table(show_header=False, box=None, padding=(0, 2), expand=True)
+        opt_tbl.add_column(style="bold bright_cyan", no_wrap=False, ratio=2)
+        opt_tbl.add_column(ratio=3)
+        for flag, desc in doc["options"]:
+            opt_tbl.add_row(Text(flag), Text(desc))
+        blocks.append(opt_tbl)
+
+    if doc.get("examples"):
+        blocks.append(Text())
+        blocks.append(Text("Examples", style="bold green"))
+        ex_tbl = Table(show_header=False, box=None, padding=(0, 2), expand=True)
+        ex_tbl.add_column(style="bold white", ratio=3)
+        ex_tbl.add_column(style="dim", ratio=3)
+        for cmd_ex, why in doc["examples"]:
+            ex_tbl.add_row(Text(cmd_ex), Text(f"# {why}"))
+        blocks.append(ex_tbl)
+
+    if doc.get("tips"):
+        blocks.append(Text())
+        blocks.append(Text.assemble(("Tip: ", "bold yellow"), (doc["tips"], "dim")))
+
+    console.print(Panel(
+        Group(*blocks),
+        title=f"[bold bright_cyan] 📖 {doc['name']} --describe [/]",
+        title_align="left",
+        border_style="bright_cyan",
+        box=box.ROUNDED,
+        padding=(1, 2),
+    ))
 
 
 def show_models(models, active):
@@ -793,33 +1358,254 @@ def show_skill_search(result):
 
 # ------------------------------------------------------------------- input ---
 
+def show_mcp(servers, config_path=None):
+    """/mcp: live health, discovered tools, calls, and errors for every MCP server."""
+    if not servers:
+        hint = f" ({config_path})" if config_path else ""
+        info(f"No MCP servers configured{hint}. Add one live with:\n"
+             "  /mcp add <name> <https://url/mcp>   or   /mcp add <name> <command> [args...]")
+        return
+    table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD, expand=True)
+    table.add_column("server", style="bold")
+    table.add_column("kind")
+    table.add_column("status")
+    table.add_column("tools", overflow="fold")
+    table.add_column("calls", justify="right")
+    for s in servers:
+        st = s.get("status", "idle")
+        st_cell = {"connected": "[green]● connected[/]", "offline": "[red]✗ offline[/]"}.get(st, f"[dim]○ {st}[/]")
+        if s.get("error") and st == "offline":
+            detail = f"[red]{_fit(s['error'], 80)}[/]"
+        elif s.get("tools"):
+            detail = ", ".join(s["tools"][:8]) + (f" (+{len(s['tools']) - 8} more)" if len(s["tools"]) > 8 else "")
+        else:
+            detail = f"[dim]{s['target']}[/]"
+        calls_s = f"{s.get('calls', 0)}" + (f" [red]({s['errors']} err)[/]" if s.get("errors") else "")
+        table.add_row(s["name"], s["kind"], st_cell, detail, calls_s)
+    tip = Text("Commands: /mcp add <name> <url|cmd...> · /mcp reconnect <name> · /mcp remove <name> · /mcp reload", style="dim")
+    console.print(Panel(Group(table, tip), title="[bold magenta] 🔌 MCP Servers [/]",
+                        title_align="left", border_style="magenta", box=box.ROUNDED, padding=(0, 1)))
+
+
 def show_tools(sources, skill_tools):
-    """/tools: every tool source. MCP servers list their tools when the agent connects."""
+    """/tools: every tool source, including discovered MCP tool names and status."""
     table = Table(header_style="bold cyan", title="Tools", title_justify="left", title_style="bold")
     table.add_column("source", style="bold")
     table.add_column("kind")
-    table.add_column("tools / target")
+    table.add_column("tools / target", overflow="fold")
     kinds = {"local": "[green]local[/]", "stdio": "[yellow]MCP stdio[/]", "http": "[magenta]MCP http[/]"}
     for s in sources:
-        detail = ", ".join(s["tools"]) if s["tools"] else f"[dim]{s['target']}[/]  (tools named {s['name']}_…)"
+        if s["kind"] != "local" and s.get("status") == "offline":
+            detail = f"[red]offline[/] ({_fit(s.get('error', ''), 70)})"
+        elif s["tools"]:
+            detail = ", ".join(s["tools"])
+        else:
+            detail = f"[dim]{s['target']}[/]  (tools named {s['name']}_…)"
         table.add_row(s["name"], kinds.get(s["kind"], s["kind"]), detail)
     table.add_row("skills", "[green]context[/]", ", ".join(skill_tools))
     console.print(table)
     if not any(s["kind"] != "local" for s in sources):
-        console.print("[dim]No MCP servers yet. Add them to .agent/mcp.json "
-                      '({"mcpServers": {"name": {"command": ..., "args": [...]}} or {"url": ...}}) and restart.[/]')
+        console.print("[dim]No MCP servers yet. Add live with /mcp add <name> <url|cmd...> or edit .agent/mcp.json + /mcp reload.[/]")
+
+
+def show_net_peers(my_address, relay_url, status, peers):
+    table = Table(header_style="bold cyan",
+                  title=f"Swax Network · {my_address} ({status}) · {relay_url}",
+                  title_justify="left", title_style="bold")
+    table.add_column("address", style="bold")
+    table.add_column("role")
+    table.add_column("status")
+    table.add_column("tags")
+    table.add_column("helped", justify="right")
+    for p in peers:
+        addr = p["address"] + (" [green](you)[/]" if p["address"] == my_address else "")
+        role = "[magenta]senior[/]" if p.get("role") == "senior" else "dev"
+        st = p.get("status", "online")
+        st_cell = {"online": "[green]online[/]", "idle-only": "[yellow]idle-only[/]",
+                   "dnd": "[dim]dnd[/]"}.get(st, st)
+        tags_s = ", ".join(p.get("tags") or []) or "[dim]general[/]"
+        table.add_row(addr, role, st_cell, tags_s, str(p.get("approved_count", 0)))
+    console.print(table)
+
+
+def show_sandbox(info):
+    """/sandbox: OS kind, active backend, network policy, and all detected backends (workspace + system)."""
+    table = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+    table.add_column("backend", style="bold")
+    table.add_column("type")
+    table.add_column("source")
+    table.add_column("status")
+    table.add_column("detail", overflow="fold")
+    for name, meta in info["backends"].items():
+        active = " [bold green]◀ active[/]" if name == info["active"] else ""
+        avail = meta.get("available", False)
+        exec_ok = meta.get("executable", avail)
+        if avail and exec_ok:
+            st = "[green]● ready[/]"
+        elif avail:
+            st = "[yellow]◐ found[/]"
+        else:
+            st = "[dim]○ unavailable[/]"
+        src = meta.get("source") or ""
+        src_cell = {"workspace": "[bold bright_cyan]workspace[/]", "home": "[cyan]~/.swax[/]",
+                    "system": "[dim]system[/]", "env": "[magenta]env[/]", "built-in": "[dim]built-in[/]"}.get(src, "[dim]—[/]")
+        table.add_row(name + active, meta["kind"], src_cell, st, meta["detail"])
+    header = Text.assemble(
+        ("OS: ", "bold cyan"), (info["os"], "bold white"),
+        ("   ·   mode: ", "dim"), (info["mode"], "bold yellow"),
+        ("   ·   active: ", "dim"), (info["active"], "bold green" if info["active"] != "off" else "bold red"),
+        ("   ·   network: ", "dim"), ("allowed" if info["allow_network"] else "blocked (isolated)",
+                                      "yellow" if info["allow_network"] else "green"),
+    )
+    tip = Text(
+        "Switch: /sandbox auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off\n"
+        "Options: /sandbox net on|off  ·  /sandbox image <docker-image>  ·  /sandbox refresh",
+        style="dim",
+    )
+    console.print(Panel(Group(header, table, tip), title="[bold green] 🛡 Execution Sandbox [/]",
+                        title_align="left", border_style="green", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_sessions(records, *, active_id="", all_projects=False, home_dir=""):
+    """/sessions: saved persistent sessions stored in ~/.swax/sessions."""
+    if not records:
+        scope = "across this PC" if all_projects else "for this folder"
+        info(f"No saved sessions {scope} yet. Sessions auto-save under {home_dir or '~/.swax/sessions'} after each turn.")
+        return
+    table = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+    table.add_column("session id", style="bold bright_cyan", no_wrap=True)
+    table.add_column("title", overflow="fold")
+    table.add_column("model", no_wrap=True)
+    table.add_column("turns", justify="right", no_wrap=True)
+    if all_projects:
+        table.add_column("folder", style="dim", overflow="fold")
+    table.add_column("updated", style="dim", no_wrap=True)
+    for r in records:
+        sid = r.session_id + (" [green]◀ current[/]" if r.session_id == active_id else "")
+        row = [sid, _fit(r.title, 60), short_model(r.model), str(r.turns)]
+        if all_projects:
+            row.append(_fit(r.root, 36))
+        row.append(r.updated_at.replace("T", " ").rstrip("Z"))
+        table.add_row(*row)
+    tip = Text(
+        "Commands: /resume <id|latest>  ·  /sessions --all  ·  /sessions save [title]  ·  /sessions delete <id>  ·  /sessions paths",
+        style="dim",
+    )
+    title = "[bold cyan] 💾 Saved Sessions (All Folders) [/]" if all_projects else "[bold cyan] 💾 Saved Sessions (This Folder) [/]"
+    console.print(Panel(Group(table, tip), title=title, title_align="left",
+                        border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_swarm_results(results):
+    """/swarm: summary table + concise per-worker output cards for a parallel fan-out."""
+    table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD, expand=True)
+    table.add_column("worker", style="bold bright_magenta", no_wrap=True)
+    table.add_column("status", no_wrap=True)
+    table.add_column("time", justify="right", no_wrap=True)
+    table.add_column("branch", style="cyan", no_wrap=True)
+    table.add_column("summary", overflow="fold")
+    for r in results:
+        ok_st = r.get("outcome") == "done" and not r.get("error")
+        st = "[green]✓ done[/]" if ok_st else f"[red]✗ {r.get('outcome', 'error')}[/]"
+        body = r.get("error") or r.get("answer") or "(no answer)"
+        first = " ".join(str(body).strip().splitlines())
+        table.add_row(r["name"], st, f"{r.get('seconds', 0):.1f}s", r.get("branch") or "[dim]shared[/]", _fit(first, 140))
+    ok_cnt = sum(1 for r in results if r.get("outcome") == "done" and not r.get("error"))
+    tip = Text("Inspect shared findings with /board · Merge a worktree branch with /merge <worker> [--dry-run | --squash]", style="dim")
+    console.print(Panel(Group(table, tip),
+                        title=f"[bold magenta] ⚡ Parallel Swarm ({ok_cnt}/{len(results)} done) [/]",
+                        title_align="left", border_style="magenta", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_board(snap):
+    """/board: shared Swarm Blackboard tasks + findings."""
+    tasks = snap.get("tasks") or []
+    findings = snap.get("findings") or []
+    if not tasks and not findings:
+        info("Swarm board is empty. Add a task with `/board add <title>` or post a note with `/board post <topic> <note>`.")
+        return
+    blocks = []
+    if tasks:
+        t_tbl = Table(header_style="bold yellow", box=box.SIMPLE_HEAD, expand=True)
+        t_tbl.add_column("id", style="bold cyan", no_wrap=True)
+        t_tbl.add_column("status", no_wrap=True)
+        t_tbl.add_column("owner", no_wrap=True)
+        t_tbl.add_column("task", overflow="fold")
+        t_tbl.add_column("result", style="dim", overflow="fold")
+        st_map = {"open": "[dim]○ open[/]", "claimed": "[yellow]◐ claimed[/]",
+                  "done": "[green]✓ done[/]", "blocked": "[red]! blocked[/]"}
+        for t in tasks:
+            t_tbl.add_row(t["task_id"], st_map.get(t["status"], t["status"]),
+                          t.get("owner") or "[dim]—[/]", t["title"], _fit(t.get("result", ""), 80))
+        blocks.append(t_tbl)
+    if findings:
+        f_tbl = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+        f_tbl.add_column("id", style="bold cyan", no_wrap=True)
+        f_tbl.add_column("topic", style="bold green", no_wrap=True)
+        f_tbl.add_column("author", no_wrap=True)
+        f_tbl.add_column("finding", overflow="fold")
+        for f in findings:
+            f_tbl.add_row(f["finding_id"], f["topic"], f["author"], f["content"])
+        blocks.append(f_tbl)
+    blocks.append(Text("Commands: /board add <title>  ·  /board post <topic> <note>  ·  /board clear", style="dim"))
+    console.print(Panel(Group(*blocks), title="[bold cyan] ▦ Swarm Blackboard [/]",
+                        title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_permissions(info):
+    """/permissions: active permission mode and allow/deny rules."""
+    header = Text.assemble(
+        ("Active mode: ", "bold cyan"),
+        (info["mode"], "bold yellow" if info["mode"] in ("default", "plan") else "bold red" if info["mode"] == "yolo" else "bold green"),
+        ("   ·   config: ", "dim"),
+        (info.get("config_path") or "(in-memory)", "dim"),
+    )
+    modes = Text.assemble(
+        ("Modes: ", "bold"),
+        ("default", "yellow"), (" (safe: ask before edit/exec) · ", "dim"),
+        ("auto-edit", "cyan"), (" (auto file edits, ask shell) · ", "dim"),
+        ("plan", "blue"), (" (read-only) · ", "dim"),
+        ("yolo", "red"), (" (auto all except deny rules)", "dim"),
+    )
+    tbl = Table(show_header=False, box=None, padding=(0, 2))
+    tbl.add_column(style="bold cyan", justify="right", no_wrap=True)
+    tbl.add_column(overflow="fold")
+    tbl.add_row("saved allow", ", ".join(info["allow_rules"]) or "[dim](none)[/]")
+    tbl.add_row("saved deny", ", ".join(info["deny_rules"]) or "[dim](none)[/]")
+    tbl.add_row("session allow", ", ".join(info["session_allow"]) or "[dim](none)[/]")
+    tbl.add_row("session deny", ", ".join(info["session_deny"]) or "[dim](none)[/]")
+    tip = Text("Commands: /permissions <mode> · /permissions allow <rule> · /permissions deny <rule>", style="dim")
+    console.print(Panel(Group(header, modes, Text(), tbl, Text(), tip),
+                        title="[bold yellow] 🔑 Tool Permissions [/]", title_align="left",
+                        border_style="yellow", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_shared_skills(items):
+    if not items:
+        info("No shared skills yet. Tick 'Save approved guidance' on any Swax Network reply to add one.")
+        return
+    table = Table(header_style="bold cyan", title="Shared Swax Network Skills (~/.swax/shared_skills)",
+                  title_justify="left", title_style="bold")
+    table.add_column("name", style="bold green")
+    table.add_column("tags")
+    table.add_column("description")
+    for it in items:
+        tags_s = ", ".join(str(t) for t in (it.get("tags") or []))
+        table.add_row(it["name"], tags_s, it.get("description", "")[:100])
+    console.print(table)
 
 
 BUSY_HINT = ("Agent is busy: /steer <msg> to change course now · /btw <msg> to add info "
              "without interrupting · /followup <msg> to send after the final answer")
 
 
-def make_prompt(command_names, is_busy, is_command, pending_counts):
+def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=None):
     """Build the input line.
 
     is_busy():        True while the agent works
     is_command(text): True when the text is a /command
     pending_counts(): (queued steers, queued btw notes, queued follow-ups) for the toolbar
+    hud_info():       optional dict {helpers, net_addr, net_status} for live HUD pills
 
     While the agent is busy, Enter on plain text is refused (the text stays in
     the box) and BUSY_HINT is shown, so nothing reaches the model by accident.
@@ -839,15 +1625,16 @@ def make_prompt(command_names, is_busy, is_command, pending_counts):
         text = text.strip()
         return not (is_busy() and text and not is_command(text))
 
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    hist_file = _history_file()
+    hist_file.parent.mkdir(parents=True, exist_ok=True)
     session = PromptSession(
-        history=FileHistory(str(HISTORY_FILE)),
+        history=FileHistory(str(hist_file)),
         auto_suggest=AutoSuggestFromHistory(),
         completer=WordCompleter(list(command_names), sentence=True),
         complete_while_typing=True,
         validator=Validator.from_callable(allowed, error_message=BUSY_HINT, move_cursor_to_end=True),
         validate_while_typing=False,
-        bottom_toolbar=lambda: _toolbar(pending_counts),
+        bottom_toolbar=lambda: _toolbar(pending_counts, hud_info),
         refresh_interval=0.2,       # keeps the spinner, timer and live tool output moving
         # The default toolbar is reverse-video; plain looks better for the live tool box.
         style=Style.from_dict({"bottom-toolbar": "noreverse", "bottom-toolbar.text": "noreverse"}),

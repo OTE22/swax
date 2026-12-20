@@ -15,8 +15,9 @@ wheels/
 # ego-browser scratch scripts
 .ego/
 
-# CLI prompt history
+# CLI prompt history & local permissions
 .agent/history.txt
+.agent/permissions.json
 
 # Agent scratchpad (saved tool outputs, plan.md)
 .agent/scratch/

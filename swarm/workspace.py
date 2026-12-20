@@ -32,11 +32,14 @@ _STAMP = time.strftime("%Y%m%d-%H%M%S")            # one per process: sessions a
 
 class Workspace:
     def __init__(self, root: str | Path | None = None, name: str = "main",
-                 output_hook: Callable[[str], None] | None = None):
+                 output_hook: Callable[[str], None] | None = None, sandbox: Any = None):
         self._root = Path(root).resolve() if root is not None else None   # None: the process cwd
         self.name = _NAME.sub("_", name.lower()).strip("_") or "main"
         self.output_hook = output_hook
-        self.proc: Any = None              # the shell command running now
+        self.sandbox: Any = sandbox        # optional swarm.security.sandbox.Sandbox
+        self.proc: Any = None              # the foreground shell command running now
+        self.bg_tasks: dict[str, Any] = {} # task_id -> BackgroundTask owned by this session
+        self.bg_counter = 0
         self.killed = False
         self.counter = 0                   # numbered files in the scratch folder
         self._scratch: Path | None = None

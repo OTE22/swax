@@ -33,10 +33,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, PrefixedToolset
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
+from swarm.tools import git_http
 from swarm.tools import local as _local
+from swarm.tools import repo_map as _repo_map
 from swarm.tools import search
+from swarm.tools.mcp_client import (
+    DEFAULT_CALL_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT,
+    MCPManager,
+    MCPServerSpec,
+    expand_env as _expand_env,
+    normalize_server_name,
+)
 
 MCP_CONFIG = Path.cwd() / ".agent" / "mcp.json"
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
@@ -53,6 +63,102 @@ def bash(command: str) -> str:
         command: The command line to run. It is stopped after 180 seconds.
     """
     return _local.bash(command)
+
+
+def powershell(script: str, timeout: int = 180) -> str:
+    """Run a PowerShell script with UTF-8 output (prefer over bash for complex Windows pipelines/JSON).
+
+    Args:
+        script: PowerShell script or command to execute.
+        timeout: Maximum seconds before stopping (default 180).
+    """
+    return _local.powershell(script, timeout)
+
+
+def bash_background(command: str, name: str = "") -> str:
+    """Start a long-running shell command in the background (dev server, watcher, relay).
+
+    Args:
+        command: Shell command to start in the background.
+        name: Optional short label, e.g. "api" or "relay".
+    """
+    return _local.bash_background(command, name)
+
+
+def bash_status(task_id: str, tail_lines: int = 40) -> str:
+    """Check if a background task is running or exited and read its latest output lines.
+
+    Args:
+        task_id: Task ID returned by bash_background (e.g. "bg-1-api").
+        tail_lines: Number of recent output lines to show (default 40).
+    """
+    return _local.bash_status(task_id, tail_lines)
+
+
+def bash_input(task_id: str, text: str) -> str:
+    """Send input text to a running background process's stdin (include '\\n' for Enter).
+
+    Args:
+        task_id: Task ID returned by bash_background.
+        text: Text to write to stdin.
+    """
+    return _local.bash_input(task_id, text)
+
+
+def bash_kill(task_id: str) -> str:
+    """Terminate a background task and its entire child process tree.
+
+    Args:
+        task_id: Task ID returned by bash_background.
+    """
+    return _local.bash_kill(task_id)
+
+
+def bash_list() -> str:
+    """List all active and recently finished background tasks in this session."""
+    return _local.bash_list()
+
+
+def env_check(binaries: list[str] | None = None) -> str:
+    """Inspect OS, Python, workspace root, and installed CLI tools (git, uv, node, rg, docker, gh...).
+
+    Args:
+        binaries: Optional list of binary names to check; defaults to common dev tools.
+    """
+    return _local.env_check(binaries)
+
+
+def list_dir(path: str = ".", depth: int = 2, show_hidden: bool = False) -> str:
+    """Show a clean directory tree with file sizes (skips .git, .venv, node_modules, caches).
+
+    Args:
+        path: Folder to inspect (default '.').
+        depth: Max nesting depth from 1 to 5 (default 2).
+        show_hidden: Include dot-files/dot-folders if True.
+    """
+    return _local.list_dir(path, depth, show_hidden)
+
+
+def repo_map(path: str = ".", max_files: int = 60, max_chars: int = 12_000) -> str:
+    """Fast AST/symbol map of classes, functions, methods, and signatures across the workspace.
+
+    Use this before reading multiple files to understand the architecture in one compact call.
+
+    Args:
+        path: File or subfolder to map (default '.').
+        max_files: Maximum source files to include (default 60).
+        max_chars: Maximum output length in characters (default 12000).
+    """
+    return _repo_map.repo_map(path, max_files, max_chars)
+
+
+def file_info(path: str) -> str:
+    """Get a file's size, line count, binary/text status, and mtime before reading it.
+
+    Args:
+        path: Path to the file or folder.
+    """
+    return _local.file_info(path)
 
 
 def read_file(file_path: str, offset: int | None = None, limit: int | None = None) -> str:
@@ -88,6 +194,36 @@ def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -
     return _local.str_replace(path, old, new, allow_multi_edit)
 
 
+def multi_edit(path: str, edits: list[dict]) -> str:
+    """Apply multiple exact {old, new} replacements to one file atomically (all or nothing).
+
+    Args:
+        path: Path of the file to edit.
+        edits: List of dicts, each with 'old', 'new', and optional 'allow_multi_edit'.
+    """
+    return _local.multi_edit(path, edits)
+
+
+def move_path(src: str, dst: str) -> str:
+    """Move or rename a file or folder inside the workspace.
+
+    Args:
+        src: Existing relative or workspace path.
+        dst: Destination path inside the workspace.
+    """
+    return _local.move_path(src, dst)
+
+
+def delete_path(path: str, recursive: bool = False) -> str:
+    """Safely delete a file or folder strictly inside the workspace root.
+
+    Args:
+        path: File or folder to delete.
+        recursive: Must be True to delete a non-empty folder.
+    """
+    return _local.delete_path(path, recursive)
+
+
 def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = False,
          files_only: bool = False, max_results: int = 100) -> str:
     """Search file contents with a regular expression. Use this instead of findstr.
@@ -114,6 +250,47 @@ def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     return search.glob(pattern, path, max_results)
 
 
+def git_status() -> str:
+    """Show git branch, ahead/behind, and concise modified/untracked file status."""
+    return git_http.git_status()
+
+
+def git_diff(path: str = "", staged: bool = False, base: str = "", max_lines: int = 300) -> str:
+    """Show a unified git diff (working tree, staged, or vs a branch/ref like 'main').
+
+    Args:
+        path: Optional file or folder to scope the diff.
+        staged: True to show staged (--cached) changes.
+        base: Optional base ref/branch to diff against (e.g. "main" or "swax/coder").
+        max_lines: Cap returned diff lines (default 300).
+    """
+    return git_http.git_diff(path, staged, base, max_lines)
+
+
+def git_log(limit: int = 15, path: str = "") -> str:
+    """Show compact recent git commits (hash, date, author, subject).
+
+    Args:
+        limit: Number of commits to return (default 15).
+        path: Optional file or folder filter.
+    """
+    return git_http.git_log(limit, path)
+
+
+def http_request(url: str, method: str = "GET", headers: dict[str, str] | None = None,
+                 body: str | None = None, timeout: int = 15) -> str:
+    """Send an HTTP/HTTPS request (probe local dev servers or fetch endpoints cleanly).
+
+    Args:
+        url: Full http:// or https:// URL.
+        method: HTTP verb (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS).
+        headers: Optional request headers dict.
+        body: Optional request body string (JSON auto-detected for Content-Type).
+        timeout: Timeout in seconds (default 15).
+    """
+    return git_http.http_request(url, method, headers, body, timeout)
+
+
 def _safe(fn):
     """A failing local tool returns "Error: ..." for the model to read, instead of ending the run."""
     @functools.wraps(fn)
@@ -125,7 +302,11 @@ def _safe(fn):
     return run
 
 
-LOCAL_TOOLS = [_safe(f) for f in (bash, read_file, write_file, str_replace, grep, glob)]
+LOCAL_TOOLS = [_safe(f) for f in (
+    bash, powershell, bash_background, bash_status, bash_input, bash_kill, bash_list, env_check,
+    list_dir, repo_map, file_info, read_file, write_file, str_replace, multi_edit, move_path, delete_path,
+    grep, glob, git_status, git_diff, git_log, http_request,
+)]
 
 
 # --------------------------------------------------------------- registry ---
@@ -141,69 +322,69 @@ class ToolSource:
 
 
 class Toolbox:
-    """Owns every toolset the agent gets. Context engineering never lives here."""
+    """Owns every toolset the agent gets (in-process local tools + resilient MCPManager)."""
 
-    def __init__(self, *, local: bool = True, mcp_config: str | Path | None = MCP_CONFIG):
+    def __init__(self, *, local: bool = True, mcp_config: str | Path | None = MCP_CONFIG,
+                 enable_mcp: bool = True, load_global_mcp: bool = True):
+        from swarm import paths as _paths
+
         self.sources: dict[str, ToolSource] = {}
+        self._enable_mcp = enable_mcp
+        self.mcp = MCPManager(config_path=mcp_config)
         if local:
             toolset = FunctionToolset(LOCAL_TOOLS, id="local")
             self.sources["local"] = ToolSource("local", "local", "built-in Python tools", toolset,
                                                [f.__name__ for f in LOCAL_TOOLS])
-        if mcp_config and Path(mcp_config).is_file():
-            self.load_config(mcp_config)
+        if enable_mcp and mcp_config is not None:
+            if load_global_mcp:
+                for gpath in _paths.global_mcp_paths():
+                    if gpath.is_file() and gpath.resolve() != Path(mcp_config).resolve():
+                        self.mcp.load_config(gpath, replace=True)
+                self.mcp.config_path = Path(mcp_config)
+            if Path(mcp_config).is_file():
+                self.mcp.load_config(mcp_config, replace=True)
 
-    # -- adding MCP servers -------------------------------------------------
+    # -- adding MCP servers (managed by self.mcp for fault isolation & hot-reload) --
 
     def add_stdio(self, name: str, command: str, args: list[str] | None = None, *,
-                  env: dict[str, str] | None = None, cwd: str | None = None) -> ToolSource:
+                  env: dict[str, str] | None = None, cwd: str | None = None,
+                  connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+                  call_timeout: float = DEFAULT_CALL_TIMEOUT) -> ToolSource:
         """A local MCP server: a child process that speaks MCP over stdin/stdout."""
-        from fastmcp.client.transports import StdioTransport
-        from pydantic_ai.mcp import MCPToolset
+        clean = normalize_server_name(name)
+        if clean in self.sources:
+            raise ValueError(f"a tool source named {clean!r} already exists")
+        client = self.mcp.add_stdio(clean, command, args, env=env, cwd=cwd,
+                                    connect_timeout=connect_timeout, call_timeout=call_timeout)
+        self._enable_mcp = True
+        return ToolSource(client.spec.name, "stdio", client.spec.target, self.mcp, client.tool_names)
 
-        transport = StdioTransport(command, list(args or []), env={**os.environ, **(env or {})}, cwd=cwd)
-        target = " ".join([command, *(args or [])])
-        return self._add(name, "stdio", target, MCPToolset(transport, id=f"mcp_{name}"))
-
-    def add_http(self, name: str, url: str, *, headers: dict[str, str] | None = None) -> ToolSource:
+    def add_http(self, name: str, url: str, *, headers: dict[str, str] | None = None,
+                 connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+                 call_timeout: float = DEFAULT_CALL_TIMEOUT) -> ToolSource:
         """A remote MCP server over streamable HTTP (or SSE, if the URL ends in /sse)."""
-        from pydantic_ai.mcp import MCPToolset
-
-        toolset = MCPToolset(url, id=f"mcp_{name}", headers=headers) if headers else MCPToolset(url, id=f"mcp_{name}")
-        return self._add(name, "http", url, toolset)
+        clean = normalize_server_name(name)
+        if clean in self.sources:
+            raise ValueError(f"a tool source named {clean!r} already exists")
+        client = self.mcp.add_http(clean, url, headers=headers,
+                                   connect_timeout=connect_timeout, call_timeout=call_timeout)
+        self._enable_mcp = True
+        return ToolSource(client.spec.name, "http", client.spec.target, self.mcp, client.tool_names)
 
     def load_config(self, path: str | Path = MCP_CONFIG) -> list[ToolSource]:
         """Add every server in an mcpServers JSON file. ${VAR} and ${VAR:-default} are expanded."""
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        added = []
-        for name, entry in (raw.get("mcpServers") or {}).items():
-            if entry.get("disabled"):
-                continue
-            entry = _expand_env(entry)
-            if entry.get("command"):
-                added.append(self.add_stdio(name, entry["command"], entry.get("args"),
-                                            env=entry.get("env"), cwd=entry.get("cwd")))
-            elif entry.get("url"):
-                added.append(self.add_http(name, entry["url"], headers=entry.get("headers")))
-            else:
-                raise ValueError(f"MCP server {name!r} in {path} needs a 'command' or a 'url'")
-        return added
+        clients = self.mcp.load_config(path)
+        self._enable_mcp = True
+        return [ToolSource(c.spec.name, c.spec.kind, c.spec.target, self.mcp, c.tool_names) for c in clients]
 
     def remove(self, name: str) -> bool:
-        return self.sources.pop(name, None) is not None
-
-    def _add(self, name: str, kind, target: str, toolset: AbstractToolset) -> ToolSource:
-        name = name.lower().replace("-", "_")
-        if not _NAME.match(name):
-            raise ValueError(f"MCP server name {name!r} must be lowercase letters, digits and _")
-        if name in self.sources:
-            raise ValueError(f"a tool source named {name!r} already exists")
-        source = ToolSource(name, kind, target, PrefixedToolset(toolset, prefix=name))
-        self.sources[name] = source
-        return source
+        if self.sources.pop(name, None) is not None:
+            return True
+        return self.mcp.clients.pop(name, None) is not None
 
     def add_toolset(self, name: str, toolset: AbstractToolset, tool_names: list[str]) -> ToolSource:
         """Built-in tools from inside swax (e.g. the agent tools), without a name prefix."""
-        if name in self.sources:
+        if name in self.sources or name in self.mcp.clients:
             raise ValueError(f"a tool source named {name!r} already exists")
         source = ToolSource(name, "local", "built-in", toolset, list(tool_names))
         self.sources[name] = source
@@ -212,17 +393,27 @@ class Toolbox:
     # -- what the agent gets ------------------------------------------------
 
     def toolsets(self) -> list[AbstractToolset]:
-        return [s.toolset for s in self.sources.values()]
+        out = [s.toolset for s in self.sources.values()]
+        if self._enable_mcp:
+            out.append(self.mcp)
+        return out
 
     def describe(self) -> list[dict]:
-        """[{name, kind, target, tools}] for a /tools listing."""
-        return [{"name": s.name, "kind": s.kind, "target": s.target, "tools": s.tool_names}
+        """[{name, kind, target, tools, ...}] for /tools and /mcp listings."""
+        rows = [{"name": s.name, "kind": s.kind, "target": s.target, "tools": list(s.tool_names)}
                 for s in self.sources.values()]
+        rows.extend(self.mcp.describe())
+        return rows
 
     @staticmethod
     def kill_running(ws=None) -> bool:
-        """Stop the session's running shell command (used by /stop)."""
+        """Stop the session's running foreground shell command (used by /stop)."""
         return _local.kill_running(ws)
+
+    @staticmethod
+    def kill_all_background(ws=None) -> int:
+        """Stop every background shell process owned by this session (used on close)."""
+        return _local.kill_all_background(ws)
 
 
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")

@@ -19,13 +19,16 @@ import shutil
 from swarm import workspace
 
 OFFLOAD_BYTES = 4096        # results bigger than this go to a file
+MAX_SCRATCH_BYTES = 2_000_000   # cap any single saved scratch file at 2 MB (head + tail)
+MAX_PREVIEW_CHARS = 6_000       # hard cap on the preview text kept in message history
+MAX_HARD_TOOL_CHARS = 100_000   # hard ceiling even for NEVER_OFFLOAD tools (read_skill, etc.)
 PREVIEW_LINES = 15          # lines kept from the start and from the end
 PREVIEW_LINE_CHARS = 200    # long lines in the preview are cut
 PLAN_LINES = 20             # top of plan.md shown in every request
 KEEP_SESSIONS = 5           # older session folders are deleted at startup
 
 # The model asked for these on purpose and needs them whole: never offload.
-NEVER_OFFLOAD = {"read_file", "read_skill", "write_file", "str_replace"}
+NEVER_OFFLOAD = {"read_file", "read_skill", "write_file", "str_replace", "multi_edit"}
 
 _SESSION_NAME = re.compile(r"^\d{8}-\d{6}(-[a-z0-9_]+)?$")
 
@@ -62,25 +65,37 @@ def _cut(line):
 
 
 def save(name, text):
-    """Write text to a new numbered file in the session folder. Returns its relative path."""
+    """Write text to a new numbered file in the session folder (capped at MAX_SCRATCH_BYTES). Returns rel path."""
     ws = workspace.current()
     ws.counter += 1
     ws.scratch_dir.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^a-z0-9_]+", "_", (name or "tool").lower())[:30]
     path = ws.scratch_dir / f"{ws.counter:03d}-{safe}.txt"
+    raw = text.encode("utf-8", "replace")
+    if len(raw) > MAX_SCRATCH_BYTES:
+        half = MAX_SCRATCH_BYTES // 2
+        head = raw[:half].decode("utf-8", "ignore")
+        tail = raw[-half:].decode("utf-8", "ignore")
+        omitted = len(raw) - (half * 2)
+        text = head + f"\n… [{omitted:,} bytes omitted: scratch file capped at {MAX_SCRATCH_BYTES // 1000} KB] …\n" + tail
     path.write_text(text, encoding="utf-8")
     return rel(path)
 
 
-def offload(name, result):
+def offload(name, result, *, offload_bytes: int = OFFLOAD_BYTES, max_hard_chars: int = MAX_HARD_TOOL_CHARS):
     """Return (content for the history, info or None).
 
-    Small results, and tools in NEVER_OFFLOAD, come back unchanged. Big ones are
-    written to the session folder; the history gets a preview and the path.
-    info = {"path", "bytes", "lines"} for the UI.
+    - Normal tools bigger than `offload_bytes` (default 4 KB) are saved to scratch and replaced
+      by a compact preview (hard-capped at MAX_PREVIEW_CHARS) + path.
+    - Tools in NEVER_OFFLOAD bypass the 4 KB threshold, EXCEPT if they exceed `max_hard_chars`
+      (100 KB default), in which case they are safely capped & offloaded so no single tool result
+      can ever overflow the context window.
     """
     size = len(result.encode("utf-8"))
-    if name in NEVER_OFFLOAD or size <= OFFLOAD_BYTES:
+    bypass = name in NEVER_OFFLOAD
+    if bypass and len(result) <= max_hard_chars:
+        return result, None
+    if not bypass and size <= offload_bytes:
         return result, None
     path = session_dir() / save(name, result).rsplit("/", 1)[-1]
 
@@ -92,11 +107,14 @@ def offload(name, result):
         preview = head + middle + tail
     else:
         preview = [_cut(l) for l in lines]
+    preview_text = "\n".join(preview)
+    if len(preview_text) > MAX_PREVIEW_CHARS:
+        preview_text = preview_text[:MAX_PREVIEW_CHARS] + "\n… [preview capped]"
     note = (f"[Large output ({size / 1024:.1f} KB, {len(lines)} lines) saved in full to "
             f"{rel(path)}. Preview below. To see more, grep that file or use read_file "
             f"with offset/limit.]")
     info = {"path": rel(path), "bytes": size, "lines": len(lines)}
-    return note + "\n" + "\n".join(preview), info
+    return note + "\n" + preview_text, info
 
 
 # ------------------------------------------------------------------ plan.md ---

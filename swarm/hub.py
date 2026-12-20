@@ -33,7 +33,7 @@ from typing import Any
 
 from swarm.bus import Command, EventBus, MessageBus
 from swarm.harness import Harness, base_prompt
-from swarm.tools import agents
+from swarm.tools import agents, subagent, swarm_board
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -45,8 +45,9 @@ class SessionBusy(RuntimeError):
 
 
 class Session:
-    def __init__(self, hub: Hub, name: str, harness: Harness, mailbox: asyncio.Queue):
+    def __init__(self, hub: Hub, name: str, harness: Harness, mailbox: asyncio.Queue, *, sandboxed: bool = False):
         self.hub, self.name, self.harness, self.mailbox = hub, name, harness, mailbox
+        self.sandboxed = sandboxed
         self.turn: asyncio.Task | None = None
         self.serving: asyncio.Task | None = None
         self.last_outcome = ""                 # done, stopped, step_limit or error: how the last turn ended
@@ -129,6 +130,7 @@ class Session:
             except Exception:
                 self.turn.cancel()
         try:
+            self.harness.toolbox.kill_all_background(self.workspace)
             await self.harness.__aexit__(None, None, None)
         finally:
             self.hub.messages.close(self.name)
@@ -144,45 +146,91 @@ class Hub:
         self.events = EventBus()
         self.messages = MessageBus()
         self.sessions: dict[str, Session] = {}
+        self.board = swarm_board.SwarmBoard(self)
+        self.network: Any = None                      # optional SwaxNode attached via swarm.net.node
 
     async def spawn(self, name: str, model: str | object = "super-vl", *, root: str | Path | None = None,
                     budget: int | None = None, toolbox: Toolbox | None = None, prompt: str | None = None,
                     worktree: bool = False, coordinator: bool = False, role: str = "",
-                    parent: str | None = None) -> Session:
+                    parent: str | None = None, allow_messaging: bool = True,
+                    allow_subagent: bool = True, allow_board: bool = True, sandboxed: bool = False,
+                    include_skills_tool: bool = True, sandbox: Any = None,
+                    permissions: Any = None) -> Session:
         """Start a session on the running loop.
 
         root=None works in the process's working directory. worktree=True works in a new git
         worktree of the repo at root instead. coordinator=True adds the agent tools.
+        sandboxed=True creates a locked-down consultant session (no local tools, no messaging).
         """
         name = Workspace(name=name).name                  # the same normalized name everywhere
         if name in self.sessions:
             raise ValueError(f"a session named {name!r} already exists")
+        if sandboxed:
+            worktree = False
+            coordinator = False
+            allow_messaging = False
+            allow_subagent = False
+            allow_board = False
         if worktree:
             root = await asyncio.to_thread(make_worktree, root or Path.cwd(), name)
-        ws = Workspace(root, name)
+        ws = Workspace(root, name, sandbox=sandbox)
         ws.output_hook = lambda line: self.events.publish(name, "tool_output", {"line": line})
-        toolbox = toolbox or Toolbox(mcp_config=ws.root / ".agent" / "mcp.json")
+        if sandboxed:
+            toolbox = toolbox or Toolbox(local=False, mcp_config=None, enable_mcp=False)
+        else:
+            toolbox = toolbox or Toolbox(mcp_config=ws.root / ".agent" / "mcp.json")
+        holder: list[Session] = []
         if coordinator:
             toolbox.add_toolset("agents", agents.agent_toolset(self, name), agents.TOOL_NAMES)
-        if prompt is None and (role or coordinator):
+        if allow_messaging and "messaging" not in toolbox.sources:
+            toolbox.add_toolset("messaging", agents.messaging_toolset(self, name), agents.MESSAGING_TOOL_NAMES)
+        if allow_subagent and "subagent" not in toolbox.sources:
+            toolbox.add_toolset("subagent", subagent.subagent_toolset(lambda: holder[0].harness), subagent.TOOL_NAMES)
+        if allow_board and "swarm_board" not in toolbox.sources:
+            toolbox.add_toolset("swarm_board", swarm_board.board_toolset(self.board, name), swarm_board.BOARD_TOOL_NAMES)
+        if prompt is None and not sandboxed and (role or coordinator):
             prompt = "\n\n".join(filter(None, [base_prompt(ws.root), role and f"Your role: {role}",
                                                  coordinator and agents.COORDINATOR_PROMPT]))
-        holder: list[Session] = []
 
         def listener(kind, data):
             if kind in OUTCOMES and holder:
                 holder[0].last_outcome = kind
             self.events.publish(name, kind, data)
 
-        harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt, listener=listener)
+        def status_provider() -> list[str]:
+            lines: list[str] = []
+            siblings = [s for s in self.sessions.values() if s.name != name and not s.sandboxed]
+            if siblings:
+                parts = []
+                for s in siblings:
+                    act = s.harness.ce.todos.active_form() if s.busy else ""
+                    st = f"working: {act}" if act else ("working" if s.busy else "idle")
+                    parts.append(f"{s.name} ({st})")
+                lines.append("sibling agents: " + ", ".join(parts))
+            if board_line := self.board.live_summary():
+                lines.append(board_line)
+            if toolbox.mcp.clients:
+                mcps = [f"{c.spec.name} ({c.status}" + (f", {len(c.tool_names)} tools)" if c.connected else ")")
+                        for c in toolbox.mcp.clients.values()]
+                lines.append("mcp servers: " + ", ".join(mcps))
+            net = self.network
+            if net is not None and net.connected:
+                tags_s = f" · tags: {', '.join(net.tags)}" if net.tags else ""
+                lines.append(f"swax network: online as {net.identity.address} ({net.role}, {net.status}{tags_s})")
+            return lines
+
+        harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt,
+                          listener=listener, sandboxed=sandboxed, include_skills_tool=include_skills_tool,
+                          permissions=permissions, status_provider=None if sandboxed else status_provider)
         await harness.__aenter__()                    # connects this session's MCP servers
-        session = Session(self, name, harness, self.messages.open(name))
+        session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent
         holder.append(session)
         self.sessions[name] = session
         session.serving = asyncio.create_task(session.serve(), name=f"serve-{name}")
         self.events.publish(name, "spawned", {"model": harness.model_name, "root": str(ws.root),
-                                              "worktree": worktree, "coordinator": coordinator, "parent": parent})
+                                              "worktree": worktree, "coordinator": coordinator,
+                                              "parent": parent, "sandboxed": sandboxed})
         return session
 
     def send(self, to: str, kind: str, text: str = "", *, sender: str = "user", **data) -> concurrent.futures.Future:
@@ -193,8 +241,160 @@ class Hub:
         """Prompt a session and wait for the turn's output (None if it stopped or failed)."""
         return await asyncio.wrap_future(self.send(to, "prompt", prompt, sender=sender))
 
+    async def run_swarm(
+        self,
+        tasks: list[dict[str, Any]],
+        *,
+        parent: str = "main",
+        default_model: str | object | None = None,
+        worktree: bool = False,
+        auto_close: bool = True,
+        timeout_seconds: int = 600,
+    ) -> list[dict[str, Any]]:
+        """One-shot parallel fan-out: spawn N workers concurrently, run all tasks in parallel, collect results."""
+        import time as _time
+
+        if not tasks:
+            raise ValueError("Provide at least one task for run_swarm.")
+        parent_sess = self.sessions.get(parent)
+        base_root = parent_sess.workspace.root if parent_sess is not None else Path.cwd()
+        base_model = default_model if default_model is not None else (
+            parent_sess.harness.model if parent_sess is not None else "super-vl")
+        base_sandbox = parent_sess.workspace.sandbox if parent_sess is not None else None
+        base_perms = parent_sess.harness.ce.permissions if parent_sess is not None else None
+
+        slots = max(1, agents.MAX_AGENTS - len(self.sessions))
+        if len(tasks) > slots:
+            raise RuntimeError(
+                f"Cannot launch {len(tasks)} parallel workers: only {slots} slot(s) free "
+                f"(active={len(self.sessions)}, max={agents.MAX_AGENTS}). Close idle helpers first."
+            )
+
+        self.events.publish(parent, "swarm_start", {"count": len(tasks), "worktree": worktree})
+        used_names = set(self.sessions.keys())
+
+        def _pick_name(raw_name: str, idx: int) -> str:
+            base = Workspace(name=raw_name or f"worker{idx}").name
+            cand = base
+            n = 2
+            while cand in used_names:
+                cand = f"{base}_{n}"
+                n += 1
+            used_names.add(cand)
+            return cand
+
+        specs: list[dict[str, Any]] = []
+        for idx, item in enumerate(tasks, 1):
+            if isinstance(item, str):
+                item = {"task": item}
+            prompt_text = str(item.get("task") or item.get("prompt") or "").strip()
+            if not prompt_text:
+                continue
+            w_name = _pick_name(str(item.get("name", "")), idx)
+            w_wt = bool(item["worktree"]) if "worktree" in item else bool(worktree)
+            specs.append({
+                "name": w_name,
+                "task": prompt_text,
+                "role": str(item.get("role") or item.get("task_role") or "").strip(),
+                "model": item.get("model") or base_model,
+                "worktree": w_wt,
+            })
+
+        async def _run_one(spec: dict[str, Any]) -> dict[str, Any]:
+            started = _time.perf_counter()
+            sess: Session | None = None
+            board_task = self.board.add_task(
+                f"[{spec['name']}] {spec['task'][:72]}", spec["task"], created_by=parent)
+            self.board.claim_task(owner=spec["name"], task_id=board_task.task_id)
+            try:
+                sess = await self.spawn(
+                    spec["name"],
+                    spec["model"],
+                    root=base_root,
+                    worktree=spec["worktree"],
+                    role=spec["role"],
+                    parent=parent,
+                    sandbox=base_sandbox,
+                    permissions=base_perms,
+                )
+                answer = await asyncio.wait_for(
+                    self.ask(sess.name, spec["task"], sender=parent),
+                    timeout=max(5, int(timeout_seconds)),
+                )
+                outcome = sess.last_outcome or "done"
+                text_out = answer if answer is not None else "(no answer)"
+                self.board.complete_task(
+                    board_task.task_id, text_out[:300],
+                    owner=spec["name"], status="done" if outcome == "done" else "blocked",
+                )
+                return {
+                    "name": sess.name,
+                    "role": spec["role"],
+                    "model": sess.harness.model_name,
+                    "worktree": spec["worktree"],
+                    "branch": f"swax/{sess.name}" if spec["worktree"] else "",
+                    "root": str(sess.workspace.root),
+                    "outcome": outcome,
+                    "seconds": round(_time.perf_counter() - started, 2),
+                    "answer": text_out,
+                    "error": "",
+                }
+            except asyncio.TimeoutError:
+                self.board.complete_task(
+                    board_task.task_id, f"timed out after {timeout_seconds}s",
+                    owner=spec["name"], status="blocked",
+                )
+                return {
+                    "name": spec["name"],
+                    "role": spec["role"],
+                    "model": sess.harness.model_name if sess else str(spec["model"]),
+                    "worktree": spec["worktree"],
+                    "branch": f"swax/{spec['name']}" if spec["worktree"] else "",
+                    "root": str(sess.workspace.root) if sess else "",
+                    "outcome": "timeout",
+                    "seconds": round(_time.perf_counter() - started, 2),
+                    "answer": "",
+                    "error": f"timed out after {timeout_seconds}s",
+                }
+            except Exception as exc:
+                self.board.complete_task(
+                    board_task.task_id, f"{type(exc).__name__}: {exc}",
+                    owner=spec["name"], status="blocked",
+                )
+                return {
+                    "name": spec["name"],
+                    "role": spec["role"],
+                    "model": str(spec["model"]),
+                    "worktree": spec["worktree"],
+                    "branch": f"swax/{spec['name']}" if spec["worktree"] else "",
+                    "root": str(sess.workspace.root) if sess else "",
+                    "outcome": "error",
+                    "seconds": round(_time.perf_counter() - started, 2),
+                    "answer": "",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            finally:
+                if auto_close and sess is not None and sess.name in self.sessions:
+                    try:
+                        await self.close(sess.name)
+                    except Exception:
+                        pass
+
+        results = list(await asyncio.gather(*(_run_one(s) for s in specs)))
+        self.events.publish(parent, "swarm_done", {
+            "count": len(results),
+            "succeeded": sum(1 for r in results if r["outcome"] == "done"),
+        })
+        return results
+
     async def close(self, name: str | None = None) -> None:
-        """Close one session, or all of them."""
+        """Close one session, or all of them (and disconnect the Swax Network when closing all)."""
+        if name is None and self.network is not None:
+            try:
+                await self.network.disconnect()
+            except Exception:
+                pass
+            self.network = None
         names = [name] if name else list(self.sessions)
         waits = [asyncio.wrap_future(self.send(n, "close")) for n in names if n in self.sessions]
         await asyncio.gather(*waits, return_exceptions=True)
@@ -224,3 +424,132 @@ def make_worktree(root: str | Path, name: str) -> Path:
     else:
         git("worktree", "add", "-b", branch, str(path), "HEAD", cwd=top)
     return path
+
+
+def _run_git(args: list[str], cwd: str | Path, *, check: bool = True) -> subprocess.CompletedProcess:
+    import subprocess
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=60, encoding="utf-8", errors="replace")
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def diff_worktree(root: str | Path, name: str, *, max_lines: int = 300) -> dict[str, Any]:
+    """Inspect a helper agent's worktree branch (`swax/<name>`) vs current HEAD (including dirty edits)."""
+    clean = Workspace(name=name).name
+    branch = f"swax/{clean}"
+    top = Path(_run_git(["rev-parse", "--show-toplevel"], root).stdout.strip()).resolve()
+    wt_path = top / ".agent" / "worktrees" / clean
+
+    branch_exists = _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], top, check=False).returncode == 0
+    if not branch_exists:
+        raise RuntimeError(f"No worktree branch {branch!r} found for agent {clean!r}.")
+
+    commits = [l for l in _run_git(["log", "--oneline", f"HEAD..{branch}"], top, check=False).stdout.splitlines() if l.strip()]
+    stat = _run_git(["diff", "--stat", f"HEAD...{branch}"], top, check=False).stdout.strip()
+    diff_text = _run_git(["diff", f"HEAD...{branch}"], top, check=False).stdout
+    dirty_lines: list[str] = []
+    dirty_diff = ""
+    if wt_path.is_dir():
+        dirty_lines = [l for l in _run_git(["status", "--porcelain"], wt_path, check=False).stdout.splitlines() if l.strip()]
+        if dirty_lines:
+            dirty_diff = _run_git(["diff", "HEAD"], wt_path, check=False).stdout
+
+    combined = "\n".join(p for p in (diff_text.strip(), dirty_diff.strip()) if p)
+    lines = combined.splitlines()
+    truncated = len(lines) > max_lines
+    shown = "\n".join(lines[:max_lines]) + (f"\n… ({len(lines) - max_lines} more diff lines)" if truncated else "")
+    return {
+        "agent": clean,
+        "branch": branch,
+        "worktree": str(wt_path) if wt_path.is_dir() else "",
+        "commits": commits,
+        "dirty": dirty_lines,
+        "stat": stat,
+        "diff": shown,
+    }
+
+
+def merge_worktree(
+    root: str | Path,
+    name: str,
+    *,
+    squash: bool = False,
+    commit_message: str = "",
+    cleanup: bool = True,
+) -> dict[str, Any]:
+    """Commit any dirty worktree changes on `swax/<name>`, merge cleanly into main, and optionally clean up."""
+    clean = Workspace(name=name).name
+    branch = f"swax/{clean}"
+    top = Path(_run_git(["rev-parse", "--show-toplevel"], root).stdout.strip()).resolve()
+    wt_path = top / ".agent" / "worktrees" / clean
+
+    if _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], top, check=False).returncode != 0:
+        raise RuntimeError(f"No worktree branch {branch!r} found for agent {clean!r}.")
+
+    # Ensure main checkout is clean enough to merge safely
+    main_dirty = [l for l in _run_git(["status", "--porcelain"], top, check=False).stdout.splitlines() if l.strip()]
+    if main_dirty:
+        raise RuntimeError(
+            "Main working tree has uncommitted changes; commit or stash them before merging "
+            f"{branch}: {', '.join(main_dirty[:5])}"
+        )
+
+    auto_committed = False
+    if wt_path.is_dir():
+        wt_dirty = [l for l in _run_git(["status", "--porcelain"], wt_path, check=False).stdout.splitlines() if l.strip()]
+        if wt_dirty:
+            _run_git(["add", "-A"], wt_path)
+            _run_git(
+                ["-c", "user.name=swax", "-c", "user.email=swax@local",
+                 "commit", "-m", f"swax({clean}): worktree changes"],
+                wt_path,
+            )
+            auto_committed = True
+
+    commits = [l for l in _run_git(["log", "--oneline", f"HEAD..{branch}"], top, check=False).stdout.splitlines() if l.strip()]
+    if not commits:
+        cleaned = False
+        if cleanup:
+            if wt_path.is_dir():
+                _run_git(["worktree", "remove", "--force", str(wt_path)], top, check=False)
+            _run_git(["branch", "-D", branch], top, check=False)
+            cleaned = True
+        return {
+            "agent": clean, "branch": branch, "merged": False, "reason": "no new commits to merge",
+            "commits": [], "auto_committed": auto_committed, "cleaned": cleaned,
+        }
+
+    msg = (commit_message or "").strip() or f"Merge swax agent '{clean}' ({branch})"
+    if squash:
+        m = _run_git(["merge", "--squash", branch], top, check=False)
+        if m.returncode != 0:
+            _run_git(["reset", "--merge"], top, check=False)
+            raise RuntimeError(f"Merge conflict while squashing {branch}: {(m.stderr or m.stdout).strip()}")
+        _run_git(["-c", "user.name=swax", "-c", "user.email=swax@local", "commit", "-m", msg], top)
+    else:
+        m = _run_git(
+            ["-c", "user.name=swax", "-c", "user.email=swax@local", "merge", "--no-ff", "-m", msg, branch],
+            top, check=False,
+        )
+        if m.returncode != 0:
+            _run_git(["merge", "--abort"], top, check=False)
+            raise RuntimeError(f"Merge conflict while merging {branch} (aborted cleanly): {(m.stderr or m.stdout).strip()}")
+
+    cleaned = False
+    if cleanup:
+        if wt_path.is_dir():
+            _run_git(["worktree", "remove", "--force", str(wt_path)], top, check=False)
+        _run_git(["branch", "-D", branch], top, check=False)
+        cleaned = True
+
+    return {
+        "agent": clean,
+        "branch": branch,
+        "merged": True,
+        "squash": squash,
+        "commits": commits,
+        "auto_committed": auto_committed,
+        "cleaned": cleaned,
+    }

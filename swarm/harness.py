@@ -35,6 +35,8 @@ from pydantic_ai.usage import UsageLimits
 
 from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
+from swarm.context.vision import parse_prompt_with_images
+from swarm.hooks import HookManager
 from swarm.providers import ALIASES, display_name, make_model
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
@@ -46,29 +48,68 @@ Listener = Callable[[str, dict], None]
 
 
 def base_prompt(root) -> str:
-    return f"""You are a coding agent. Your job is to code.
-Your tools: bash (cmd.exe on Windows), read_file, write_file, str_replace, grep, glob, read_skill, search_skills,
-write_todos,
-plus any MCP server tools, whose names start with the server name.
-Your working directory is {root}. Relative paths are resolved against it."""
+    from swarm.security.sandbox import os_kind
+
+    host_os = os_kind()
+    shell_hint = "cmd.exe (prefer `powershell` for UTF-8 pipelines, JSON, or complex scripts)" if host_os == "windows" else "sh"
+    return f"""You are swax, a production coding agent. Your job is to understand the codebase, plan cleanly, write correct code, and verify your changes.
+
+## Workspace & Environment
+- Working directory: {root} (all relative paths resolve against it).
+- Host OS: {host_os} · Default shell: {shell_hint}.
+- Read the `<live_context>` block before every step: it gives your live git branch, sandbox backend, permission mode, running background tasks, sibling agents, MCP servers, Swax Network status, context budget, stale files, active todos, and `plan.md` notes. Always trust `<live_context>` over older messages.
+
+## Tools & Best Practices
+- Explore first: use `list_dir`, `glob`, `grep`, and `file_info` before reading files (never use `dir`/`findstr` in bash). Read only the lines you need with `read_file(file_path, offset, limit)`.
+- Edit safely: use `str_replace` for single surgical edits, `multi_edit` for atomic multi-hunk edits in one file, `write_file` for new files, and `move_path`/`delete_path` for workspace file operations.
+- Run commands cleanly: use `bash` or `powershell` for builds/tests; use `bash_background` + `bash_status` + `bash_input` + `bash_kill` + `bash_list` for dev servers, watchers, or interactive processes (never block foreground `bash` on a long-running server, and kill background servers you started when done). Use `env_check` to inspect available binaries.
+- Git & HTTP: use `git_status`, `git_diff` (supports `staged=True` and `base="main"`), `git_log`, and `http_request` instead of fragile shell quoting.
+- Ephemeral subagent (`task`): call `task(description, mode="explore")` to offload multi-file codebase exploration (3+ files, tracing flows, unfamiliar modules) to a fresh throwaway agent (`MAX_TURNS=12`) so only a ~150-word findings report enters your context; use `mode="verify"` to offload noisy test/build runs. Skip `task` if you already know the single file to read (`read_file` directly) or when editing code (subagents never edit).
+- MCP servers: tools prefixed `<server>_<tool>` come from connected MCP servers. If an MCP tool reports the server is offline, tell the user (they can run `/mcp reconnect <name>`).
+
+## Security, Sandbox & Permissions
+- Shell commands run inside the active OS/Docker sandbox shown in `<live_context>` (secret env vars are scrubbed; network may be isolated).
+- Every tool call is checked by the active permission mode (`default`, `auto-edit`, `plan`, or `yolo`).
+  - In `plan` mode (read-only), do NOT attempt writes or shell execution—focus on research, architecture, and a concrete plan.
+  - If a tool returns `[Permission denied: ...]`, accept the decision immediately—do NOT retry the same blocked action in a loop; adapt safely or explain what you need.
+
+## Peer Agents & Swax Network (`send_message`, `list_peers`)
+- Local peers: use `send_message(to="<agent>", text=..., wait=True|False)` to coordinate with sibling sessions in this Hub (`list_peers` shows who is running).
+- Swax Network: use `send_message(to="@handle#fp" | "?system-design,python", text=...)` when genuinely stuck on architecture, planning, or hard system-design trade-offs and the Swax Network is connected. Keep questions concise, self-contained, and free of secrets (both developers explicitly confirm before anything leaves either machine)."""
 
 
 class Harness:
     def __init__(self, model: str | object = "super-vl", *, budget: int | None = None,
                  toolbox: Toolbox | None = None, listener: Listener | None = None,
-                 workspace: Workspace | None = None, prompt: str | None = None):
+                 workspace: Workspace | None = None, prompt: str | None = None,
+                 sandboxed: bool = False, include_skills_tool: bool = True,
+                 include_todos: bool = True, max_steps: int = MAX_STEPS,
+                 permissions: Any = None, status_provider: Callable[[], list[str]] | None = None):
         self.listener = listener
         self.workspace = workspace or _workspace.current()
+        self.sandboxed = sandboxed
+        self.max_steps = max(1, int(max_steps))
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
-        self.toolbox = toolbox or Toolbox(mcp_config=self.workspace.root / ".agent" / "mcp.json")
+        self.toolbox = toolbox or Toolbox(local=not sandboxed,
+                                          mcp_config=None if sandboxed else self.workspace.root / ".agent" / "mcp.json")
+        self.hooks = None if sandboxed else HookManager(self.workspace.root)
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
-                                     budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")))
+                                     budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")),
+                                     sandboxed=sandboxed, include_skills_tool=include_skills_tool,
+                                     include_todos=include_todos, permissions=permissions,
+                                     hooks=self.hooks, status_provider=status_provider)
         # One tool at a time: /steer can skip the rest, and the live panel shows one tool.
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
                            max_tool_concurrency=1, retries=3)
         self.history: list[ModelMessage] = []
+        self.last_partial_text: str = ""
+        self.last_steps: int = 0
+        self.last_usage: Any = None
+        self.last_hit_limit: bool = False
+        self.last_cancelled: bool = False
+        self._child_subagents: set[Harness] = set()
 
     def _emit(self, kind: str, data: dict) -> None:
         if self.listener:
@@ -103,26 +144,52 @@ class Harness:
 
     async def _run_in_workspace(self, prompt: str):
         started, step, output = time.perf_counter(), 0, None
+        self.last_partial_text = ""
+        self.last_steps = 0
+        self.last_usage = None
+        self.last_hit_limit = False
+        self.last_cancelled = False
+        run_ref = None
         try:
-            async with self.agent.iter(prompt, message_history=self.history, model=self.model,
-                                       usage_limits=UsageLimits(request_limit=MAX_STEPS)) as run:
+            prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
+            if attached_imgs:
+                self._emit("vision_attached", {"images": attached_imgs})
+            async with self.agent.iter(prompt_payload, message_history=self.history, model=self.model,
+                                       usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
+                run_ref = run
                 self.ce.attach(run)
                 async for node in run:
                     if Agent.is_model_request_node(node):
                         step += 1
+                        self.last_steps = step
                         self._emit("thinking", {"step": step})
                     elif Agent.is_call_tools_node(node):
+                        txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
+                        if txt:
+                            self.last_partial_text = txt
                         self._emit_response(node.model_response, step)
             self.history = run.result.all_messages()
             output = run.result.output
+            self.last_usage = run.result.usage
+            if isinstance(output, str) and output.strip():
+                self.last_partial_text = output.strip()
             self._emit("done", {"usage": run.result.usage, "seconds": time.perf_counter() - started,
                                 "steps": step, "model": self.model_name,
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
+            if self.hooks is not None:
+                await self.hooks.trigger("OnTurnDone", {"steps": step, "model": self.model_name})
         except RunCancelled as stopped:
+            self.last_cancelled = True
             self.history = stopped.all_messages()       # complete: a new turn continues from it
             self._emit("stopped", {})
         except UsageLimitExceeded:
-            self._emit("step_limit", {"max_steps": MAX_STEPS})
+            self.last_hit_limit = True
+            if run_ref is not None:
+                try:
+                    self.last_usage = run_ref.usage
+                except Exception:
+                    pass
+            self._emit("step_limit", {"max_steps": self.max_steps})
         except Exception as exc:                        # rate limit, network: the history stays as it was
             self._emit("error", {"exc": exc})
         finally:
@@ -139,6 +206,11 @@ class Harness:
             self._emit("answer", {"text": text})
 
     def stop(self) -> bool:
+        for child in list(self._child_subagents):
+            try:
+                child.stop()
+            except Exception:
+                pass
         self.toolbox.kill_running(self.workspace)
         return self.ce.stop()
 

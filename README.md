@@ -1,162 +1,226 @@
-# SWARM-OF-AGENT
+# SWARM-OF-AGENT (`swax`)
 
-A coding agent in the terminal, built on [Pydantic AI](https://ai.pydantic.dev) and free NVIDIA
-Nemotron models through OpenRouter.
+A production-grade coding agent in the terminal built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
 
+```powershell
+swax                                                    # default model (super-vl), auto sandbox, default permissions
+swax ultra                                              # nemotron-3-ultra
+swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
+swax --web                                              # launch Live Web Mission Control at http://127.0.0.1:8787
+swax --continue                                         # (-c) resume latest saved session for this folder
+swax --resume <id>                                      # (-r) resume a specific saved session from ~/.swax/sessions/
+swax --sandbox gvisor                                   # auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
+swax --permissions auto-edit                            # default | auto-edit | plan | yolo (or --yolo)
+swax --acp                                              # Agent Client Protocol (v1) JSON-RPC 2.0 server (Zed, IDEs)
+swax --headless                                         # JSON lines on stdin/stdout for scripts & orchestrators
+swax --relay --port 8765                                # run a Swax Network Relay server
+swax --net alice --senior --discoverable --tags python  # join the Swax Peer Network on startup
+uv run pytest                                           # run full offline test suite (124 tests, zero LLM calls)
 ```
-swax                      # nemotron-3.5-super-vl (default), works on the folder you start it in
-swax ultra                # nemotron-3-ultra
-swax --swarm              # main can spawn helper agents and delegate to them
-swax --headless           # no screen: JSON lines in and out, for scripts and other programs
-uv run pytest             # tests, no model calls
+
+---
+
+## Quick Setup
+
+Install the `swax` command globally once from this folder:
+
+```powershell
+uv sync
+uv tool install --editable .
 ```
 
-Install the `swax` command once, from this folder: `uv tool install --editable .`
-(editable: it runs this folder's code, so changes apply without reinstalling).
-Inside the project, `uv run swax` and `uv run main.py` work too.
+*(Editable install: changes to this repo apply immediately without reinstalling. You can also run `uv run swax` or `uv run main.py`.)*
 
-Needs a `.env` with `API_KEY=<your OpenRouter key>`. Type `/help` in the app for the commands.
+Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `API_KEY=<your key>`):
 
-## Layout
+| Model spec | Provider | Required env var |
+|---|---|---|
+| `super-vl`, `ultra`, `nvidia/...` | OpenRouter | `API_KEY` or `OPENROUTER_API_KEY` |
+| `openai:<model>` | OpenAI | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
+| `ollama:<model>` | Local Ollama | `OLLAMA_BASE_URL` (default `http://localhost:11434`) |
+| `compat:<model>` | OpenAI-compatible | `BASE_URL` and `API_KEY` |
+| `anthropic:<model>`, `groq:<model>`, ... | Any Pydantic AI provider | Provider key + `uv add "pydantic-ai-slim[<provider>]"` |
+| `test`, `test:<answer>` | Offline fake model | None |
 
-```
-main.py                 entry point
+*(Optional: set `SWAX_SUBAGENT_MODEL=<spec>` to use a faster/cheaper model for ephemeral subagents.)*
+
+---
+
+## Repository Layout
+
+```text
+main.py                        Entry point
 swarm/
-  hub.py                runs several headless sessions side by side on one asyncio loop
-  bus.py                EventBus (events out) and MessageBus (commands in)
-  harness.py            the model, the Toolbox and ContextEngineering wired into one agent
-  workspace.py          one session's root folder, scratch folder, output stream, running command
-  providers.py          "ultra", "openai:gpt-4.1-mini", "ollama:qwen3:8b" ... -> a model
-  context/              what the model SEES
-    engineering.py      ContextEngineering: prompt, live block, offload, trim, summary, steering
-    scratch.py          .agent/scratch/<session>/: big tool outputs and plan.md (notes)
-    todos.py            the plan: write_todos, one list per session
-    skills.py           skill discovery and search (.agent/skills, ~/.agents/skills)
-  tools/                what the model can CALL
-    toolbox.py          local tools + MCP servers (stdio and http, .agent/mcp.json)
-    local.py            bash, read_file, write_file, str_replace
-    search.py           grep, glob
-    agents.py           spawn_agent, message_agent, wait_for_agents ... for a coordinator session
-  cli/                  what YOU see
-    app.py              input loop and /commands
-    runner.py           the terminal as one Hub client: commands in, events → panels
-    headless.py         swax --headless: the Hub over JSON lines on stdin/stdout
-    gui.py              rich panels, live tool panel, prompt_toolkit input line
-tests/                  FunctionModel tests and a tiny MCP server
-scripts/install-ego.ps1 installs the ego-browser used by the ego-browser skill
-.agent/                 skills/, scratch/ (gitignored), mcp.json (optional)
+  hub.py                       Multi-session asyncio Hub, parallel `run_swarm`, git worktree diff/merge
+  bus.py                       EventBus (events out) and MessageBus (commands in)
+  harness.py                   Model + Toolbox + ContextEngineering + HookManager + Vision wired together
+  workspace.py                 Per-session root folder, scratch dir, sandbox, foreground/background procs
+  paths.py                     Global system-PC home (~/.swax, ~/.agent, ~/.skills) usable from any folder
+  sessions.py                  Persistent cross-folder sessions (~/.swax/sessions/) with ModelMessage + Todo replay
+  checkpoints.py               Time-travel filesystem + history snapshots (~/.swax/checkpoints/) & /rewind
+  hooks.py                     Lifecycle hooks engine (.agent/hooks.json & ~/.swax/hooks.json)
+  providers.py                 Model spec resolver ("ultra", "openai:...", "ollama:...", "test")
+  context/
+    engineering.py             ContextEngineering: cache-stable prompt, <live_context>, offload, trim, summary, steering
+    memory.py                  Auto-loads SWAX.md / AGENTS.md / CLAUDE.md + durable ~/.swax/memory/ rules
+    vision.py                  Multimodal @image.png attachment loader (BinaryContent)
+    scratch.py                 Universal tool output capping + scratchpad offload + plan.md
+    todos.py                   Session TodoList (write_todos)
+    skills.py                  Project (.agent/skills, .skills) + global (~/.swax/skills, ~/.agent/skills, ~/.skills) discovery
+  tools/
+    toolbox.py                 23 built-in local tools + dynamic MCPManager registry
+    local.py                   Shell (bash/powershell/background + Win32 Job kill), safe file ops, env_check
+    git_http.py                git_status, git_diff, git_log, http_request
+    search.py                  grep, glob
+    repo_map.py                Incremental AST/symbol repo map (Python, TS/JS, Go, Rust, Java, C#)
+    mcp_client.py              Resilient MCPManager (fault isolation, timeouts, reconnect, live add/remove/reload)
+    subagent.py                Ephemeral `task(description, mode="explore"|"verify")` subagents (MAX_TURNS=12)
+    agents.py                  Coordinator tools (swarm_run, merge_agent, spawn_agent, message_agent, wait_for_agents) + send_message
+    swarm_board.py             Shared thread-safe Swarm Blackboard & atomic task queue
+  security/
+    sandbox.py                 gVisor, microVM (Kata/Firecracker/Lima/Multipass/WSL2), Docker, Bubblewrap, Seatbelt, Win32 Job
+    permissions.py             4-mode permission engine (default, auto-edit, plan, yolo), dangerous-cmd & secret checks
+  net/
+    identity.py                Ed25519 signing, X25519+ChaCha20Poly1305 E2EE, secret redaction, shared skills
+    social.py                  Friends store (TOFU key pinning, blocking), ReplayGuard, AuditLog, reciprocity, Web-of-Trust & PoPV crypto
+    ws.py                      Stdlib-only asyncio RFC 6455 WebSocket client/server (ws:// and wss://)
+    relay.py                   swax --relay: visibility rules, greet/verify routing, rate limiting, E2EE offline inbox
+    node.py                    SwaxNode: 3-Gate Total Confirm, read-only consultant/verifier sandboxes, Multi-Swax Council & PoPV
+  cli/
+    app.py                     Interactive CLI loop, flags, and all /commands
+    runner.py                  Terminal Hub client: auto-save sessions, checkpoints, web cockpit, event rendering
+    gui.py                     Rich terminal cockpit, live tool cards, node topology, HUD pills, prompt_toolkit input
+    popup.py                   Native desktop popups (tkinter) for permissions, friend requests & Total Confirm
+    web.py                     swax --web: Live Web Mission Control Cockpit (HTTP + SSE)
+    acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server
+    headless.py                swax --headless: JSONL automation API
+tests/                         13 offline test suites (124 tests)
 ```
 
-## Headless sessions
+---
 
-The harness never draws anything. A `Hub` runs any number of sessions at once, each with its own
-model, provider and folder. The terminal is just one client: it sends commands to the `main`
-session and draws its events.
+## Core Features & Commands
 
-```python
-hub = Hub()
-await hub.spawn("coder", "ultra", root="E:/proj")
-await hub.spawn("scout", "ollama:qwen3:8b", root="E:/proj-copy")
-hub.events.subscribe(lambda e: print(e.to_json()))          # every event, tagged with its session
-await asyncio.gather(hub.ask("coder", "fix the failing test"),
-                     hub.ask("scout", "list the TODOs"))
-hub.send("coder", "steer", "use pytest")                    # from any thread; returns a Future
-await hub.close()
-```
+### 1. Live Steering (While the Agent Works)
+| Command | Behavior |
+|---|---|
+| `/steer <msg>` | Skips queued unexecuted tools and redirects the agent immediately |
+| `/btw <msg>` | Injects extra context at the next step without skipping current tools |
+| `/followup <msg>` | Queues a follow-up prompt to run automatically when the turn finishes |
+| `/pending` | Shows queued steer, btw, and follow-up messages |
+| `/stop` / `Ctrl+C` | Stops the active turn, subagent, and foreground shell cleanly |
 
-| Bus          | Direction | What travels                                                                 |
-|--------------|-----------|------------------------------------------------------------------------------|
-| `MessageBus` | in        | `prompt` `steer` `btw` `followup` `stop` `compact` `clear` `model` `close`   |
-| `EventBus`   | out       | `turn_start` `thinking` `step` `tool_start` `tool_output` `tool_result` `answer` `done` `error` ... |
+### 2. Ephemeral Subagents (`task` & `/subagent`)
+- **Automatic delegation:** The lead LLM automatically delegates multi-file searches (`mode="explore"`, strictly read-only) or noisy test suites (`mode="verify"`, adds sandboxed shell) to a throwaway subagent (`MAX_TURNS=12`, wall-clock timeout, report cap, inherited sandbox & permissions, cancellation propagation) — aided by automatic `<live_context>` nudges at ≥ 45% context usage or ≥ 3 consecutive read/search steps.
+- **Manual usage:**
+  ```text
+  /subagent where is authentication handled?
+  /subagent --verify run pytest tests/test_auth.py and report failures
+  /subagent --keep --model ollama:qwen3:8b map the API routes
+  ```
 
-Each session's tools, bash, scratch folder and `/stop` stay inside its own `root`. Two sessions on
-the same folder will edit the same files, so give parallel coders separate folders or git worktrees.
+### 3. Parallel Swarm, Git Worktrees, Safe Merge & Shared Blackboard
+- **One-shot parallel fan-out:**
+  ```text
+  /swarm audit auth | check performance | summarize API routes
+  /swarm --worktree api: add /health endpoint | tests: write health tests
+  ```
+  In `swax --swarm` mode, the coordinator LLM gets `swarm_run`, `merge_agent`, `spawn_agent`, `message_agent`, `wait_for_agents`, `list_agents`, and `close_agent` (up to `MAX_AGENTS = 10` sessions).
+- **Safe worktree diff & merge:**
+  ```text
+  /merge api --diff             # preview commits, dirty edits & unified diff
+  /merge api                    # auto-commit dirty edits, merge swax/api, clean up worktree & branch
+  /merge tests --squash --keep  # squash-merge while keeping the branch
+  ```
+  Merge conflicts abort cleanly (`git merge --abort`) without leaving the main checkout broken.
+- **Shared Swarm Blackboard (`Hub.board`):**
+  Every non-sandboxed agent has `board_read`, `board_add_task`, `board_claim_task` (atomic — prevents duplicate work), `board_complete_task`, and `board_post_finding`.
+  ```text
+  /board
+  /board add Audit OAuth callbacks
+  /board post api-contract GET /v2/health returns {status: 'ok'}
+  /board clear
+  ```
+- **Guided `/autopilot`:**
+  ```text
+  /autopilot --worktree --verify-peers Build rate-limited /v2/upload endpoint with full tests
+  ```
 
-### Swarm: agents that delegate
+### 4. Execution Sandboxing & 4-Mode Permissions
+- **Sandbox backends (`--sandbox` / `/sandbox`):**
+  Probes **workspace-local binaries** (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
+  - `auto` (default): `gvisor` → `microvm` (Kata / `SWAX_MICROVM_CMD`) → `docker` → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
+  - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
+  - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks network by default (`/sandbox net on|off`, `/sandbox image <name>`).
+- **Permissions (`--permissions` / `/permissions`):**
+  - `default`: auto-allows safe reads; prompts before edits, shell, HTTP, MCP, or sensitive/outside-workspace paths.
+  - `auto-edit`: auto-allows workspace file edits; still prompts for shell, deletes, and dangerous commands.
+  - `plan`: strict read-only analysis mode.
+  - `yolo`: auto-allows everything except explicit `deny` rules.
+  - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
 
-With `swax --swarm` (or `"coordinator": true` on a headless spawn) the main session gets five agent
-tools and runs the swarm itself:
+### 5. Global PC Home (`~/.swax`), Persistent Sessions, Checkpoints, Memory, Hooks & Vision
+- **Global PC home (`~/.swax` / `SWAX_HOME`):** Works from **any folder on your PC** — discovers skills in `<project>/.agent/skills`, `<project>/.skills`, `~/.swax/skills`, `~/.agent/skills`, `~/.skills`, and `~/.agents/skills`; merges global + project `mcp.json`, `permissions.json`, and `hooks.json`; stores prompt history globally.
+- **Persistent sessions:** Auto-saved after every turn under `~/.swax/sessions/<project>/`.
+  - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
+  - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
+- **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
+- **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/remember`):** Automatically injected into system prompts for all sessions and subagents. Use `/remember [--global] <rule>` and `/memory [list | forget <idx|text> | path]`.
+- **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. Inspect with `/hooks` / `/hooks reload`.
+- **AST Repo Map & Multimodal Vision:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with incremental mtime caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`) to Vision-Language models.
 
-| tool              | what it does                                                                   |
-|-------------------|--------------------------------------------------------------------------------|
-| `spawn_agent`     | start a helper (same model unless given one); its own git worktree by default |
-| `message_agent`   | give it a task, or steer / btw / followup it; returns at once                  |
-| `wait_for_agents` | wait for their turns to end and get their answers                              |
-| `list_agents`     | every agent, its model, folder and what it is doing                            |
-| `close_agent`     | end a helper; its worktree and branch stay                                     |
+### 6. Swax Peer Network, Friends, Multi-Swax Council & PoPV
+- **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
+- **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
+- **E2EE Offline Inbox:** Queues opaque encrypted notes and greets on the relay (24h TTL) while friends are offline (`/net inbox`).
+- **Multi-Swax Council + Proof-of-Peer-Verification (PoPV):**
+  ```powershell
+  swax --relay --port 8765
+  swax --net alice --senior --discoverable --tags backend,python
+  ```
+  ```text
+  /net discover
+  /net greet @alice "Let's review architecture together!"
+  /net council --save How should we design idempotent Stripe webhooks?
+  /net verify-receipt ~/.swax/shared_skills/<slug>/receipt.json
+  ```
+  Fans out a redacted E2EE question across `N` peers (prioritizing friends + diverse model families), collects Ed25519-signed Claims, cross-audits via distinct peer verifiers (`APPROVE` | `CORRECT` | `DISPUTE`) inside read-only sandboxes with human Total Confirm, mints an offline-verifiable `VerificationReceipt`, and optionally saves it as a Peer-Verified Skill.
 
-A helper never gets these tools, so it can't start more agents (at most 6 in all). A helper with a
-worktree works in `<repo>/.agent/worktrees/<name>` on branch `swax/<name>`, started from the last
-commit, so parallel coders never touch the same files. Review its work with `git diff main swax/<name>`
-and merge it yourself; remove the worktree with `git worktree remove .agent/worktrees/<name>`.
+### 7. Live Web Mission Control (`swax --web`), ACP v1 (`swax --acp`) & Headless (`swax --headless`)
+- **Live Web Cockpit (`swax --web [--web-port 8787]` or `/web start`):** Local HTTP + SSE dashboard (`http://127.0.0.1:8787`) displaying live nodes, Swarm Blackboard, real-time tool/event stream, prompt input, and one-click Approve/Deny cards for permissions and Swax Network prompts.
+- **Agent Client Protocol v1 (`swax --acp`):** Bidirectional JSON-RPC 2.0 over stdin/stdout with FD isolation (`initialize`, `authenticate`, `session/new`, `session/load` full replay, `session/prompt`, `session/cancel`, `session/update`, and bidirectional `session/request_permission`). Example **Zed** config:
+  ```json
+  {
+    "agent_servers": {
+      "swax": { "command": "swax", "args": ["--acp", "--swarm"] }
+    }
+  }
+  ```
+- **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout (`prompt`, `steer`, `btw`, `followup`, `stop`, `spawn`, `subagent`, `swarm_run`, `merge_agent`, `board_*`, `session_*`, `sandbox_*`, `perm_*`, `mcp_*`, `net_*`, `shutdown`).
 
-You can drive helpers by hand too: `/spawn <name> [model] [--worktree]`, `/to <name> <task>`
-(or `/to <name> /steer <msg>`), `/agents`, `/close <name>`. Helper activity shows as one line per step
-under the main agent's panels.
+---
 
-### swax --headless
+## MCP Servers
 
-`swax --headless [model] [--root DIR] [--events kind,kind]` reads one JSON command per line on stdin
-and writes one JSON object per line on stdout: events, and a reply to every command. Nothing else is
-written to stdout; errors go to stderr. A line that isn't JSON is a prompt to `main`.
-
-```
-in   {"id": "1", "kind": "prompt", "text": "fix the failing test"}          "to" defaults to "main"
-in   {"id": "2", "kind": "steer", "text": "use pytest"}                     btw followup stop compact clear model close
-in   {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "worktree": true}
-in   {"id": "4", "to": "scout", "kind": "prompt", "text": "list the TODOs"}
-in   {"id": "5", "kind": "sessions"}        {"kind": "shutdown"}
-out  {"type": "event", "session": "main", "kind": "tool_output", "seq": 7, "time": ..., "data": {"line": "..."}}
-out  {"type": "reply", "id": "1", "ok": true, "result": "the final answer"}
-out  {"type": "reply", "id": "2", "ok": false, "error": "SessionBusy: main is still working on a turn"}
-```
-
-A prompt's reply comes when its turn ends. When stdin ends, swax waits for running turns, closes every
-session and exits with 0. `swax --headless test` uses an offline fake model, for trying the protocol.
-
-| Model spec                      | Provider     | Needs in `.env`                         |
-|---------------------------------|--------------|-----------------------------------------|
-| `super-vl`, `ultra`, `nvidia/...` | OpenRouter | `API_KEY` or `OPENROUTER_API_KEY`       |
-| `openai:<model>`                | OpenAI       | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
-| `ollama:<model>`                | local Ollama | `OLLAMA_BASE_URL` (default localhost:11434) |
-| `compat:<model>`                | any OpenAI-compatible server | `BASE_URL` and `API_KEY` |
-| `anthropic:<model>`, `groq:<model>` ... | anything Pydantic AI knows | its key, and `uv add "pydantic-ai-slim[<provider>]"` |
-| `test`, `test:<answer>`         | offline fake | nothing                                 |
-
-## While the agent works
-
-| command            | what happens                                                        |
-|--------------------|---------------------------------------------------------------------|
-| `/steer <msg>`     | tools the model queued but has not run are skipped, then it reads your message |
-| `/btw <msg>`       | the model reads it at its next request; nothing is skipped           |
-| `/followup <msg>`  | runs as a new prompt after the final answer                         |
-| `/compact [focus]` | the history is summarized before the next model request             |
-| `/stop`, Ctrl+C    | stops the run; the history stays valid and the next prompt continues it |
-
-## Context engineering
-
-`ContextEngineering` is one Pydantic AI capability. It applies to every tool, local or MCP:
-
-- **Stable system prompt**: rules, scratchpad, project skills. The same text every request, so it can be cached.
-- **Live block**: time, git branch, context use, files changed since read, the todo list, top of `plan.md`. Sent with one request only.
-- **Todos**: for tasks with more than 3 steps the model calls `write_todos` with the whole list (exactly one task `in_progress`; two get a retry). The list lives in the session, not the transcript, and is rebuilt into the live block before every request, so compaction can't lose it. The CLI shows a checklist when it changes and the active task in the status line (`/todos` shows it again); headless clients get `todos` events. `plan.md` is for notes and key facts only.
-- **Outside changes**: before each request, `git status` and `HEAD` find files someone else changed. The agent's own edits are told apart by modification time. Files the agent has read get an exact diff against the text it saw; other files are named with their +/- counts; a branch switch or pull shows as `HEAD moved`. Each change is reported once, as a note that stays in the history (diffs capped at 40 lines a file, 120 in total).
-- **Just-in-time retrieval**: `search_skills`/`read_skill`, `grep`/`glob`.
-- **Offload**: tool outputs over 4 KB go to the scratchpad; the history keeps a preview and the path.
-- **Trim** at 60% of the budget: old tool outputs become stubs pointing to scratch files.
-- **Summary** at 80%, or `/compact`: old messages become one structured summary, and recent steps stay word for word.
-
-`CONTEXT_BUDGET=12000 uv run main.py` makes compaction easy to watch (default 64000).
-
-## MCP servers
-
-`.agent/mcp.json` uses the same shape as Claude Desktop, Claude Code and Cursor:
+Configure global (`~/.swax/mcp.json`) or project (`.agent/mcp.json`) MCP servers using the standard `mcpServers` format:
 
 ```json
-{"mcpServers": {
-  "fs":   {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
-  "docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}
-}}
+{
+  "mcpServers": {
+    "fs":   {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]},
+    "docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}
+  }
+}
 ```
 
-Each server's tools are prefixed with its name (`fs_read_file`). `/tools` lists them.
+Manage live mid-session without restarting via `/mcp`, `/mcp add <name> <url|cmd...>`, `/mcp reconnect <name>`, `/mcp remove <name>`, and `/mcp reload`.
+
+---
+
+## Testing
+
+All 124 tests run offline with deterministic `FunctionModel` stubs (no API keys or external network required):
+
+```powershell
+uv run pytest
+```

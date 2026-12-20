@@ -1,33 +1,124 @@
-"""Built-in local tools: shell and file editing. Toolbox wraps them as Pydantic AI tools.
+"""Built-in local tools: shell, background processes, PowerShell, env, and safe filesystem ops.
 
 Context work (tracking read files, offloading big outputs) is not done here:
 ContextEngineering applies it to every tool's result.
 
 Every tool works in the current session's Workspace: relative paths resolve against
-its root, bash runs there and streams to its output_hook, and kill_running stops
-only that session's command.
+its root, bash/powershell run there and stream to its output_hook, and kill_running /
+bash_kill stop only that session's processes.
 """
 
+from __future__ import annotations
+
 import os
+import re
+import shutil
 import subprocess
+import sys
 import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from swarm import workspace
+from swarm.tools.search import SKIP_DIRS
 
 BASH_TIMEOUT = 180
+MAX_BG_TASKS = 12
+BG_LOG_LINES = 500
+MAX_SHELL_OUTPUT_BYTES = 1_000_000  # hard 1 MB capture cap so runaway stdout never OOMs
+MAX_SHELL_HEAD_LINES = 400          # when capped, keep first N lines + rolling tail
+MAX_SHELL_TAIL_LINES = 400
+MAX_READ_LINES = 2000       # read_file without offset/limit stops here...
+MAX_READ_BYTES = 100_000    # ...or here (~25k tokens): one read must never fill the context
+MAX_LINE_CHARS = 2000       # minified lines are cut
 
 
-def _kill_tree(proc):
+def _make_win_job(proc: subprocess.Popen):
+    """Attach a Win32 Job Object so TerminateJobObject kills cmd.exe + every grandchild process."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_win_job(job) -> None:
+    if job and os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(job)
+        except Exception:
+            pass
+
+
+def _kill_tree(proc: subprocess.Popen, job=None) -> None:
     """Kill a shell and everything it started (cmd.exe /c x.exe needs the whole tree)."""
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if job:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.TerminateJobObject(job, 1)
+                proc.wait(timeout=3)
+                _close_win_job(job)
+                return
+            except Exception:
+                pass
+        try:
+            r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if r.returncode == 0:
+                try:
+                    proc.wait(timeout=2)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
     else:
-        proc.kill()
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
-def kill_running(ws=None):
-    """Stop the session's running command, if any. Returns True if one was killed."""
+def kill_running(ws=None) -> bool:
+    """Stop the session's running foreground command, if any. Returns True if one was killed."""
     ws = ws or workspace.current()
     proc = ws.proc
     if proc is None or proc.poll() is not None:
@@ -37,44 +128,77 @@ def kill_running(ws=None):
     return True
 
 
-def bash(command: str):
-    """Run a shell command (cmd.exe on Windows) in the session's root, streaming to its output_hook."""
+def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
+                    env: dict[str, str] | None = None) -> str:
     ws = workspace.current()
     ws.killed = False
     proc = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
-        stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
+        popen_args, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
+        env=env, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
+    job = _make_win_job(proc)
     ws.proc = proc
-    lines = []
+    head_lines: list[str] = []
+    tail_lines: deque[str] = deque(maxlen=MAX_SHELL_TAIL_LINES)
+    captured_bytes = 0
+    dropped_lines = 0
+    dropped_bytes = 0
+    capped = False
     hook = ws.output_hook
 
     def pump():
-        for line in proc.stdout:
-            line = line.rstrip("\r\n")
-            lines.append(line)
+        nonlocal captured_bytes, dropped_lines, dropped_bytes, capped
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
             if hook:
                 try:
                     hook(line)
                 except Exception:
                     pass
+            bsize = len(line.encode("utf-8", "replace")) + 1
+            if not capped and captured_bytes + bsize <= MAX_SHELL_OUTPUT_BYTES:
+                head_lines.append(line)
+                captured_bytes += bsize
+            else:
+                if not capped:
+                    capped = True
+                    # Trim head_lines down to MAX_SHELL_HEAD_LINES so total stays compact
+                    if len(head_lines) > MAX_SHELL_HEAD_LINES:
+                        excess = head_lines[MAX_SHELL_HEAD_LINES:]
+                        del head_lines[MAX_SHELL_HEAD_LINES:]
+                        for ex in excess:
+                            tail_lines.append(ex)
+                if len(tail_lines) == MAX_SHELL_TAIL_LINES:
+                    evicted = tail_lines[0]
+                    dropped_lines += 1
+                    dropped_bytes += len(evicted.encode("utf-8", "replace")) + 1
+                tail_lines.append(line)
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     try:
-        proc.wait(timeout=BASH_TIMEOUT)
+        proc.wait(timeout=max(1, int(timeout)))
         timed_out = False
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        _kill_tree(proc, job=job)
+        job = None
         proc.wait()
         timed_out = True
     finally:
         ws.proc = None
+        if job:
+            _close_win_job(job)
     reader.join(timeout=2)
 
-    output = "\n".join(lines).strip()
+    if capped:
+        notice = (f"\n… [output capped at {MAX_SHELL_OUTPUT_BYTES // 1000} KB: "
+                  f"{dropped_lines} middle line(s) / ~{dropped_bytes // 1024} KB omitted] …\n")
+        output = ("\n".join(head_lines) + notice + "\n".join(tail_lines)).strip()
+    else:
+        output = "\n".join(head_lines).strip()
     if timed_out:
-        return (output + f"\nCommand timed out after {BASH_TIMEOUT}s: {command}").strip()
+        return (output + f"\nCommand timed out after {timeout}s: {label}").strip()
     if ws.killed:
         return (output + "\n[stopped by the user]").strip()
     if proc.returncode != 0:
@@ -82,12 +206,317 @@ def bash(command: str):
     return output
 
 
-MAX_READ_LINES = 2000       # read_file without offset/limit stops here...
-MAX_READ_BYTES = 100_000    # ...or here (~25k tokens): one read must never fill the context
-MAX_LINE_CHARS = 2000       # minified lines are cut
+def bash(command: str) -> str:
+    """Run a shell command in the session's root (wrapped by the active OS/Docker Sandbox if set)."""
+    ws = workspace.current()
+    if ws.sandbox is not None:
+        prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        return _run_foreground(prep.args, shell=prep.shell, timeout=BASH_TIMEOUT, label=command, env=prep.env)
+    return _run_foreground(command, shell=True, timeout=BASH_TIMEOUT, label=command)
 
 
-def read_file(file_path: str, offset: int = None, limit: int = None):
+def powershell(script: str, timeout: int = BASH_TIMEOUT) -> str:
+    """Run a PowerShell script with UTF-8 output inside the session's root."""
+    exe = shutil.which("pwsh") or shutil.which("powershell")
+    if not exe:
+        return "Error: neither pwsh nor powershell is available on PATH."
+    ws = workspace.current()
+    label = script.splitlines()[0][:80] if script else "powershell"
+    if ws.sandbox is not None:
+        prep = ws.sandbox.prepare(script, ws.root, kind="powershell", ps_exe=exe)
+        return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label, env=prep.env)
+    wrapped = (
+        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$ErrorActionPreference = 'Continue'; "
+        + script
+    )
+    return _run_foreground(
+        [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],
+        shell=False, timeout=timeout, label=label,
+    )
+
+
+# -------------------------------------------- background shell processes ---
+
+@dataclass
+class BackgroundTask:
+    task_id: str
+    name: str
+    command: str
+    proc: subprocess.Popen
+    started: float
+    job: Any = None
+    lines: deque[str] = field(default_factory=lambda: deque(maxlen=BG_LOG_LINES))
+    total_lines: int = 0
+    finished_at: float | None = None
+    killed: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+    @property
+    def exit_code(self) -> int | None:
+        return self.proc.poll()
+
+    def elapsed(self) -> float:
+        end = self.finished_at if self.finished_at is not None else time.time()
+        return max(0.0, end - self.started)
+
+
+def _safe_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")[:24]
+
+
+def bash_background(command: str, name: str = "") -> str:
+    """Start a long-running shell command in the background (dev server, watcher, relay)."""
+    ws = workspace.current()
+    active = [t for t in ws.bg_tasks.values() if t.running]
+    if len(active) >= MAX_BG_TASKS:
+        return f"Error: already running {len(active)} background tasks (max {MAX_BG_TASKS}). Kill one first."
+
+    ws.bg_counter += 1
+    slug = _safe_slug(name)
+    task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
+    if ws.sandbox is not None:
+        prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        popen_args, use_shell, env = prep.args, prep.shell, prep.env
+    else:
+        popen_args, use_shell, env = command, True, None
+    proc = subprocess.Popen(
+        popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.PIPE, cwd=ws.root, env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    job = _make_win_job(proc)
+    task = BackgroundTask(task_id=task_id, name=slug or task_id, command=command,
+                          proc=proc, started=time.time(), job=job)
+    ws.bg_tasks[task_id] = task
+
+    def pump():
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                cleaned = line.rstrip("\r\n")
+                with task.lock:
+                    task.lines.append(cleaned)
+                    task.total_lines += 1
+        finally:
+            proc.wait()
+            task.finished_at = time.time()
+            if task.job:
+                _close_win_job(task.job)
+                task.job = None
+
+    threading.Thread(target=pump, daemon=True, name=f"bg-reader-{task_id}").start()
+    return f"Started background task {task_id} (PID {proc.pid}): {command}"
+
+
+def bash_status(task_id: str, tail_lines: int = 40) -> str:
+    """Check a background task's status, exit code, elapsed time, and recent output lines."""
+    ws = workspace.current()
+    task: BackgroundTask | None = ws.bg_tasks.get(task_id)
+    if task is None:
+        known = ", ".join(ws.bg_tasks) or "(none)"
+        return f"Error: unknown background task {task_id!r}. Known: {known}"
+    tail = max(1, min(int(tail_lines), BG_LOG_LINES))
+    with task.lock:
+        recent = list(task.lines)[-tail:]
+        total = task.total_lines
+    state = "running" if task.running else (
+        f"killed (exit {task.exit_code})" if task.killed else f"exited (code {task.exit_code})")
+    header = (f"[{task.task_id}] {state} · PID {task.proc.pid} · {task.elapsed():.1f}s · "
+              f"{total} output line{'s' if total != 1 else ''}\n$ {task.command}")
+    if not recent:
+        return header + "\n(no output yet)"
+    prefix = f"… showing last {len(recent)} of {total} lines:\n" if total > len(recent) else ""
+    return header + "\n" + prefix + "\n".join(recent)
+
+
+def bash_input(task_id: str, text: str) -> str:
+    """Write text to a running background process's stdin."""
+    ws = workspace.current()
+    task: BackgroundTask | None = ws.bg_tasks.get(task_id)
+    if task is None:
+        return f"Error: unknown background task {task_id!r}."
+    if not task.running:
+        return f"Error: task {task_id} is not running (exit code {task.exit_code})."
+    if task.proc.stdin is None:
+        return f"Error: task {task_id} has no stdin pipe."
+    try:
+        task.proc.stdin.write(text)
+        task.proc.stdin.flush()
+    except OSError as exc:
+        return f"Error: could not write to {task_id}: {exc}"
+    return f"Sent {len(text)} char(s) to {task_id} stdin."
+
+
+def bash_kill(task_id: str) -> str:
+    """Terminate a background process and its child process tree."""
+    ws = workspace.current()
+    task: BackgroundTask | None = ws.bg_tasks.get(task_id)
+    if task is None:
+        return f"Error: unknown background task {task_id!r}."
+    if not task.running:
+        return f"Task {task_id} already exited (code {task.exit_code})."
+    task.killed = True
+    job = task.job
+    task.job = None
+    _kill_tree(task.proc, job=job)
+    try:
+        task.proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    task.finished_at = time.time()
+    return f"Killed background task {task_id} (PID {task.proc.pid})."
+
+
+def bash_list() -> str:
+    """List all background tasks in this session."""
+    ws = workspace.current()
+    if not ws.bg_tasks:
+        return "No background tasks in this session."
+    rows = []
+    for task in ws.bg_tasks.values():
+        state = "running" if task.running else (f"killed" if task.killed else f"exit {task.exit_code}")
+        rows.append(f"- {task.task_id} [{state}, PID {task.proc.pid}, {task.elapsed():.1f}s, "
+                    f"{task.total_lines} lines]: {task.command[:100]}")
+    return "\n".join(rows)
+
+
+def kill_all_background(ws=None) -> int:
+    """Terminate every running background task owned by `ws` (called when a session closes)."""
+    ws = ws or workspace.current()
+    killed = 0
+    for task in list(ws.bg_tasks.values()):
+        if task.running:
+            task.killed = True
+            job = task.job
+            task.job = None
+            _kill_tree(task.proc, job=job)
+            killed += 1
+    return killed
+
+
+# ------------------------------------------------------- environment check ---
+
+DEFAULT_BINARIES = ["git", "python", "uv", "node", "npm", "npx", "pwsh", "powershell", "rg", "docker", "gh"]
+
+
+def env_check(binaries: list[str] | None = None) -> str:
+    """Inspect OS, shell, workspace root, and installed developer CLI binaries (no secret env vars)."""
+    ws = workspace.current()
+    targets = binaries if binaries else DEFAULT_BINARIES
+    lines = [
+        f"OS: {sys.platform} ({os.name})",
+        f"Python: {sys.version.split()[0]} ({sys.executable})",
+        f"Workspace root: {ws.root}",
+        "Binaries:",
+    ]
+    for name in targets[:25]:
+        found = shutil.which(name)
+        lines.append(f"  - {name}: {found or '(not found)'}")
+    return "\n".join(lines)
+
+
+# -------------------------------------------------------- safe filesystem ---
+
+def _size_str(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _inside_workspace(target: Path, ws: workspace.Workspace) -> bool:
+    try:
+        target.resolve().relative_to(ws.root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def list_dir(path: str = ".", depth: int = 2, show_hidden: bool = False) -> str:
+    """Structured directory tree with file sizes (skips heavy cache/build folders)."""
+    ws = workspace.current()
+    root = ws.path(path)
+    if not root.exists():
+        return f"Error: path not found: {path}"
+    if root.is_file():
+        return file_info(path)
+    max_depth = max(1, min(int(depth), 5))
+    scratch_root = ws.scratch_root.resolve()
+    lines = [f"{ws.rel(root) or '.'}/"]
+    max_entries = 250
+    shown = 0
+    truncated = False
+
+    def walk(folder: Path, prefix: str, level: int) -> None:
+        nonlocal shown, truncated
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+        visible = []
+        for e in entries:
+            if not show_hidden and e.name.startswith("."):
+                continue
+            if e.is_dir() and (e.name in SKIP_DIRS or e.resolve() == scratch_root):
+                continue
+            visible.append(e)
+        for idx, entry in enumerate(visible):
+            if shown >= max_entries:
+                truncated = True
+                return
+            shown += 1
+            is_last = idx == len(visible) - 1
+            branch = "└── " if is_last else "├── "
+            if entry.is_dir():
+                lines.append(f"{prefix}{branch}{entry.name}/")
+                if level < max_depth:
+                    walk(entry, prefix + ("    " if is_last else "│   "), level + 1)
+            else:
+                try:
+                    sz = _size_str(entry.stat().st_size)
+                except OSError:
+                    sz = "?"
+                lines.append(f"{prefix}{branch}{entry.name}  ({sz})")
+
+    walk(root, "", 1)
+    if truncated:
+        lines.append(f"… capped at {max_entries} entries; narrow `path` or reduce `depth`.")
+    return "\n".join(lines)
+
+
+def file_info(path: str) -> str:
+    """Return file metadata (type, size, line count, binary check, modified time)."""
+    ws = workspace.current()
+    target = ws.path(path)
+    if not target.exists():
+        return f"Error: path not found: {path}"
+    stat = target.stat()
+    mtime = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stat.st_mtime))
+    if target.is_dir():
+        count = sum(1 for _ in target.iterdir())
+        return f"{ws.rel(target)}/ · directory · {count} direct item(s) · modified {mtime}"
+    is_binary = False
+    line_count = None
+    try:
+        with open(target, "rb") as f:
+            sample = f.read(4096)
+            is_binary = b"\0" in sample
+        if not is_binary and stat.st_size <= 5_000_000:
+            with open(target, "r", encoding="utf-8", errors="replace") as f:
+                line_count = sum(1 for _ in f)
+    except OSError:
+        pass
+    kind = "binary" if is_binary else "text"
+    lines_part = f" · {line_count} lines" if line_count is not None else ""
+    return f"{ws.rel(target)} · {kind} · {_size_str(stat.st_size)}{lines_part} · modified {mtime}"
+
+
+def read_file(file_path: str, offset: int | None = None, limit: int | None = None) -> str:
     """Read a file. offset = first line (1-based), limit = number of lines.
 
     One read returns at most MAX_READ_BYTES, and without a limit at most
@@ -121,16 +550,17 @@ def read_file(file_path: str, offset: int = None, limit: int = None):
     return part
 
 
-def write_file(file_path: str, content: str):
-    """Write content to a file (UTF-8), creating folders if needed"""
+def write_file(file_path: str, content: str) -> str:
+    """Write content to a file (UTF-8), creating folders if needed."""
     target = workspace.current().path(file_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "w", encoding="utf-8") as file:
         file.write(content)
     return f"Wrote {len(content)} characters to {file_path}"
 
-def str_replace(path: str, old: str, new: str,allow_multi_edit=False):
-    """SWAP exact text in a file. old_str must match exactly once"""
+
+def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -> str:
+    """Swap exact text in a file. `old` must match exactly once unless allow_multi_edit is True."""
     target = workspace.current().path(path)
     with open(target, "r", encoding="utf-8") as file:
         content = file.read()
@@ -141,4 +571,77 @@ def str_replace(path: str, old: str, new: str,allow_multi_edit=False):
     content = content.replace(old, new)
     with open(target, "w", encoding="utf-8") as file:
         file.write(content)
-    return f"Replaced '{old}' with '{new}' in {path}"
+    if len(old) <= 80 and len(new) <= 80:
+        return f"Replaced '{old}' with '{new}' in {path}"
+    return (f"Replaced {len(old)} chars ({old.count(chr(10)) + 1} lines) with "
+            f"{len(new)} chars ({new.count(chr(10)) + 1} lines) in {path}")
+
+
+def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
+    """Apply multiple exact {old, new} replacements to one file atomically (all or nothing)."""
+    if not edits:
+        return "Error: edits list is empty."
+    target = workspace.current().path(path)
+    with open(target, "r", encoding="utf-8") as file:
+        original = file.read()
+
+    # Validate every edit against the original content before modifying anything
+    updated = original
+    errors: list[str] = []
+    for idx, item in enumerate(edits, 1):
+        old = item.get("old")
+        new = item.get("new")
+        if not isinstance(old, str) or not isinstance(new, str) or not old:
+            errors.append(f"edit #{idx}: requires non-empty string 'old' and string 'new'")
+            continue
+        allow_all = bool(item.get("allow_multi_edit", False))
+        hits = updated.count(old)
+        if hits == 0:
+            errors.append(f"edit #{idx}: text not found ({old[:60]!r})")
+        elif hits > 1 and not allow_all:
+            errors.append(f"edit #{idx}: matched {hits} times (make it unique or set allow_multi_edit=True)")
+        else:
+            updated = updated.replace(old, new)
+
+    if errors:
+        return "Error: no edits applied:\n" + "\n".join(f"- {e}" for e in errors)
+    with open(target, "w", encoding="utf-8") as file:
+        file.write(updated)
+    return f"Applied {len(edits)} atomic edit(s) to {path}."
+
+
+def move_path(src: str, dst: str) -> str:
+    """Move or rename a file or folder inside the workspace."""
+    ws = workspace.current()
+    source = ws.path(src)
+    dest = ws.path(dst)
+    if not source.exists():
+        return f"Error: source not found: {src}"
+    if not _inside_workspace(source, ws) or not _inside_workspace(dest, ws):
+        return "Error: move_path only operates inside the session workspace root."
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), str(dest))
+    return f"Moved {ws.rel(source)} -> {ws.rel(dest)}"
+
+
+def delete_path(path: str, recursive: bool = False) -> str:
+    """Safely delete a file or folder strictly inside the session's workspace root."""
+    ws = workspace.current()
+    target = ws.path(path)
+    if not target.exists():
+        return f"Error: path not found: {path}"
+    resolved = target.resolve()
+    root = ws.root.resolve()
+    if resolved == root or not _inside_workspace(resolved, ws):
+        return "Error: refusing to delete the workspace root or a path outside the workspace."
+    if resolved.is_dir():
+        if not recursive:
+            try:
+                resolved.rmdir()
+            except OSError:
+                return f"Error: folder {path} is not empty. Pass recursive=True to delete its contents."
+            return f"Deleted empty folder {ws.rel(resolved)}"
+        shutil.rmtree(resolved)
+        return f"Deleted folder {ws.rel(resolved)} recursively."
+    resolved.unlink()
+    return f"Deleted file {ws.rel(resolved)}"

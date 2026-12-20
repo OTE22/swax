@@ -1,0 +1,428 @@
+"""Production coding-agent permission system: modes, risk classification, rules & approval prompts.
+
+Modes:
+    default     Auto-allow safe reads inside workspace; ask before edits, shell, HTTP, MCP, or secrets.
+    auto-edit   Auto-allow safe reads + workspace file edits; ask before shell, delete, HTTP, or dangerous ops.
+    plan        Read-only analysis mode; automatically denies all writes, deletes, and shell execution.
+    yolo        Auto-allow everything except explicit `deny` rules in .agent/permissions.json.
+
+Rule evaluation order:
+    1. Explicit DENY rules (.agent/permissions.json + session) -> always denied.
+    2. Dangerous command / sensitive-file / outside-workspace escalation -> always asks (unless yolo).
+    3. Explicit ALLOW rules (.agent/permissions.json + session) -> auto-allowed.
+    4. Active mode (`default` | `auto-edit` | `plan` | `yolo`).
+
+Rule syntax (fnmatch):
+    "read_file"          exact tool name
+    "bash:pytest*"       tool name + argument prefix/glob (matches command/path/url)
+    "mcp_*"              glob across tool names
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from swarm.hub import Hub
+
+PermissionMode = Literal["default", "auto-edit", "plan", "yolo"]
+VALID_MODES = ("default", "auto-edit", "plan", "yolo")
+
+READ_TOOLS = {
+    "read_file", "list_dir", "repo_map", "file_info", "grep", "glob",
+    "git_status", "git_diff", "git_log", "env_check",
+    "bash_list", "bash_status",
+    "search_skills", "read_skill", "write_todos", "task",
+    "list_agents", "list_peers", "wait_for_agents",
+    "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
+}
+WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
+EXEC_TOOLS = {"bash", "powershell", "bash_background", "bash_input", "bash_kill", "http_request"}
+SWARM_TOOLS = {"spawn_agent", "message_agent", "close_agent", "send_message", "swarm_run", "merge_agent"}
+
+# Secret / credential files that escalate even read_file to require explicit approval
+_SENSITIVE_FILE_RE = re.compile(
+    r"(?i)(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|id_rsa|id_ed25519|id_ecdsa|identity\.json|"
+    r"credentials(?:\.json)?|secrets?\.(?:json|ya?ml|toml)|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$"
+)
+
+# High-risk / destructive shell patterns that ALWAYS trigger a warning confirmation (even in auto-edit)
+_DANGEROUS_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("recursive delete (rm -rf)", re.compile(r"(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r")),
+    ("recursive Windows delete (rmdir /s / del /s)", re.compile(r"(?i)\b(?:rmdir|rd)\s+/s|\bdel\s+/[fqsa\s]*s")),
+    ("PowerShell recursive force remove", re.compile(r"(?i)\bRemove-Item\b.*-Recurse")),
+    ("git reset --hard / clean -fd", re.compile(r"(?i)\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f)")),
+    ("git force push", re.compile(r"(?i)\bgit\s+push\b.*(?:--force|-f\b)")),
+    ("pipe remote script to shell", re.compile(r"(?i)\b(?:curl|wget|irm|Invoke-WebRequest)\b.*\|\s*(?:sh|bash|pwsh|powershell|iex)\b")),
+    ("disk / format / dd command", re.compile(r"(?i)\b(?:mkfs|format\s+[a-z]:|dd\s+if=|diskpart)\b")),
+    ("system shutdown / reboot", re.compile(r"(?i)\b(?:shutdown|reboot|Stop-Computer|Restart-Computer)\b")),
+]
+
+
+@dataclass
+class ToolAssessment:
+    tool: str
+    category: Literal["read", "write", "exec", "swarm", "mcp"]
+    target: str                         # primary arg: command, path, url, or ""
+    rule_key: str                       # e.g. "bash:pytest -q" or "write_file:app.py"
+    suggested_rule: str                 # e.g. "bash:pytest*" or "write_file"
+    outside_workspace: bool = False
+    sensitive_file: bool = False
+    dangerous_reason: str = ""
+
+
+@dataclass
+class PermissionRequest:
+    req_id: str
+    tool: str
+    args: dict[str, Any]
+    assessment: ToolAssessment
+    reason: str
+
+
+@dataclass
+class PermissionDecision:
+    action: Literal["allow_once", "allow_session", "allow_always", "deny"]
+    rule: str = ""
+    reason: str = ""
+
+
+class PermissionPrompter(Protocol):
+    async def ask_permission(self, req: PermissionRequest) -> PermissionDecision: ...
+
+
+def _is_inside(path_str: str, root: Path) -> bool:
+    if not path_str:
+        return True
+    try:
+        p = Path(path_str)
+        full = (p if p.is_absolute() else root / p).resolve()
+        full.relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def detect_dangerous_command(command: str) -> str:
+    for label, pattern in _DANGEROUS_CMD_PATTERNS:
+        if pattern.search(command or ""):
+            return label
+    return ""
+
+
+def _command_prefix_rule(tool: str, command: str) -> str:
+    words = (command or "").strip().split()
+    if not words:
+        return tool
+    first = words[0].strip("\"'")
+    if (first in ("git", "uv", "npm", "pnpm", "yarn", "docker", "cargo", "go")
+            and len(words) >= 2 and not words[1].startswith("-")):
+        return f"{tool}:{first} {words[1]}*"
+    return f"{tool}:{first}*"
+
+
+def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
+    """Classify a tool call's risk category, target, workspace boundary, and suggested allow-rule."""
+    if tool in READ_TOOLS:
+        category: Literal["read", "write", "exec", "swarm", "mcp"] = "read"
+    elif tool in WRITE_TOOLS:
+        category = "write"
+    elif tool in EXEC_TOOLS:
+        category = "exec"
+    elif tool in SWARM_TOOLS:
+        category = "swarm"
+    else:
+        category = "mcp"
+
+    target = ""
+    outside = False
+    sensitive = False
+    dangerous = ""
+
+    if tool in ("bash", "bash_background"):
+        target = str(args.get("command", "")).strip()
+        dangerous = detect_dangerous_command(target)
+        suggested = _command_prefix_rule(tool, target)
+    elif tool == "powershell":
+        target = str(args.get("script", "")).strip()
+        dangerous = detect_dangerous_command(target)
+        suggested = _command_prefix_rule(tool, target)
+    elif tool == "http_request":
+        target = f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}".strip()
+        suggested = f"http_request:{args.get('url', '')[:40]}*"
+    elif tool in ("read_file", "write_file"):
+        target = str(args.get("file_path", "")).strip()
+        outside = not _is_inside(target, root)
+        sensitive = bool(_SENSITIVE_FILE_RE.search(target))
+        suggested = tool
+    elif tool in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "grep", "glob"):
+        target = str(args.get("path", "")).strip()
+        if target:
+            outside = not _is_inside(target, root)
+            sensitive = bool(_SENSITIVE_FILE_RE.search(target))
+        if tool == "delete_path" and args.get("recursive"):
+            dangerous = f"recursive delete of folder {target!r}"
+        suggested = tool
+    elif tool == "move_path":
+        src, dst = str(args.get("src", "")), str(args.get("dst", ""))
+        target = f"{src} -> {dst}"
+        outside = (not _is_inside(src, root)) or (not _is_inside(dst, root))
+        sensitive = bool(_SENSITIVE_FILE_RE.search(src) or _SENSITIVE_FILE_RE.search(dst))
+        suggested = tool
+    else:
+        target = str(args.get("to") or args.get("name") or args.get("task_id") or "")
+        suggested = tool
+
+    rule_key = f"{tool}:{target}" if target else tool
+    return ToolAssessment(
+        tool=tool, category=category, target=target, rule_key=rule_key,
+        suggested_rule=suggested, outside_workspace=outside,
+        sensitive_file=sensitive, dangerous_reason=dangerous,
+    )
+
+
+def matches_rule(rule: str, assessment: ToolAssessment) -> bool:
+    r = (rule or "").strip()
+    if not r:
+        return False
+    if ":" not in r:
+        return fnmatch(assessment.tool, r)
+    tool_pat, _, arg_pat = r.partition(":")
+    return fnmatch(assessment.tool, tool_pat) and fnmatch(assessment.target, arg_pat)
+
+
+class QueuePermissionPrompter:
+    """Async EventBus-driven permission prompter for headless JSONL and SSH/CLI fallback."""
+
+    def __init__(self, hub: "Hub", timeout: float = 180.0):
+        self.hub = hub
+        self.timeout = timeout
+        self.pending: dict[str, tuple[PermissionRequest, asyncio.Future]] = {}
+
+    def decide(self, req_id: str, action: str, *, rule: str = "", reason: str = "") -> bool:
+        entry = self.pending.pop(req_id, None)
+        if entry is None:
+            return False
+        _, fut = entry
+        if action not in ("allow_once", "allow_session", "allow_always", "deny"):
+            action = "deny"
+        if not fut.done():
+            fut.set_result(PermissionDecision(action=action, rule=rule, reason=reason))  # type: ignore[arg-type]
+        return True
+
+    def list_pending(self) -> list[dict]:
+        return [
+            {"req_id": rid, "tool": req.tool, "target": req.assessment.target,
+             "category": req.assessment.category, "reason": req.reason,
+             "suggested_rule": req.assessment.suggested_rule}
+            for rid, (req, _) in self.pending.items()
+        ]
+
+    async def ask_permission(self, req: PermissionRequest) -> PermissionDecision:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self.pending[req.req_id] = (req, fut)
+        self.hub.events.publish("permissions", "perm_request", {
+            "req_id": req.req_id,
+            "tool": req.tool,
+            "target": req.assessment.target,
+            "category": req.assessment.category,
+            "dangerous": req.assessment.dangerous_reason,
+            "outside_workspace": req.assessment.outside_workspace,
+            "sensitive_file": req.assessment.sensitive_file,
+            "reason": req.reason,
+            "suggested_rule": req.assessment.suggested_rule,
+        })
+        try:
+            return await asyncio.wait_for(fut, timeout=self.timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            self.pending.pop(req.req_id, None)
+            return PermissionDecision(action="deny", reason="permission prompt timed out")
+
+
+@dataclass
+class PermissionPolicy:
+    """Production permission engine loaded from `<root>/.agent/permissions.json` + live session rules."""
+
+    mode: PermissionMode = "default"
+    root: Path | None = None
+    prompter: PermissionPrompter | None = None
+    allow_rules: list[str] = field(default_factory=list)
+    deny_rules: list[str] = field(default_factory=list)
+    session_allow: list[str] = field(default_factory=list)
+    session_deny: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.root is not None:
+            self.load()
+
+    @property
+    def config_path(self) -> Path | None:
+        return (Path(self.root) / ".agent" / "permissions.json") if self.root is not None else None
+
+    def load(self) -> None:
+        from swarm import paths as _paths
+
+        allow: list[str] = []
+        deny: list[str] = []
+        mode_from_file: str | None = None
+
+        sources: list[Path] = list(_paths.global_permissions_paths())
+        if self.config_path is not None:
+            sources.append(self.config_path)
+
+        seen: set[Path] = set()
+        for p in sources:
+            rp = p.resolve()
+            if rp in seen or not rp.is_file():
+                continue
+            seen.add(rp)
+            try:
+                raw = json.loads(rp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            for r in raw.get("allow", []):
+                s = str(r).strip()
+                if s and s not in allow:
+                    allow.append(s)
+            for r in raw.get("deny", []):
+                s = str(r).strip()
+                if s and s not in deny:
+                    deny.append(s)
+            if raw.get("mode") in VALID_MODES:
+                mode_from_file = raw["mode"]
+
+        if allow:
+            self.allow_rules = allow
+        if deny:
+            self.deny_rules = deny
+        if mode_from_file and self.mode == "default":
+            self.mode = mode_from_file  # type: ignore[assignment]
+
+    def save(self, *, global_scope: bool = False) -> Path | None:
+        from swarm import paths as _paths
+
+        p = (_paths.swax_home() / "permissions.json") if global_scope else self.config_path
+        if p is None:
+            return None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = {"mode": self.mode, "allow": self.allow_rules, "deny": self.deny_rules}
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return p
+
+    def set_mode(self, mode: str) -> PermissionMode:
+        m = mode.strip().lower()
+        if m not in VALID_MODES:
+            raise ValueError(f"Permission mode must be one of: {', '.join(VALID_MODES)}")
+        self.mode = m  # type: ignore[assignment]
+        return self.mode
+
+    def add_allow(self, rule: str, *, persist: bool = False) -> None:
+        r = rule.strip()
+        if not r:
+            return
+        if persist:
+            if r not in self.allow_rules:
+                self.allow_rules.append(r)
+            self.save()
+        elif r not in self.session_allow:
+            self.session_allow.append(r)
+
+    def add_deny(self, rule: str, *, persist: bool = False) -> None:
+        r = rule.strip()
+        if not r:
+            return
+        if persist:
+            if r not in self.deny_rules:
+                self.deny_rules.append(r)
+            self.save()
+        elif r not in self.session_deny:
+            self.session_deny.append(r)
+
+    def evaluate(self, tool: str, args: dict[str, Any], root: Path) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
+        """Pure synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
+        a = assess_tool(tool, args, root)
+
+        # 1. Explicit DENY rules always win (even in yolo mode)
+        for rule in (*self.deny_rules, *self.session_deny):
+            if matches_rule(rule, a):
+                return "deny", a, f"blocked by deny rule {rule!r}"
+
+        # 2. Plan mode: strictly read-only
+        if self.mode == "plan":
+            if a.category == "read" and not a.sensitive_file and not a.outside_workspace:
+                return "allow", a, "read-only allowed in plan mode"
+            return "deny", a, f"blocked in read-only 'plan' mode (switch with /permissions default)"
+
+        # 3. YOLO mode: auto-allow everything not explicitly denied
+        if self.mode == "yolo":
+            return "allow", a, "yolo mode"
+
+        # 4. High-risk escalations ALWAYS require explicit approval
+        if a.dangerous_reason:
+            return "ask", a, f"DANGEROUS operation detected: {a.dangerous_reason}"
+        if a.sensitive_file:
+            return "ask", a, f"accesses sensitive credential/secret file: {a.target}"
+        if a.outside_workspace:
+            return "ask", a, f"path resolves outside workspace root: {a.target}"
+
+        # 5. Remote Swax Network send_message already has its own 3-Gate Total Confirm
+        if tool == "send_message" and (a.target.startswith("@") or a.target.startswith("?")):
+            return "allow", a, "protected by Swax Network 3-Gate Total Confirm"
+
+        # 6. Explicit ALLOW rules (saved or session)
+        for rule in (*self.allow_rules, *self.session_allow):
+            if matches_rule(rule, a):
+                return "allow", a, f"allowed by rule {rule!r}"
+
+        # 7. Mode defaults
+        if a.category == "read":
+            return "allow", a, "safe workspace read"
+        if self.mode == "auto-edit" and a.category == "write" and tool != "delete_path":
+            return "allow", a, "workspace edit allowed in auto-edit mode"
+        if a.category == "swarm":
+            return "allow", a, "local swarm coordination"
+
+        return "ask", a, f"{a.category} tool requires approval in '{self.mode}' mode"
+
+    async def authorize(self, tool: str, args: dict[str, Any], root: Path) -> tuple[bool, str, ToolAssessment]:
+        """Authorize a tool call, invoking `prompter` when the verdict is 'ask'."""
+        verdict, assessment, reason = self.evaluate(tool, args, root)
+        if verdict == "allow":
+            return True, reason, assessment
+        if verdict == "deny":
+            return False, reason, assessment
+        if self.prompter is None:
+            return False, f"no permission prompter configured ({reason})", assessment
+
+        req = PermissionRequest(req_id=uuid.uuid4().hex[:10], tool=tool, args=args,
+                                assessment=assessment, reason=reason)
+        decision = await self.prompter.ask_permission(req)
+        if decision.action == "allow_once":
+            return True, "approved once", assessment
+        if decision.action == "allow_session":
+            self.add_allow(decision.rule or assessment.suggested_rule, persist=False)
+            return True, f"approved for session ({decision.rule or assessment.suggested_rule})", assessment
+        if decision.action == "allow_always":
+            self.add_allow(decision.rule or assessment.suggested_rule, persist=True)
+            return True, f"saved allow rule ({decision.rule or assessment.suggested_rule})", assessment
+        return False, decision.reason or "denied by user", assessment
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "allow_rules": list(self.allow_rules),
+            "deny_rules": list(self.deny_rules),
+            "session_allow": list(self.session_allow),
+            "session_deny": list(self.session_deny),
+            "config_path": str(self.config_path) if self.config_path else None,
+        }

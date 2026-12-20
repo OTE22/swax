@@ -16,26 +16,48 @@ import asyncio
 import threading
 import time
 
+from pathlib import Path
+
 from swarm.cli import gui as ui
 from swarm.hub import Hub
+from swarm.security.permissions import PermissionPolicy
+from swarm.security.sandbox import Sandbox
 
 SESSION = "main"
 
 
 class Runner:
-    def __init__(self, model: str, swarm: bool = False):
+    def __init__(self, model: str, swarm: bool = False, *, sandbox_mode: str = "auto",
+                 permission_mode: str = "default"):
+        from swarm import paths as _paths
+        from swarm.checkpoints import CheckpointManager
+        from swarm.cli.popup import DesktopPermissionPrompter
+        from swarm.sessions import SessionStore
+
+        _paths.ensure_home_dirs()
+        self.swarm = swarm
         self.verbose = False
         self.totals = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0}
         self._calls: dict[str, tuple[int, int]] = {}      # tool_call_id -> (index, total) of this step
         self._tool: tuple[str, int, int, float] | None = None
         self.active: str | None = None                    # the in_progress todo, for the status line
         self._future = None
+        self.sessions = SessionStore()
+        self.session_id: str | None = None
+        self.checkpoints = CheckpointManager(Path.cwd())
+        self.web_cockpit: Any = None
 
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
         self.hub = Hub()
+        self.sandbox = Sandbox(mode=sandbox_mode, workspace_root=Path.cwd())  # type: ignore[arg-type]
+        self.permissions = PermissionPolicy(
+            mode=permission_mode, root=Path.cwd(),        # type: ignore[arg-type]
+            prompter=DesktopPermissionPrompter(self.hub, allow_gui=ui.INTERACTIVE),
+        )
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
-        self.session = self.call(self.hub.spawn(SESSION, model, coordinator=swarm))   # connects MCP servers once
+        self.session = self.call(self.hub.spawn(
+            SESSION, model, coordinator=swarm, sandbox=self.sandbox, permissions=self.permissions))
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
 
@@ -59,6 +81,10 @@ class Runner:
 
     def start(self, prompt: str) -> None:
         """Run a turn in the background; the input line stays open."""
+        try:
+            self.checkpoints.create(self.harness, label=prompt[:60])
+        except Exception:
+            pass
         self._future = self.hub.send(SESSION, "prompt", prompt)
 
     def run(self, prompt: str) -> None:
@@ -77,25 +103,269 @@ class Runner:
                 pass
 
     def close(self) -> None:
+        if self.web_cockpit is not None:
+            try:
+                self.call(self.web_cockpit.close(), timeout=5)
+            except Exception:
+                pass
+            self.web_cockpit = None
         try:
             self.call(self.hub.close(), timeout=15)
         except Exception:
             pass
         self.loop.call_soon_threadsafe(self.loop.stop)
 
+    def start_web(self, host: str = "127.0.0.1", port: int = 8787) -> str:
+        from swarm.cli.web import WebCockpit
+        if self.web_cockpit is not None:
+            return self.web_cockpit.url
+        wc = WebCockpit(self.hub, host=host, port=port, sandbox=self.sandbox, permissions=self.permissions)
+        self.call(wc.start(), timeout=10)
+        self.web_cockpit = wc
+        return wc.url
+
+    def stop_web(self) -> bool:
+        if self.web_cockpit is None:
+            return False
+        self.call(self.web_cockpit.close(), timeout=5)
+        self.web_cockpit = None
+        return True
+
     # ----------------------------------------------------------------- events
 
     def spawn(self, name: str, model: str | None = None, worktree: bool = False):
         root = self.session.workspace.root
         return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
-                                        parent=SESSION), timeout=120)
+                                        parent=SESSION, sandbox=self.sandbox,
+                                        permissions=self.permissions), timeout=120)
 
     def send_to(self, name: str, kind: str, text: str = ""):
         """A command to any session. A prompt returns at once; its progress shows as helper lines."""
         future = self.hub.send(name, kind, text, sender="user")
         return future if kind == "prompt" else future.result(30)
 
+    def run_swarm(self, tasks: list[dict], *, worktree: bool = False, model: str | None = None,
+                  auto_close: bool = True, timeout_seconds: int = 600) -> list[dict]:
+        return self.call(
+            self.hub.run_swarm(
+                tasks, parent=SESSION, default_model=model or self.harness.model,
+                worktree=worktree, auto_close=auto_close, timeout_seconds=timeout_seconds,
+            ),
+            timeout=timeout_seconds + 30,
+        )
+
+    def diff_agent(self, name: str) -> dict:
+        from swarm.hub import diff_worktree
+        return diff_worktree(self.session.workspace.root, name)
+
+    def merge_agent(self, name: str, *, squash: bool = False, cleanup: bool = True,
+                    commit_message: str = "") -> dict:
+        from swarm.hub import merge_worktree
+        if name in self.hub.sessions and name != SESSION:
+            self.send_to(name, "close")
+        return merge_worktree(
+            self.session.workspace.root, name,
+            squash=squash, cleanup=cleanup, commit_message=commit_message,
+        )
+
+    # --------------------------------------------------------- Swax Network
+
+    @property
+    def network(self):
+        return self.hub.network
+
+    def net_connect(self, handle: str, *, relay_url: str | None = None, tags: list[str] | None = None,
+                    role: str = "dev", bio: str = "", status: str = "online",
+                    visibility: str = "private", popup: bool = True) -> dict:
+        from swarm.cli.popup import DesktopConfirmHandler
+        from swarm.net.identity import Identity
+        from swarm.net.node import SwaxNode
+
+        if self.hub.network is not None and self.hub.network.connected:
+            self.call(self.hub.network.disconnect(), timeout=10)
+        ident = Identity.load_or_create(handle)
+        confirm = DesktopConfirmHandler(self.hub, allow_gui=popup and ui.INTERACTIVE)
+        node = SwaxNode(self.hub, ident, relay_url=relay_url, tags=tags, role=role,
+                        bio=bio, status=status, visibility=visibility, confirm=confirm)  # type: ignore[arg-type]
+        return self.call(node.connect(), timeout=20)
+
+    def net_discover(self, tag: str = "") -> list[dict]:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.discover(tag), timeout=15)
+
+    def net_greet(self, to: str, intro: str = "") -> dict:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.greet(to, intro), timeout=75)
+
+    def net_visibility(self, visibility: str) -> dict:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.set_status(visibility=visibility), timeout=15)
+
+    def net_inbox(self) -> list[dict]:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.fetch_inbox(), timeout=15)
+
+    def net_council(self, question: str, *, tags: list[str] | None = None, count: int = 3,
+                    diverse: bool = True, verify: bool = True, friends_only: bool = False,
+                    save_skill: bool = False):
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return asyncio.run_coroutine_threadsafe(
+            self.hub.network.ask_council(
+                question, tags=tags, count=count, diverse=diverse, verify=verify,
+                friends_only=friends_only, save_skill=save_skill,
+            ),
+            self.loop,
+        )
+
+    def net_disconnect(self) -> bool:
+        if self.hub.network is None:
+            return False
+        self.call(self.hub.network.disconnect(), timeout=10)
+        return True
+
+    def net_peers(self, tag: str = "") -> list[dict]:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.list_peers(tag), timeout=15)
+
+    def net_status(self, status: str | None = None, *, tags: list[str] | None = None,
+                   role: str | None = None, bio: str | None = None) -> dict:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return self.call(self.hub.network.set_status(status, tags=tags, role=role, bio=bio), timeout=15)
+
+    def net_ask(self, to: str, question: str, tags: list[str] | None = None):
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+        return asyncio.run_coroutine_threadsafe(
+            self.hub.network.ask(from_session=SESSION, to=to, question=question, tags=tags), self.loop)
+
+    def net_decide(self, req_id: str, decision: dict) -> bool:
+        node = self.hub.network
+        if node is None:
+            return False
+        handler = getattr(node.confirm, "fallback", node.confirm)
+        if not hasattr(handler, "decide"):
+            return False
+        return self.call(self._decide_on_loop(handler, req_id, decision), timeout=10)
+
+    async def _decide_on_loop(self, handler, req_id: str, decision: dict) -> bool:
+        return handler.decide(req_id, decision)
+
+    def perm_decide(self, req_id: str, action: str, rule: str = "") -> bool:
+        prompter = self.permissions.prompter
+        handler = getattr(prompter, "fallback", prompter)
+        if not hasattr(handler, "decide"):
+            return False
+        return self.call(self._perm_decide_on_loop(handler, req_id, action, rule), timeout=10)
+
+    async def _perm_decide_on_loop(self, handler, req_id: str, action: str, rule: str) -> bool:
+        return handler.decide(req_id, action, rule=rule)
+
+    # --------------------------------------------------------- live MCP ops
+
+    def mcp_add(self, name: str, target_words: list[str]) -> dict:
+        from swarm.tools.mcp_client import MCPServerSpec
+        first = target_words[0]
+        if first.startswith(("http://", "https://")):
+            spec = MCPServerSpec(name=name, kind="http", target=first, url=first)
+        else:
+            args = target_words[1:]
+            spec = MCPServerSpec(name=name, kind="stdio", target=" ".join(target_words),
+                                 command=first, args=args)
+        return self.call(self.harness.toolbox.mcp.add_live(spec), timeout=30)
+
+    def mcp_remove(self, name: str) -> bool:
+        return self.call(self.harness.toolbox.mcp.remove(name), timeout=15)
+
+    def mcp_reconnect(self, name: str) -> dict:
+        return self.call(self.harness.toolbox.mcp.reconnect(name), timeout=30)
+
+    def mcp_reload(self) -> list[dict]:
+        return self.call(self.harness.toolbox.mcp.reload_config(), timeout=30)
+
+    # --------------------------------------------------- persistent sessions
+
+    def save_session(self, title: str = ""):
+        rec = self.sessions.save(self.harness, session_id=self.session_id, title=title)
+        self.session_id = rec.session_id
+        return rec
+
+    def list_sessions(self, *, all_projects: bool = False, limit: int = 30):
+        return self.sessions.list(root=self.harness.workspace.root, all_projects=all_projects, limit=limit)
+
+    def resume_session(self, query: str = "latest"):
+        rec = self.sessions.restore(self.harness, query=query, search_all=True)
+        self.session_id = rec.session_id
+        self.active = self.harness.ce.todos.active_form()
+        return rec
+
+    def delete_session(self, query: str):
+        rec = self.sessions.delete(query, root=self.harness.workspace.root)
+        if rec.session_id == self.session_id:
+            self.session_id = None
+        return rec
+
+    # --------------------------------------------------- ephemeral subagent
+
+    def run_subagent(self, description: str, *, mode: str = "explore",
+                     model: str | None = None, keep: bool = False):
+        from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+        from swarm.tools.subagent import run_subagent as _run_sub
+
+        chosen = "verify" if mode == "verify" else "explore"
+        res = self.call(_run_sub(self.harness, description, mode=chosen, model=model), timeout=210)
+        if keep:
+            note = f"[Subagent report ({chosen}) for: {description}]\n{res.report}"
+            if self.busy:
+                self.send("btw", note)
+            else:
+                self.harness.history.extend([
+                    ModelRequest(parts=[UserPromptPart(note)]),
+                    ModelResponse(parts=[TextPart("Noted the subagent report.")]),
+                ])
+        return res
+
     def on_event(self, event) -> None:
+        if event.session == "permissions":
+            d = event.data
+            if event.kind == "perm_request":
+                ui.warn(f"Permission required [{d['req_id']}] {d['tool']} ({d['target'][:80]}): {d['reason']}\n"
+                        f"  Use: /permissions allow-once {d['req_id']}  |  /permissions allow-session {d['req_id']}  |  /permissions deny-req {d['req_id']}")
+            return
+        if event.session == "board":
+            d = event.data
+            act = d.get("action", "")
+            if act == "finding_posted":
+                ui.show_agent_line("board", "▦", f"{d.get('author')} posted [{d.get('topic')}]: {d.get('content', '')[:80]}", dim=True)
+            elif act in ("task_claimed", "task_done", "task_blocked"):
+                ui.show_agent_line("board", "▦", f"{d.get('task_id')} {act.replace('task_', '')} by {d.get('owner')}: {d.get('title', '')[:60]}", dim=True)
+            return
+        if event.kind == "perm_denied":
+            d = event.data
+            ui.show_agent_line("perm", "✕", f"denied {d['tool']} ({d['target'][:60]}): {d['reason']}")
+            return
+        if event.session == "network":
+            try:
+                self._on_network(event)
+            except Exception as exc:
+                ui.warn(f"(display error in network {event.kind}: {exc})")
+            return
+        if event.kind == "peer_message":
+            d = event.data
+            ui.show_agent_line(d["from"], "⇢", f"to {d['to']}: {d['text']}")
+            return
+        if event.kind.startswith("net_"):
+            try:
+                self._on_network(event)
+            except Exception as exc:
+                ui.warn(f"(display error in {event.kind}: {exc})")
+            return
         if event.session != SESSION:
             try:
                 self._on_helper(event)
@@ -108,6 +378,43 @@ class Runner:
                 handler(event.data)
             except Exception as exc:          # a drawing bug must never break the agent run
                 ui.warn(f"(display error in {event.kind}: {exc})")
+
+    def _on_network(self, e):
+        d = e.data
+        if e.kind == "net_connected":
+            ui.show_agent_line("swax-net", "●", f"connected as {d['address']} ({d['role']}) -> {d['relay']}")
+        elif e.kind == "net_disconnected":
+            ui.show_agent_line("swax-net", "○", f"disconnected ({d['address']})", dim=True)
+        elif e.kind == "net_ask_sent":
+            lock = " [E2EE]" if d.get("encrypted") else ""
+            ui.show_agent_line("swax-net", "↗", f"asked {d['to']}{lock} (waiting for senior confirmation…)")
+        elif e.kind == "net_ask_cancelled":
+            ui.show_agent_line("swax-net", "×", f"cancelled outbound ask to {d['to']}", dim=True)
+        elif e.kind == "net_ask_failed":
+            ui.show_agent_line("swax-net", "✗", f"network ask failed: {d['reason']}")
+        elif e.kind == "net_request_received":
+            tags_s = ", ".join(d.get("tags") or []) or "general"
+            ui.show_agent_line("swax-net", "🔔", f"question from {d['from']} [{tags_s}]")
+        elif e.kind == "net_drafting":
+            ui.show_agent_line("swax-net", "◐", f"drafting sandboxed answer for {d['from']}…", dim=True)
+        elif e.kind == "net_reply_sent":
+            extra = " + saved as shared skill" if d.get("saved_skill") else ""
+            ui.show_agent_line("swax-net", "✓", f"approved & sent E2EE reply to {d['to']}{extra}")
+        elif e.kind == "net_reply_received":
+            ui.show_agent_line("swax-net", "↙", f"confirmed reply from {d['from']}")
+        elif e.kind == "net_confirm_outbound":
+            ui.info(f"[yellow]Swax Net confirm send [{d['req_id']}] to {d['to']}:[/] "
+                    f"/net approve {d['req_id']}  or  /net decline {d['req_id']}")
+        elif e.kind == "net_confirm_inbound":
+            ui.info(f"[cyan]Swax Net question [{d['req_id']}] from {d['from']}:[/] {d['question'][:140]}\n"
+                    f"  Use: /net draft {d['req_id']}  |  /net reply {d['req_id']} <text>  |  /net decline {d['req_id']}")
+        elif e.kind == "net_confirm_reply":
+            ui.info(f"[green]Swax Net Total Confirm [{d['req_id']}] for {d['from']}:[/]\n{d['draft'][:300]}\n"
+                    f"  Use: /net approve {d['req_id']}  or  /net decline {d['req_id']}")
+        elif e.kind == "net_confirm_greet":
+            ui.info(f"[cyan]Swax Net Friend Request [{d['req_id']}] from {d['from']} ({d.get('role', 'dev')}):[/] "
+                    f"{d.get('intro', '')[:160]}\n"
+                    f"  Use: /net accept-friend {d['req_id']}  |  /net decline {d['req_id']}")
 
     def _on_helper(self, e):
         """One line per notable helper event, so the main panels stay readable."""
@@ -203,6 +510,25 @@ class Runner:
                            "after": d.get("after", d["before"]), "summarized": summarized,
                            "error": error, "forced": d["forced"]}, self.ce.budget, self.verbose)
 
+    def _on_subagent_start(self, d):
+        ui.show_agent_line(d["id"], "↳", f"[{d['mode']}] {d['description']}")
+
+    def _on_subagent_tool(self, d):
+        ui.show_agent_line(d["id"], "·", ui.tool_summary(d["tool"], d["args"]), dim=True)
+
+    def _on_subagent_done(self, d):
+        u = d.get("usage")
+        if u is not None:
+            self.totals["prompt"] += getattr(u, "input_tokens", 0) or 0
+            self.totals["completion"] += getattr(u, "output_tokens", 0) or 0
+            self.totals["reasoning"] += getattr(u, "output_reasoning_tokens", 0) or 0
+            self.totals["cached"] += getattr(u, "cache_read_tokens", 0) or 0
+            self.totals["calls"] += getattr(u, "requests", 0) or 0
+        state = "partial" if d.get("partial") else ("stopped" if d.get("cancelled") else "done")
+        ui.show_agent_line(d["id"], "✓" if state == "done" else "!",
+                           f"{state} · {d['steps']} step{'s' if d['steps'] != 1 else ''} · {d['seconds']:.1f}s",
+                           dim=True)
+
     def _on_done(self, d):
         u = d["usage"]
         turn = {"prompt": u.input_tokens, "completion": u.output_tokens,
@@ -212,6 +538,11 @@ class Runner:
         self.totals["reasoning"] += u.output_reasoning_tokens or 0
         self.totals["cached"] += u.cache_read_tokens or 0
         self.totals["calls"] += u.requests
+        if self.harness.history:
+            try:
+                self.save_session()
+            except Exception:
+                pass
         ui.show_turn_stats(turn, d["seconds"], d["steps"], d["model"], context=(d["tokens"], d["budget"]))
 
     def _on_stopped(self, d):

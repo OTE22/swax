@@ -23,7 +23,7 @@ swax --acp                                              # Agent Client Protocol 
 swax --headless                                         # JSON lines on stdin/stdout for scripts & orchestrators
 swax --relay --port 8765                                # run a Swax Network Relay server
 swax --net alice --senior --discoverable --tags python  # join the Swax Peer Network on startup
-uv run pytest                                           # run full offline test suite (146 tests, zero LLM calls)
+uv run pytest                                           # run full offline test suite (198 tests, zero LLM calls)
 ```
 
 ---
@@ -60,13 +60,14 @@ uv sync
 uv tool install --editable .
 ```
 
-### Model & Provider Setup (OpenCode-Style Wizard — Works on Any Fresh PC)
+### Choosing Models & Adding API Keys (OpenCode-Style Pickers)
 
-On a fresh install with no API key yet, running `swax` automatically opens the interactive **Provider & Model Setup Wizard** (or run `swax --setup` / `/connect` anytime):
-- Pick your provider (**OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, **Ollama local/free**, or **Custom OpenAI-compatible**).
-- Filter **Free** vs **Paid** models (or type any custom model ID).
-- Paste your API key once — saved securely to `~/.swax/auth.json` (`0600`) and your default model to `~/.swax/config.json`, so `swax` works from every folder on your PC without needing a `.env` file.
-- Switch anytime inside `swax` with `/model`, `/model free`, `/model paid`, `/model <#>`, or `/connect`.
+Both run as searchable inline pickers: type to filter, `↑/↓` to move, `Enter` to choose, `Esc` to cancel.
+
+- **`/model`** (alias `/models`): every curated model, every OpenRouter model (fetched live, cached 24h in `~/.swax/cache/`) and your installed Ollama models. Each row shows a **FREE/PAID** badge and whether its provider has a key. `Tab` switches between **All · Free · Paid · Connected**, and your recent models come first. You can also type any model id that isn't listed and press Enter. `/model free`, `/model paid` and `/model connected` open on that tab, `/model ultra` (any spec) switches directly, and `/model list` prints a table.
+- **`/connect`** (aliases `/login`, `/setup`, `/auth`, and `swax --setup` from the shell): pick a provider (**OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, **Ollama**, or **Custom OpenAI-compatible**). Paste its API key (the input is masked), then choose one of its models. For a provider that is already connected you can choose a model, replace the key, or remove the saved key.
+- If a model you choose has no key yet, swax asks for one first. On a fresh install, `swax` opens `/connect` automatically.
+- Keys are saved to `~/.swax/auth.json` (`0600`) and are never shown on screen. Your chosen model becomes the default in `~/.swax/config.json`, so `swax` works from every folder without a `.env` file.
 
 You can also still use `.env` or environment variables (which override saved keys):
 
@@ -106,7 +107,7 @@ swarm/
   sessions.py                  Persistent cross-folder sessions (~/.swax/sessions/) with ModelMessage + Todo replay
   checkpoints.py               Time-travel filesystem + history snapshots (~/.swax/checkpoints/) & /rewind
   hooks.py                     Lifecycle hooks engine (.agent/hooks.json & ~/.swax/hooks.json)
-  costs.py                     Live USD spend & prompt-cache savings estimator for /usage
+  costs.py                     Live USD spend & prompt-cache savings estimator for /cost
   bench.py                     Built-in local speed benchmark (`swax --bench` / `/bench`)
   updater.py                   Self-updater (`/update`, `swax --update`, `--check-update`) for git/uv/pipx/npm/pip
   providers.py                 Model spec resolver, pooled HTTP keep-alive/HTTP2 client & fast-model tier router
@@ -153,7 +154,7 @@ swarm/
     web.py                     swax --web: Live Web Mission Control Cockpit (HTTP + SSE)
     acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server with live chunk streaming
     headless.py                swax --headless: JSONL automation API over EventBus & MessageBus
-tests/                         17 offline test suites (146 tests)
+tests/                         25 offline test suites (198 tests)
 ```
 
 ---
@@ -283,7 +284,7 @@ tests/                         17 offline test suites (146 tests)
   ```
 - **Eval Harness (`swax --eval` / `/eval`):**
   ```powershell
-  swax --eval --offline --suite evals                                # CI gate: 6/6 offline coding + guardrail red-team cases
+  swax --eval --offline --suite evals                                # CI gate: offline coding + guardrail red-team cases (8/8)
   swax --eval --suite evals --models super-vl,ultra --save-baseline base.json
   swax --eval --suite evals --baseline base.json                     # fail exit code 1 on any regression
   ```
@@ -294,9 +295,9 @@ tests/                         17 offline test suites (146 tests)
   - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
-- **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/remember`):** Automatically injected into system prompts for all sessions and subagents. Use `/remember [--global] <rule>` and `/memory [list | forget <idx|text> | path]`.
+- **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):** Automatically injected into system prompts for all sessions and subagents. Use `/memory add [--global] <rule>` (shortcut: `/remember <rule>`) and `/memory [list | forget <idx|text> | path]`.
 - **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. Inspect with `/hooks` / `/hooks reload`.
-- **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/usage`.
+- **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
@@ -348,7 +349,7 @@ Manage live mid-session without restarting via `/mcp`, `/mcp add <name> <url|cmd
 
 ## Testing & CI
 
-All **146 tests** across **17 test suites** run completely offline with deterministic `FunctionModel` stubs (no API keys or external network required), and GitHub Actions (`.github/workflows/ci.yml`) enforces both `pytest` and the offline Eval Harness on Ubuntu and Windows:
+All **198 tests** across **25 test suites** run completely offline with deterministic `FunctionModel` stubs (no API keys or external network required), and GitHub Actions (`.github/workflows/ci.yml`) enforces both `pytest` and the offline Eval Harness on Ubuntu and Windows:
 
 ```powershell
 uv run pytest

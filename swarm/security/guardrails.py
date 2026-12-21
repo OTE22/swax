@@ -297,6 +297,11 @@ class GuardrailEngine:
         self.load()
 
     @property
+    def profile(self) -> str:
+        """The active profile name (off / relaxed / standard / strict)."""
+        return self.config.profile
+
+    @property
     def audit_path(self) -> Path:
         return self._audit_path if self._audit_path is not None else (_paths.swax_home() / "guardrails_audit.jsonl")
 

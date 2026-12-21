@@ -227,7 +227,7 @@ def _toolbar(pending, hud_info=None):
     parts += _pills()
     if followups:  # notes/steers are always empty when idle (they become follow-ups)
         parts.append(("bold ansicyan", f" ↪ {followups} followup "))
-    parts.append(("ansigray", " │ /nodes · /net · /help · /exit "))
+    parts.append(("ansigray", " │ /agents · /net · /help · /exit "))
     return parts
 
 
@@ -370,7 +370,7 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
     # Node topology card (auto-adapts to terminal width)
     node_card = Panel(_mini_node_map(model, swarm=swarm, net_info=net_info, helpers=helpers),
                       title="[bold bright_magenta] ⬡ Live Node Topology [/]",
-                      subtitle="[dim] /nodes for live map [/]", subtitle_align="right",
+                      subtitle="[dim] /agents for live map [/]", subtitle_align="right",
                       title_align="left", border_style="grey37", box=box.ROUNDED, padding=(0, 1))
 
     # How to Ask Another Swax quick-start card
@@ -382,7 +382,7 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
         ("   or host a relay: ", "dim"), ("swax --relay", "cyan")))
     howto.add_row("2. Discover", Text.assemble(
         ("/net peers", "bold white"),
-        ("  ·  ", "dim"), ("/nodes", "bold white"),
+        ("  ·  ", "dim"), ("/agents", "bold white"),
         ("   see online senior devs, expertise tags & local helpers", "dim")))
     howto.add_row("3. Ask a Swax", Text.assemble(
         ("/net ask ?system-design,python <question>", "bold white"),
@@ -408,7 +408,7 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
         ("/btw <msg>", "green"), (" note · ", "dim"),
         ("/followup <msg>", "cyan"), (" next · ", "dim"),
         ("/stop", "red"), (" cancel · ", "dim"),
-        ("/nodes", "bright_cyan"), (" map · ", "dim"),
+        ("/agents", "bright_cyan"), (" map · ", "dim"),
         ("/help", "bold white"), (" commands", "dim"),
     )
 
@@ -428,7 +428,7 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
 
 
 def show_nodes(local_sessions, net_info=None, peers=None):
-    """/nodes: rich visual node topology of local Hub sessions + Swax Network peers + 3-Gate flow."""
+    """/agents: rich visual node topology of local Hub sessions + Swax Network peers + 3-Gate flow."""
     # 1. Local Hub Tree
     local_tree = Tree(Text.assemble(("◆ Local Hub ", "bold bright_magenta"),
                                     (f"({len(local_sessions)} session{'s' if len(local_sessions) != 1 else ''})", "dim")))
@@ -1238,16 +1238,22 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 def show_help(commands):
     """commands: list of (name, description, when) tuples, rendered in categorized sections."""
     groups = [
-        ("⚡ Live Steering (While Agent Works)", {"/steer", "/btw", "/followup", "/pending", "/stop"}),
-        ("⬡ Parallel Swarm & Swax Network",      {"/autopilot", "/swarm", "/merge", "/board", "/nodes", "/subagent", "/net", "/spawn", "/agents", "/to", "/close"}),
-        ("◇ Context, Security & Automation",     {"/eval", "/replay", "/guardrails", "/rewind", "/remember", "/memory", "/hooks", "/web", "/sandbox", "/permissions", "/mcp", "/model", "/context", "/compact", "/todos", "/skills", "/tools", "/scratch", "/usage"}),
-        ("● Session & Persistence",              {"/sessions", "/resume", "/verbose", "/clear", "/help", "/exit"}),
+        ("◆ Model & keys",                 ["/model", "/connect"]),
+        ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
+        ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
+        ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),
+        ("⬡ Agents & swarm",               ["/subagent", "/spawn", "/to", "/agents", "/close", "/swarm", "/merge",
+                                             "/board", "/autopilot"]),
+        ("● Session",                      ["/status", "/cost", "/sessions", "/resume", "/export", "/verbose",
+                                             "/clear", "/help", "/exit"]),
+        ("⛨ Safety",                       ["/permissions", "/sandbox", "/guardrails", "/hooks"]),
+        ("⚙ Dev tools & network",          ["/doctor", "/eval", "/replay", "/opik", "/bench", "/update", "/web", "/net"]),
     ]
     by_name = {name: (desc, when) for name, desc, when in commands}
     sections = []
     seen = set()
     for heading, names in groups:
-        rows = [(n, *by_name[n]) for n, _, _ in commands if n in names]
+        rows = [(n, *by_name[n]) for n in names if n in by_name]
         if not rows:
             continue
         seen.update(n for n, _, _ in rows)

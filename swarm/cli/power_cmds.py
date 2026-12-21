@@ -362,7 +362,7 @@ def cost_summary(runner) -> dict[str, Any]:
     """Return structured USD cost, cache savings, and active model rates."""
     t = runner.totals
     model_name = runner.harness.model_name
-    in_rate, out_rate = _costs.pricing_for(model_name)
+    in_rate, out_rate, _cache_rate = _costs.pricing_for(model_name)
     tokens = runner.ce.tokens(runner.harness.history)
     return {
         "model": model_name,

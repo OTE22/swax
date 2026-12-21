@@ -198,6 +198,36 @@ def save_provider_credentials(
     return p
 
 
+def remove_provider_credentials(provider_id: str) -> bool:
+    """Delete a provider's saved key / base URL from `~/.swax/auth.json`. True if one was saved.
+
+    Environment variables and `.env` are not touched: a key set there still applies.
+    """
+    data = load_auth()
+    if provider_id not in data:
+        return False
+    entry = data.pop(provider_id)
+    _write_json_secure(auth_path(), data, secret=True)
+    prov = PROVIDER_BY_ID.get(provider_id)
+    if prov and prov.env_var and os.environ.get(prov.env_var) == entry.get("api_key"):
+        os.environ.pop(prov.env_var, None)        # it came from auth.json, so it goes with it
+    return True
+
+
+def key_source(provider_id: str) -> str:
+    """Where this provider's key comes from: 'saved', 'env', 'none needed' or ''."""
+    prov = PROVIDER_BY_ID.get(provider_id)
+    if prov is None:
+        return ""
+    if not prov.env_var:
+        return "none needed"
+    if (load_auth().get(provider_id) or {}).get("api_key"):
+        return "saved"
+    if any(os.environ.get(v) for v in (prov.env_var, *prov.alt_env_vars)):
+        return "env"
+    return ""
+
+
 def load_config() -> dict[str, Any]:
     try:
         p = config_path()

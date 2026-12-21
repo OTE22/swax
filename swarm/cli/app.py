@@ -83,79 +83,71 @@ def cmd_stop(_):
     runner.send("stop")         # cancels the run and kills a running shell command
 
 
-def cmd_model(arg):
-    import getpass
+def _switch_model(spec):
+    """Switch the main session to `spec`, remember it as the default and as a recent model."""
+    from swarm import auth as _auth, catalog as _catalog
+    try:
+        switched = runner.send("model", spec)
+    except ValueError as exc:
+        ui.warn(str(exc))
+        return False
+    _auth.save_default_model(spec)
+    _catalog.add_recent(spec)
+    ui.ok(f"Model set to {switched} (saved as your default).")
+    return True
+
+
+def _print_model_table(tier):
     from rich.panel import Panel
     from rich.table import Table
     from swarm import auth as _auth
 
+    items = _auth.all_catalog_models(tier)
+    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+    for col in ("Provider", "Model", "Tier", "Spec", "Key"):
+        tbl.add_column(col, style={"Provider": "cyan", "Model": "bold", "Spec": "dim"}.get(col, ""))
+    for prov, m in items:
+        badge = "[green]FREE[/]" if m.tier == "free" else "[yellow]PAID[/]"
+        key_ok = "[green]✓[/]" if _auth.provider_is_configured(prov.id) else "[dim]needed[/]"
+        tbl.add_row(prov.name, m.label, badge, m.spec, key_ok)
+    ui.console.print(Panel(tbl, title=f"Models ({tier}) · active: {runner.harness.model_name}",
+                           subtitle="[dim]/model <spec> to switch · /connect to add a key[/]", border_style="bright_cyan"))
+
+
+def cmd_model(arg):
+    """/model opens the searchable picker; /model free|paid|connected opens it on that tab;
+    /model <spec> switches directly; /model list prints the curated table."""
+    from swarm.cli import models_ui
+
     raw = arg.strip()
-    if not raw or raw.lower() in ("free", "paid", "all", "list"):
-        tier = raw.lower() if raw.lower() in ("free", "paid") else "all"
-        items = _auth.all_catalog_models(tier)
-        tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
-        tbl.add_column("#", style="bold magenta", width=3)
-        tbl.add_column("Provider", style="cyan")
-        tbl.add_column("Model", style="bold")
-        tbl.add_column("Tier", width=6)
-        tbl.add_column("Spec", style="dim")
-        tbl.add_column("Key", width=8)
-        for idx, (prov, m) in enumerate(items, 1):
-            badge = "[green]FREE[/]" if m.tier == "free" else "[yellow]PAID[/]"
-            key_ok = "[green]✓ ok[/]" if _auth.provider_is_configured(prov.id) else "[dim]paste[/]"
-            tbl.add_row(str(idx), prov.name, m.label, badge, m.spec, key_ok)
-        ui.console.print(Panel(
-            tbl,
-            title=f"🤖 Models ({tier}) · active: {runner.harness.model_name}",
-            subtitle="[dim]/model <number|spec>  ·  /model free  ·  /model paid  ·  /connect to add API key[/]",
-            border_style="bright_cyan",
-        ))
+    tab = raw.lower() if raw.lower() in models_ui.TAB_INDEX else None
+    if not raw or tab:
+        if not ui.INTERACTIVE:
+            _print_model_table(tab if tab in ("free", "paid") else "all")
+            return
+        spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab or "all", console=ui.console)
+        if spec:
+            _switch_model(spec)
         return
-
-    target = raw
-    if raw.isdigit():
-        items = _auth.all_catalog_models("all")
-        idx = int(raw)
-        if 1 <= idx <= len(items):
-            target = items[idx - 1][1].spec
-
-    # If provider has no API key yet, let the user paste it right here instead of failing!
-    if not _auth.has_credentials_for(target) and ui.INTERACTIVE:
-        from swarm.providers import resolve as _resolve
-        prov_id, _ = _resolve(target)
-        prov = _auth.PROVIDER_BY_ID.get(prov_id)
-        if prov and prov.env_var:
-            ui.info(f"[yellow]{prov.name} needs an API key ({prov.env_var}).[/]"
-                    + (f" Get one at: {prov.key_url}" if prov.key_url else ""))
-            try:
-                key = getpass.getpass(f"Paste {prov.name} API key ({prov.env_var}): ").strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if not key:
-                ui.warn("Cancelled (no API key entered).")
-                return
-            _auth.save_provider_credentials(prov.id, api_key=key)
-
-    try:
-        switched = runner.send("model", target)
-        _auth.save_default_model(target)
-        ui.ok(f"Model set to {switched} (saved as default).")
-    except ValueError as exc:
-        ui.warn(str(exc))
+    if raw.lower() == "list":
+        _print_model_table("all")
+        return
+    if ui.INTERACTIVE:
+        if not models_ui.ensure_key(raw, console=ui.console):
+            ui.warn("No key, so the model was not changed.")
+            return
+    _switch_model(raw)
 
 
 def cmd_connect(_):
-    from swarm import auth as _auth
+    from swarm.cli import models_ui
 
-    picked = _auth.run_setup_wizard(console=ui.console)
-    if not picked:
-        ui.info("Setup cancelled.")
+    if not ui.INTERACTIVE:
+        ui.warn("/connect needs an interactive terminal. Run `swax --setup` in one, or set the key in .env.")
         return
-    try:
-        switched = runner.send("model", picked)
-        ui.ok(f"Active model switched to {switched}.")
-    except ValueError as exc:
-        ui.warn(str(exc))
+    spec = models_ui.connect(active=runner.harness.model_name, console=ui.console)
+    if spec:
+        _switch_model(spec)
 
 
 def cmd_skills(arg):
@@ -168,10 +160,6 @@ def cmd_skills(arg):
 
 def cmd_tools(_):
     ui.show_tools(runner.harness.toolbox.describe(), ["search_skills", "read_skill", "write_todos"])
-
-
-def cmd_usage(_):
-    ui.show_usage(runner.totals, len(runner.harness.history))
 
 
 def cmd_spawn(arg):
@@ -190,18 +178,7 @@ def cmd_spawn(arg):
 
 
 def cmd_agents(_):
-    rows = []
-    for s in runner.hub.sessions.values():
-        if s.sandboxed:
-            continue
-        active = s.harness.ce.todos.active_form()
-        state = ("working" + (f": {active}" if active else "")) if s.busy else f"idle {s.last_outcome}".strip()
-        rows.append({"name": s.name + (" (you talk to it)" if s.name == "main" else ""),
-                     "model": s.harness.model_name, "state": state, "root": str(s.workspace.root)})
-    ui.show_agents(rows)
-
-
-def cmd_nodes(_):
+    """Every agent: local sessions as a node graph, plus Swax Network peers when connected."""
     local_sessions = []
     for s in runner.hub.sessions.values():
         if s.sandboxed:
@@ -451,7 +428,7 @@ def cmd_remember(arg):
         words = words[1:]
     rule = " ".join(words).strip()
     if not rule:
-        ui.warn("Usage: /remember [--global] <rule or convention to remember>")
+        ui.warn("Usage: /memory add [--global] <rule or convention to remember>")
         return
     path = _memory.remember(runner.harness.workspace.root, rule, global_scope=global_scope)
     scope = "global" if global_scope else "project"
@@ -467,7 +444,7 @@ def cmd_memory(arg):
     if not words or words[0].lower() == "list":
         mem = _memory.list_memories(root)
         if not mem["project"] and not mem["global"]:
-            ui.info("No saved memories yet. Use `/remember <rule>` or create `SWAX.md` in your repo root.")
+            ui.info("No saved memories yet. Use `/memory add <rule>` or create `SWAX.md` in your repo root.")
             return
         if mem["project"]:
             ui.info("[bold cyan]Project memories:[/]")
@@ -480,6 +457,9 @@ def cmd_memory(arg):
         return
     sub = words[0].lower()
     rest = " ".join(words[1:]).strip()
+    if sub == "add":
+        cmd_remember(rest)
+        return
     if sub == "forget" and rest:
         g = rest.startswith("--global ")
         q = rest[9:].strip() if g else rest
@@ -489,7 +469,7 @@ def cmd_memory(arg):
     if sub in ("path", "paths"):
         ui.info(f"Project memory: {_memory.project_memory_path(root)}\nGlobal memory:  {_memory.global_memory_path()}")
         return
-    ui.warn("Usage: /memory [list | forget [--global] <idx|text> | path]")
+    ui.warn("Usage: /memory [list | add [--global] <rule> | forget [--global] <idx|text> | path]")
 
 
 def cmd_hooks(arg):
@@ -906,6 +886,21 @@ def cmd_sessions(arg):
     ui.warn("Usage: /sessions [--all] | save [title] | resume <id> | delete <id> | paths")
 
 
+def _pick_session():
+    """A searchable picker over this folder's saved sessions (newest first). Returns an id or None."""
+    from swarm.cli.picker import Choice, pick
+
+    records = runner.list_sessions(all_projects=False)
+    if not records:
+        ui.info("No saved sessions for this folder yet. Use `/sessions --all` to see other folders.")
+        return None
+    choices = [Choice(r.session_id, r.title or r.session_id,
+                      f"{r.updated_at[:16].replace('T', ' ')} · {r.turns} turn(s) · {r.model}",
+                      status="✓ current" if r.session_id == runner.session_id else "")
+               for r in records]
+    return pick("Resume a session", choices)
+
+
 def cmd_resume(arg):
     from swarm import paths as _paths
     from swarm.sessions import last_exchange
@@ -922,6 +917,10 @@ def cmd_resume(arg):
         return
 
     target = raw or "latest"
+    if not raw and ui.INTERACTIVE:
+        target = _pick_session()
+        if target is None:
+            return
     try:
         rec = runner.resume_session(target)
     except FileNotFoundError as exc:
@@ -1381,7 +1380,7 @@ def cmd_cost(_):
     tbl.add_column("Metric", style="bold cyan")
     tbl.add_column("Value")
     tbl.add_row("Model", f"{c['model']}  (${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M)")
-    tbl.add_row("Model calls", str(c["calls"]))
+    tbl.add_row("Model calls / history", f"{c['calls']} calls · {len(runner.harness.history)} messages in history")
     tbl.add_row("Tokens", f"in={c['prompt_tokens']:,} · out={c['completion_tokens']:,} · cached={c['cached_tokens']:,} · reasoning={c['reasoning_tokens']:,}")
     tbl.add_row("Estimated spend", f"[bold green]${c['cost_usd']:.4f}[/]")
     tbl.add_row("Prompt-cache savings", f"[green]${c['cache_saved_usd']:.4f}[/]")
@@ -1516,18 +1515,17 @@ COMMANDS = {
     "/diff":     (cmd_diff,     "Show syntax-highlighted git diff: /diff [--staged|--stat|FILE]", ANY),
     "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>]",   IDLE),
     "/plan":     (cmd_plan,     "Toggle read-only Plan Mode, or /plan <goal> to plan now",   IDLE),
-    "/cost":     (cmd_cost,     "Show session USD spend, cache savings & model rates",       ANY),
+    "/cost":     (cmd_cost,     "Tokens, USD spend, cache savings and model rates (also /usage)", ANY),
     "/export":   (cmd_export,   "Export chat transcript: /export [--json] [filename]",       ANY),
     "/steer":    (cmd_steer,    "Change course now; skips tools not yet run: /steer <msg>", BUSY),
     "/btw":      (cmd_btw,      "Add info without interrupting: /btw <msg>",               BUSY),
     "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
     "/pending":  (cmd_pending,  "Show queued steer, btw and follow-up messages",           ANY),
     "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
-    "/model":    (cmd_model,    "List Free/Paid models or switch: /model [free|paid|<#|spec>]", ANY),
-    "/connect":  (cmd_connect,  "Interactive provider, Free/Paid model & API key setup wizard",   IDLE),
+    "/model":    (cmd_model,    "Pick a model (search, Free/Paid tabs) or switch: /model [<spec>|free|paid]", ANY),
+    "/connect":  (cmd_connect,  "Add, replace or remove a provider's API key, then pick a model", IDLE),
     "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
-    "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
     "/autopilot":    (cmd_autopilot,   "Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal>", IDLE),
@@ -1535,13 +1533,11 @@ COMMANDS = {
     "/merge":        (cmd_merge,       "Preview or merge a worker worktree: /merge <agent> [--diff|--squash|--keep]", IDLE),
     "/board":        (cmd_board,       "Shared Swarm Blackboard: /board [add <title> | post <topic> <note> | clear]", ANY),
     "/rewind":       (cmd_rewind,      "Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]", IDLE),
-    "/remember":     (cmd_remember,    "Save a durable project/global rule: /remember [--global] <rule>", ANY),
-    "/memory":       (cmd_memory,      "List or forget saved memories: /memory [list | forget <idx|text> | path]", ANY),
+    "/memory":       (cmd_memory,      "Saved rules: /memory [list | add [--global] <rule> | forget <idx|text> | path]", ANY),
     "/hooks":        (cmd_hooks,       "Lifecycle hooks (.agent/hooks.json): /hooks [list | reload]", ANY),
     "/web":          (cmd_web,         "Live Web Mission Control Cockpit: /web [start [port] | stop | status]", ANY),
     "/spawn":    (cmd_spawn,    "Start a helper agent: /spawn <name> [model] [--worktree]",  ANY),
-    "/agents":   (cmd_agents,   "Every agent: model, state, folder",                      ANY),
-    "/nodes":        (cmd_nodes,       "Live visual node graph: local swarm + Swax Network peers", ANY),
+    "/agents":   (cmd_agents,   "Every agent as a node graph: model, state, folder, network peers", ANY),
     "/subagent":     (cmd_subagent,    "Run a throwaway explorer subagent: /subagent [--keep] [--verify] <question>", ANY),
     "/to":           (cmd_to,          "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
     "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
@@ -1556,19 +1552,21 @@ COMMANDS = {
     "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
     "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
     "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
-    "/resume":       (cmd_resume,      "Resume a saved session: /resume [id|latest]",              IDLE),
+    "/resume":       (cmd_resume,      "Resume a saved session (picker), or /resume <id|latest>",  IDLE),
     "/todos":        (cmd_todos,       "The agent's todo list: done, in progress, still to do",   ANY),
     "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
     "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
     "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
-ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
-           "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
-           "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
+ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/nodes": "/agents", "/graph": "/agents", "/map": "/agents",
+           "/usage": "/cost", "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox",
+           "/sub": "/subagent", "/explore": "/subagent", "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
            "/login": "/connect", "/setup": "/connect", "/auth": "/connect", "/models": "/model",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
-COMMAND_NAMES = list(COMMANDS) + ["/quit"]
+# Shortcuts that are another command plus its first word: /remember x  ->  /memory add x
+ARG_ALIASES = {"/remember": ("/memory", "add")}
+COMMAND_NAMES = list(COMMANDS) + ["/quit", "/models", "/remember", "/usage"]
 
 
 def is_command(line):
@@ -1580,7 +1578,10 @@ def handle_command(line):
     from swarm.cli.docs import get_command_doc, is_describe_request
 
     word, _, arg = line.strip().partition(" ")
-    word = ALIASES.get(word.lower(), word.lower())
+    if word.lower() in ARG_ALIASES and not is_describe_request(arg):
+        word, first = ARG_ALIASES[word.lower()]
+        arg = f"{first} {arg}".strip()
+    word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
     if word not in COMMANDS:
         ui.error(f"Unknown command {word}. Type /help.")
         return
@@ -1601,7 +1602,12 @@ def handle_command(line):
         else:
             ui.warn(f"{word} only works while the agent is working.")
         return
-    func(arg.strip())
+    try:
+        func(arg.strip())
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:                        # a broken command must not end the session
+        ui.error(f"{word} failed: {type(exc).__name__}: {exc}")
 
 
 # -------------------------------------------------------------------- main ---
@@ -1769,12 +1775,29 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def _setup(reason: str = "", console=None):
+    """Pick a provider, key and model. Uses the searchable picker on a real terminal,
+    the numbered wizard otherwise. Returns the chosen model spec or None."""
+    from swarm import auth as _auth
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        from swarm.cli import models_ui
+        from swarm import catalog
+        if reason:
+            (console or ui.console).print(f"[yellow]{reason}[/yellow]")
+        spec = models_ui.connect(console=console or ui.console)
+        if spec:
+            _auth.save_default_model(spec)
+            catalog.add_recent(spec)
+        return spec
+    return _auth.run_setup_wizard(reason=reason, console=console)
+
+
 def main(argv=None):
     global runner
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.run_setup:
         from swarm import auth as _auth
-        picked = _auth.run_setup_wizard()
+        picked = _setup()
         sys.exit(0 if picked else 1)
     if args.run_update or args.check_update:
         from swarm import updater as _updater
@@ -1792,7 +1815,7 @@ def main(argv=None):
         from swarm.cli import oneshot
         if not _auth.has_credentials_for(chosen_model):
             if ui.INTERACTIVE:
-                picked = _auth.run_setup_wizard(reason=f"No API key configured yet for `{chosen_model}`.")
+                picked = _setup(reason=f"No API key configured yet for `{chosen_model}`.")
                 if not picked:
                     sys.exit(1)
                 chosen_model = picked
@@ -1847,7 +1870,7 @@ def main(argv=None):
                                sandbox_mode=args.sandbox, permission_mode=perm_mode))
     if not _auth.has_credentials_for(chosen_model):
         if ui.INTERACTIVE:
-            picked = _auth.run_setup_wizard(reason=f"No API key configured yet for `{chosen_model}`.", console=ui.console)
+            picked = _setup(reason=f"No API key configured yet for `{chosen_model}`.", console=ui.console)
             if not picked:
                 ui.warn("Setup cancelled. Run `swax --setup` anytime to configure a provider and API key.")
                 sys.exit(1)

@@ -210,3 +210,18 @@ def test_merge_commits_use_the_users_identity_and_fall_back_only_without_one(tmp
     subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
     assert _identity_args(repo) == []                          # the user's own name is kept
+
+
+def test_output_is_utf8_even_on_a_cp1252_pipe(monkeypatch):
+    """Windows CI / `swax ... > file`: emoji in reports crashed with UnicodeEncodeError."""
+    import io
+    import sys
+
+    raw = io.BytesIO()
+    pipe = io.TextIOWrapper(raw, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", pipe)
+    monkeypatch.setattr(sys, "stderr", pipe)
+    cli_app._utf8_output()
+    print("📊 report ✓", file=pipe)
+    pipe.flush()
+    assert raw.getvalue().decode("utf-8").startswith("📊 report ✓")

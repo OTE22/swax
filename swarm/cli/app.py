@@ -1881,8 +1881,21 @@ def _setup(reason: str = "", console=None):
     return _auth.run_setup_wizard(reason=reason, console=console)
 
 
+def _utf8_output() -> None:
+    """Print UTF-8 even when stdout is a pipe or file on a legacy Windows code page (cp1252):
+    otherwise any emoji or box character in a report raises UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv=None):
     global runner
+    _utf8_output()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.run_setup:
         from swarm import auth as _auth

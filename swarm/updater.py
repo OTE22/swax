@@ -56,9 +56,14 @@ def detect_install_method(repo_root: Path | None = None, *, which_fn=shutil.whic
 
 def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120,
              run_fn=subprocess.run) -> tuple[int, str]:
+    resolved_cmd = list(cmd)
+    if resolved_cmd and run_fn is subprocess.run and not Path(resolved_cmd[0]).is_file():
+        found = shutil.which(resolved_cmd[0])
+        if found:
+            resolved_cmd[0] = found
     try:
         proc = run_fn(
-            cmd,
+            resolved_cmd,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,

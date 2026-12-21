@@ -173,6 +173,32 @@ async def run_oneshot(
     }
 
 
+def _read_piped_stdin(has_prompt: bool) -> str:
+    """Read piped stdin safely without hanging in non-TTY CI/IDE shells when a prompt is already given."""
+    if sys.stdin.isatty():
+        return ""
+    if not has_prompt:
+        try:
+            return sys.stdin.read()
+        except Exception:
+            return ""
+    # When a prompt arg is already supplied, only consume stdin if data/EOF arrives promptly.
+    import threading
+
+    buf: list[str] = []
+
+    def _reader() -> None:
+        try:
+            buf.append(sys.stdin.read())
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    t.join(timeout=0.15)
+    return buf[0] if buf else ""
+
+
 def main(
     prompt: str,
     *,
@@ -194,12 +220,7 @@ def main(
         except (AttributeError, ValueError):
             pass
 
-    stdin_text = ""
-    if not sys.stdin.isatty():
-        try:
-            stdin_text = sys.stdin.read()
-        except Exception:
-            stdin_text = ""
+    stdin_text = _read_piped_stdin(bool((prompt or "").strip()))
 
     combined = _combine_prompt_and_stdin(prompt, stdin_text)
     if not combined:

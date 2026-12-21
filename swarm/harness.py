@@ -180,7 +180,9 @@ class Harness:
             prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
+            max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
             async with self.agent.iter(prompt_payload, message_history=self.history, model=self.model,
+                                       model_settings={"max_tokens": max_out},
                                        usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
                 run_ref = run
                 self.ce.attach(run)

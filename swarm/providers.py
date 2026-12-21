@@ -23,6 +23,7 @@ import weakref
 from dotenv import load_dotenv
 
 ALIASES = {
+    "free": "openrouter:openrouter/free",                          # auto-routes to active free OpenRouter model
     "super-vl": "openrouter:nvidia/nemotron-3.5-super-vl:free",     # vision + language, 120B
     "ultra": "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",   # biggest, strongest reasoning
 }
@@ -50,7 +51,7 @@ def pooled_http_client():
         return None
 
     limits = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0)
-    timeout = httpx.Timeout(120.0, connect=10.0)
+    timeout = httpx.Timeout(60.0, connect=10.0, read=60.0)
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

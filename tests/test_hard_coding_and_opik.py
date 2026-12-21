@@ -107,3 +107,26 @@ def test_hard_coding_benchmark_suite_passes_and_syncs_to_opik(tmp_path, monkeypa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_windows_posix_bash_and_powershell_command_alias(tmp_path):
+    """bash() handles POSIX commands via Git Bash on Windows and powershell() accepts `command=` alias."""
+    ws = workspace.Workspace(root=tmp_path, name="win-shell")
+    with workspace.use(ws):
+        out_pwd = _local.bash("pwd")
+        assert "is not recognized" not in out_pwd
+        assert tmp_path.name.lower() in out_pwd.lower()
+
+        out_ps = _local.powershell(command="Write-Output 'alias_ok'")
+        assert "alias_ok" in out_ps
+
+
+def test_workspace_normalizes_msys2_posix_paths_on_windows(tmp_path):
+    """Workspace.path() converts Git Bash `/e/...` and `e/<top>/...` paths cleanly on Windows."""
+    import os
+    ws = workspace.Workspace(root=tmp_path, name="msys")
+    if os.name == "nt":
+        drv = tmp_path.drive.rstrip(":").lower()
+        rel_drive = tmp_path.as_posix().split(":/", 1)[1]
+        assert ws.path(f"/{drv}/{rel_drive}/dag.py").resolve() == (tmp_path / "dag.py").resolve()
+        assert ws.path(f"{drv}/{rel_drive}/dag.py").resolve() == (tmp_path / "dag.py").resolve()

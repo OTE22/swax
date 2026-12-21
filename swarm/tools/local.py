@@ -266,29 +266,81 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     return output
 
 
+_GIT_BASH_PATHS = (
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files\Git\usr\bin\bash.exe",
+    r"C:\Program Files (x86)\Git\bin\bash.exe",
+)
+_POSIX_HINT_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:ls|pwd|cat|head|tail|grep|find|wc|sed|awk|touch|which|uname|chmod|export)\b"
+    r"|2>/dev/null|>/dev/null|\bmkdir\s+-p\b|\brm\s+-[rf]+",
+)
+_CMD_ONLY_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%|\b(?:dir|type|copy|xcopy|robocopy|tasklist)\b", re.IGNORECASE)
+
+
+def _find_git_bash() -> str | None:
+    if os.name != "nt":
+        return None
+    for p in _GIT_BASH_PATHS:
+        if os.path.isfile(p):
+            return p
+    return shutil.which("bash")
+
+
+def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | None = None) -> str | None:
+    """Try Git Bash on Windows for POSIX commands; return None if unavailable or blocked by AppContainer."""
+    gb = _find_git_bash()
+    if not gb:
+        return None
+    out = _run_foreground([gb, "-c", command], shell=False, timeout=timeout, label=command, env=env)
+    if "[exit code 3221225794]" in out or "[exit code -1073741502]" in out:
+        return None  # MSYS2 DLL init blocked in restricted sandbox -> fall back cleanly
+    return out
+
+
 def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
-    """Run a shell command in the session's root (auto-moves to background if it exceeds `timeout`)."""
+    """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     ws = workspace.current()
     if ws.sandbox is not None:
         prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        if (
+            os.name == "nt"
+            and prep.shell
+            and isinstance(prep.args, str)
+            and _POSIX_HINT_RE.search(command)
+            and not _CMD_ONLY_RE.search(command)
+        ):
+            res = _run_posix_on_windows(command, timeout=timeout, env=prep.env)
+            if res is not None:
+                return res
         return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command, env=prep.env)
+    if os.name == "nt" and _POSIX_HINT_RE.search(command) and not _CMD_ONLY_RE.search(command):
+        res = _run_posix_on_windows(command, timeout=timeout)
+        if res is not None:
+            return res
+        # Fallback inside restricted Windows sandboxes: PowerShell supports pwd/ls/cat/rm/cp/mv natively
+        if command.strip() in ("pwd", "ls", "ls ."):
+            return powershell(command.strip(), timeout=timeout)
     return _run_foreground(command, shell=True, timeout=timeout, label=command)
 
 
-def powershell(script: str, timeout: int = BASH_TIMEOUT) -> str:
-    """Run a PowerShell script with UTF-8 output inside the session's root."""
+def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "") -> str:
+    """Run a PowerShell script with UTF-8 output inside the session's root (accepts `script` or `command`)."""
+    body = (script or command or "").strip()
+    if not body:
+        return "Error: provide `script` (or `command`) to run in PowerShell."
     exe = shutil.which("pwsh") or shutil.which("powershell")
     if not exe:
         return "Error: neither pwsh nor powershell is available on PATH."
     ws = workspace.current()
-    label = script.splitlines()[0][:80] if script else "powershell"
+    label = body.splitlines()[0][:80]
     if ws.sandbox is not None:
-        prep = ws.sandbox.prepare(script, ws.root, kind="powershell", ps_exe=exe)
+        prep = ws.sandbox.prepare(body, ws.root, kind="powershell", ps_exe=exe)
         return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label, env=prep.env)
     wrapped = (
         "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$ErrorActionPreference = 'Continue'; "
-        + script
+        + body
     )
     return _run_foreground(
         [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],

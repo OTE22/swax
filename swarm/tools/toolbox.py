@@ -70,14 +70,15 @@ def bash(command: str, timeout: int = 180) -> str:
     return _local.bash(command, timeout=timeout)
 
 
-def powershell(script: str, timeout: int = 180) -> str:
+def powershell(script: str = "", timeout: int = 180, command: str = "") -> str:
     """Run a PowerShell script with UTF-8 output (prefer over bash for complex Windows pipelines/JSON).
 
     Args:
         script: PowerShell script or command to execute.
-        timeout: Maximum seconds before stopping (default 180).
+        timeout: Maximum seconds before moving to background (default 180).
+        command: Alias for `script`.
     """
-    return _local.powershell(script, timeout)
+    return _local.powershell(script=script, timeout=timeout, command=command)
 
 
 def bash_background(command: str, name: str = "") -> str:

@@ -122,15 +122,47 @@ class OpikClient:
                 "error": "Opik not reachable (ensure Opik is running in Docker Desktop)."}
 
     @classmethod
+    def _discover_docker_urls(cls) -> list[str]:
+        """Discover mapped host ports of running local Opik Docker containers (frontend/backend)."""
+        import re
+        import shutil
+        import subprocess
+
+        docker = shutil.which("docker")
+        if not docker:
+            return []
+        try:
+            proc = subprocess.run(
+                [docker, "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+                capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode != 0:
+                return []
+        except Exception:
+            return []
+        found: list[str] = []
+        for line in (proc.stdout or "").splitlines():
+            low = line.lower()
+            if "opik" not in low or ("frontend" not in low and "backend" not in low):
+                continue
+            for m in re.finditer(r":(\d+)->(\d+)/tcp", line):
+                host_port, container_port = m.group(1), m.group(2)
+                if "frontend" in low:
+                    found.insert(0, f"http://127.0.0.1:{host_port}/api")
+                elif container_port in ("8080", "3003"):
+                    found.append(f"http://127.0.0.1:{host_port}")
+        return found
+
+    @classmethod
     def auto_detect(cls, url_override: str | None = None) -> tuple["OpikClient", dict[str, Any]]:
-        """Probe OPIK_URL_OVERRIDE and default local Docker Desktop Opik ports."""
+        """Probe OPIK_URL_OVERRIDE, running Docker Opik containers, and default local ports."""
         candidates: list[str] = []
         if url_override:
             candidates.append(url_override.rstrip("/"))
         env_url = os.environ.get("OPIK_URL_OVERRIDE", "").strip()
         if env_url and env_url.rstrip("/") not in candidates:
             candidates.append(env_url.rstrip("/"))
-        for c in DEFAULT_CANDIDATE_URLS:
+        for c in (*DEFAULT_CANDIDATE_URLS, *cls._discover_docker_urls()):
             if c not in candidates:
                 candidates.append(c)
         last_client = cls(candidates[0])

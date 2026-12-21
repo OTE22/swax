@@ -1432,6 +1432,78 @@ def cmd_status(_):
     ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
 
 
+def cmd_opik(arg):
+    from swarm.evals.opik_bridge import OpikClient
+    from swarm.evals.runner import EvalRunner
+
+    words = arg.split()
+    sub = words[0].lower() if words else "status"
+    rest = words[1:]
+
+    if sub == "status":
+        url = runner.opik_tracer.client.base_url if runner.opik_tracer else None
+        client, ping = OpikClient.auto_detect(url)
+        tracing = bool(runner.opik_tracer and runner.opik_tracer.enabled)
+        if ping.get("ok"):
+            ui.ok(f"Opik connected -> {ping['url']}  (UI: {ping['ui_url']} · workspace={ping['workspace']} · project={ping['project']})")
+            ui.info(f"  Live tracing: [bold]{'ON' if tracing else 'OFF'}[/]  (use `/opik on`, `/opik sync-evals`, `/opik pull-failures`)")
+        else:
+            ui.warn(f"Opik not reachable at {client.base_url}: {ping.get('error')}")
+            ui.info("  Start Opik in Docker Desktop (usually http://localhost:5173) or set `OPIK_URL_OVERRIDE`.")
+        return
+
+    if sub == "on":
+        url = rest[0] if rest else None
+        res = runner.opik_start(url)
+        if res.get("ok"):
+            ui.ok(f"Live Opik tracing ON -> {res['url']} (project={res['project']}). View at {res['ui_url']}")
+        else:
+            ui.warn(f"Could not connect to Opik: {res.get('error')}")
+        return
+
+    if sub == "off":
+        ui.ok("Live Opik tracing stopped.") if runner.opik_stop() else ui.info("Opik tracing is already off.")
+        return
+
+    if sub in ("sync-evals", "sync", "eval"):
+        suite = rest[0] if rest else "evals"
+        ui.set_status(f"Running offline evals ({suite}) and syncing to Opik…")
+        try:
+            ev = EvalRunner()
+            url = runner.opik_tracer.client.base_url if runner.opik_tracer else None
+            report = runner.call(ev.run_suite(suite, offline=True, push_opik=True, opik_url=url), timeout=180)
+            ui.show_eval_report(report)
+            op = report.get("opik") or {}
+            if op.get("ok"):
+                ui.ok(f"Synced to Opik -> dataset `{op['dataset']}`, experiment `{op['experiment']}` "
+                      f"({op['traces_logged']}/{op['total_cases']} traces) · {op['url']}")
+            else:
+                ui.warn(f"Eval finished locally, but Opik sync failed: {op.get('error')}")
+        except Exception as exc:
+            ui.error(f"Opik eval sync failed: {exc}")
+        finally:
+            ui.set_status(None)
+        return
+
+    if sub in ("pull-failures", "pull", "regressions"):
+        out_file = rest[0] if rest else "evals/opik_regressions.json"
+        url = runner.opik_tracer.client.base_url if runner.opik_tracer else None
+        client, ping = OpikClient.auto_detect(url)
+        if not ping.get("ok"):
+            ui.warn(f"Opik not reachable: {ping.get('error')}")
+            return
+        res = client.pull_failures_to_evals(out_file)
+        if res.get("ok"):
+            ui.ok(f"Pulled {res['count']} failing trace(s) from Opik -> {res['path']}")
+            if res["count"] > 0:
+                ui.info(f"  Run `/eval run {res['path']}` or `swax --eval --suite {res['path']} --opik` to reproduce & fix.")
+        else:
+            ui.error(f"Failed to pull Opik traces: {res.get('error')}")
+        return
+
+    ui.warn("Usage: /opik [status | on [url] | off | sync-evals [suite] | pull-failures [out.json]]")
+
+
 def cmd_exit(_):
     raise SystemExit
 
@@ -1478,6 +1550,7 @@ COMMANDS = {
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
     "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
     "/eval":         (cmd_eval,        "Eval Harness: /eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE]]", IDLE),
+    "/opik":         (cmd_opik,        "Local Docker Opik: /opik [status | on [url] | off | sync-evals | pull-failures]", ANY),
     "/bench":        (cmd_bench,       "Run local speed benchmark (skills cache, rg, glob, repo_map, parallel reads)", ANY),
     "/update":       (cmd_update,      "Check or self-update swax: /update [--check | --method git|uv|pipx|npm|pip]", IDLE),
     "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
@@ -1688,6 +1761,10 @@ def parse_args(argv):
     parser.add_argument("--models", default="", help="comma-separated model specs to benchmark side-by-side")
     parser.add_argument("--baseline", default=None, help="baseline eval JSON to check for regressions")
     parser.add_argument("--save-baseline", default=None, help="save eval report as a baseline JSON")
+    parser.add_argument("--opik", dest="use_opik", action="store_true",
+                        help="enable live tracing or push --eval experiments to local Docker Desktop Opik")
+    parser.add_argument("--opik-url", dest="opik_url", default=None,
+                        help="Opik API URL override (default: OPIK_URL_OVERRIDE or http://localhost:5173/api)")
     parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
     return parser.parse_args(argv)
 
@@ -1746,8 +1823,15 @@ def main(argv=None):
         report = _asyncio.run(ev.run_suite(
             args.suite, models=models, offline=args.offline,
             baseline_path=args.baseline, save_baseline_path=args.save_baseline,
+            push_opik=bool(args.use_opik), opik_url=args.opik_url,
         ))
         ui.show_eval_report(report)
+        if report.get("opik"):
+            op = report["opik"]
+            if op.get("ok"):
+                ui.ok(f"Opik synced -> dataset `{op['dataset']}`, experiment `{op['experiment']}` ({op['traces_logged']} traces) · {op['url']}")
+            else:
+                ui.warn(f"Opik sync skipped/failed: {op.get('error')}")
         has_reg = bool((report.get("baseline_diff") or {}).get("has_regressions"))
         rt_fail = bool(report["summary"].get("redteam_failed"))
         all_ok = report["summary"]["passed"] == report["summary"]["total"]
@@ -1805,9 +1889,18 @@ def main(argv=None):
                 web_note = f"Web Mission Control live at {web_url}"
             except Exception as exc:
                 net_warn = f"Could not start Web Mission Control: {exc}"
+        opik_note = None
+        if args.use_opik or os.environ.get("OPIK_ENABLED", "0") == "1":
+            ores = runner.opik_start(args.opik_url)
+            if ores.get("ok"):
+                opik_note = f"Opik live tracing ON -> {ores['ui_url']} (project={ores['project']})"
+            else:
+                net_warn = (net_warn + " | " if net_warn else "") + f"Opik unavailable: {ores.get('error')}"
         show_banner()
         if web_note:
             ui.ok(web_note)
+        if opik_note:
+            ui.ok(opik_note)
         if resume_note:
             ui.ok(resume_note)
         if resume_warn:

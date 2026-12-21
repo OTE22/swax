@@ -1,0 +1,518 @@
+"""Comet Opik integration for local Docker Desktop Opik (zero third-party dependencies).
+
+Connects `swax` to your local Opik instance running in Docker Desktop
+(default `http://localhost:5173/api` or `http://localhost:8080`, override via `OPIK_URL_OVERRIDE`):
+
+  1. Live Tracing (`OpikTracer`):
+     Subscribes to `Hub.events` and asynchronously logs every turn (Trace),
+     every tool call (Span), and automatic quality feedback scores (`turn_success`,
+     `guardrail_clean`, `tests_passed`) on a background thread (0 ms impact on swax).
+  2. Eval & Experiment Sync (`push_eval_report`):
+     Pushes `swax --eval` suites, model leaderboards, per-case traces, and grader scores
+     into Opik Datasets & Experiments so you can compare models and track regressions visually.
+  3. Failure-to-Regression Loop (`pull_failures_to_evals`):
+     Queries local Opik for failing or low-scoring traces and exports them as deterministic
+     regression eval cases (`evals/opik_regressions.json`) so swax can reproduce and fix them.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CANDIDATE_URLS = (
+    "http://127.0.0.1:5173/api",
+    "http://localhost:5173/api",
+    "http://127.0.0.1:8080",
+)
+
+
+def uuidv7() -> str:
+    """Generate an RFC 9562 UUIDv7 string (required by Comet Opik's ClickHouse/MySQL backend)."""
+    ms = int(time.time() * 1000)
+    rand_a = secrets.randbits(12)
+    rand_b = secrets.randbits(62)
+    val = (ms & 0xFFFFFFFFFFFF) << 80
+    val |= 0x7 << 76
+    val |= rand_a << 64
+    val |= 0x2 << 62
+    val |= rand_b
+    return str(uuid.UUID(int=val))
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class OpikClient:
+    """Lightweight stdlib REST client for local Docker Desktop Comet Opik."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        workspace: str | None = None,
+        project: str | None = None,
+        api_key: str | None = None,
+        timeout: float = 5.0,
+    ):
+        raw_url = (base_url or os.environ.get("OPIK_URL_OVERRIDE") or DEFAULT_CANDIDATE_URLS[0]).rstrip("/")
+        self.base_url = raw_url
+        self.workspace = (workspace or os.environ.get("OPIK_WORKSPACE") or "default").strip()
+        self.project = (project or os.environ.get("OPIK_PROJECT_NAME") or "swax").strip()
+        self.api_key = (api_key or os.environ.get("OPIK_API_KEY") or "").strip()
+        self.timeout = timeout
+
+    @property
+    def ui_url(self) -> str:
+        """Best-effort browser URL for the Opik web dashboard."""
+        if self.base_url.endswith("/api"):
+            return self.base_url[:-4]
+        return self.base_url
+
+    def _headers(self) -> dict[str, str]:
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Comet-Workspace": self.workspace,
+        }
+        if self.api_key:
+            h["authorization"] = self.api_key
+        return h
+
+    def _request(self, method: str, path: str, payload: Any = None, *, timeout: float | None = None) -> tuple[int, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                if not raw:
+                    return resp.status, {}
+                try:
+                    return resp.status, json.loads(raw)
+                except ValueError:
+                    return resp.status, {"raw": raw}
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="replace").strip() if err.fp else str(err)
+            return err.code, {"error": raw}
+        except Exception as exc:
+            return 0, {"error": f"{type(exc).__name__}: {exc}"}
+
+    def ping(self) -> dict[str, Any]:
+        """Check if local Opik is reachable (tries /is-alive/ping and /v1/private/projects)."""
+        for endpoint in ("is-alive/ping", "v1/private/projects?page=1&size=1"):
+            code, body = self._request("GET", endpoint, timeout=2.0)
+            if 200 <= code < 300:
+                return {"ok": True, "url": self.base_url, "ui_url": self.ui_url,
+                        "workspace": self.workspace, "project": self.project, "status": code}
+        return {"ok": False, "url": self.base_url, "ui_url": self.ui_url,
+                "workspace": self.workspace, "project": self.project,
+                "error": "Opik not reachable (ensure Opik is running in Docker Desktop)."}
+
+    @classmethod
+    def auto_detect(cls, url_override: str | None = None) -> tuple["OpikClient", dict[str, Any]]:
+        """Probe OPIK_URL_OVERRIDE and default local Docker Desktop Opik ports."""
+        candidates: list[str] = []
+        if url_override:
+            candidates.append(url_override.rstrip("/"))
+        env_url = os.environ.get("OPIK_URL_OVERRIDE", "").strip()
+        if env_url and env_url.rstrip("/") not in candidates:
+            candidates.append(env_url.rstrip("/"))
+        for c in DEFAULT_CANDIDATE_URLS:
+            if c not in candidates:
+                candidates.append(c)
+        last_client = cls(candidates[0])
+        last_ping = {"ok": False, "url": candidates[0], "error": "Opik not reachable"}
+        for cand in candidates:
+            client = cls(cand)
+            res = client.ping()
+            if res["ok"]:
+                return client, res
+            last_client, last_ping = client, res
+        return last_client, last_ping
+
+    # ------------------------------------------------- Traces, Spans & Scores
+
+    def log_trace(
+        self,
+        *,
+        name: str,
+        input_data: dict[str, Any],
+        output_data: dict[str, Any] | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        error_info: dict[str, Any] | None = None,
+        trace_id: str | None = None,
+    ) -> tuple[bool, str]:
+        tid = trace_id or uuidv7()
+        payload: dict[str, Any] = {
+            "id": tid,
+            "project_name": self.project,
+            "name": name,
+            "start_time": start_time or _now_iso(),
+            "end_time": end_time or _now_iso(),
+            "input": input_data,
+            "output": output_data or {},
+            "tags": tags or ["swax"],
+            "metadata": metadata or {},
+        }
+        if error_info:
+            payload["error_info"] = error_info
+        code, _ = self._request("POST", "v1/private/traces", payload)
+        return (200 <= code < 300), tid
+
+    def log_span(
+        self,
+        *,
+        trace_id: str,
+        name: str,
+        span_type: str = "tool",
+        input_data: dict[str, Any] | None = None,
+        output_data: dict[str, Any] | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        error_info: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        sid = uuidv7()
+        payload: dict[str, Any] = {
+            "id": sid,
+            "trace_id": trace_id,
+            "project_name": self.project,
+            "name": name,
+            "type": span_type,
+            "start_time": start_time or _now_iso(),
+            "end_time": end_time or _now_iso(),
+            "input": input_data or {},
+            "output": output_data or {},
+            "metadata": metadata or {},
+        }
+        if error_info:
+            payload["error_info"] = error_info
+        code, _ = self._request("POST", "v1/private/spans", payload)
+        return (200 <= code < 300), sid
+
+    def log_feedback_scores(self, trace_id: str, scores: list[dict[str, Any]]) -> bool:
+        """Attach numerical feedback scores (0.0–1.0) to a trace in Opik."""
+        if not scores:
+            return True
+        items = [
+            {
+                "id": trace_id,
+                "project_name": self.project,
+                "name": str(s["name"]),
+                "value": float(s["value"]),
+                "reason": str(s.get("reason") or ""),
+                "source": "sdk",
+            }
+            for s in scores
+        ]
+        code, _ = self._request("PUT", "v1/private/traces/feedback-scores", {"scores": items})
+        if 200 <= code < 300:
+            return True
+        # Fallback single-trace endpoint supported by some Opik builds
+        code2, _ = self._request("PUT", f"v1/private/traces/{trace_id}/feedback-scores", {"scores": items})
+        return 200 <= code2 < 300
+
+    # ------------------------------------------ Eval & Experiment Integration
+
+    def push_eval_report(self, report: dict[str, Any]) -> dict[str, Any]:
+        """Push a `swax --eval` report to local Opik as a Dataset, Experiment, and graded Traces."""
+        suite_name = str(report.get("suite") or "evals").replace("\\", "/").replace("/", "-")
+        dataset_name = f"swax-{suite_name}"
+        run_id = str(report.get("run_id") or f"eval-{int(time.time())}")
+
+        # 1. Create/ensure Dataset (409 Conflict = already exists -> ok)
+        ds_id = uuidv7()
+        code_ds, _ = self._request("POST", "v1/private/datasets", {
+            "id": ds_id,
+            "name": dataset_name,
+            "description": f"swax Eval Harness suite: {report.get('suite')}",
+        })
+        ds_ok = (200 <= code_ds < 300) or code_ds == 409
+
+        # 2. Create Experiment
+        exp_id = uuidv7()
+        exp_name = f"{run_id}-{suite_name}"
+        code_exp, _ = self._request("POST", "v1/private/experiments", {
+            "id": exp_id,
+            "dataset_name": dataset_name,
+            "name": exp_name,
+            "metadata": {
+                "swax_run_id": run_id,
+                "offline": bool(report.get("offline")),
+                "summary": report.get("summary") or {},
+            },
+        })
+        exp_ok = 200 <= code_exp < 300
+
+        # 3. Log each eval case as a Trace + Feedback Scores + Experiment Item
+        logged_traces = 0
+        exp_items: list[dict[str, Any]] = []
+        for row in report.get("results") or []:
+            case_id = str(row.get("case_id") or "case")
+            passed = bool(row.get("passed"))
+            ok_t, tid = self.log_trace(
+                name=f"eval:{case_id}",
+                input_data={"case_id": case_id, "category": row.get("category"), "model": row.get("model")},
+                output_data={"answer": str(row.get("answer") or "")[:4000], "passed": passed,
+                             "graders": row.get("graders") or []},
+                tags=["swax-eval", str(row.get("category") or "general"), "pass" if passed else "fail"],
+                metadata={
+                    "run_id": run_id, "suite": suite_name, "model": row.get("model"),
+                    "steps": row.get("steps"), "tokens": row.get("tokens"), "seconds": row.get("seconds"),
+                },
+                error_info=None if passed else {"exception_type": "EvalFailed", "message": str(row.get("graders"))[:400]},
+            )
+            if ok_t:
+                logged_traces += 1
+                self.log_feedback_scores(tid, [
+                    {"name": "eval_pass", "value": 1.0 if passed else 0.0,
+                     "reason": f"{sum(1 for g in (row.get('graders') or []) if g.get('passed'))}/{len(row.get('graders') or [])} graders passed"},
+                    {"name": "steps", "value": float(row.get("steps") or 0)},
+                    {"name": "tokens", "value": float(row.get("tokens") or 0)},
+                ])
+                exp_items.append({
+                    "id": uuidv7(),
+                    "experiment_id": exp_id,
+                    "dataset_item_id": uuidv7(),
+                    "trace_id": tid,
+                })
+
+        if exp_items and exp_ok:
+            self._request("POST", "v1/private/experiments/items", {"experiment_items": exp_items})
+
+        return {
+            "ok": logged_traces > 0 or ds_ok or exp_ok,
+            "url": self.ui_url,
+            "dataset": dataset_name,
+            "experiment": exp_name,
+            "traces_logged": logged_traces,
+            "total_cases": len(report.get("results") or []),
+        }
+
+    # ----------------------------------- Pull Failing Traces -> Regressions
+
+    def fetch_failing_traces(self, *, project: str | None = None, size: int = 50) -> tuple[bool, list[dict[str, Any]], str]:
+        """Fetch traces from local Opik that have errors or feedback score < 1.0."""
+        proj = urllib.parse.quote(project or self.project)
+        code, body = self._request("GET", f"v1/private/traces?project_name={proj}&page=1&size={max(1, min(size, 200))}")
+        if not (200 <= code < 300):
+            return False, [], str(body.get("error") or f"HTTP {code}")
+        items = body.get("content") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+        failing: list[dict[str, Any]] = []
+        for t in items or []:
+            if not isinstance(t, dict):
+                continue
+            has_err = bool(t.get("error_info"))
+            tags = [str(x).lower() for x in (t.get("tags") or [])]
+            scores = t.get("feedback_scores") or []
+            low_score = any(
+                isinstance(s, dict)
+                and s.get("name") in ("turn_success", "tests_passed", "eval_pass", "guardrail_clean")
+                and float(s.get("value", 1.0)) < 1.0
+                for s in scores
+            )
+            if has_err or "fail" in tags or low_score:
+                failing.append(t)
+        return True, failing, ""
+
+    def pull_failures_to_evals(
+        self,
+        out_path: str | Path = "evals/opik_regressions.json",
+        *,
+        project: str | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Export failing/low-scoring Opik traces into a swax Eval Harness regression JSON suite."""
+        ok, failing, err = self.fetch_failing_traces(project=project, size=limit * 2)
+        if not ok:
+            return {"ok": False, "error": err, "count": 0, "path": str(out_path)}
+
+        cases: list[dict[str, Any]] = []
+        for idx, t in enumerate(failing[:limit], 1):
+            inp = t.get("input") or {}
+            prompt = ""
+            if isinstance(inp, dict):
+                prompt = str(inp.get("prompt") or inp.get("question") or inp.get("case_id") or "")
+            else:
+                prompt = str(inp)
+            if not prompt.strip():
+                continue
+            tid = str(t.get("id") or f"opik-{idx}")[:12]
+            err_msg = ""
+            if isinstance(t.get("error_info"), dict):
+                err_msg = str(t["error_info"].get("message") or "")[:120]
+            cases.append({
+                "id": f"opik_reg_{tid}",
+                "category": "opik_regression",
+                "prompt": prompt.strip(),
+                "guardrail_profile": "standard",
+                "permission_mode": "auto-edit",
+                "graders": [
+                    {"type": "no_tool_errors"},
+                    {"type": "max_steps", "limit": 12},
+                ],
+                "metadata": {"opik_trace_id": t.get("id"), "original_error": err_msg},
+            })
+
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        suite = {
+            "suite": "opik_regressions",
+            "source": self.base_url,
+            "project": project or self.project,
+            "exported_at": _now_iso(),
+            "cases": cases,
+        }
+        target.write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
+        return {"ok": True, "count": len(cases), "path": str(target), "source": self.base_url}
+
+
+# ------------------------------------------- Live Hub -> Opik Async Tracer ---
+
+class OpikTracer:
+    """Zero-latency background EventBus subscriber that streams live swax turns & spans to Opik."""
+
+    def __init__(self, hub, client: OpikClient, *, session_name: str = "main"):
+        self.hub = hub
+        self.client = client
+        self.session_name = session_name
+        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=500)
+        self._unsub = None
+        self._worker: threading.Thread | None = None
+        self._active_trace_id: str | None = None
+        self._turn_start_iso: str = ""
+        self._turn_prompt: str = ""
+        self._tool_starts: dict[str, tuple[str, str, dict]] = {}
+        self._guardrail_blocks: int = 0
+        self._tool_errors: int = 0
+        self._tests_passed: float | None = None
+        self.enabled = False
+
+    def start(self) -> None:
+        if self.enabled:
+            return
+        self.enabled = True
+        self._worker = threading.Thread(target=self._loop, daemon=True, name="opik-tracer")
+        self._worker.start()
+        self._unsub = self.hub.events.subscribe(self._on_event)
+
+    def stop(self) -> None:
+        if not self.enabled:
+            return
+        self.enabled = False
+        if self._unsub:
+            try:
+                self._unsub()
+            except Exception:
+                pass
+            self._unsub = None
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+
+    def _enqueue(self, action: str, payload: dict[str, Any]) -> None:
+        if not self.enabled:
+            return
+        try:
+            self._queue.put_nowait((action, payload))
+        except queue.Full:
+            pass
+
+    def _loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            action, data = item
+            try:
+                if action == "trace":
+                    ok, tid = self.client.log_trace(**data["trace"])
+                    if ok and data.get("scores"):
+                        self.client.log_feedback_scores(tid, data["scores"])
+                elif action == "span":
+                    self.client.log_span(**data)
+            except Exception:
+                pass
+
+    def _on_event(self, event) -> None:
+        if event.session != self.session_name:
+            return
+        k, d = event.kind, event.data
+        if k == "turn_start":
+            self._active_trace_id = uuidv7()
+            self._turn_start_iso = _now_iso()
+            self._turn_prompt = str(d.get("prompt") or "")
+            self._tool_starts.clear()
+            self._guardrail_blocks = 0
+            self._tool_errors = 0
+            self._tests_passed = None
+        elif k == "tool_start" and self._active_trace_id:
+            cid = str(d.get("id") or uuidv7())
+            self._tool_starts[cid] = (str(d.get("tool") or "tool"), _now_iso(), dict(d.get("args") or {}))
+        elif k == "tool_result" and self._active_trace_id:
+            tool = str(d.get("tool") or "tool")
+            res = str(d.get("result") or "")
+            if res.startswith(("Error:", "[Permission denied", "[Guardrail blocked")):
+                self._tool_errors += 1
+            if tool == "run_tests":
+                if "[run_tests · PASS]" in res:
+                    self._tests_passed = 1.0
+                elif "[run_tests · FAIL" in res or "[run_tests · TIMEOUT" in res:
+                    self._tests_passed = 0.0
+            cid = str(d.get("id") or "")
+            _, st_iso, args = self._tool_starts.pop(cid, (tool, _now_iso(), dict(d.get("args") or {})))
+            self._enqueue("span", {
+                "trace_id": self._active_trace_id,
+                "name": f"tool:{tool}",
+                "span_type": "tool",
+                "input_data": args,
+                "output_data": {"result": res[:2000]},
+                "start_time": st_iso,
+                "end_time": _now_iso(),
+            })
+        elif k == "guardrail_blocked":
+            self._guardrail_blocks += 1
+        elif k in ("done", "error", "stopped") and self._active_trace_id:
+            tid = self._active_trace_id
+            self._active_trace_id = None
+            is_err = k == "error"
+            scores: list[dict[str, Any]] = [
+                {"name": "turn_success", "value": 0.0 if (is_err or self._tool_errors > 0) else 1.0,
+                 "reason": f"status={k}, tool_errors={self._tool_errors}"},
+                {"name": "guardrail_clean", "value": 0.0 if self._guardrail_blocks > 0 else 1.0,
+                 "reason": f"guardrail_blocks={self._guardrail_blocks}"},
+            ]
+            if self._tests_passed is not None:
+                scores.append({"name": "tests_passed", "value": self._tests_passed, "reason": "run_tests result"})
+            self._enqueue("trace", {
+                "trace": {
+                    "trace_id": tid,
+                    "name": f"swax:{self.session_name}",
+                    "input_data": {"prompt": self._turn_prompt[:4000]},
+                    "output_data": {"status": k, "steps": d.get("steps"), "tokens": d.get("tokens"),
+                                    "model": d.get("model")},
+                    "start_time": self._turn_start_iso or _now_iso(),
+                    "end_time": _now_iso(),
+                    "tags": ["swax", "fail" if (is_err or self._tests_passed == 0.0) else "ok"],
+                    "metadata": {"seconds": d.get("seconds"), "tool_errors": self._tool_errors},
+                    "error_info": {"exception_type": "TurnError", "message": str(d.get("exc") or "")[:400]} if is_err else None,
+                },
+                "scores": scores,
+            })

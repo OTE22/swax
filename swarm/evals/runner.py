@@ -319,6 +319,8 @@ class EvalRunner:
         category: str = "",
         baseline_path: str | Path | None = None,
         save_baseline_path: str | Path | None = None,
+        push_opik: bool = False,
+        opik_url: str | None = None,
     ) -> dict[str, Any]:
         suite_name, cases = load_suite(suite_path)
         if category:
@@ -389,5 +391,13 @@ class EvalRunner:
             bp.parent.mkdir(parents=True, exist_ok=True)
             bp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
             report["baseline_saved"] = str(bp)
+
+        if push_opik or os.environ.get("OPIK_ENABLED", "0") == "1":
+            from swarm.evals.opik_bridge import OpikClient
+            client, ping_res = OpikClient.auto_detect(opik_url)
+            if ping_res.get("ok"):
+                report["opik"] = client.push_eval_report(report)
+            else:
+                report["opik"] = {"ok": False, "error": ping_res.get("error", "Opik not reachable"), "url": client.base_url}
 
         return report

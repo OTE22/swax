@@ -549,6 +549,25 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "Alias: `/guard`. Customize per-project rules in `.agent/guardrails.json` or globally in `~/.swax/guardrails.json`. Startup flag: `swax --guardrails strict`.",
     },
+    "/opik": {
+        "summary": "Connect `swax` to your local Comet Opik instance in Docker Desktop for live turn/tool tracing, Eval Harness experiment tracking, and pulling failing traces back into regression suites.",
+        "usage": "/opik [status | on [url] | off | sync-evals [suite] | pull-failures [out.json]]",
+        "options": [
+            ("status", "Ping local Docker Opik (`http://localhost:5173/api` or `http://localhost:8080`) and show tracing state."),
+            ("on [url]", "Enable zero-latency async live tracing of turns, tool spans, and `run_tests`/guardrail feedback scores."),
+            ("off", "Disable live Opik tracing."),
+            ("sync-evals [suite]", "Run the Eval Harness suite and push the Dataset, Experiment, traces, and grader scores to Opik."),
+            ("pull-failures [out.json]", "Fetch failing or low-scoring traces from Opik and export them to `evals/opik_regressions.json` so swax can reproduce and fix them."),
+        ],
+        "examples": [
+            ("/opik", "Check if your Docker Desktop Opik instance is reachable."),
+            ("/opik on", "Start streaming live session traces & tool spans to Opik."),
+            ("/opik sync-evals evals", "Push eval suite results and model scores into Opik Experiments."),
+            ("/opik pull-failures", "Export failing Opik traces into `evals/opik_regressions.json` for regression testing."),
+            ("swax --eval --offline --suite evals --opik", "Run CI evals and log the experiment directly to Opik."),
+        ],
+        "tips": "Set `OPIK_URL_OVERRIDE=http://localhost:5173/api`, `OPIK_PROJECT_NAME=swax`, or `OPIK_ENABLED=1` in `.env`.",
+    },
     "/eval": {
         "summary": "Run the swax Eval Harness (coding benchmarks, guardrail red-team suites, regression suites, baseline diffing, and multi-model leaderboards).",
         "usage": "/eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE] [--save-baseline FILE]]",

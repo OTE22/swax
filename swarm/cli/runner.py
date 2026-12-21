@@ -51,6 +51,7 @@ class Runner:
         self.session_id: str | None = None
         self.checkpoints = CheckpointManager(Path.cwd())
         self.web_cockpit: Any = None
+        self.opik_tracer: Any = None
 
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
@@ -111,6 +112,12 @@ class Runner:
                 pass
 
     def close(self) -> None:
+        if getattr(self, "opik_tracer", None) is not None:
+            try:
+                self.opik_tracer.stop()
+            except Exception:
+                pass
+            self.opik_tracer = None
         if getattr(self, "recorder", None) is not None:
             try:
                 self.recorder.close()
@@ -142,6 +149,26 @@ class Runner:
             return False
         self.call(self.web_cockpit.close(), timeout=5)
         self.web_cockpit = None
+        return True
+
+    def opik_start(self, url: str | None = None) -> dict:
+        from swarm.evals.opik_bridge import OpikClient, OpikTracer
+        if self.opik_tracer is not None:
+            self.opik_tracer.stop()
+            self.opik_tracer = None
+        client, ping = OpikClient.auto_detect(url)
+        if not ping.get("ok"):
+            return ping
+        tracer = OpikTracer(self.hub, client, session_name=SESSION)
+        tracer.start()
+        self.opik_tracer = tracer
+        return {**ping, "tracing": True}
+
+    def opik_stop(self) -> bool:
+        if self.opik_tracer is None:
+            return False
+        self.opik_tracer.stop()
+        self.opik_tracer = None
         return True
 
     # ----------------------------------------------------------------- events

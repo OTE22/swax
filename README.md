@@ -30,12 +30,13 @@ uv run pytest                                           # run full offline test 
 
 ## Global Installation (Any CLI, Any OS)
 
-Install `swax` globally so it works from **any folder on your PC** (just like `claude`):
+Install `swax` globally so it works from **any folder on any machine** (just like `claude`). It needs **Python 3.11+**, and `uv` downloads a suitable Python by itself. Nothing depends on where swax is installed: each machine keeps its own settings in `~/.swax/` (override the location with `SWAX_HOME`), and each project is simply the folder you run `swax` in. Check the installed version with `swax --version`.
 
 **Option 1 — `npm` (Node.js ≥ 18):**
 ```powershell
-npm install -g github:OTE22/swax
+npm install -g @ote22/swax
 ```
+On install it sets up swax's own Python environment with `uv` (or with a system Python 3.11+ if `uv` is missing). Update later with `npm install -g @ote22/swax@latest` or `/update`. To install the latest commit from GitHub instead: `npm install -g github:OTE22/swax`.
 
 **Option 2 — `uv` or `pipx` (Recommended Python CLI install):**
 ```powershell
@@ -69,7 +70,10 @@ Both run as searchable inline pickers: type to filter, `↑/↓` to move, `Enter
 - If a model you choose has no key yet, swax asks for one first. On a fresh install, `swax` opens `/connect` automatically.
 - Keys are saved to `~/.swax/auth.json` (`0600`) and are never shown on screen. Your chosen model becomes the default in `~/.swax/config.json`, so `swax` works from every folder without a `.env` file.
 
-You can also still use `.env` or environment variables (which override saved keys):
+You can also use environment variables or `.env` files. Real environment variables win over both files, and keys from any of them override saved keys:
+1. the project's `.env`, the nearest one from the folder you run `swax` in, searching upward;
+2. `~/.swax/.env`, machine-wide settings used in every folder.
+
 
 | Model spec | Provider | Required env var |
 |---|---|---|
@@ -92,7 +96,7 @@ You can also still use `.env` or environment variables (which override saved key
 
 ```text
 main.py                        Entry point
-package.json / bin/swax.js     Global npm CLI wrapper (`npm install -g github:OTE22/swax`)
+package.json / bin/swax.js     Global npm CLI wrapper (`npm install -g @ote22/swax`)
 scripts/                       install.ps1, install.sh, npm-postinstall.js
 .github/workflows/ci.yml       GitHub Actions CI (pytest + offline Eval Harness on Ubuntu & Windows)
 evals/
@@ -344,6 +348,16 @@ Configure global (`~/.swax/mcp.json`) or project (`.agent/mcp.json`) MCP servers
 ```
 
 Manage live mid-session without restarting via `/mcp`, `/mcp add <name> <url|cmd...>`, `/mcp reconnect <name>`, `/mcp remove <name>`, and `/mcp reload`.
+
+---
+
+## Releasing to npm
+
+1. Bump `version` in **both** `package.json` and `pyproject.toml` (a test fails if they differ), then commit.
+2. Tag and push: `git tag v0.1.3 && git push origin v0.1.3`.
+3. [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml) checks the tag matches the version, runs the tests and offline evals, installs the packed package globally as a smoke test, and publishes `@ote22/swax` with provenance.
+
+Auth: set up npm trusted publishing (npmjs.com → `@ote22/swax` → Settings → Trusted Publisher → GitHub Actions, repo `OTE22/swax`, workflow `publish-npm.yml`), or add an `NPM_TOKEN` repo secret. The very first version must be published by hand with `npm publish`, because trusted publishing can only be configured for a package that already exists.
 
 ---
 

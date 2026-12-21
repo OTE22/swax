@@ -20,7 +20,7 @@ import os
 import re
 import weakref
 
-from dotenv import load_dotenv
+from swarm.paths import load_env as load_dotenv   # project .env from the cwd, then ~/.swax/.env
 
 ALIASES = {
     "free": "openrouter:openrouter/free",                          # auto-routes to active free OpenRouter model
@@ -125,7 +125,7 @@ def make_model(spec: str):
         from pydantic_ai.providers.openrouter import OpenRouterProvider
         return OpenAIChatModel(model, provider=OpenRouterProvider(
             api_key=_key(provider, "OPENROUTER_API_KEY", "API_KEY"),
-            app_title="swarm-of-agent",
+            app_title="swax",
             **extra))
     if provider == "openai":
         from pydantic_ai.providers.openai import OpenAIProvider

@@ -12,7 +12,7 @@ function tryRun(cmd, args) {
   return !res.error && res.status === 0;
 }
 
-// Prefer `uv sync --no-dev` (fast, manages Python 3.14 automatically)
+// Prefer `uv sync --no-dev` (fast, downloads a suitable Python automatically)
 if (tryRun("uv", ["sync", "--no-dev"])) {
   process.exit(0);
 }
@@ -29,6 +29,6 @@ if (tryRun(py, ["-m", "venv", ".venv"]) && tryRun(venvPip, ["install", "-e", "."
 
 console.warn(
   "swax postinstall: could not auto-create Python .venv (install `uv` from https://docs.astral.sh/uv/ " +
-  "or Python 3.14+, then run `uv tool install git+https://github.com/OTE22/swax.git`)."
+  "or Python 3.11+, then run `uv tool install git+https://github.com/OTE22/swax.git`)."
 );
 process.exit(0);

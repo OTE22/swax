@@ -1,0 +1,65 @@
+name: Publish to npm
+
+# Release: bump "version" in package.json AND pyproject.toml (same number), commit, then
+#   git tag v0.1.3 && git push origin v0.1.3
+# This workflow tests, checks the versions match the tag, and publishes @ote22/swax.
+#
+# Auth, either one:
+#   - npm trusted publishing (recommended, no token): on npmjs.com open @ote22/swax ->
+#     Settings -> Trusted Publisher -> GitHub Actions, repo OTE22/swax, workflow publish-npm.yml
+#   - or a repo secret NPM_TOKEN (an npm "Automation"/granular token with publish rights)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write          # trusted publishing + provenance
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Versions match the tag
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          py=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          echo "package.json=$pkg pyproject.toml=$py ref=$GITHUB_REF_NAME"
+          test "$pkg" = "$py" || { echo "::error::package.json and pyproject.toml versions differ"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            test "v$pkg" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME does not match version $pkg"; exit 1; }
+          fi
+
+      - name: Tests and offline evals
+        env:
+          INCLUDE_HOME_SKILLS: "0"
+        run: |
+          uv sync --frozen || uv sync
+          uv run pytest -q
+          uv run swax --eval --offline --suite evals
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"          # npm 11.5+ for trusted publishing
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install the packed package globally and run it
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          npm install -g "$RUNNER_TEMP"/ote22-swax-*.tgz
+          cd "$RUNNER_TEMP"
+          SWAX_HOME="$RUNNER_TEMP/home" swax --version
+          test "$(SWAX_HOME="$RUNNER_TEMP/home" swax test -p ok)" = "ok"
+
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}   # empty is fine with trusted publishing
+        run: npm publish --provenance --access public

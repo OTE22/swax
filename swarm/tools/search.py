@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 from fnmatch import fnmatch
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".ego",
@@ -229,6 +230,41 @@ def _n(count, word):
     return f"{count} {word}" + ("" if count == 1 else ("es" if word.endswith("ch") else "s"))
 
 
+@lru_cache(maxsize=256)
+def _glob_regex(pattern: str) -> re.Pattern:
+    """A glob as a regex with PurePath.full_match semantics ('**' = zero or more folders)."""
+    parts = [p for p in pattern.split("/") if p not in ("", ".")]
+    out = []
+    for i, seg in enumerate(parts):
+        last = i == len(parts) - 1
+        if seg == "**":
+            out.append(".*" if last else "(?:[^/]+/)*")
+            continue
+        rx, j = "", 0
+        while j < len(seg):
+            c = seg[j]
+            if c == "*":
+                rx += "[^/]*"
+            elif c == "?":
+                rx += "[^/]"
+            elif c == "[" and (k := seg.find("]", j + 2 if seg[j + 1:j + 2] in ("!", "]") else j + 1)) != -1:
+                body = seg[j + 1:k]
+                rx += "[" + ("^" + body[1:] if body.startswith("!") else body).replace("\\", "\\\\") + "]"
+                j = k
+            else:
+                rx += re.escape(c)
+            j += 1
+        out.append(rx + ("" if last else "/"))
+    return re.compile("".join(out), re.DOTALL)
+
+
+def _full_match(rel: PurePosixPath, pattern: str) -> bool:
+    """PurePath.full_match, which only exists on Python 3.13+."""
+    if hasattr(rel, "full_match"):
+        return rel.full_match(pattern)
+    return _glob_regex(pattern).fullmatch(rel.as_posix()) is not None
+
+
 def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     """Find files by name pattern. '*.py' = this folder only, '**/*.py' = all subfolders."""
     root = workspace.current().path(path)
@@ -239,7 +275,7 @@ def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     matches = []
     for file, entry in _walk_entries(root):
         rel = PurePosixPath(file.relative_to(root).as_posix())
-        if rel.full_match(pattern) or ("/" not in pattern and "**" in pattern and fnmatch(rel.name, pattern.replace("**", "*"))):
+        if _full_match(rel, pattern) or ("/" not in pattern and "**" in pattern and fnmatch(rel.name, pattern.replace("**", "*"))):
             try:
                 st = entry.stat(follow_symlinks=False) if entry is not None else file.stat()
                 matches.append((st.st_mtime, _rel(file)))

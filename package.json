@@ -1,5 +1,5 @@
 {
-  "name": "swax-cli",
+  "name": "@ote22/swax",
   "version": "0.1.2",
   "description": "Production terminal coding agent with parallel swarms, multi-backend sandboxing, 6-layer AI guardrails, ACP v1, Eval Harness, and E2EE PoPV developer network",
   "bin": {
@@ -36,5 +36,17 @@
   "license": "MIT",
   "engines": {
     "node": ">=18.0.0"
-  }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/OTE22/swax#readme",
+  "bugs": {
+    "url": "https://github.com/OTE22/swax/issues"
+  },
+  "os": [
+    "win32",
+    "darwin",
+    "linux"
+  ]
 }

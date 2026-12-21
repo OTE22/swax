@@ -1707,6 +1707,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
     parser.add_argument("model", nargs="?", default=None,
                         help="super-vl (default), ultra, openai:<model>, anthropic:<model>, ollama:<model>, compat:<model>, test")
+    from swarm.updater import package_version
+    parser.add_argument("-V", "--version", action="version", version=f"swax {package_version()}")
     parser.add_argument("--setup", "--login", dest="run_setup", action="store_true",
                         help="open the interactive provider, Free/Paid model & API key setup wizard")
     parser.add_argument("-p", "--print", dest="print_prompt", nargs="?", const="", default=None, metavar="QUESTION",

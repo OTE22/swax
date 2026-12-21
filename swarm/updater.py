@@ -4,7 +4,7 @@ Supports all installation methods cleanly:
   - git  : editable/local git clone (`git pull --ff-only origin main` + `uv sync` if available)
   - uv   : `uv tool install --force --upgrade git+https://github.com/OTE22/swax.git`
   - pipx : `pipx install --force git+https://github.com/OTE22/swax.git`
-  - npm  : `npm install -g github:OTE22/swax`
+  - npm  : `npm install -g @ote22/swax@latest`
   - pip  : `python -m pip install --upgrade git+https://github.com/OTE22/swax.git`
 """
 
@@ -21,6 +21,7 @@ from typing import Any
 
 REPO_SLUG = "OTE22/swax"
 REPO_HTTPS = f"https://github.com/{REPO_SLUG}.git"
+NPM_PACKAGE = "@ote22/swax"
 VALID_METHODS = ("auto", "git", "uv", "pipx", "npm", "pip")
 
 
@@ -29,10 +30,12 @@ def _package_root() -> Path:
 
 
 def package_version() -> str:
-    try:
-        return _metadata.version("swarm-of-agent")
-    except Exception:
-        return "0.1.0"
+    for name in ("swax", "swarm-of-agent"):          # the distribution was renamed to swax
+        try:
+            return _metadata.version(name)
+        except Exception:
+            continue
+    return "0.1.0"
 
 
 def detect_install_method(repo_root: Path | None = None, *, which_fn=shutil.which) -> str:
@@ -41,6 +44,8 @@ def detect_install_method(repo_root: Path | None = None, *, which_fn=shutil.whic
     if (root / ".git").exists():
         return "git"
     exe_lower = str(Path(sys.executable).resolve()).lower()
+    if "node_modules" in str(root).lower() or "node_modules" in exe_lower:
+        return "npm"                               # the npm wrapper's own .venv
     if "uv" in exe_lower and "tools" in exe_lower and which_fn("uv"):
         return "uv"
     if "pipx" in exe_lower and which_fn("pipx"):
@@ -182,7 +187,7 @@ def build_update_commands(method: str, *, which_fn=shutil.which) -> list[list[st
     if method == "pipx":
         return [["pipx", "install", "--force", f"git+{REPO_HTTPS}"]]
     if method == "npm":
-        return [["npm", "install", "-g", f"github:{REPO_SLUG}"]]
+        return [["npm", "install", "-g", f"{NPM_PACKAGE}@latest"]]
     if method == "pip":
         return [[sys.executable, "-m", "pip", "install", "--upgrade", f"git+{REPO_HTTPS}"]]
     raise ValueError(f"Unknown update method {method!r}; choose from {', '.join(VALID_METHODS)}")

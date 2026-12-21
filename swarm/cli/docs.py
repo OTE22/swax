@@ -680,7 +680,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "examples": [
             ("/update --check", "Check whether a newer version of swax is available."),
             ("/update", "Self-update swax using the detected installation method."),
-            ("/update --method npm", "Upgrade a global npm installation (`npm install -g github:OTE22/swax`)."),
+            ("/update --method npm", "Upgrade a global npm installation (`npm install -g @ote22/swax@latest`)."),
             ("swax --update", "Run the self-updater directly from your terminal shell."),
         ],
         "tips": "Alias: `/upgrade`. Restart swax after updating to load the new code.",

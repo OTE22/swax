@@ -8,12 +8,15 @@ on:
 
 jobs:
   test-and-eval:
-    name: Pytest + Eval Harness (${{ matrix.os }})
+    name: Pytest + Eval Harness (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.14"]          # oldest supported and newest
+    env:
+      UV_PYTHON: ${{ matrix.python }}     # overrides the 3.14 dev pin in .python-version
 
     steps:
       - name: Checkout
@@ -24,8 +27,8 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.14
-        run: uv python install 3.14
+      - name: Set up Python ${{ matrix.python }}
+        run: uv python install ${{ matrix.python }}
 
       - name: Sync dependencies
         run: uv sync --frozen || uv sync
@@ -34,6 +37,18 @@ jobs:
         env:
           INCLUDE_HOME_SKILLS: "0"
         run: uv run pytest -q
+
+      - name: Install the built wheel and run it outside the repo
+        shell: bash
+        run: |
+          uv build --wheel -o dist
+          uv venv ../portable-venv
+          uv pip install --python ../portable-venv dist/*.whl
+          mkdir -p ../elsewhere && cd ../elsewhere
+          if [ -x ../portable-venv/Scripts/swax.exe ]; then SWAX=../portable-venv/Scripts/swax.exe; else SWAX=../portable-venv/bin/swax; fi
+          export SWAX_HOME="$PWD/home"
+          "$SWAX" --version
+          test "$("$SWAX" test -p "ok")" = "ok"
 
       - name: Run offline Eval Harness & Guardrail Red-Team gate
         env:

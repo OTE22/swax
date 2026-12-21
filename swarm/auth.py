@@ -293,10 +293,10 @@ def provider_is_configured(provider_id: str) -> bool:
 
 def has_credentials_for(spec: str) -> bool:
     """Return True if `make_model(spec)` has the required API key/config available."""
-    from dotenv import load_dotenv
+    from swarm.paths import load_env
     from swarm.providers import resolve
 
-    load_dotenv()
+    load_env()
     apply_saved_auth_to_env()
     try:
         provider, _ = resolve(spec)

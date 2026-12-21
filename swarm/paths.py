@@ -24,6 +24,25 @@ from pathlib import Path
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 
+def load_env() -> None:
+    """Load `.env` settings without depending on where swax is installed.
+
+    Order (first one wins, real environment variables always beat both):
+      1. the project's `.env`: the nearest one from the current folder upward
+      2. `~/.swax/.env`: machine-wide settings for every folder
+    python-dotenv's bare `load_dotenv()` searches from the *caller's file*, i.e. swax's
+    own install folder, so it never sees the project you run swax in.
+    """
+    import dotenv
+
+    project = dotenv.find_dotenv(usecwd=True)
+    if project:
+        dotenv.load_dotenv(project, override=False)
+    global_env = swax_home() / ".env"
+    if global_env.is_file():
+        dotenv.load_dotenv(global_env, override=False)
+
+
 def swax_home() -> Path:
     """Global swax home directory on this PC (override with SWAX_HOME for tests/CI)."""
     override = os.environ.get("SWAX_HOME", "").strip()

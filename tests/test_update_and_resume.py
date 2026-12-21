@@ -28,7 +28,7 @@ def test_updater_detects_install_method_and_builds_commands(tmp_path):
     plain_dir = tmp_path / "no-git"
     plain_dir.mkdir()
     assert updater.detect_install_method(plain_dir, which_fn=lambda n: "/usr/bin/npm" if n == "npm" else None) == "npm"
-    assert updater.build_update_commands("npm") == [["npm", "install", "-g", "github:OTE22/swax"]]
+    assert updater.build_update_commands("npm") == [["npm", "install", "-g", "@ote22/swax@latest"]]
     assert updater.build_update_commands("uv") == [["uv", "tool", "install", "--force", "--upgrade", "git+https://github.com/OTE22/swax.git"]]
 
 

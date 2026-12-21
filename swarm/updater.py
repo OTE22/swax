@@ -241,11 +241,11 @@ def run_update(
     }
 
 
-def print_update_result(res: dict[str, Any]) -> None:
+def print_update_result(res: dict[str, Any], console=None) -> None:
     from rich.console import Console
     from rich.panel import Panel
 
-    c = Console()
+    c = console or Console()
     ok = bool(res.get("ok"))
     lines = [res.get("message", "")]
     if res.get("commits"):

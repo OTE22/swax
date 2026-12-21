@@ -119,12 +119,12 @@ def run_benchmark(root: str | Path | None = None) -> dict[str, Any]:
     return results
 
 
-def print_benchmark(report: dict[str, Any]) -> None:
+def print_benchmark(report: dict[str, Any], console=None) -> None:
     from rich.console import Console
     from rich.panel import Panel
     from rich.table import Table
 
-    c = Console()
+    c = console or Console()
     tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
     tbl.add_column("Benchmark", style="bold")
     tbl.add_column("Latency", justify="right", style="green")

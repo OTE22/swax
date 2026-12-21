@@ -504,6 +504,7 @@ class Inbox:
     accepting: bool = False                          # True from turn start until detach (buffers pre-attach steers)
     skip_tools: bool = False                         # set by steer, cleared at the next model request
     queued: dict[str, tuple[str, str]] = field(default_factory=dict)   # enqueue_id -> (kind, text)
+    wrapped: dict[str, str] = field(default_factory=dict)              # enqueue_id -> text as sent to the model
     early: list[tuple[str, str, str, str]] = field(default_factory=list)  # (kind, text, wrapped, priority) before attach
 
 
@@ -661,9 +662,35 @@ class ContextEngineering(AbstractCapability[Any]):
         return (f"{tokens / 1000:.1f}k of {self.budget / 1000:.0f}k tokens ({pct:.0f}%). "
                 f"Old tool outputs are trimmed at {self.trim_at:.0%}, history summarized at {self.summarize_at:.0%}.")
 
+    def _mark_delivered(self, messages) -> None:
+        """Drop queued /steer, /btw and /followup texts that are in the request being sent.
+
+        Pydantic AI's EnqueuedMessagesEvent can reach capabilities several steps after the text
+        was actually sent, so /pending and /stop would list messages the model already has.
+        """
+        with self.inbox.lock:
+            if not self.inbox.queued:
+                return
+            sent = []
+            for m in list(messages)[-3:]:
+                for part in getattr(m, "parts", ()):
+                    content = getattr(part, "content", None)
+                    if isinstance(content, str):
+                        sent.append(content)
+                    elif isinstance(content, (list, tuple)):
+                        sent.extend(c for c in content if isinstance(c, str))
+            blob = "\n".join(sent)
+            done = [i for i, w in self.inbox.wrapped.items() if i in self.inbox.queued and w and w[:300] in blob]
+            items = [(i, self.inbox.queued.pop(i)) for i in done]
+            for i in done:
+                self.inbox.wrapped.pop(i, None)
+        for _, (kind, text) in items:
+            self._emit("delivered", {"kind": kind, "text": text})
+
     async def before_model_request(self, ctx: RunContext[Any], request_context):
         with self.inbox.lock:
             self.inbox.skip_tools = False      # the steer text is delivered with this request
+        self._mark_delivered(request_context.messages)
         if not self.sandboxed:
             # git status and file reads block: run them off the loop that other sessions share.
             if notice := await asyncio.to_thread(self.freshness.check):
@@ -844,6 +871,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 enqueue_id = run.enqueue(wrapped, priority=priority)
                 if enqueue_id:
                     self.inbox.queued[enqueue_id] = (kind, text)
+                    self.inbox.wrapped[enqueue_id] = wrapped
                 if kind == "steer":
                     self.inbox.skip_tools = True
 
@@ -853,6 +881,7 @@ class ContextEngineering(AbstractCapability[Any]):
             left = list(self.inbox.queued.values()) + [(k, t) for k, t, _, _ in self.inbox.early]
             self.inbox.run, self.inbox.accepting, self.inbox.skip_tools = None, False, False
             self.inbox.queued.clear()
+            self.inbox.wrapped.clear()
             self.inbox.early.clear()
         return left
 
@@ -873,6 +902,7 @@ class ContextEngineering(AbstractCapability[Any]):
             enqueue_id = run.enqueue(wrapped, priority=priority)
             if enqueue_id:
                 self.inbox.queued[enqueue_id] = (kind, text)
+                self.inbox.wrapped[enqueue_id] = wrapped
             if kind == "steer":
                 self.inbox.skip_tools = True
         return True
@@ -907,6 +937,7 @@ class ContextEngineering(AbstractCapability[Any]):
         if isinstance(event, EnqueuedMessagesEvent):
             with self.inbox.lock:
                 item = self.inbox.queued.pop(event.enqueue_id, None)
+                self.inbox.wrapped.pop(event.enqueue_id, None)
             if item:
                 self._emit("delivered", {"kind": item[0], "text": item[1]})
 

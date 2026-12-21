@@ -45,20 +45,62 @@ def short_model(name):
     return name.split("/")[-1]
 
 
+_TAG = re.compile(r"(\\*)\[([a-z#/@][^\[\]]*)\]")
+
+
+def _is_style_tag(body: str) -> bool:
+    if body.startswith("/") or body.startswith("link") or body.startswith("@"):
+        return True
+    from rich.errors import StyleSyntaxError
+    from rich.style import Style
+    try:
+        Style.parse(body)
+        return True
+    except StyleSyntaxError:
+        return False
+
+
+def safe_markup(text) -> str:
+    """Keep real Rich tags ([dim], [/], [bold red]); show any other [...] literally.
+
+    Usage strings like `/guardrails [status | audit]` or `[model]` are not styles, and
+    Rich would otherwise swallow them as unknown tags.
+    """
+    text = str(text)
+    if "[" not in text:
+        return text
+
+    def fix(m):
+        slashes, body = m.group(1), m.group(2)
+        if slashes or _is_style_tag(body):
+            return m.group(0)
+        return "\\[" + body + "]"
+    return _TAG.sub(fix, text)
+
+
+def _say(text, style: str | None = None):
+    from rich.errors import MarkupError
+    body = safe_markup(text)
+    try:
+        console.print(f"[{style}]{body}[/]" if style else body)
+    except MarkupError:                          # e.g. a stray [/] in echoed user input
+        console.print(str(text), style=style, markup=False)
+
+
 def info(text):
-    console.print(text)
+    _say(text)
 
 
 def ok(text):
-    console.print(f"[green]{text}[/]")
+    _say(text, "green")
 
 
 def warn(text):
-    console.print(f"[yellow]{text}[/]")
+    _say(text, "yellow")
 
 
 def error(text):
-    console.print(f"[red]{text}[/]")
+    _say(text, "red")
 
 
 def blank_line():
@@ -1360,6 +1402,10 @@ def show_usage(totals, message_count):
 
 
 def show_skills(skills, total=None):
+    if not skills:
+        info("This project has no skills yet (add them under .agent/skills/<name>/SKILL.md)."
+             + (f" {total} other skills are available: try /skills <keywords>." if total else ""))
+        return
     table = Table(header_style="bold cyan", title="Project skills (always in the prompt)",
                   title_justify="left", title_style="bold")
     table.add_column("skill", style="bold")

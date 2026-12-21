@@ -422,6 +422,8 @@ def make_worktree(root: str | Path, name: str) -> Path:
     exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=top,
                             capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
     path.parent.mkdir(parents=True, exist_ok=True)
+    # A worktree folder deleted by hand stays registered in git and blocks `worktree add`.
+    subprocess.run(["git", "worktree", "prune"], cwd=top, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
     if exists:
         git("worktree", "add", str(path), branch, cwd=top)
     else:

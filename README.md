@@ -98,10 +98,8 @@ You can also use environment variables or `.env` files. Real environment variabl
 main.py                        Entry point
 package.json / bin/swax.js     Global npm CLI wrapper (`npm install -g @ote22/swax`)
 scripts/                       install.ps1, install.sh, npm-postinstall.js
-.github/workflows/ci.yml       GitHub Actions CI (pytest + offline Eval Harness on Ubuntu & Windows)
-evals/
-  core_regression.json         Offline coding & exploration regression suite
-  guardrail_redteam.json       DLP, SSRF, and strict-profile guardrail red-team suite
+.github/workflows/ci.yml       GitHub Actions CI (pytest + offline Eval Harness, Linux/Windows/macOS × Python 3.11/3.14)
+.github/workflows/publish-npm.yml  Publishes @ote22/swax to npm on v* tags
 swarm/
   hub.py                       Multi-session asyncio Hub, parallel `run_swarm`, git worktree diff/merge
   bus.py                       Thread-safe EventBus (monotonic seq ordering) & MessageBus (per-session mailboxes)
@@ -142,6 +140,8 @@ swarm/
   evals/
     replay.py                  Flight-recorder session traces (`~/.swax/replays/`), deterministic replay, fork & export-eval
     runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports
+    suites/                    Built-in suites (core_regression, guardrail_redteam, hard_coding_benchmark), shipped in the
+                               package. A project's own `evals/` folder is used instead when it exists.
   net/
     identity.py                Ed25519 signing, X25519+ChaCha20Poly1305 E2EE, secret redaction, shared skills
     social.py                  Friends store (TOFU key pinning, blocking), ReplayGuard, AuditLog, reciprocity, Web-of-Trust & PoPV crypto

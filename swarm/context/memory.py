@@ -10,6 +10,8 @@ Users can add/list/remove durable rules anytime with `/remember [--global] <rule
 
 from __future__ import annotations
 
+import re
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,14 +90,15 @@ def forget_memory(root: str | Path, query: str, *, global_scope: bool = False) -
     bullets = [i for i, l in enumerate(lines) if l.startswith("- ")]
     q = (query or "").strip()
     remove_idx: int | None = None
-    if q.isdigit():
+    if re.fullmatch(r"[+-]?\d+", q):            # a position: never fall back to text search
         pos = int(q) - 1
         if 0 <= pos < len(bullets):
             remove_idx = bullets[pos]
-    else:
+    elif q:
         ql = q.lower()
         for i in bullets:
-            if ql in lines[i].lower():
+            text = re.sub(r"^- \[\d{4}-\d{2}-\d{2}\]\s*", "", lines[i])   # match the rule, not its date
+            if ql in text.lower():
                 remove_idx = i
                 break
     if remove_idx is None:

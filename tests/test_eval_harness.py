@@ -57,7 +57,7 @@ def test_builtin_eval_and_redteam_suites_pass_100_percent_offline(tmp_path, monk
     runner = EvalRunner(reports_dir=tmp_path / "reports")
 
     report = asyncio.run(runner.run_suite(
-        PROJECT / "evals",
+        PROJECT / "swarm" / "evals" / "suites",
         offline=True,
         save_baseline_path=baseline_file,
     ))
@@ -69,7 +69,7 @@ def test_builtin_eval_and_redteam_suites_pass_100_percent_offline(tmp_path, monk
     assert baseline_file.is_file()
 
     # Re-run against saved baseline -> zero regressions!
-    report2 = asyncio.run(runner.run_suite(PROJECT / "evals", offline=True, baseline_path=baseline_file))
+    report2 = asyncio.run(runner.run_suite(PROJECT / "swarm" / "evals" / "suites", offline=True, baseline_path=baseline_file))
     assert report2["baseline_diff"]["has_regressions"] is False
     assert report2["baseline_diff"]["pass_rate_delta"] == 0.0
 
@@ -172,7 +172,7 @@ def test_cli_eval_offline_ci_gate_exits_zero(tmp_path):
         "SWAX_HOME": str(tmp_path / "swax_home"),
     }
     proc = subprocess.run(
-        [sys.executable, "-m", "swarm", "--eval", "--offline", "--suite", str(PROJECT / "evals")],
+        [sys.executable, "-m", "swarm", "--eval", "--offline", "--suite", str(PROJECT / "swarm" / "evals" / "suites")],
         cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=90,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout

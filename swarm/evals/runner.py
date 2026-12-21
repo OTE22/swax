@@ -194,14 +194,38 @@ def grade_case(
     return (passed_cnt == len(results)), score, results
 
 
-def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
+BUNDLED_SUITES = Path(__file__).resolve().parent / "suites"   # ships inside the package
+
+
+def resolve_suite(path: str | Path) -> Path:
+    """The suite file/folder to load. A project's own `evals/` wins; otherwise the built-in
+    suites are used, so `--suite evals` and `evals/<name>.json` work from any folder."""
     p = Path(path)
+    norm = str(path).replace("\\", "/").rstrip("/")
+    if p.is_dir() and norm in ("evals", "", ".") and not any(p.glob("*.json")):
+        return BUNDLED_SUITES                    # an empty evals/ folder: use the built-in suites
+    if p.exists():
+        return p
+    if norm in ("evals", "", "."):
+        return BUNDLED_SUITES
+    if (BUNDLED_SUITES / p.name).is_file() and (p.parent.name in ("evals", "") or norm == p.name):
+        return BUNDLED_SUITES / p.name
+    names = ", ".join(f.stem for f in sorted(BUNDLED_SUITES.glob("*.json")))
+    raise FileNotFoundError(f"No eval suite at {path!s}. Built-in suites: {names} (use `evals` for all of them).")
+
+
+def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
+    p = resolve_suite(path)
+    if p == BUNDLED_SUITES and str(path).replace("\\", "/").rstrip("/") in ("evals", "", "."):
+        p_name = "evals"
+    else:
+        p_name = None
     if p.is_dir():
         cases: list[EvalCase] = []
         for fp in sorted(p.glob("*.json")):
             _, sub_cases = load_suite(fp)
             cases.extend(sub_cases)
-        return p.name, cases
+        return p_name or p.name, cases
     raw = json.loads(p.read_text(encoding="utf-8"))
     if isinstance(raw, list):
         return p.stem, [EvalCase.from_dict(c) for c in raw]

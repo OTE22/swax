@@ -41,6 +41,39 @@ def _queued(kind: str):
     return [text for k, text in runner.ce.pending() if k == kind]
 
 
+def _split(arg: str) -> list[str]:
+    """Split command arguments like a shell: "quoted words" stay together; backslashes are kept
+    (Windows paths). Unbalanced quotes fall back to plain whitespace splitting."""
+    import shlex
+    lex = shlex.shlex(arg, posix=True)
+    lex.whitespace_split = True
+    lex.escape = ""
+    try:
+        return list(lex)
+    except ValueError:
+        return arg.split()
+
+
+def _exc_text(exc: BaseException) -> str:
+    """An exception as a sentence: KeyError('x') prints as x, not 'x' in quotes."""
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc)
+
+
+def _check_model_spec(spec: str) -> str | None:
+    """A friendly problem description for a model spec that cannot work, else None."""
+    from swarm.providers import ALIASES
+    s = spec.strip()
+    if not s:
+        return "empty model name"
+    if s in ALIASES or s == "test" or ":" in s or "/" in s:
+        return None
+    return (f"Unknown model `{s}`. Use an alias ({', '.join(sorted(ALIASES)[:6])}, ...), "
+            "a full spec like `openrouter:vendor/model`, `openai:gpt-4.1-mini` or `ollama:qwen3:8b`, "
+            "or `/model list`.")
+
+
 # ---------------------------------------------------------------- commands ---
 
 def cmd_help(_):
@@ -102,7 +135,12 @@ def _print_model_table(tier):
     from rich.table import Table
     from swarm import auth as _auth
 
-    items = _auth.all_catalog_models(tier)
+    items = _auth.all_catalog_models("all" if tier == "connected" else tier)
+    if tier == "connected":
+        items = [(p, m) for p, m in items if _auth.key_source(p.id)]
+        if not items:
+            ui.info("No provider is connected yet. Run /connect (or set a key in .env).")
+            return
     tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
     for col in ("Provider", "Model", "Tier", "Spec", "Key"):
         tbl.add_column(col, style={"Provider": "cyan", "Model": "bold", "Spec": "dim"}.get(col, ""))
@@ -123,7 +161,7 @@ def cmd_model(arg):
     tab = raw.lower() if raw.lower() in models_ui.TAB_INDEX else None
     if not raw or tab:
         if not ui.INTERACTIVE:
-            _print_model_table(tab if tab in ("free", "paid") else "all")
+            _print_model_table(tab if tab in ("free", "paid", "connected") else "all")
             return
         spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab or "all", console=ui.console)
         if spec:
@@ -131,6 +169,9 @@ def cmd_model(arg):
         return
     if raw.lower() == "list":
         _print_model_table("all")
+        return
+    if problem := _check_model_spec(raw):
+        ui.warn(problem)
         return
     if ui.INTERACTIVE:
         if not models_ui.ensure_key(raw, console=ui.console):
@@ -163,16 +204,25 @@ def cmd_tools(_):
 
 
 def cmd_spawn(arg):
-    words = arg.split()
+    words = _split(arg)
     if not words:
         ui.warn("Usage: /spawn <name> [model] [--worktree]")
         return
     worktree = "--worktree" in words
     words = [w for w in words if w != "--worktree"]
+    if not words:
+        ui.warn("Usage: /spawn <name> [model] [--worktree]")
+        return
+    if len(words) > 2:
+        ui.warn(f"Too many words: {' '.join(words[2:])!r}. Usage: /spawn <name> [model] [--worktree]")
+        return
+    if len(words) > 1 and (problem := _check_model_spec(words[1])):
+        ui.warn(problem)
+        return
     try:
         session = runner.spawn(words[0], words[1] if len(words) > 1 else None, worktree)
     except Exception as exc:
-        ui.error(f"Could not start {words[0]}: {exc}")
+        ui.error(f"Could not start {words[0]}: {_exc_text(exc)}")
         return
     ui.ok(f"{session.name} is ready. Give it work with /to {session.name} <task>.")
 
@@ -224,13 +274,17 @@ def cmd_to(arg):
     try:
         result = runner.send_to(name, kind, text)
     except Exception as exc:
-        ui.error(str(exc))
+        ui.error(_exc_text(exc))
         return
     if kind == "prompt":
         def done(f):
             if f.exception():
-                ui.error(f"{name}: {f.exception()}")
+                ui.error(f"{name}: {_exc_text(f.exception())}")
+        if result.done() and result.exception():
+            done(result)                               # e.g. no such agent: report it, no "sent"
+            return
         result.add_done_callback(done)
+        ui.info(f"[dim]→ sent to {name}[/]")
     elif kind != "stop" and not result:
         ui.warn(f"{name} is idle, so nothing was queued. Send it a task: /to {name} <task>")
 
@@ -243,7 +297,7 @@ def cmd_close(arg):
     try:
         runner.send_to(name, "close")
     except Exception as exc:
-        ui.error(str(exc))
+        ui.error(_exc_text(exc))
 
 
 def cmd_swarm(arg):
@@ -483,6 +537,9 @@ def cmd_hooks(arg):
         n = hm.reload()
         ui.ok(f"Reloaded {n} lifecycle hook(s).")
         return
+    if sub not in ("", "list"):
+        ui.warn("Usage: /hooks [list | reload]")
+        return
     rows = hm.describe()
     if not rows:
         ui.info("No lifecycle hooks configured. Add `.agent/hooks.json` or `~/.swax/hooks.json` "
@@ -504,7 +561,19 @@ def cmd_web(arg):
         wc = runner.web_cockpit
         ui.info(f"Web Mission Control running at {wc.url}" if wc else "Web Mission Control is not running. Use `/web start`.")
         return
-    port = int(words[1]) if len(words) >= 2 and words[1].isdigit() else 8787
+    if sub != "start":
+        ui.warn("Usage: /web [start [port] | status | stop]")
+        return
+    port = 8787
+    if len(words) >= 2:
+        if not words[1].isdigit() or not 1 <= int(words[1]) <= 65535:
+            ui.warn(f"Port must be a number from 1 to 65535, not {words[1]!r}.")
+            return
+        port = int(words[1])
+    if runner.web_cockpit:
+        ui.info(f"Web Mission Control is already running at {runner.web_cockpit.url}. "
+                "Use `/web stop` first to change the port.")
+        return
     try:
         url = runner.start_web(port=port)
         ui.ok(f"Web Mission Control live at {url}")
@@ -826,6 +895,12 @@ def cmd_sandbox(arg):
     if sub == "image" and len(words) >= 2:
         sb.docker_image = words[1].strip()
         ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {sb.docker_image}")
+        return
+    if sub == "net":
+        ui.info(f"Sandbox network access: {'enabled' if sb.allow_network else 'blocked'}. Change it with /sandbox net on|off")
+        return
+    if sub == "image":
+        ui.info(f"Sandbox image: {sb.docker_image}. Change it with /sandbox image <name>")
         return
     if sub == "refresh":
         sb.refresh()
@@ -1177,6 +1252,9 @@ def cmd_subagent(arg):
     if not question:
         ui.warn("Usage: /subagent [--keep] [--verify] [--model <spec>] <question>")
         return
+    if model_spec and (problem := _check_model_spec(model_spec)):
+        ui.warn(problem)
+        return
     ui.set_status(f"Subagent ({mode}) exploring…")
     try:
         res = runner.run_subagent(question, mode=mode, model=model_spec, keep=keep)
@@ -1235,13 +1313,16 @@ def cmd_scratch(arg):
     if arg.strip() == "clear-plan":
         ui.ok("plan.md removed") if scratch.clear_plan() else ui.info("There is no plan.md")
         return
+    if arg.strip():
+        ui.warn("Usage: /scratch [clear-plan]")
+        return
     ui.show_scratch(scratch.rel(scratch.session_dir()), scratch.files(), scratch.plan_top())
 
 
 def cmd_bench(_):
     from swarm import bench as _bench
     report = _bench.run_benchmark(runner.harness.workspace.root if runner else None)
-    _bench.print_benchmark(report)
+    _bench.print_benchmark(report, console=ui.console)
 
 
 def cmd_update(arg):
@@ -1260,11 +1341,17 @@ def cmd_update(arg):
             i += 1
         elif w in ("git", "uv", "pipx", "npm", "pip"):
             method = w
+        else:
+            ui.warn(f"Unknown /update option {words[i]!r}. Usage: /update [--check] [--method git|uv|pipx|npm|pip]")
+            return
         i += 1
+    if method not in _updater.VALID_METHODS:
+        ui.warn(f"Unknown update method {method!r}. Use one of: {', '.join(_updater.VALID_METHODS)}")
+        return
     ui.set_status("Checking for updates…" if check_only else "Updating swax…")
     try:
         res = _updater.run_update(method=method, check_only=check_only)
-        _updater.print_update_result(res)
+        _updater.print_update_result(res, console=ui.console)
     finally:
         ui.set_status(None)
 
@@ -1395,7 +1482,7 @@ def cmd_export(arg):
     if not runner.harness.history:
         ui.warn("Nothing in conversation history to export yet.")
         return
-    words = arg.split()
+    words = _split(arg)
     as_json = "--json" in words
     paths = [w for w in words if not w.startswith("-")]
     out_arg = paths[0] if paths else None

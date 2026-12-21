@@ -1,0 +1,109 @@
+"""Hard coding, editing accuracy, and Opik evaluation benchmark tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from swarm import workspace
+from swarm.evals.runner import EvalRunner
+from swarm.tools import local as _local
+
+
+def test_str_replace_handles_crlf_trailing_whitespace_and_nearest_hint(tmp_path):
+    ws = workspace.Workspace(root=tmp_path, name="edit-hard")
+    # Write a Windows CRLF file with trailing whitespace on one line
+    f = tmp_path / "service.py"
+    f.write_bytes(b"def compute(x: int) -> int:   \r\n    return x + 1\r\n")
+
+    with workspace.use(ws):
+        # 1. LLM sends LF without trailing spaces -> succeeds AND preserves CRLF!
+        res = _local.str_replace(
+            "service.py",
+            "def compute(x: int) -> int:\n    return x + 1",
+            "def compute(x: int) -> int:\n    return x * 2",
+        )
+        assert "Replaced" in res and "SYNTAX ERROR" not in res
+        raw = f.read_bytes()
+        assert b"\r\n" in raw and b"return x * 2\r\n" in raw
+
+        # 2. Near-miss returns closest line hint so LLM self-corrects on next turn
+        miss = _local.str_replace("service.py", "def compute(x: float) -> float:", "def compute(x: int) -> int:")
+        assert miss.startswith("Error:") and "Closest match around line 1" in miss
+
+
+def test_post_edit_syntax_check_catches_python_and_json_errors_immediately(tmp_path):
+    ws = workspace.Workspace(root=tmp_path, name="syntax-check")
+    with workspace.use(ws):
+        py_res = _local.write_file("broken.py", "def bad(:\n    pass\n")
+        assert "SYNTAX ERROR in broken.py" in py_res
+
+        json_res = _local.write_file("broken.json", '{"a": 1, }')
+        assert "JSON SYNTAX ERROR in broken.json" in json_res
+
+        # Valid fix clears the warning
+        ok_res = _local.str_replace("broken.py", "def bad(:", "def good():")
+        assert "SYNTAX ERROR" not in ok_res
+
+
+def test_hard_coding_benchmark_suite_passes_and_syncs_to_opik(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "swax_home"))
+    monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
+
+    received = {"traces": 0, "datasets": 0, "experiments": 0, "scores": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _ok(self, code=200, body=None):
+            raw = json.dumps(body or {}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            self._ok(200, {"status": "ok"})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n:
+                self.rfile.read(n)
+            if self.path.endswith("/traces"):
+                received["traces"] += 1
+            elif self.path.endswith("/datasets"):
+                received["datasets"] += 1
+            elif self.path.endswith("/experiments"):
+                received["experiments"] += 1
+            self._ok(201, {"ok": True})
+
+        def do_PUT(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            received["scores"] += len(body.get("scores") or [])
+            self._ok(204, {})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        ev = EvalRunner()
+        report = asyncio.run(ev.run_suite(
+            "evals/hard_coding_benchmark.json",
+            offline=True,
+            push_opik=True,
+            opik_url=f"http://127.0.0.1:{port}/api",
+        ))
+        assert report["summary"]["passed"] == 2 and report["summary"]["total"] == 2
+        assert report["opik"]["ok"] is True
+        assert received["datasets"] == 1
+        assert received["experiments"] == 1
+        assert received["traces"] == 2
+        assert received["scores"] >= 6
+    finally:
+        server.shutdown()
+        server.server_close()

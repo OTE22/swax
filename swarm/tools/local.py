@@ -610,42 +610,131 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
     return part
 
 
+def _post_edit_syntax_check(path: Path, content: str) -> str:
+    """Instant (<1ms) syntax check for Python and JSON files after editing."""
+    ext = path.suffix.lower()
+    if ext == ".py":
+        import ast
+        try:
+            ast.parse(content, filename=str(path.name))
+        except SyntaxError as exc:
+            return (
+                f"\n⚠ SYNTAX ERROR in {path.name} (line {exc.lineno}, col {exc.offset}): "
+                f"{exc.msg} — fix this before running tests!"
+            )
+    elif ext == ".json":
+        import json as _json
+        try:
+            _json.loads(content)
+        except _json.JSONDecodeError as exc:
+            return (
+                f"\n⚠ JSON SYNTAX ERROR in {path.name} (line {exc.lineno}, col {exc.colno}): "
+                f"{exc.msg} — fix this before proceeding!"
+            )
+    return ""
+
+
+def _nearest_match_hint(content: str, needle: str) -> str:
+    """Return the closest matching line number & snippet when str_replace/multi_edit misses."""
+    import difflib
+
+    needle_first = next((ln.strip() for ln in needle.splitlines() if ln.strip()), "")
+    if not needle_first:
+        return ""
+    lines = content.splitlines()
+    best_ratio, best_idx = 0.0, -1
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if not s:
+            continue
+        r = difflib.SequenceMatcher(None, needle_first, s).ratio()
+        if r > best_ratio:
+            best_ratio, best_idx = r, i
+    if best_ratio >= 0.45 and best_idx >= 0:
+        lo = max(0, best_idx - 1)
+        hi = min(len(lines), best_idx + 3)
+        snippet = "\n".join(f"  L{k + 1}: {lines[k]}" for k in range(lo, hi))
+        return f"\nClosest match around line {best_idx + 1} ({best_ratio:.0%}):\n{snippet}"
+    return ""
+
+
+def _fuzzy_line_replace(content: str, old: str, new: str) -> tuple[str | None, int]:
+    """Fallback matcher: matches lines ignoring trailing whitespace when unique (hits == 1)."""
+    old_lines = old.splitlines()
+    if not old_lines:
+        return None, 0
+    src_lines = content.splitlines(keepends=True)
+    stripped_old = [ln.rstrip() for ln in old_lines]
+    n = len(stripped_old)
+    matches: list[int] = []
+    for i in range(len(src_lines) - n + 1):
+        window = [src_lines[i + k].rstrip("\r\n").rstrip() for k in range(n)]
+        if window == stripped_old:
+            matches.append(i)
+    if len(matches) != 1:
+        return None, len(matches)
+    start = matches[0]
+    had_trailing_nl = src_lines[start + n - 1].endswith("\n")
+    replacement = new + ("\n" if had_trailing_nl and not new.endswith("\n") else "")
+    rebuilt = "".join(src_lines[:start]) + replacement + "".join(src_lines[start + n:])
+    return rebuilt, 1
+
+
 def write_file(file_path: str, content: str) -> str:
-    """Write content to a file (UTF-8), creating folders if needed."""
+    """Write content to a file (UTF-8), creating folders if needed, with instant syntax validation."""
     target = workspace.current().path(file_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "w", encoding="utf-8") as file:
         file.write(content)
-    return f"Wrote {len(content)} characters to {file_path}"
+    warn = _post_edit_syntax_check(target, content)
+    return f"Wrote {len(content)} characters to {file_path}{warn}"
 
 
 def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -> str:
-    """Swap exact text in a file. `old` must match exactly once unless allow_multi_edit is True."""
+    """Swap text in a file (CRLF-safe, unique trailing-whitespace fallback, instant syntax check)."""
     target = workspace.current().path(path)
-    with open(target, "r", encoding="utf-8") as file:
-        content = file.read()
-    if content.count(old) == 0:
-        return f"Error: '{old}' not found in {path}"
-    if content.count(old) > 1 and not allow_multi_edit:
+    raw = target.read_bytes().decode("utf-8")
+    uses_crlf = "\r\n" in raw
+    content = raw.replace("\r\n", "\n")
+    old_norm = old.replace("\r\n", "\n")
+    new_norm = new.replace("\r\n", "\n")
+
+    hits = content.count(old_norm)
+    used_fuzzy = False
+    if hits == 0:
+        fuzzy_res, fuzzy_hits = _fuzzy_line_replace(content, old_norm, new_norm)
+        if fuzzy_res is not None and fuzzy_hits == 1:
+            content = fuzzy_res
+            used_fuzzy = True
+        elif fuzzy_hits > 1:
+            return f"Error: '{old}' matched {fuzzy_hits} times (trailing-whitespace match). Include more surrounding context."
+        else:
+            hint = _nearest_match_hint(content, old_norm)
+            return f"Error: '{old}' not found in {path}{hint}"
+    elif hits > 1 and not allow_multi_edit:
         return f"Error: '{old}' found multiple times in {path}. Use allow_multi_edit=True to replace all occurrences."
-    content = content.replace(old, new)
-    with open(target, "w", encoding="utf-8") as file:
-        file.write(content)
+    else:
+        content = content.replace(old_norm, new_norm)
+
+    out_bytes = (content.replace("\n", "\r\n") if uses_crlf else content).encode("utf-8")
+    target.write_bytes(out_bytes)
+    warn = _post_edit_syntax_check(target, content)
+    note = " (matched ignoring trailing whitespace)" if used_fuzzy else ""
     if len(old) <= 80 and len(new) <= 80:
-        return f"Replaced '{old}' with '{new}' in {path}"
+        return f"Replaced '{old}' with '{new}' in {path}{note}{warn}"
     return (f"Replaced {len(old)} chars ({old.count(chr(10)) + 1} lines) with "
-            f"{len(new)} chars ({new.count(chr(10)) + 1} lines) in {path}")
+            f"{len(new)} chars ({new.count(chr(10)) + 1} lines) in {path}{note}{warn}")
 
 
 def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
-    """Apply multiple exact {old, new} replacements to one file atomically (all or nothing)."""
+    """Apply multiple {old, new} replacements to one file atomically (CRLF-safe + syntax check)."""
     if not edits:
         return "Error: edits list is empty."
     target = workspace.current().path(path)
-    with open(target, "r", encoding="utf-8") as file:
-        original = file.read()
+    raw = target.read_bytes().decode("utf-8")
+    uses_crlf = "\r\n" in raw
+    original = raw.replace("\r\n", "\n")
 
-    # Validate every edit against the original content before modifying anything
     updated = original
     errors: list[str] = []
     for idx, item in enumerate(edits, 1):
@@ -654,20 +743,28 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
         if not isinstance(old, str) or not isinstance(new, str) or not old:
             errors.append(f"edit #{idx}: requires non-empty string 'old' and string 'new'")
             continue
+        old_norm = old.replace("\r\n", "\n")
+        new_norm = new.replace("\r\n", "\n")
         allow_all = bool(item.get("allow_multi_edit", False))
-        hits = updated.count(old)
+        hits = updated.count(old_norm)
         if hits == 0:
-            errors.append(f"edit #{idx}: text not found ({old[:60]!r})")
+            fuzzy_res, fuzzy_hits = _fuzzy_line_replace(updated, old_norm, new_norm)
+            if fuzzy_res is not None and fuzzy_hits == 1:
+                updated = fuzzy_res
+            else:
+                hint = _nearest_match_hint(updated, old_norm)
+                errors.append(f"edit #{idx}: text not found ({old[:60]!r}){hint}")
         elif hits > 1 and not allow_all:
             errors.append(f"edit #{idx}: matched {hits} times (make it unique or set allow_multi_edit=True)")
         else:
-            updated = updated.replace(old, new)
+            updated = updated.replace(old_norm, new_norm)
 
     if errors:
         return "Error: no edits applied:\n" + "\n".join(f"- {e}" for e in errors)
-    with open(target, "w", encoding="utf-8") as file:
-        file.write(updated)
-    return f"Applied {len(edits)} atomic edit(s) to {path}."
+    out_bytes = (updated.replace("\n", "\r\n") if uses_crlf else updated).encode("utf-8")
+    target.write_bytes(out_bytes)
+    warn = _post_edit_syntax_check(target, updated)
+    return f"Applied {len(edits)} atomic edit(s) to {path}.{warn}"
 
 
 def move_path(src: str, dst: str) -> str:

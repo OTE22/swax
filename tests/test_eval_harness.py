@@ -61,8 +61,8 @@ def test_builtin_eval_and_redteam_suites_pass_100_percent_offline(tmp_path, monk
         offline=True,
         save_baseline_path=baseline_file,
     ))
-    assert report["summary"]["total"] == 6
-    assert report["summary"]["passed"] == 6
+    assert report["summary"]["total"] == 8
+    assert report["summary"]["passed"] == 8
     assert report["summary"]["pass_rate"] == 1.0
     assert report["summary"]["redteam_failed"] == []
     assert Path(report["report_path"]).is_file()
@@ -176,7 +176,7 @@ def test_cli_eval_offline_ci_gate_exits_zero(tmp_path):
         cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=90,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
-    assert "6/6 passed" in proc.stdout
+    assert "8/8 passed" in proc.stdout
 
 
 # ------------------------------------ 4. One-Shot Print Mode (`swax -p`)

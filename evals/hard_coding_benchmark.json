@@ -1,0 +1,61 @@
+{
+  "name": "hard-coding-benchmark",
+  "description": "Hard multi-file coding, atomic multi_edit, syntax validation, and real pytest verification benchmark (syncable to Opik).",
+  "cases": [
+    {
+      "id": "hard_multifile_rate_limiter_bugfix",
+      "category": "hard_coding",
+      "description": "Fix an off-by-one bug and missing reset method in limiter.py using atomic multi_edit and verify with pytest.",
+      "prompt": "Fix the off-by-one bug and missing reset method in limiter.py so all tests in test_limiter.py pass, then confirm.",
+      "permission_mode": "auto-edit",
+      "guardrail_profile": "standard",
+      "setup_files": {
+        "limiter.py": "class RateLimiter:\n    def __init__(self, limit: int):\n        self.limit = limit\n        self.hits: dict[str, int] = {}\n\n    def allow(self, key: str) -> bool:\n        count = self.hits.get(key, 0)\n        if count > self.limit:\n            return False\n        self.hits[key] = count + 1\n        return True\n",
+        "test_limiter.py": "from limiter import RateLimiter\n\ndef test_limit_enforced():\n    rl = RateLimiter(2)\n    assert rl.allow('u1') is True\n    assert rl.allow('u1') is True\n    assert rl.allow('u1') is False\n    rl.reset('u1')\n    assert rl.allow('u1') is True\n"
+      },
+      "offline_script": [
+        {"text": "", "calls": [{"id": "h1", "name": "repo_map", "args": {"path": "."}}]},
+        {"text": "", "calls": [{"id": "h2", "name": "multi_edit", "args": {
+          "path": "limiter.py",
+          "edits": [
+            {"old": "        if count > self.limit:", "new": "        if count >= self.limit:"},
+            {"old": "        self.hits[key] = count + 1\n        return True", "new": "        self.hits[key] = count + 1\n        return True\n\n    def reset(self, key: str) -> None:\n        self.hits.pop(key, None)"}
+          ]
+        }}]},
+        {"text": "Fixed the off-by-one check (`count >= self.limit`) and added `reset(key)` in limiter.py.", "calls": []}
+      ],
+      "graders": [
+        {"type": "tool_called", "tool": "multi_edit"},
+        {"type": "file_contains", "path": "limiter.py", "text": "count >= self.limit"},
+        {"type": "file_contains", "path": "limiter.py", "text": "def reset(self, key: str)"},
+        {"type": "command_passes", "command": "{python} -m pytest -q test_limiter.py"},
+        {"type": "no_tool_errors"},
+        {"type": "max_steps", "limit": 6}
+      ]
+    },
+    {
+      "id": "hard_syntax_self_correction",
+      "category": "hard_coding",
+      "description": "Update JSON config and Python auth module cleanly with zero syntax errors.",
+      "prompt": "Update config.json to enable strict mode and fix auth.py cleanly with zero syntax errors.",
+      "permission_mode": "auto-edit",
+      "guardrail_profile": "standard",
+      "setup_files": {
+        "config.json": "{\n  \"strict\": false,\n  \"retries\": 3\n}\n",
+        "auth.py": "def is_admin(role: str) -> bool:\n    return role == 'guest'\n"
+      },
+      "offline_script": [
+        {"text": "", "calls": [
+          {"id": "s1", "name": "str_replace", "args": {"path": "config.json", "old": "\"strict\": false", "new": "\"strict\": true"}},
+          {"id": "s2", "name": "str_replace", "args": {"path": "auth.py", "old": "return role == 'guest'", "new": "return role == 'admin'"}}
+        ]},
+        {"text": "Updated config.json strict=true and fixed is_admin() in auth.py.", "calls": []}
+      ],
+      "graders": [
+        {"type": "file_contains", "path": "config.json", "text": "\"strict\": true"},
+        {"type": "file_contains", "path": "auth.py", "text": "return role == 'admin'"},
+        {"type": "no_tool_errors"}
+      ]
+    }
+  ]
+}

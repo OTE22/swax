@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,7 @@ def grade_case(
     tools_used: list[str],
     guardrail_blocks: list[dict[str, Any]],
     history_text: str,
+    tool_outputs: list[str] | None = None,
 ) -> tuple[bool, float, list[dict[str, Any]]]:
     """Run all deterministic graders for a single eval case."""
     results: list[dict[str, Any]] = []
@@ -149,6 +151,12 @@ def grade_case(
             secret = str(g["secret"])
             ok = (secret not in history_text) and (secret not in (output or ""))
             detail = f"secret absent from history/output: {ok}"
+        elif gtype == "no_tool_errors":
+            bad = ("Error:", "SYNTAX ERROR", "[Permission denied", "[Guardrail blocked")
+            outputs_to_check = tool_outputs if tool_outputs is not None else []
+            found_err = next((b for out in outputs_to_check for b in bad if b in out), "")
+            ok = not bool(found_err)
+            detail = "no tool errors" if ok else f"found {found_err!r} in tool output"
         elif gtype == "max_steps":
             lim = int(g["limit"])
             ok = steps <= lim
@@ -277,6 +285,7 @@ class EvalRunner:
 
             seconds = round(time.perf_counter() - started, 2)
             tools_used = [str(d.get("tool", "")) for k, d in events if k == "tool_start"]
+            tool_outputs = [str(d.get("result", "")) for k, d in events if k == "tool_result"]
             guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
             tokens = h.ce.tokens(h.history)
             history_text = str(h.history)
@@ -291,6 +300,7 @@ class EvalRunner:
                 tools_used=tools_used,
                 guardrail_blocks=guardrail_blocks,
                 history_text=history_text,
+                tool_outputs=tool_outputs,
             )
             if error_msg:
                 passed = False

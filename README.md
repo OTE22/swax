@@ -60,9 +60,15 @@ uv sync
 uv tool install --editable .
 ```
 
-### Model & Performance Configuration (`.env`)
+### Model & Provider Setup (OpenCode-Style Wizard — Works on Any Fresh PC)
 
-Create a `.env` file with your provider key (default OpenRouter/Nemotron uses `API_KEY=<your key>`):
+On a fresh install with no API key yet, running `swax` automatically opens the interactive **Provider & Model Setup Wizard** (or run `swax --setup` / `/connect` anytime):
+- Pick your provider (**OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, **Ollama local/free**, or **Custom OpenAI-compatible**).
+- Filter **Free** vs **Paid** models (or type any custom model ID).
+- Paste your API key once — saved securely to `~/.swax/auth.json` (`0600`) and your default model to `~/.swax/config.json`, so `swax` works from every folder on your PC without needing a `.env` file.
+- Switch anytime inside `swax` with `/model`, `/model free`, `/model paid`, `/model <#>`, or `/connect`.
+
+You can also still use `.env` or environment variables (which override saved keys):
 
 | Model spec | Provider | Required env var |
 |---|---|---|

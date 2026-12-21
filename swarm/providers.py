@@ -110,8 +110,10 @@ def _key(provider: str, *names: str) -> str:
 
 def make_model(spec: str):
     from pydantic_ai.models.openai import OpenAIChatModel
+    from swarm.auth import apply_saved_auth_to_env
 
     load_dotenv()
+    apply_saved_auth_to_env()
     provider, model = resolve(spec)
     if provider == "test":
         from pydantic_ai.models.test import TestModel

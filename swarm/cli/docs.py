@@ -175,6 +175,16 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "Pressing `Ctrl+C` while busy does the exact same thing.",
     },
+    "/connect": {
+        "summary": "Open the interactive OpenCode-style provider, Free/Paid model, and API key setup wizard. Saves credentials globally to `~/.swax/auth.json` (0600) and default model to `~/.swax/config.json`.",
+        "usage": "/connect",
+        "options": [],
+        "examples": [
+            ("/connect", "Choose a provider (OpenRouter, OpenAI, Anthropic, Google Gemini, Groq, Ollama, Custom), pick a Free or Paid model, and paste your API key."),
+            ("swax --setup", "Run the same setup wizard directly from your terminal shell on any new PC."),
+        ],
+        "tips": "Aliases: `/login`, `/setup`, `/auth`. Also opens automatically on first launch whenever no API key is configured yet.",
+    },
     "/model": {
         "summary": "List built-in model aliases or switch the active model mid-session (supports OpenRouter, OpenAI, Ollama, OpenAI-compatible, or Pydantic AI specs).",
         "usage": "/model [model_spec]",

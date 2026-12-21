@@ -84,11 +84,76 @@ def cmd_stop(_):
 
 
 def cmd_model(arg):
-    if not arg:
-        ui.show_models(MODELS, runner.harness.model_name)
+    import getpass
+    from rich.panel import Panel
+    from rich.table import Table
+    from swarm import auth as _auth
+
+    raw = arg.strip()
+    if not raw or raw.lower() in ("free", "paid", "all", "list"):
+        tier = raw.lower() if raw.lower() in ("free", "paid") else "all"
+        items = _auth.all_catalog_models(tier)
+        tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+        tbl.add_column("#", style="bold magenta", width=3)
+        tbl.add_column("Provider", style="cyan")
+        tbl.add_column("Model", style="bold")
+        tbl.add_column("Tier", width=6)
+        tbl.add_column("Spec", style="dim")
+        tbl.add_column("Key", width=8)
+        for idx, (prov, m) in enumerate(items, 1):
+            badge = "[green]FREE[/]" if m.tier == "free" else "[yellow]PAID[/]"
+            key_ok = "[green]✓ ok[/]" if _auth.provider_is_configured(prov.id) else "[dim]paste[/]"
+            tbl.add_row(str(idx), prov.name, m.label, badge, m.spec, key_ok)
+        ui.console.print(Panel(
+            tbl,
+            title=f"🤖 Models ({tier}) · active: {runner.harness.model_name}",
+            subtitle="[dim]/model <number|spec>  ·  /model free  ·  /model paid  ·  /connect to add API key[/]",
+            border_style="bright_cyan",
+        ))
+        return
+
+    target = raw
+    if raw.isdigit():
+        items = _auth.all_catalog_models("all")
+        idx = int(raw)
+        if 1 <= idx <= len(items):
+            target = items[idx - 1][1].spec
+
+    # If provider has no API key yet, let the user paste it right here instead of failing!
+    if not _auth.has_credentials_for(target) and ui.INTERACTIVE:
+        from swarm.providers import resolve as _resolve
+        prov_id, _ = _resolve(target)
+        prov = _auth.PROVIDER_BY_ID.get(prov_id)
+        if prov and prov.env_var:
+            ui.info(f"[yellow]{prov.name} needs an API key ({prov.env_var}).[/]"
+                    + (f" Get one at: {prov.key_url}" if prov.key_url else ""))
+            try:
+                key = getpass.getpass(f"Paste {prov.name} API key ({prov.env_var}): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if not key:
+                ui.warn("Cancelled (no API key entered).")
+                return
+            _auth.save_provider_credentials(prov.id, api_key=key)
+
+    try:
+        switched = runner.send("model", target)
+        _auth.save_default_model(target)
+        ui.ok(f"Model set to {switched} (saved as default).")
+    except ValueError as exc:
+        ui.warn(str(exc))
+
+
+def cmd_connect(_):
+    from swarm import auth as _auth
+
+    picked = _auth.run_setup_wizard(console=ui.console)
+    if not picked:
+        ui.info("Setup cancelled.")
         return
     try:
-        ui.ok(f"Model set to {runner.send('model', arg)}")
+        switched = runner.send("model", picked)
+        ui.ok(f"Active model switched to {switched}.")
     except ValueError as exc:
         ui.warn(str(exc))
 
@@ -1386,7 +1451,8 @@ COMMANDS = {
     "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
     "/pending":  (cmd_pending,  "Show queued steer, btw and follow-up messages",           ANY),
     "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
-    "/model":    (cmd_model,    "List models, or switch: /model ultra",                    ANY),
+    "/model":    (cmd_model,    "List Free/Paid models or switch: /model [free|paid|<#|spec>]", ANY),
+    "/connect":  (cmd_connect,  "Interactive provider, Free/Paid model & API key setup wizard",   IDLE),
     "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
     "/usage":    (cmd_usage,    "Token usage for this session",                            ANY),
@@ -1427,6 +1493,7 @@ COMMANDS = {
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/graph": "/nodes", "/map": "/nodes",
            "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox", "/sub": "/subagent", "/explore": "/subagent",
            "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
+           "/login": "/connect", "/setup": "/connect", "/auth": "/connect", "/models": "/model",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 COMMAND_NAMES = list(COMMANDS) + ["/quit"]
 
@@ -1559,8 +1626,10 @@ def main_interactive():
 def parse_args(argv):
     import argparse
     parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
-    parser.add_argument("model", nargs="?", default="super-vl",
-                        help="super-vl (default), ultra, openai:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("model", nargs="?", default=None,
+                        help="super-vl (default), ultra, openai:<model>, anthropic:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("--setup", "--login", dest="run_setup", action="store_true",
+                        help="open the interactive provider, Free/Paid model & API key setup wizard")
     parser.add_argument("-p", "--print", dest="print_prompt", nargs="?", const="", default=None, metavar="QUESTION",
                         help="one-shot mode (like `claude -p`): run one question, print only the final answer, and exit")
     parser.add_argument("--json", dest="print_json", action="store_true",
@@ -1626,6 +1695,10 @@ def parse_args(argv):
 def main(argv=None):
     global runner
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.run_setup:
+        from swarm import auth as _auth
+        picked = _auth.run_setup_wizard()
+        sys.exit(0 if picked else 1)
     if args.run_update or args.check_update:
         from swarm import updater as _updater
         res = _updater.run_update(method=args.update_method, check_only=bool(args.check_update and not args.run_update))
@@ -1634,13 +1707,24 @@ def main(argv=None):
     if args.relay:
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
+    from swarm import auth as _auth
+    chosen_model = args.model or _auth.load_default_model() or "super-vl"
     perm_mode = "yolo" if args.yolo else args.permissions
     resume_target = args.resume if args.resume is not None else ("latest" if args.continue_last else None)
     if args.print_prompt is not None:
         from swarm.cli import oneshot
+        if not _auth.has_credentials_for(chosen_model):
+            if ui.INTERACTIVE:
+                picked = _auth.run_setup_wizard(reason=f"No API key configured yet for `{chosen_model}`.")
+                if not picked:
+                    sys.exit(1)
+                chosen_model = picked
+            else:
+                print(f"swax: no API key configured for `{chosen_model}`. Run `swax --setup` to choose a provider/model and paste your API key.", file=sys.stderr)
+                sys.exit(1)
         sys.exit(oneshot.main(
             args.print_prompt,
-            model=args.model,
+            model=chosen_model,
             root=args.root,
             sandbox_mode=args.sandbox,
             permission_mode=perm_mode,
@@ -1657,7 +1741,7 @@ def main(argv=None):
     if args.run_eval:
         import asyncio as _asyncio
         from swarm.evals.runner import EvalRunner
-        models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else [args.model]
+        models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else [chosen_model]
         ev = EvalRunner()
         report = _asyncio.run(ev.run_suite(
             args.suite, models=models, offline=args.offline,
@@ -1670,14 +1754,24 @@ def main(argv=None):
         sys.exit(1 if (has_reg or rt_fail or not all_ok) else 0)
     if args.acp:
         from swarm.cli import acp
-        sys.exit(acp.main(args.model, swarm=args.swarm,
+        sys.exit(acp.main(chosen_model, swarm=args.swarm,
                           sandbox_mode=args.sandbox, permission_mode=perm_mode))
     if args.headless:
         from swarm.cli import headless
         events = {k.strip() for k in args.events.split(",") if k.strip()} if args.events else None
-        sys.exit(headless.main(args.model, args.root, events, swarm=args.swarm,
+        sys.exit(headless.main(chosen_model, args.root, events, swarm=args.swarm,
                                sandbox_mode=args.sandbox, permission_mode=perm_mode))
-    runner = Runner(args.model, swarm=args.swarm, sandbox_mode=args.sandbox,
+    if not _auth.has_credentials_for(chosen_model):
+        if ui.INTERACTIVE:
+            picked = _auth.run_setup_wizard(reason=f"No API key configured yet for `{chosen_model}`.", console=ui.console)
+            if not picked:
+                ui.warn("Setup cancelled. Run `swax --setup` anytime to configure a provider and API key.")
+                sys.exit(1)
+            chosen_model = picked
+        else:
+            ui.error(f"No API key configured for `{chosen_model}`. Run `swax --setup` to choose a provider/model and paste your API key.")
+            sys.exit(1)
+    runner = Runner(chosen_model, swarm=args.swarm, sandbox_mode=args.sandbox,
                     permission_mode=perm_mode, guardrail_profile=args.guardrails)
     try:
         net_warn = None

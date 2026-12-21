@@ -1,6 +1,7 @@
 """Hub, buses, workspaces and providers: several headless sessions on one loop, no real model calls."""
 import asyncio
 import json
+import sys
 
 import pytest
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, UserPromptPart
@@ -74,7 +75,7 @@ def test_two_sessions_run_at_the_same_time_each_in_its_own_folder(tmp_path):
         async def step(messages):
             called[me].set()
             await called[other].wait()          # deadlocks unless both models are in flight at once
-            return calls(("write_file", {"file_path": "out.txt", "content": me}), ("bash", {"command": "cd"}))
+            return calls(("write_file", {"file_path": "out.txt", "content": me}), ("bash", {"command": "cd" if sys.platform == "win32" else "pwd"}))
         return step
 
     async def main():

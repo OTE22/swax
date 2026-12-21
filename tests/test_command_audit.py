@@ -192,3 +192,21 @@ def test_worktree_can_be_recreated_after_its_folder_was_deleted(tmp_path):
     shutil.rmtree(first)                                   # deleted by hand; git still has it registered
     again = make_worktree(tmp_path, "worker")
     assert (again / ".git").exists() and (again / "a.txt").is_file()
+
+
+def test_merge_commits_use_the_users_identity_and_fall_back_only_without_one(tmp_path, monkeypatch):
+    import subprocess
+
+    from swarm.hub import _identity_args
+
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))        # a machine with no git identity (fresh PC, CI)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    assert _identity_args(repo) == ["-c", "user.name=swax", "-c", "user.email=swax@local"]
+    subprocess.run(["git", "config", "user.name", "Dev"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=repo, check=True)
+    assert _identity_args(repo) == []                          # the user's own name is kept

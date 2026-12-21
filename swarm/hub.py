@@ -431,6 +431,19 @@ def make_worktree(root: str | Path, name: str) -> Path:
     return path
 
 
+def _identity_args(cwd: str | Path) -> list[str]:
+    """Commit as the user when git knows who they are; as `swax` only on a machine with no identity
+    (a fresh PC or CI), where `git commit` would otherwise fail."""
+    name = _run_git(["config", "user.name"], cwd, check=False).stdout.strip()
+    email = _run_git(["config", "user.email"], cwd, check=False).stdout.strip()
+    out = []
+    if not name:
+        out += ["-c", "user.name=swax"]
+    if not email:
+        out += ["-c", "user.email=swax@local"]
+    return out
+
+
 def _run_git(args: list[str], cwd: str | Path, *, check: bool = True) -> subprocess.CompletedProcess:
     import subprocess
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
@@ -507,8 +520,7 @@ def merge_worktree(
         if wt_dirty:
             _run_git(["add", "-A"], wt_path)
             _run_git(
-                ["-c", "user.name=swax", "-c", "user.email=swax@local",
-                 "commit", "-m", f"swax({clean}): worktree changes"],
+                [*_identity_args(wt_path), "commit", "-m", f"swax({clean}): worktree changes"],
                 wt_path,
             )
             auto_committed = True
@@ -528,14 +540,14 @@ def merge_worktree(
 
     msg = (commit_message or "").strip() or f"Merge swax agent '{clean}' ({branch})"
     if squash:
-        m = _run_git(["merge", "--squash", branch], top, check=False)
+        m = _run_git([*_identity_args(top), "merge", "--squash", branch], top, check=False)
         if m.returncode != 0:
             _run_git(["reset", "--merge"], top, check=False)
             raise RuntimeError(f"Merge conflict while squashing {branch}: {(m.stderr or m.stdout).strip()}")
-        _run_git(["-c", "user.name=swax", "-c", "user.email=swax@local", "commit", "-m", msg], top)
+        _run_git([*_identity_args(top), "commit", "-m", msg], top)
     else:
         m = _run_git(
-            ["-c", "user.name=swax", "-c", "user.email=swax@local", "merge", "--no-ff", "-m", msg, branch],
+            [*_identity_args(top), "merge", "--no-ff", "-m", msg, branch],
             top, check=False,
         )
         if m.returncode != 0:

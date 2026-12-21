@@ -208,7 +208,8 @@ def test_the_agents_own_bash_edits_are_not_stale_but_outside_edits_stay(tmp_path
 
     def outside_then_bash(messages, info):
         _outside_edit(theirs)
-        return calls(("bash", {"command": f'echo more>> "{mine}" && del "{gone}"'}))
+        remove = "del" if sys.platform == "win32" else "rm"       # bash runs cmd.exe on Windows, sh elsewhere
+        return calls(("bash", {"command": f'echo more>> "{mine}" && {remove} "{gone}"'}))
 
     script = Script(*reads, outside_then_bash, text("ok"))
     result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
@@ -238,7 +239,8 @@ def test_files_named_in_a_bash_command_are_tracked(tmp_path):
     shown, spaced, out = tmp_path / "shown.py", tmp_path / "my notes.txt", tmp_path / "out.txt"
     shown.write_text("print(1)\n")
     spaced.write_text("note\n")
-    command = f'type "{shown}" && type "{spaced}" > "{out}"'
+    show = "type" if sys.platform == "win32" else "cat"
+    command = f'{show} "{shown}" && {show} "{spaced}" > "{out}"'
     script = Script(calls(("bash", {"command": command})), text("ok"))
     Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
 

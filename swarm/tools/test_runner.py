@@ -207,6 +207,9 @@ def run_tests(
     cmd_str = " ".join(cmd)
     env = dict(os.environ)
     env.setdefault("PYTHONUTF8", "1")
+    # No .pyc: an edit made within the same second that keeps the file size would otherwise
+    # be hidden behind the bytecode cached by the previous run.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     if ws.sandbox is not None:
         from swarm.security.sandbox import scrub_env
         env = scrub_env(env)

@@ -118,7 +118,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "usage": "/export [--json] [filename]",
         "options": [
             ("--json", "Export full structured Pydantic AI message history and todos as JSON."),
-            ("[filename]", "Output path (relative to workspace or absolute). Defaults to `swax-chat-YYYYMMDD-HHMMSS.md`."),
+            ("[filename]", "Output path; must be inside the workspace. Defaults to `swax-chat-YYYYMMDD-HHMMSS.md`."),
         ],
         "examples": [
             ("/export", "Save the current conversation to a timestamped Markdown file in the workspace."),

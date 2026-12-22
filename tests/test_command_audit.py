@@ -225,3 +225,33 @@ def test_output_is_utf8_even_on_a_cp1252_pipe(monkeypatch):
     print("📊 report ✓", file=pipe)
     pipe.flush()
     assert raw.getvalue().decode("utf-8").startswith("📊 report ✓")
+
+
+@pytest.mark.parametrize("bad", ["../out.md", "a/../../out.md", "con", "NUL.md", "notes/com1.txt", "chat.md:hidden", "sub"])
+def test_export_refuses_paths_outside_the_workspace_and_reserved_names(tmp_path, bad):
+    from swarm.cli import power_cmds as pc
+
+    root = (tmp_path / "ws").resolve()
+    (root / "sub").mkdir(parents=True)
+    with pytest.raises(ValueError):
+        pc._export_target(root, bad)
+
+
+def test_export_allows_paths_inside_the_workspace(tmp_path):
+    from swarm.cli import power_cmds as pc
+
+    root = (tmp_path / "ws").resolve()
+    root.mkdir()
+    assert pc._export_target(root, "notes/chat.md") == root / "notes" / "chat.md"
+    assert pc._export_target(root, root / "chat.md") == root / "chat.md"
+    assert pc._export_target(root, "console.md") == root / "console.md"
+    with pytest.raises(ValueError):
+        pc._export_target(root, tmp_path / "out.md")
+
+
+def test_export_command_explains_a_refused_path(tmp_path, monkeypatch, screen):
+    harness = SimpleNamespace(history=["x"], workspace=SimpleNamespace(root=tmp_path))
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(harness=harness))
+    cli_app.cmd_export("../out.md")
+    assert "only writes inside the workspace" in " ".join(screen.getvalue().split())
+    assert not (tmp_path.parent / "out.md").exists()

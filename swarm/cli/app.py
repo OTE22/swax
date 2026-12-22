@@ -1486,7 +1486,11 @@ def cmd_export(arg):
     as_json = "--json" in words
     paths = [w for w in words if not w.startswith("-")]
     out_arg = paths[0] if paths else None
-    out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json)
+    try:
+        out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json)
+    except ValueError as exc:
+        ui.warn(str(exc))
+        return
     ui.ok(f"Exported conversation ({len(runner.harness.history)} messages) -> {out_path}")
 
 

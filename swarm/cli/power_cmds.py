@@ -298,6 +298,33 @@ def build_review_prompt(root: Path, *, staged: bool = False, base: str = "") -> 
 
 # ---------------------------------------------------------------- /export ---
 
+_RESERVED_NAMES = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {
+    f"{dev}{n}" for dev in ("com", "lpt") for n in "123456789¹²³"
+}
+
+
+def _export_target(ws_root: Path, out_path: str | Path) -> Path:
+    """Resolve an /export path, or raise ValueError if it is unsafe or leaves the workspace.
+
+    Names Windows can't store are refused on every OS, so a transcript stays portable.
+    """
+    raw = Path(out_path)
+    for part in raw.parts:
+        if part in (raw.anchor, ".", ".."):
+            continue
+        if part.split(".")[0].rstrip(" ").lower() in _RESERVED_NAMES:
+            raise ValueError(f"'{part}' is a reserved device name on Windows. Pick another file name.")
+        if ":" in part:
+            raise ValueError(f"'{part}' contains ':', which is not allowed in a file name.")
+    # resolve() also follows symlinks, so a link can't lead outside the workspace.
+    target = (ws_root / raw).resolve()
+    if not target.is_relative_to(ws_root):
+        raise ValueError(f"/export only writes inside the workspace ({ws_root}).")
+    if target.is_dir():
+        raise ValueError(f"'{out_path}' is a folder. Add a file name.")
+    return target
+
+
 def export_conversation(
     harness,
     out_path: str | Path | None = None,
@@ -308,9 +335,7 @@ def export_conversation(
     ws_root = harness.workspace.root.resolve()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     ext = ".json" if as_json else ".md"
-    target = Path(out_path) if out_path else (ws_root / f"swax-chat-{stamp}{ext}")
-    if not target.is_absolute():
-        target = (ws_root / target).resolve()
+    target = _export_target(ws_root, out_path or f"swax-chat-{stamp}{ext}")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if as_json:

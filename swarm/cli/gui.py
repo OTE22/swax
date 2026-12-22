@@ -1075,6 +1075,14 @@ def show_agent_line(name, icon, text, dim=False):
                                 (_fit(text, 150), "dim" if dim else "")))
 
 
+def show_remote(header, text, hint=""):
+    """Something another person wrote: all of it, and never read as styling."""
+    info(header)
+    console.print(Text("  " + str(text).replace("\n", "\n  ")))
+    if hint:
+        info(f"  {hint}")
+
+
 def show_agents(rows):
     """/agents: every session in the hub."""
     table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD)

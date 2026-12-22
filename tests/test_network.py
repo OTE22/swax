@@ -19,6 +19,7 @@ from swarm.cli.headless import Headless
 from swarm.hub import Hub
 from swarm.net.identity import (
     Identity,
+    hello_bytes,
     list_shared_skills,
     sanitize_outbound,
     verify_signature,
@@ -130,7 +131,7 @@ def test_identity_save_load_signing_and_e2ee_roundtrip(tmp_path):
     eve = Identity.load_or_create("eve", path=tmp_path / "eve.json")
 
     assert alice.handle == "alice_dev"
-    assert alice.address.startswith("@alice_dev#") and len(alice.fingerprint) == 4
+    assert alice.address.startswith("@alice_dev#") and len(alice.fingerprint) == 16
 
     # Reload from disk keeps identical keys & fingerprint
     reloaded = Identity.load_or_create(path=p_alice)
@@ -301,7 +302,8 @@ def test_relay_rejects_forged_ed25519_signature(tmp_path):
                 "handle": "alice",
                 "ed25519_pub": alice.ed25519_pub_b64,
                 "x25519_pub": alice.x25519_pub_b64,
-                "sig": imposter.sign_bytes(challenge["nonce"].encode("ascii")),
+                "x25519_sig": alice.x25519_sig_b64,
+                "sig": imposter.sign_bytes(hello_bytes(challenge["nonce"])),
             })
             resp = await ws.recv_json()
             assert resp["type"] == "error" and "invalid Ed25519 signature" in resp["error"]

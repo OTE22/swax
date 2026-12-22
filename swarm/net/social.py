@@ -39,6 +39,7 @@ Verdict = Literal["APPROVE", "CORRECT", "DISPUTE"]
 VALID_VERDICTS = ("APPROVE", "CORRECT", "DISPUTE")
 
 REPLAY_WINDOW_SECONDS = 120.0
+SENT_GREET_TTL_SECONDS = 3 * 86_400.0
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
 
 
@@ -174,6 +175,7 @@ class FriendStore:
         self._lock = threading.Lock()
         self.friends: dict[str, FriendRecord] = {}
         self.blocked: set[str] = set()
+        self.sent_greets: dict[str, dict[str, Any]] = {}     # req_id -> {"to", "ts"}: requests we made
         self.load()
 
     @property
@@ -197,6 +199,8 @@ class FriendStore:
                 except (KeyError, TypeError, ValueError):
                     continue
             self.blocked = {str(x) for x in (raw.get("blocked") or []) if str(x).strip()}
+            self.sent_greets = {str(k): v for k, v in (raw.get("sent_greets") or {}).items()
+                                if isinstance(v, dict)}
 
     def save(self) -> None:
         with self._lock:
@@ -206,12 +210,39 @@ class FriendStore:
                     "version": 1,
                     "friends": {k: v.to_dict() for k, v in self.friends.items()},
                     "blocked": sorted(self.blocked),
+                    "sent_greets": self.sent_greets,
                 }
                 tmp = self.path.with_suffix(".json.tmp")
                 tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
                 tmp.replace(self.path)
             except OSError:
                 pass
+
+    # A friendship needs both sides, so an acceptance only counts if we sent that request.
+    def remember_greet(self, req_id: str, to: str) -> None:
+        cutoff = time.time() - SENT_GREET_TTL_SECONDS
+        self.sent_greets = {k: v for k, v in self.sent_greets.items() if float(v.get("ts", 0)) > cutoff}
+        self.sent_greets[req_id] = {"to": to, "ts": time.time()}
+        self.save()
+
+    def greet_was_sent_to(self, req_id: str, address: str) -> bool:
+        to = str((self.sent_greets.get(req_id) or {}).get("to", ""))
+        return bool(to) and (to == address or ("#" not in to and address.startswith(f"{to}#")))
+
+    def forget_greet(self, req_id: str) -> None:
+        if self.sent_greets.pop(req_id, None) is not None:
+            self.save()
+
+    def resolve(self, name: str) -> str:
+        """Turn 'alice', '@Alice' or '@alice#fp' into an address. A bare handle that belongs to one
+        friend becomes that friend's full address, so a stranger with the same handle can't answer."""
+        clean = "@" + name.strip().lower().lstrip("@")
+        if "#" in clean:
+            return clean
+        known = [a for a in self.friends if a.startswith(f"{clean}#")]
+        if len(known) > 1:
+            raise ValueError(f"You have {len(known)} friends called {clean}. Use the full address: {', '.join(known)}")
+        return known[0] if known else clean
 
     def is_friend(self, address: str) -> bool:
         return address in self.friends

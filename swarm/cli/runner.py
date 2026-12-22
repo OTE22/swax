@@ -221,7 +221,7 @@ class Runner:
         from swarm.net.identity import Identity
         from swarm.net.node import SwaxNode
 
-        if self.hub.network is not None and self.hub.network.connected:
+        if self.hub.network is not None:            # also stops one that is still reconnecting
             self.call(self.hub.network.disconnect(), timeout=10)
         ident = Identity.load_or_create(handle)
         confirm = DesktopConfirmHandler(self.hub, allow_gui=popup and ui.INTERACTIVE)
@@ -229,31 +229,41 @@ class Runner:
                         bio=bio, status=status, visibility=visibility, confirm=confirm)  # type: ignore[arg-type]
         return self.call(node.connect(), timeout=20)
 
+    def _net_offline(self) -> str:
+        node = self.hub.network
+        return node.offline_reason if node is not None else "Not connected to the Swax Network. Use /net on <handle>."
+
     def net_discover(self, tag: str = "") -> list[dict]:
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return self.call(self.hub.network.discover(tag), timeout=15)
 
-    def net_greet(self, to: str, intro: str = "") -> dict:
+    def net_greet(self, to: str, intro: str = ""):
+        """Returns a future: the other person may take a minute, and the prompt must stay usable."""
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
-        return self.call(self.hub.network.greet(to, intro), timeout=75)
+            raise ConnectionError(self._net_offline())
+        return asyncio.run_coroutine_threadsafe(self.hub.network.greet(to, intro), self.loop)
+
+    def net_note(self, to: str, text: str) -> dict:
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError(self._net_offline())
+        return self.call(self.hub.network.send_offline_note(to, text), timeout=20)
 
     def net_visibility(self, visibility: str) -> dict:
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return self.call(self.hub.network.set_status(visibility=visibility), timeout=15)
 
     def net_inbox(self) -> list[dict]:
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return self.call(self.hub.network.fetch_inbox(), timeout=15)
 
     def net_council(self, question: str, *, tags: list[str] | None = None, count: int = 3,
                     diverse: bool = True, verify: bool = True, friends_only: bool = False,
                     save_skill: bool = False):
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return asyncio.run_coroutine_threadsafe(
             self.hub.network.ask_council(
                 question, tags=tags, count=count, diverse=diverse, verify=verify,
@@ -270,20 +280,21 @@ class Runner:
 
     def net_peers(self, tag: str = "") -> list[dict]:
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return self.call(self.hub.network.list_peers(tag), timeout=15)
 
     def net_status(self, status: str | None = None, *, tags: list[str] | None = None,
                    role: str | None = None, bio: str | None = None) -> dict:
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return self.call(self.hub.network.set_status(status, tags=tags, role=role, bio=bio), timeout=15)
 
     def net_ask(self, to: str, question: str, tags: list[str] | None = None):
         if self.hub.network is None or not self.hub.network.connected:
-            raise ConnectionError("Not connected to the Swax Network. Use /net on <handle>.")
+            raise ConnectionError(self._net_offline())
         return asyncio.run_coroutine_threadsafe(
-            self.hub.network.ask(from_session=SESSION, to=to, question=question, tags=tags), self.loop)
+            # People read, draft and review before they answer, so wait longer than an agent would.
+            self.hub.network.ask(from_session=SESSION, to=to, question=question, tags=tags, timeout=900.0), self.loop)
 
     def net_decide(self, req_id: str, decision: dict) -> bool:
         node = self.hub.network
@@ -429,6 +440,21 @@ class Runner:
             ui.show_agent_line("swax-net", "●", f"connected as {d['address']} ({d['role']}) -> {d['relay']}")
         elif e.kind == "net_disconnected":
             ui.show_agent_line("swax-net", "○", f"disconnected ({d['address']})", dim=True)
+        elif e.kind == "net_connection_lost":
+            if d.get("replaced"):
+                ui.warn("Swax Network: this identity joined from another swax, so this one was signed out.")
+            else:
+                ui.show_agent_line("swax-net", "○", "connection lost, reconnecting…", dim=True)
+        elif e.kind == "net_note":
+            ui.show_remote(f"[cyan]✉ Note from {d['from']}:[/]", d["text"])
+        elif e.kind == "net_friend_added":
+            ui.show_agent_line("swax-net", "✓", f"{d['from']} accepted your friend request")
+        elif e.kind == "net_reply_failed":
+            ui.warn(f"Your reply to {d['to']} was not delivered: {d['reason']}")
+        elif e.kind == "net_claim_lost":
+            ui.show_agent_line("swax-net", "×", "someone else is already answering, or the question expired", dim=True)
+        elif e.kind == "net_withdrawn":
+            ui.show_agent_line("swax-net", "×", f"request {d['req_id']} is closed ({d['reason']})", dim=True)
         elif e.kind == "net_ask_sent":
             lock = " [E2EE]" if d.get("encrypted") else ""
             ui.show_agent_line("swax-net", "↗", f"asked {d['to']}{lock} (waiting for senior confirmation…)")
@@ -447,18 +473,19 @@ class Runner:
         elif e.kind == "net_reply_received":
             ui.show_agent_line("swax-net", "↙", f"confirmed reply from {d['from']}")
         elif e.kind == "net_confirm_outbound":
-            ui.info(f"[yellow]Swax Net confirm send [{d['req_id']}] to {d['to']}:[/] "
-                    f"/net approve {d['req_id']}  or  /net decline {d['req_id']}")
+            removed = f"Removed before sending: {', '.join(d['redactions'])}\n  " if d.get("redactions") else ""
+            ui.show_remote(f"[yellow]Swax Net confirm send [{d['req_id']}] to {d['to']}:[/]", d["question"],
+                           f"{removed}Use: /net send {d['req_id']}  |  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_inbound":
-            ui.info(f"[cyan]Swax Net question [{d['req_id']}] from {d['from']}:[/] {d['question'][:140]}\n"
-                    f"  Use: /net draft {d['req_id']}  |  /net reply {d['req_id']} <text>  |  /net decline {d['req_id']}")
+            ui.show_remote(f"[cyan]Swax Net question [{d['req_id']}] from {d['from']}:[/]", d["question"],
+                           f"Use: /net draft {d['req_id']}  |  /net reply {d['req_id']} <text>  |  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_reply":
-            ui.info(f"[green]Swax Net Total Confirm [{d['req_id']}] for {d['from']}:[/]\n{d['draft'][:300]}\n"
-                    f"  Use: /net approve {d['req_id']}  or  /net decline {d['req_id']}")
+            ui.show_remote(f"[green]Swax Net Total Confirm [{d['req_id']}] for {d['from']}:[/]", d["draft"],
+                           f"Use: /net approve {d['req_id']}  |  /net reply {d['req_id']} <your own text>  |  "
+                           f"/net decline {d['req_id']}")
         elif e.kind == "net_confirm_greet":
-            ui.info(f"[cyan]Swax Net Friend Request [{d['req_id']}] from {d['from']} ({d.get('role', 'dev')}):[/] "
-                    f"{d.get('intro', '')[:160]}\n"
-                    f"  Use: /net accept-friend {d['req_id']}  |  /net decline {d['req_id']}")
+            ui.show_remote(f"[cyan]Swax Net Friend Request [{d['req_id']}] from {d['from']} ({d.get('role', 'dev')}):[/]",
+                           d.get("intro", ""), f"Use: /net accept-friend {d['req_id']}  |  /net decline {d['req_id']}")
 
     def _on_helper(self, e):
         """One line per notable helper event, so the main panels stay readable."""

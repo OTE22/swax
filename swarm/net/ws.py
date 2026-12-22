@@ -156,8 +156,14 @@ class WebSocket:
             raise ValueError("expected JSON object frame")
         return obj
 
+    def abort(self) -> None:
+        """Drop the connection at once, without waiting for a peer that may be gone."""
+        self.closed = True
+        self._writer.transport.abort()
+
     async def close(self, code: int = 1000) -> None:
         if self.closed:
+            self._writer.close()        # the peer vanished: our side of the socket still has to go
             return
         try:
             await self._send_frame(OP_CLOSE, struct.pack("!H", code))

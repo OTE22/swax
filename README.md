@@ -304,8 +304,13 @@ tests/                         25 offline test suites (198 tests)
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
+- **Connecting two PCs:** both join the same relay (`swax --relay`), a small server that passes messages along.
+  - *Same network:* run `swax --relay` on one PC. It prints the address to use: `/net on alice --relay ws://192.168.1.5:8765`.
+  - *Different networks:* the relay needs an address both PCs can reach: a server with a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.
+  - Set `SWAX_RELAY` to make an address the default. A dropped connection reconnects by itself.
+  - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join.
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
-- **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
+- **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
 - **E2EE Offline Inbox:** Queues opaque encrypted notes and greets on the relay (24h TTL) while friends are offline (`/net inbox`).
 - **Multi-Swax Council + Proof-of-Peer-Verification (PoPV):**
   ```powershell

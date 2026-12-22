@@ -36,7 +36,7 @@ HUB_OPS = {
     "swarm_run", "merge_agent", "board_read", "board_add_task", "board_post_finding", "board_clear",
     "session_list", "session_save", "session_resume", "session_delete",
     "net_connect", "net_disconnect", "net_peers", "net_status", "net_decide",
-    "net_discover", "net_greet", "net_friends", "net_block", "net_visibility", "net_inbox", "net_council",
+    "net_discover", "net_greet", "net_friends", "net_block", "net_visibility", "net_inbox", "net_note", "net_council",
     "sandbox_info", "sandbox_set", "perm_info", "perm_mode", "perm_decide",
     "guardrails_info", "guardrails_set",
     "mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload",
@@ -349,7 +349,10 @@ class Headless:
             if kind == "net_block":
                 from swarm.net.social import FriendStore
                 store = self.hub.network.friends if self.hub.network is not None else FriendStore()
-                store.block(str(msg["address"]))
+                if self.hub.network is not None:
+                    await self.hub.network.block(str(msg["address"]))
+                else:
+                    store.block(str(msg["address"]))
                 self.reply(rid, True)
                 return None
             if kind == "net_visibility":
@@ -361,6 +364,11 @@ class Headless:
                 if self.hub.network is None or not self.hub.network.connected:
                     raise ConnectionError("not connected to Swax Network")
                 self.reply(rid, await self.hub.network.fetch_inbox())
+                return None
+            if kind == "net_note":
+                if self.hub.network is None or not self.hub.network.connected:
+                    raise ConnectionError("not connected to Swax Network")
+                self.reply(rid, await self.hub.network.send_offline_note(str(msg["to"]), str(msg["text"])))
                 return None
             if kind == "net_council":
                 if self.hub.network is None or not self.hub.network.connected:

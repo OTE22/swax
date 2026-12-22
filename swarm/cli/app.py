@@ -609,15 +609,55 @@ def cmd_autopilot(arg):
     start_task(guidance)
 
 
+# What each /net verb means at each stage; anything else is a mistake and must not use up the request.
+_NET_DECISIONS = {
+    "outbound": {"send": {"approved": True}, "approve": {"approved": True}, "decline": {"approved": False}},
+    "inbound": {"draft": {"action": "draft"}, "approve": {"action": "draft"},
+                "reply": {"action": "manual"}, "decline": {"action": "decline"}},
+    "reply": {"approve": {"approved": True}, "send": {"approved": True}, "reply": {"approved": True},
+              "decline": {"approved": False}},
+    "greet": {"accept-friend": {"accepted": True}, "approve": {"accepted": True}, "decline": {"accepted": False}},
+}
+
+
+def _net_decide(verb: str, rest: list[str], text: str) -> None:
+    if not rest:
+        ui.warn(f"Usage: /net {verb} <req_id>" + (" <answer text>" if verb == "reply" else ""))
+        return
+    node = runner.network
+    handler = getattr(node.confirm, "fallback", node.confirm) if node is not None else None
+    waiting = {it["req_id"]: it["stage"] for it in handler.list_pending()} if hasattr(handler, "list_pending") else {}
+    hits = [rid for rid in waiting if rid.startswith(rest[0].strip("[]"))]
+    if len(hits) != 1:
+        ui.warn(f"No pending Swax Net request {rest[0]!r}. See /net inbox." if not hits
+                else f"{rest[0]!r} matches {len(hits)} requests. Type more of the id.")
+        return
+    req_id, stage = hits[0], waiting[hits[0]]
+    decision = _NET_DECISIONS[stage].get(verb)
+    if decision is None:
+        ui.warn(f"/net {verb} doesn't fit this request. Use: "
+                + " | ".join(f"/net {v} {req_id}" for v in _NET_DECISIONS[stage]))
+        return
+    if verb == "reply" and not text:
+        ui.warn(f"Usage: /net reply {req_id} <answer text>")
+        return
+    if runner.net_decide(req_id, {**decision, "answer": text, "question": text}):
+        ui.ok(f"Recorded '{verb}' for {req_id}.")
+    else:
+        ui.warn(f"Request {req_id} has already expired.")
+
+
 def cmd_net(arg):
     from swarm.net.identity import list_shared_skills
 
     words = arg.split()
     sub = words[0].lower() if words else "status"
     rest = words[1:]
+    parts = arg.split(None, 2)
+    text = parts[2].strip() if len(parts) > 2 else ""       # everything after the 2nd word, spacing kept
 
     if sub == "on":
-        if not rest:
+        if not rest or rest[0].startswith("--"):
             ui.warn("Usage: /net on <handle> [tag1,tag2] [--senior] [--discoverable] [--relay ws://...] [--no-popup]")
             return
         handle = rest[0]
@@ -633,10 +673,16 @@ def cmd_net(arg):
                 visibility = "friends-of-friends"
             elif tok == "--no-popup":
                 popup = False
-            elif tok == "--relay" and i + 1 < len(rest):
+            elif tok == "--relay":
+                if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
+                    ui.warn("--relay needs an address, e.g. --relay ws://192.168.1.5:8765")
+                    return
                 relay_url = rest[i + 1]
                 i += 1
-            elif not tok.startswith("--"):
+            elif tok.startswith("--"):
+                ui.warn(f"Unknown option {tok}. See /net --describe.")
+                return
+            else:
                 tags += [t.strip().lower() for t in tok.split(",") if t.strip()]
             i += 1
         try:
@@ -647,7 +693,11 @@ def cmd_net(arg):
             ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
                   f"· {info['peers_online']} online{inbox_note}")
         except Exception as exc:
-            ui.error(f"Could not join Swax Network: {exc}")
+            why = _exc_text(exc) or "no answer (timed out)"
+            ui.error(f"Could not join Swax Network: {why}")
+            if isinstance(exc, (OSError, TimeoutError)):
+                ui.info("Check that the relay is running (swax --relay), that the address after --relay is right, "
+                        "and that a firewall isn't blocking the port.")
         return
 
     if sub == "off":
@@ -673,7 +723,10 @@ def cmd_net(arg):
 
     if sub == "status":
         node = runner.network
-        if node is None or not node.connected:
+        if node is not None and not node.connected:
+            ui.warn(node.offline_reason)
+            return
+        if node is None:
             ui.info("Swax Network: offline. Join with /net on <handle> [tags] [--senior] [--relay ws://...]")
             return
         if rest:
@@ -691,7 +744,7 @@ def cmd_net(arg):
         if len(rest) < 2:
             ui.warn("Usage: /net ask <@handle|?tags> <question>")
             return
-        to, question = rest[0], " ".join(rest[1:])
+        to, question = rest[0], text
         try:
             fut = runner.net_ask(to, question)
             def _done(f):
@@ -704,22 +757,25 @@ def cmd_net(arg):
             ui.error(str(exc))
         return
 
-    if sub in ("approve", "draft", "decline", "reply"):
-        if not rest:
-            ui.warn(f"Usage: /net {sub} <req_id> [answer text]")
+    if sub in ("send", "approve", "draft", "decline", "reply", "accept-friend"):
+        _net_decide(sub, rest, text)
+        return
+
+    if sub == "note":
+        if len(rest) < 2:
+            ui.warn("Usage: /net note <@friend> <text>")
             return
-        req_id = rest[0]
-        extra = " ".join(rest[1:]).strip()
-        if sub == "approve":
-            dec = {"approved": True, "answer": extra, "question": extra}
-        elif sub == "draft":
-            dec = {"action": "draft"}
-        elif sub == "reply":
-            dec = {"action": "manual", "answer": extra}
+        try:
+            res = runner.net_note(rest[0], text)
+        except Exception as exc:
+            ui.error(_exc_text(exc) or "The relay did not answer.")
+            return
+        if res.get("delivered"):
+            ui.ok(f"Note sent to {rest[0]}.")
+        elif res.get("queued"):
+            ui.ok(f"{rest[0]} is offline. The note waits on the relay for up to 24 hours.")
         else:
-            dec = {"approved": False, "action": "decline"}
-        ok = runner.net_decide(req_id, dec)
-        ui.ok(f"Recorded '{sub}' for {req_id}.") if ok else ui.warn(f"No pending Swax Net request {req_id!r}.")
+            ui.warn(f"{rest[0]} is offline and their inbox is full. The note was not sent.")
         return
 
     if sub == "discover":
@@ -756,23 +812,27 @@ def cmd_net(arg):
             ui.warn("Usage: /net greet @handle[#fp] [intro message]")
             return
         target = rest[0]
-        intro = " ".join(rest[1:]).strip()
-        try:
-            res = runner.net_greet(target, intro)
+
+        def _done_greet(f):
+            try:
+                res = f.result()
+            except Exception as exc:
+                ui.error(_exc_text(exc) or type(exc).__name__)
+                return
             st = res.get("status")
             if res.get("ok") and st == "accepted":
                 ui.ok(f"You and {res.get('from', target)} are now friends (keys pinned in ~/.swax/friends.json)!")
             elif st == "queued_offline":
-                ui.info(f"{target} is offline — your signed greeting was queued in their E2EE inbox.")
+                ui.info(f"{target} is offline. Your request waits on the relay for up to 24 hours.")
+            elif st == "waiting":
+                ui.info(f"Friend request to {target}: {res['reason']}")
             else:
-                ui.warn(f"Greet to {target}: {res.get('reason') or st}")
+                ui.warn(f"Friend request to {target}: {res.get('reason') or st}")
+        try:
+            runner.net_greet(target, text).add_done_callback(_done_greet)
+            ui.info(f"Friend request sent to {target}. Waiting for them to accept…")
         except Exception as exc:
-            ui.error(str(exc))
-        return
-
-    if sub == "accept-friend" and rest:
-        ok = runner.net_decide(rest[0], {"accepted": True})
-        ui.ok(f"Accepted friend request {rest[0]}.") if ok else ui.warn(f"No pending request {rest[0]}.")
+            ui.error(_exc_text(exc))
         return
 
     if sub == "friends":
@@ -788,12 +848,42 @@ def cmd_net(arg):
                     f"helped={r['helped_them']}/{r['they_helped_me']} · tags={', '.join(r['tags']) or 'general'}")
         return
 
-    if sub == "block" and rest:
+    if sub in ("block", "unblock", "unfriend"):
+        if not rest:
+            ui.warn(f"Usage: /net {sub} <@handle#fingerprint>")
+            return
         node = runner.network
         from swarm.net.social import FriendStore
         store = node.friends if node is not None else FriendStore()
-        store.block(rest[0])
-        ui.ok(f"Blocked {rest[0]}.")
+        try:
+            if sub == "block" and node is not None:
+                ui.ok(f"Blocked {runner.call(node.block(rest[0]), timeout=20)}.")
+                return
+            if sub == "unblock":
+                bare = "@" + rest[0].strip().lower().lstrip("@")
+                hits = [a for a in store.blocked if a == bare or a.startswith(f"{bare}#")]
+                if len(hits) != 1:
+                    ui.warn(f"{len(hits) or 'No'} blocked people match {rest[0]}. "
+                            f"Blocked: {', '.join(sorted(store.blocked)) or 'nobody'}")
+                    return
+                store.unblock(hits[0])
+                ui.ok(f"Unblocked {hits[0]}.")
+                return
+            address = store.resolve(rest[0])
+            if sub == "block":
+                if "#" not in address:
+                    ui.warn(f"Can't tell which {address} you mean while offline. Use the full address.")
+                    return
+                store.block(address)
+                ui.ok(f"Blocked {address}.")
+            elif store.remove_friend(address):
+                if node is not None and node.connected:
+                    runner.net_status()
+                ui.ok(f"Removed {address} from your friends.")
+            else:
+                ui.warn(f"{address} is not in your friends list.")
+        except Exception as exc:
+            ui.error(_exc_text(exc))
         return
 
     if sub == "council":
@@ -825,11 +915,11 @@ def cmd_net(arg):
                     ui.ok(f"PoPV Receipt {rcpt['receipt_id']} [{rcpt['quorum_status']}] "
                           f"· {rcpt['approvals']}✓ {rcpt['corrections']}✎ {rcpt['disputes']}✕ "
                           f"· author {rcpt['claim']['author']}")
-                    ui.info(rcpt["final_answer"])
+                    ui.show_remote("Answer:", rcpt["final_answer"])
                 else:
                     for r in res.get("responses") or []:
                         if r.get("ok"):
-                            ui.info(f"[{r['peer']}] {r['answer']}")
+                            ui.show_remote(f"{r['peer']}:", r["answer"])
             except Exception as exc:
                 ui.error(f"Council error: {exc}")
         fut.add_done_callback(_done_council)
@@ -857,21 +947,27 @@ def cmd_net(arg):
             ui.info("Not connected to Swax Network.")
             return
         try:
-            queued_items = runner.net_inbox()
-            for q in queued_items:
-                ui.info(f"[cyan]Offline [{q['kind']}] from {q.get('from')}:[/] {q.get('intro') or q.get('body') or ''}")
-        except Exception:
-            pass
+            for q in runner.net_inbox():
+                if q["kind"] == "greet":
+                    continue                    # listed below, with the id needed to accept it
+                body = q.get("body")
+                said = body.get("text", "") if isinstance(body, dict) else "accepted your friend request"
+                ui.show_remote(f"[cyan]{q.get('from')}:[/]", said)
+        except Exception as exc:
+            ui.warn(_exc_text(exc) or "The relay did not answer.")
         handler = getattr(node.confirm, "fallback", node.confirm)
         items = handler.list_pending() if hasattr(handler, "list_pending") else []
         if not items:
             ui.info("No pending Swax Network confirmations.")
         for it in items:
-            ui.info(f"[{it['req_id']}] ({it['stage']}) {it.get('from') or it.get('to')}: {it.get('question', '')[:100]}")
+            verbs = " | ".join(f"/net {v} {it['req_id']}" for v in _NET_DECISIONS[it["stage"]] if v != "approve"
+                               or it["stage"] == "reply")
+            ui.show_remote(f"{it.get('from') or it.get('to')}:", it.get("question", ""), verbs)
         return
 
-    ui.warn("Usage: /net on <handle> [--senior] [--discoverable] | off | discover | discoverable on|off|fof | "
-            "greet | friends | block | council | inbox | verify-receipt | ask")
+    ui.warn("Usage: /net on <handle> [--senior] [--discoverable] [--relay URL] | off | status [online|idle-only|dnd] | "
+            "peers | discover | discoverable on|off|fof | greet | friends | unfriend | block | unblock | ask | note | "
+            "inbox | send | draft | reply | approve | decline | accept-friend | council | verify-receipt | skills")
 
 
 def cmd_sandbox(arg):

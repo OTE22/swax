@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -23,13 +24,16 @@ from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.net.identity import (
-    DEFAULT_SHARED_SKILLS_DIR,
+    default_shared_skills_dir,
     Identity,
     canonical_bytes,
+    clean_remote,
     fingerprint_from_pub,
+    hello_bytes,
     list_shared_skills,
     sanitize_outbound,
     save_shared_skill,
+    verify_encryption_key,
     verify_signature,
 )
 from swarm.net.social import (
@@ -46,16 +50,37 @@ from swarm.net.social import (
     create_attestation,
     create_claim,
     save_verified_skill,
+    sha256_hex,
     verify_attestation,
     verify_claim,
 )
-from swarm.net.ws import WebSocket, WebSocketClosed, ws_connect
+from swarm.net.ws import WebSocket, ws_connect
 from swarm.tools.toolbox import Toolbox
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
 
-DEFAULT_RELAY_URL = os.environ.get("SWAX_RELAY", "ws://127.0.0.1:8765")
+DEFAULT_RELAY_URL = "ws://127.0.0.1:8765"
+VALID_STATUSES = ("online", "idle-only", "dnd")
+PING_INTERVAL = 25.0        # routers and proxies drop connections that stay quiet for a minute or so
+PONG_TIMEOUT = 60.0         # no traffic for this long means the line is dead, even if TCP hasn't noticed
+RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
+
+
+def normalize_relay_url(url: str) -> str:
+    """Accept what people type: '192.168.1.5', 'host:9000', 'https://x.example' or a full ws(s):// URL."""
+    text = url.strip().rstrip("/")
+    if not text:
+        raise ValueError("The relay address is empty.")
+    for web, ws in (("https://", "wss://"), ("http://", "ws://")):
+        if text.lower().startswith(web):
+            return ws + text[len(web):]
+    if "://" in text:
+        return text
+    host, _, port = text.rpartition(":")
+    return f"ws://{text}" if host and port.isdigit() else f"ws://{text}:8765"
+
+INBOX_TTL_SECONDS = 86_400.0         # how long a relay keeps a queued request
 
 VERIFIER_PROMPT = """You are an independent peer verifier on the Swax Network auditing another developer's
 technical answer for correctness, security flaws, edge cases, and hallucinations.
@@ -165,7 +190,7 @@ class ConfirmHandler(Protocol):
 
 def shared_skills_toolset(skills_dir: Path | None = None) -> FunctionToolset:
     """Read-only toolset restricted strictly to ~/.swax/shared_skills/."""
-    root = Path(skills_dir) if skills_dir is not None else DEFAULT_SHARED_SKILLS_DIR
+    root = Path(skills_dir) if skills_dir is not None else default_shared_skills_dir()
 
     def search_shared_skills(query: str = "") -> str:
         """Search this developer's explicitly shared guidance playbooks."""
@@ -223,10 +248,11 @@ class QueueConfirmHandler:
 
     def cancel(self, req_id: str, reason: str = "withdrawn") -> None:
         entry = self.pending.pop(req_id, None)
-        if entry is not None:
-            _, _, fut = entry
-            if not fut.done():
-                fut.cancel()
+        if entry is None:
+            return
+        _, _, fut = entry
+        if not fut.done():
+            fut.cancel()
         self.hub.events.publish("network", "net_withdrawn", {"req_id": req_id, "reason": reason})
 
     def list_pending(self) -> list[dict]:
@@ -241,6 +267,9 @@ class QueueConfirmHandler:
             elif stage == "reply":
                 out.append({"req_id": req_id, "stage": stage, "from": payload.sender,
                             "question": payload.question, "draft": payload.draft_answer})
+            elif stage == "greet":
+                out.append({"req_id": req_id, "stage": stage, "from": payload.sender,
+                            "tags": payload.sender_tags, "question": payload.intro})
         return out
 
     async def confirm_outbound(self, prompt: OutboundPrompt) -> OutboundDecision:
@@ -332,7 +361,7 @@ class SwaxNode:
                  friends_path: Path | None = None, audit_path: Path | None = None):
         self.hub = hub
         self.identity = identity
-        self.relay_url = relay_url or os.environ.get("SWAX_RELAY", DEFAULT_RELAY_URL)
+        self.relay_url = normalize_relay_url(relay_url or os.environ.get("SWAX_RELAY") or DEFAULT_RELAY_URL)
         self.tags = [t.strip().lower() for t in (tags or []) if t.strip()]
         self.role = "senior" if role.lower() == "senior" else "dev"
         self.bio = bio
@@ -341,13 +370,18 @@ class SwaxNode:
         self.model_family = model_family or self._infer_model_family()
         self.confirm: ConfirmHandler = confirm or QueueConfirmHandler(hub)
         self.consultant_model = consultant_model
-        self.shared_skills_dir = Path(shared_skills_dir) if shared_skills_dir is not None else DEFAULT_SHARED_SKILLS_DIR
+        self.shared_skills_dir = Path(shared_skills_dir) if shared_skills_dir is not None else default_shared_skills_dir()
         self.friends = FriendStore(friends_path)
         self.replay = ReplayGuard()
+        self._inbox_replay = ReplayGuard(INBOX_TTL_SECONDS + 3600)      # queued requests may be a day old
         self.audit = AuditLog(audit_path)
 
         self._ws: WebSocket | None = None
         self._reader_task: asyncio.Task | None = None
+        self._ping_task: asyncio.Task | None = None
+        self._reconnect_task: asyncio.Task | None = None
+        self._last_seen = 0.0
+        self.replaced = False       # the same identity joined from somewhere else
         self._rpc_waiters: dict[str, asyncio.Future] = {}
         self._ask_waiters: dict[str, asyncio.Future] = {}
         self._claim_waiters: dict[str, asyncio.Future] = {}
@@ -371,25 +405,42 @@ class SwaxNode:
     def connected(self) -> bool:
         return self._ws is not None and not self._ws.closed
 
+    @property
+    def reconnecting(self) -> bool:
+        return self._reconnect_task is not None and not self._reconnect_task.done()
+
+    def _info(self) -> dict:
+        return {
+            "address": self.identity.address, "relay": self.relay_url,
+            "peers_online": self.peers_online, "visibility": self.visibility,
+            "inbox_count": self.inbox_count,
+        }
+
     async def connect(self) -> dict:
         if self.connected:
-            return {
-                "address": self.identity.address, "relay": self.relay_url,
-                "peers_online": self.peers_online, "visibility": self.visibility,
-                "inbox_count": self.inbox_count,
-            }
+            return self._info()
+        other = self.hub.network
+        if other is not None and other is not self:
+            await other.disconnect()
+        await self._cancel(self._reconnect_task)
+        self._reconnect_task = None
+        self.replaced = False
+        await self._open()
+        return self._info()
+
+    async def _open(self) -> None:
         ws = await ws_connect(self.relay_url)
         try:
             challenge = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
             if challenge.get("type") != "challenge" or "nonce" not in challenge:
                 raise ConnectionError(f"Unexpected relay greeting: {challenge}")
-            nonce = str(challenge["nonce"])
             await ws.send_json({
                 "type": "hello",
                 "handle": self.identity.handle,
                 "ed25519_pub": self.identity.ed25519_pub_b64,
                 "x25519_pub": self.identity.x25519_pub_b64,
-                "sig": self.identity.sign_bytes(nonce.encode("ascii")),
+                "x25519_sig": self.identity.x25519_sig_b64,
+                "sig": self.identity.sign_bytes(hello_bytes(str(challenge["nonce"]))),
                 "tags": self.tags,
                 "role": self.role,
                 "bio": self.bio,
@@ -401,25 +452,54 @@ class SwaxNode:
             welcome = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
             if welcome.get("type") != "welcome":
                 raise ConnectionError(welcome.get("error") or f"Relay rejected hello: {welcome}")
-        except Exception:
-            await ws.close()
+        except BaseException:
+            ws.abort()
             raise
         self._ws = ws
+        self._last_seen = time.monotonic()
         self.peers_online = int(welcome.get("peers_online", 1))
         self.inbox_count = int(welcome.get("inbox_count", 0))
         self.hub.network = self
-        self._reader_task = asyncio.create_task(self._read_loop(), name=f"swax-net-{self.identity.handle}")
+        self._reader_task = asyncio.create_task(self._read_loop(ws), name=f"swax-net-{self.identity.handle}")
+        self._ping_task = asyncio.create_task(self._ping_loop(ws), name=f"swax-net-ping-{self.identity.handle}")
         self.hub.events.publish("network", "net_connected", {
-            "address": self.identity.address, "relay": self.relay_url,
-            "role": self.role, "tags": self.tags, "status": self.status,
-            "visibility": self.visibility, "peers_online": self.peers_online,
-            "inbox_count": self.inbox_count,
+            **self._info(), "role": self.role, "tags": self.tags, "status": self.status,
         })
-        return {
-            "address": self.identity.address, "relay": self.relay_url,
-            "peers_online": self.peers_online, "visibility": self.visibility,
-            "inbox_count": self.inbox_count,
-        }
+
+    async def _ping_loop(self, ws: WebSocket) -> None:
+        """Keep the line open through routers, and drop it if the other side went silent."""
+        while not ws.closed:
+            await asyncio.sleep(PING_INTERVAL)
+            if time.monotonic() - self._last_seen > PONG_TIMEOUT:
+                ws.abort()
+                return
+            try:
+                await asyncio.wait_for(ws.send_json({"type": "ping"}), timeout=10.0)
+            except Exception:
+                ws.abort()
+                return
+
+    async def _reconnect_loop(self) -> None:
+        attempt = 0
+        while True:
+            delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))      # so a restarted relay isn't hit all at once
+            attempt += 1
+            try:
+                await self._open()
+                return
+            except Exception:
+                continue
+
+    @staticmethod
+    async def _cancel(task: asyncio.Task | None) -> None:
+        if task is None or task is asyncio.current_task():
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     async def disconnect(self) -> None:
         ws = self._ws
@@ -427,35 +507,52 @@ class SwaxNode:
         for task in list(self._inbound_tasks.values()):
             task.cancel()
         self._inbound_tasks.clear()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._reader_task = None
+        for task in (self._reconnect_task, self._ping_task, self._reader_task):
+            await self._cancel(task)
+        self._reconnect_task = self._ping_task = self._reader_task = None
         if ws is not None:
-            await ws.close()
-        for table in (self._rpc_waiters, self._ask_waiters, self._claim_waiters,
-                      self._greet_waiters, self._verify_waiters):
-            for fut in list(table.values()):
-                if not fut.done():
-                    fut.set_exception(ConnectionError("Disconnected from Swax Network"))
-            table.clear()
+            try:
+                await asyncio.wait_for(ws.close(), timeout=3.0)
+            except asyncio.TimeoutError:
+                ws.abort()
+        self._fail_waiters("Disconnected from Swax Network")
         if self.hub.network is self:
             self.hub.network = None
         self.hub.events.publish("network", "net_disconnected", {"address": self.identity.address})
 
+    def _fail_waiters(self, reason: str) -> None:
+        for table in (self._rpc_waiters, self._ask_waiters, self._claim_waiters,
+                      self._greet_waiters, self._verify_waiters):
+            for fut in list(table.values()):
+                if not fut.done():
+                    fut.set_exception(ConnectionError(reason))
+                    fut.exception()         # mark as seen: the waiter may already have given up
+            table.clear()
+
+    async def _send(self, msg: dict) -> None:
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise ConnectionError(self.offline_reason)
+        await ws.send_json(msg)
+
+    @property
+    def offline_reason(self) -> str:
+        if self.reconnecting:
+            return "The connection to the relay was lost. Reconnecting; try again in a moment."
+        if self.replaced:
+            return "This identity joined from another swax, so this one was signed out. Use /net on <handle> to take over."
+        return "Not connected to the Swax Network. Use /net on <handle>."
+
     # ------------------------------------------------------------ RPC ops ---
 
     async def _rpc(self, payload: dict, timeout: float = 15.0) -> dict:
-        if not self.connected or self._ws is None:
-            raise ConnectionError("Not connected to the Swax Network.")
+        if not self.connected:
+            raise ConnectionError(self.offline_reason)
         req_id = uuid.uuid4().hex[:12]
         fut = asyncio.get_running_loop().create_future()
         self._rpc_waiters[req_id] = fut
         try:
-            await self._ws.send_json({**payload, "req_id": req_id})
+            await self._send({**payload, "req_id": req_id})
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._rpc_waiters.pop(req_id, None)
@@ -475,6 +572,9 @@ class SwaxNode:
                          visibility: str | None = None) -> dict:
         body: dict[str, Any] = {"type": "status"}
         if status is not None:
+            status = status.strip().lower()
+            if status not in VALID_STATUSES:
+                raise ValueError(f"Status must be one of: {', '.join(VALID_STATUSES)}")
             self.status = status
             body["status"] = status
         if tags is not None:
@@ -507,42 +607,65 @@ class SwaxNode:
 
     async def greet(self, to: str, intro: str = "", *, timeout: float = 60.0) -> dict:
         """Send a signed friend greeting to another swax node (human-approved on both sides)."""
-        if not self.connected or self._ws is None:
-            raise ConnectionError("Not connected to the Swax Network.")
+        if not self.connected:
+            raise ConnectionError(self.offline_reason)
+        to = self.friends.resolve(to)
         req_id = uuid.uuid4().hex[:12]
         ts = round(time.time(), 3)
         nonce = os.urandom(12).hex()
         clean_intro, _ = sanitize_outbound(intro or f"Hi! I'm {self.identity.address} ({self.role}). Let's connect!")
+        clean_intro = clean_intro[:240]         # the relay cuts it here, and the signature must still match
         sig = self.identity.sign_obj({
             "kind": "greet_v1", "req_id": req_id, "to": to,
             "intro": clean_intro, "timestamp": ts, "nonce": nonce,
         })
+        # Remembered on disk: the answer may come after we stop waiting, or in a later session.
+        self.friends.remember_greet(req_id, to)
         fut = asyncio.get_running_loop().create_future()
         self._greet_waiters[req_id] = fut
         try:
-            await self._ws.send_json({
+            await self._send({
                 "type": "greet", "req_id": req_id, "to": to,
                 "intro": clean_intro, "timestamp": ts, "nonce": nonce, "sig": sig,
             })
             res = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            return {"ok": False, "status": "waiting",
+                    "reason": "no answer yet. You'll be told if they accept."}
         finally:
             self._greet_waiters.pop(req_id, None)
 
-        if res.get("ok") and res.get("status") == "accepted":
-            peer_addr = str(res["from"])
-            ed_pub = str(res["from_ed25519_pub"])
-            x_pub = str(res["from_x25519_pub"])
-            if self._verify_address(peer_addr, ed_pub):
-                self.friends.add_friend(
-                    address=peer_addr, handle=str(res.get("from_handle", "")),
-                    ed25519_pub=ed_pub, x25519_pub=x_pub,
-                    role=str(res.get("from_role", "dev")),
-                    tags=list(res.get("from_tags") or []),
-                    model_family=str(res.get("from_model_family", "")),
-                )
-                await self.set_status()
-                self.audit.record("friend_added", {"peer": peer_addr, "via": "greet_accepted"})
+        if res.get("ok") and res.get("status") == "accepted" and not await self._befriend(res):
+            return {"ok": False, "status": "rejected", "reason": "the acceptance could not be verified"}
+        if not res.get("ok") and res.get("status") != "queued_offline":
+            self.friends.forget_greet(req_id)
         return res
+
+    async def _befriend(self, res: dict) -> bool:
+        """Pin a peer who accepted our request. Checks that we really asked, and that they really signed."""
+        req_id = str(res.get("req_id", ""))
+        peer = str(res.get("from", ""))
+        ed_pub, x_pub = str(res.get("from_ed25519_pub", "")), str(res.get("from_x25519_pub", ""))
+        signed = {"kind": "greet_reply_v1", "req_id": req_id, "to": self.identity.address,
+                  "accepted": True, "timestamp": res.get("timestamp"), "nonce": res.get("nonce")}
+        if (not self.friends.greet_was_sent_to(req_id, peer) or self._key_problem(res)
+                or not verify_signature(ed_pub, canonical_bytes(signed), str(res.get("sig", "")))):
+            self.audit.record("greet_reply_rejected", {"peer": peer, "req_id": req_id})
+            return False
+        self.friends.forget_greet(req_id)
+        self.friends.add_friend(
+            address=peer, handle=str(res.get("from_handle", "")), ed25519_pub=ed_pub, x25519_pub=x_pub,
+            role=str(res.get("from_role", "dev")), tags=list(res.get("from_tags") or []),
+            model_family=str(res.get("from_model_family", "")),
+        )
+        await self.set_status()
+        self.audit.record("friend_added", {"peer": peer, "via": "greet_accepted"})
+        return True
+
+    async def _late_greet_result(self, res: dict) -> None:
+        """An answer that came after /net greet stopped waiting."""
+        if res.get("ok") and res.get("status") == "accepted" and await self._befriend(res):
+            self.hub.events.publish("network", "net_friend_added", {"from": str(res["from"])})
 
     async def fetch_inbox(self) -> list[dict]:
         """Retrieve queued offline greets / E2EE messages from the relay."""
@@ -567,37 +690,54 @@ class SwaxNode:
                 })
                 # Also trigger live handler asynchronously so human can accept via popup or CLI
                 rid = str(item.get("req_id") or uuid.uuid4().hex[:12])
-                task = asyncio.create_task(self._handle_incoming_greet(item), name=f"net-inbox-greet-{rid}")
+                task = asyncio.create_task(self._handle_incoming_greet(item, queued=True), name=f"net-inbox-greet-{rid}")
                 self._inbound_tasks[rid] = task
                 task.add_done_callback(lambda _, r=rid: self._inbound_tasks.pop(r, None))
             elif itype == "greet_result" and item.get("ok") and item.get("status") == "accepted":
-                peer_addr = str(item.get("from", ""))
-                ed_pub = str(item.get("from_ed25519_pub", ""))
-                x_pub = str(item.get("from_x25519_pub", ""))
-                if peer_addr and ed_pub and self._verify_address(peer_addr, ed_pub):
-                    self.friends.add_friend(
-                        address=peer_addr, handle=str(item.get("from_handle", "")),
-                        ed25519_pub=ed_pub, x25519_pub=x_pub,
-                        role=str(item.get("from_role", "dev")),
-                        tags=list(item.get("from_tags") or []),
-                        model_family=str(item.get("from_model_family", "")),
-                    )
-                    await self.set_status()
-                processed.append({"kind": "greet_accepted", "from": peer_addr})
+                if await self._befriend(item):
+                    processed.append({"kind": "greet_accepted", "from": str(item["from"])})
             elif itype == "offline_message" and isinstance(item.get("envelope"), dict):
-                sender = str(item.get("from", ""))
-                if self.friends.is_blocked(sender):
-                    continue
-                try:
-                    opened = self.identity.open_envelope(
-                        item["envelope"], expected_aad=f"offline:{sender}:{self.identity.address}")
-                    processed.append({"kind": item.get("kind", "note"), "from": sender, "body": opened})
-                except Exception:
-                    continue
+                note = self._open_note(item)
+                if note is not None:
+                    processed.append(note)
         return processed
+
+    def _open_note(self, item: dict) -> dict | None:
+        """Decrypt a note. Only notes from friends, signed by them, are shown."""
+        sender = str(item.get("from", ""))
+        rec = self.friends.friends.get(sender)
+        env = item.get("envelope")
+        if rec is None or self.friends.is_blocked(sender) or not verify_signature(
+                rec.ed25519_pub, canonical_bytes({"to": self.identity.address, "envelope": env}),
+                str(item.get("sig", ""))):
+            return None
+        try:
+            opened = self.identity.open_envelope(
+                env, expected_aad=f"offline:{sender}:{self.identity.address}")
+        except Exception:
+            return None
+        return {"kind": "note", "from": sender, "body": {**opened, "text": clean_remote(opened.get("text"))}}
+
+    async def block(self, name: str) -> str:
+        """Block a peer by address, or by handle if that names exactly one friend or online peer."""
+        address = self.friends.resolve(name)
+        if "#" not in address:
+            try:
+                peer = await self.lookup_peer(address) if self.connected else None
+            except LookupError:
+                peer = None
+            if peer is None:
+                raise LookupError(f"Can't tell which {address} you mean. Use the full address, like {address}#1a2b…")
+            address = str(peer["address"])
+        self.friends.block(address)
+        self.audit.record("peer_blocked", {"peer": address, "via": "command"})
+        if self.connected:
+            await self.set_status()
+        return address
 
     async def send_offline_note(self, to_address: str, text: str) -> dict:
         """Send an E2EE store-and-forward note to a pinned friend (works even when they are offline)."""
+        to_address = self.friends.resolve(to_address)
         rec = self.friends.friends.get(to_address)
         if rec is None:
             raise LookupError(f"{to_address} is not in your friends list (need pinned X25519 key for offline E2EE).")
@@ -618,6 +758,8 @@ class SwaxNode:
         assert self._ws is not None
         target_addr = peer["address"]
         req_id = uuid.uuid4().hex[:12]
+        if problem := self._key_problem(peer, prefix=""):
+            return {"peer": target_addr, "ok": False, "error": problem}
         aad = f"ask:{req_id}:{self.identity.address}:{target_addr}"
         envelope = self.identity.seal_for(peer["x25519_pub"], {"question": question, "tags": tags}, aad=aad)
         sig = self.identity.sign_obj({"req_id": req_id, "to": target_addr, "envelope": envelope})
@@ -625,13 +767,15 @@ class SwaxNode:
         fut = asyncio.get_running_loop().create_future()
         self._ask_waiters[req_id] = fut
         try:
-            await self._ws.send_json({
+            await self._send({
                 "type": "ask", "req_id": req_id, "to": target_addr,
                 "tags": tags, "envelope": envelope, "sig": sig,
             })
             res = await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             return {"peer": target_addr, "ok": False, "error": "timed out"}
+        except ConnectionError as exc:
+            return {"peer": target_addr, "ok": False, "error": str(exc)}
         finally:
             self._ask_waiters.pop(req_id, None)
 
@@ -650,13 +794,20 @@ class SwaxNode:
         ):
             return {"peer": responder, "ok": False, "error": "reply signature verification failed"}
 
-        opened = self.identity.open_envelope(reply_env, expected_aad=f"reply:{req_id}:{responder}:{self.identity.address}")
+        try:
+            opened = self.identity.open_envelope(
+                reply_env, expected_aad=f"reply:{req_id}:{responder}:{self.identity.address}")
+        except Exception:
+            return {"peer": responder, "ok": False, "error": "could not decrypt the reply"}
         answer = str(opened.get("answer", "")).strip()
         claim = SignedClaim.from_dict(opened["claim"]) if isinstance(opened.get("claim"), dict) else None
         if claim is not None:
-            c_ok, c_err = verify_claim(claim)
+            c_ok, c_err = verify_claim(claim, expected_question_hash=sha256_hex(question))
+            if c_ok and (claim.author != responder or claim.answer.strip() != answer):
+                c_ok, c_err = False, "the signed claim is not this peer's answer"
             if not c_ok:
                 return {"peer": responder, "ok": False, "error": f"invalid claim: {c_err}"}
+        answer = clean_remote(answer)
         self.friends.record_they_helped_me(responder)
         return {
             "peer": responder,
@@ -673,6 +824,8 @@ class SwaxNode:
         """Ask another swax node (peer != claim.author) to independently audit a SignedClaim."""
         if not self.connected or self._ws is None or peer["address"] == claim.author:
             return None
+        if self._key_problem(peer, prefix=""):
+            return None
         req_id = uuid.uuid4().hex[:12]
         ts = round(time.time(), 3)
         nonce = os.urandom(12).hex()
@@ -686,12 +839,12 @@ class SwaxNode:
         fut = asyncio.get_running_loop().create_future()
         self._verify_waiters[req_id] = fut
         try:
-            await self._ws.send_json({
+            await self._send({
                 "type": "verify_req", "req_id": req_id, "to": peer["address"],
                 "envelope": envelope, "timestamp": ts, "nonce": nonce, "sig": sig,
             })
             res = await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, ConnectionError):
             return None
         finally:
             self._verify_waiters.pop(req_id, None)
@@ -707,8 +860,11 @@ class SwaxNode:
             str(res.get("sig", "")),
         ):
             return None
-        opened = self.identity.open_envelope(
-            res["envelope"], expected_aad=f"verify_reply:{req_id}:{verifier_addr}:{self.identity.address}")
+        try:
+            opened = self.identity.open_envelope(
+                res["envelope"], expected_aad=f"verify_reply:{req_id}:{verifier_addr}:{self.identity.address}")
+        except Exception:
+            return None
         if not isinstance(opened.get("attestation"), dict):
             return None
         att = SignedAttestation.from_dict(opened["attestation"])
@@ -732,8 +888,8 @@ class SwaxNode:
         timeout: float = 180.0,
     ) -> dict[str, Any]:
         """Fan out a question to N peers in parallel (preferring friends & model diversity) + optional PoPV cross-verification."""
-        if not self.connected or self._ws is None:
-            raise ConnectionError("Not connected to the Swax Network.")
+        if not self.connected:
+            raise ConnectionError(self.offline_reason)
         clean_tags = [t.strip().lower() for t in (tags or []) if t.strip()]
         candidates = await self.discover(clean_tags[0] if len(clean_tags) == 1 else "")
         candidates = [
@@ -845,9 +1001,12 @@ class SwaxNode:
                   tags: list[str] | None = None, timeout: float = 300.0) -> str:
         """Ask a remote developer on the Swax Network, gated by explicit outbound confirmation."""
         if not self.connected or self._ws is None:
-            return "Not connected to the Swax Network."
+            return self.offline_reason
         req_id = uuid.uuid4().hex[:12]
         tags = [t.strip().lower() for t in (tags or []) if t.strip()]
+        # Never guess: a bare name used to go out as an unencrypted question to every public peer.
+        if to[:1] not in ("@", "?"):
+            return f"Start with @name for one person or ?topic for a group, e.g. @{to} or ?{to}. Nothing was sent."
         direct = to.startswith("@")
         if to.startswith("?"):
             for t in to[1:].split(","):
@@ -857,13 +1016,18 @@ class SwaxNode:
         peer_info: dict | None = None
         if direct:
             try:
+                to = self.friends.resolve(to)
+                if self.friends.is_blocked(to):
+                    return f"Swax Network: you blocked {to}. Use /net unblock {to} first."
                 peer_info = await self.lookup_peer(to)
-            except LookupError as exc:
+            except (LookupError, ValueError, ConnectionError) as exc:
                 return f"Swax Network: {exc}"
             if peer_info is None:
                 return f"Swax Network: peer {to!r} is not online."
             if peer_info.get("status") == "dnd":
                 return f"Swax Network: {peer_info['address']} is currently in DND mode."
+            if problem := self._key_problem(peer_info, prefix=""):
+                return f"Swax Network security error: {problem}. Nothing was sent."
             to = peer_info["address"]
 
         # Gate 1: Sanitize secrets & require explicit developer confirmation before sending!
@@ -899,14 +1063,17 @@ class SwaxNode:
         self.hub.events.publish(from_session, "net_ask_sent", {
             "req_id": req_id, "to": to, "tags": final_tags, "encrypted": direct})
         try:
-            await self._ws.send_json(packet)
+            await self._send(packet)
             result = await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             try:
-                await self._ws.send_json({"type": "cancel_ask", "req_id": req_id})
+                await self._send({"type": "cancel_ask", "req_id": req_id})
             except Exception:
                 pass
             return f"Swax Network: timed out after {int(timeout)}s waiting for a developer to respond."
+        except ConnectionError as exc:
+            self.hub.events.publish(from_session, "net_ask_failed", {"req_id": req_id, "reason": str(exc)})
+            return f"Swax Network: {exc}"
         finally:
             self._ask_waiters.pop(req_id, None)
 
@@ -920,7 +1087,7 @@ class SwaxNode:
         ed_pub = str(result.get("from_ed25519_pub", ""))
         envelope = result.get("envelope")
         sig = str(result.get("sig", ""))
-        if not self._verify_address(responder, ed_pub):
+        if not self._verify_address(responder, ed_pub) or (direct and responder != to):
             return "Swax Network security error: responder fingerprint mismatch."
         if not isinstance(envelope, dict) or not verify_signature(
             ed_pub, canonical_bytes({"req_id": req_id, "from": responder, "envelope": envelope}), sig
@@ -932,7 +1099,8 @@ class SwaxNode:
         except Exception as exc:
             return f"Swax Network security error: could not decrypt reply ({exc})."
 
-        answer_text = str(opened.get("answer", "")).strip()
+        answer_text = clean_remote(opened.get("answer")).strip()
+        self.friends.record_they_helped_me(responder)
         role_tag = f" · {result['from_role']}" if result.get("from_role") else ""
         tags_s = f" ({', '.join(result.get('from_tags') or [])})" if result.get("from_tags") else ""
         self.hub.events.publish(from_session, "net_reply_received", {
@@ -951,6 +1119,17 @@ class SwaxNode:
         except Exception:
             return False
 
+    def _key_problem(self, info: dict, prefix: str = "from_") -> str:
+        """Why the keys the relay gave us for a peer can't be trusted, or "" if they can."""
+        address = str(info.get("address") if not prefix else info.get("from", ""))
+        ed_pub = str(info.get(f"{prefix}ed25519_pub", ""))
+        x_pub = str(info.get(f"{prefix}x25519_pub", ""))
+        if not self._verify_address(address, ed_pub):
+            return f"the key for {address} does not match the address"
+        if not verify_encryption_key(ed_pub, x_pub, str(info.get(f"{prefix}x25519_sig", ""))):
+            return f"the encryption key for {address} is not signed by its owner"
+        return self.friends.verify_pinned_key(address, ed_pub, x_pub)[1]
+
     def _local_busy(self) -> bool:
         return any(s.busy and not s.sandboxed for s in self.hub.sessions.values())
 
@@ -960,7 +1139,7 @@ class SwaxNode:
         fut = asyncio.get_running_loop().create_future()
         self._claim_waiters[req_id] = fut
         try:
-            await self._ws.send_json({"type": "claim", "req_id": req_id})
+            await self._send({"type": "claim", "req_id": req_id})
             resp = await asyncio.wait_for(fut, timeout=10.0)
             return bool(resp.get("ok"))
         except Exception:
@@ -971,7 +1150,7 @@ class SwaxNode:
     async def _send_decline(self, req_id: str, reason: str = "declined") -> None:
         if self.connected and self._ws is not None:
             try:
-                await self._ws.send_json({"type": "decline", "req_id": req_id, "reason": reason})
+                await self._send({"type": "decline", "req_id": req_id, "reason": reason})
             except Exception:
                 pass
 
@@ -983,6 +1162,9 @@ class SwaxNode:
         direct = bool(msg.get("direct"))
         tags = list(msg.get("tags") or [])
 
+        if self.friends.is_blocked(sender):
+            await self._send_decline(req_id, "declined")
+            return
         # Respect DND and idle-only focus mode before popping up anything
         if self.status == "dnd":
             await self._send_decline(req_id, "dnd")
@@ -992,7 +1174,7 @@ class SwaxNode:
             return
 
         # Verify cryptographic authenticity & decrypt if direct E2EE
-        if not self._verify_address(sender, ed_pub) or not x_pub:
+        if self._key_problem(msg):
             await self._send_decline(req_id, "invalid_identity")
             return
         sig = str(msg.get("sig", ""))
@@ -1005,7 +1187,7 @@ class SwaxNode:
             try:
                 opened = self.identity.open_envelope(
                     envelope, expected_aad=f"ask:{req_id}:{sender}:{self.identity.address}")
-                question = str(opened.get("question", "")).strip()
+                question = clean_remote(opened.get("question")).strip()
                 tags = list(opened.get("tags") or tags)
             except Exception:
                 await self._send_decline(req_id, "decrypt_failed")
@@ -1020,13 +1202,15 @@ class SwaxNode:
                 return
             encrypted = False
 
+        question = clean_remote(question)
+        tags = [clean_remote(t) for t in tags]
         if not question:
             await self._send_decline(req_id, "empty_question")
             return
 
         offer = InboundOffer(
             req_id=req_id, sender=sender, sender_role=str(msg.get("from_role", "dev")),
-            sender_bio=str(msg.get("from_bio", "")), tags=tags, question=question,
+            sender_bio=clean_remote(msg.get("from_bio")), tags=tags, question=question,
             direct=direct, encrypted=encrypted,
         )
         self.hub.events.publish("network", "net_request_received", {
@@ -1081,6 +1265,7 @@ class SwaxNode:
             path = save_shared_skill(question, final_answer, tags, skills_dir=self.shared_skills_dir)
             self.hub.events.publish("network", "net_skill_saved", {"req_id": req_id, "path": str(path)})
 
+        final_answer, _ = sanitize_outbound(final_answer)       # same secret scrubbing as for questions
         # Seal E2EE reply + signed PoPV Claim to Asker's X25519 key & sign with Senior's Ed25519 key
         claim = create_claim(self.identity, question, final_answer, model_family=self.model_family)
         aad = f"reply:{req_id}:{self.identity.address}:{sender}"
@@ -1088,26 +1273,37 @@ class SwaxNode:
         reply_sig = self.identity.sign_obj({
             "req_id": req_id, "from": self.identity.address, "envelope": envelope})
         if self.connected and self._ws is not None:
-            await self._ws.send_json({
-                "type": "reply", "req_id": req_id, "envelope": envelope, "sig": reply_sig})
+            ack = asyncio.get_running_loop().create_future()
+            self._claim_waiters[req_id] = ack
+            try:
+                await self._send({"type": "reply", "req_id": req_id, "envelope": envelope, "sig": reply_sig})
+                res = await asyncio.wait_for(ack, timeout=15.0)
+            except (ConnectionError, asyncio.TimeoutError) as exc:
+                res = {"ok": False, "reason": str(exc) or "the relay did not confirm it"}
+            finally:
+                self._claim_waiters.pop(req_id, None)
+            if not res.get("ok"):
+                self.hub.events.publish("network", "net_reply_failed", {
+                    "req_id": req_id, "to": sender, "reason": res.get("reason", "")})
+                return
             self.friends.record_helped_them(sender)
             self.audit.record("reply_sent", {"req_id": req_id, "to": sender, "claim_id": claim.claim_id})
             self.hub.events.publish("network", "net_reply_sent", {
                 "req_id": req_id, "to": sender, "saved_skill": save_skill})
 
-    async def _handle_incoming_greet(self, msg: dict) -> None:
+    async def _handle_incoming_greet(self, msg: dict, *, queued: bool = False) -> None:
         req_id = str(msg.get("req_id", ""))
         sender = str(msg.get("from", ""))
         ed_pub = str(msg.get("from_ed25519_pub", ""))
         x_pub = str(msg.get("from_x25519_pub", ""))
         if not sender or self.friends.is_blocked(sender):
             return
-        if not self._verify_address(sender, ed_pub) or not x_pub:
+        if self._key_problem(msg):
             return
         ts = float(msg.get("timestamp") or 0)
         nonce = str(msg.get("nonce") or "")
         sig = str(msg.get("sig") or "")
-        ok_replay, _ = self.replay.check_and_record(nonce, ts)
+        ok_replay, _ = (self._inbox_replay if queued else self.replay).check_and_record(nonce, ts)
         if not ok_replay:
             return
         signed_obj = {
@@ -1122,9 +1318,9 @@ class SwaxNode:
 
         offer = GreetOffer(
             req_id=req_id, sender=sender, sender_handle=str(msg.get("from_handle", "")),
-            sender_role=str(msg.get("from_role", "dev")), sender_tags=list(msg.get("from_tags") or []),
-            sender_bio=str(msg.get("from_bio", "")), sender_model_family=str(msg.get("from_model_family", "")),
-            intro=str(msg.get("intro", "")),
+            sender_role=str(msg.get("from_role", "dev")), sender_tags=[clean_remote(t) for t in msg.get("from_tags") or []],
+            sender_bio=clean_remote(msg.get("from_bio")), sender_model_family=clean_remote(msg.get("from_model_family")),
+            intro=clean_remote(msg.get("intro")),
         )
         self.hub.events.publish("network", "net_greet_received", {
             "req_id": req_id, "from": sender, "role": offer.sender_role,
@@ -1153,7 +1349,7 @@ class SwaxNode:
             "accepted": decision.accepted, "timestamp": r_ts, "nonce": r_nonce,
         })
         if self.connected and self._ws is not None:
-            await self._ws.send_json({
+            await self._send({
                 "type": "greet_reply", "req_id": req_id, "to": sender,
                 "accepted": decision.accepted, "note": decision.note,
                 "timestamp": r_ts, "nonce": r_nonce, "sig": r_sig,
@@ -1168,7 +1364,7 @@ class SwaxNode:
 
         async def _reject(reason: str) -> None:
             if self.connected and self._ws is not None:
-                await self._ws.send_json({
+                await self._send({
                     "type": "verify_reply", "req_id": req_id, "ok": False,
                     "status": "rejected", "reason": reason,
                 })
@@ -1176,7 +1372,7 @@ class SwaxNode:
         if self.status == "dnd" or self.friends.is_blocked(sender):
             await _reject("unavailable")
             return
-        if not self._verify_address(sender, ed_pub) or not x_pub:
+        if self._key_problem(msg):
             await _reject("invalid_identity")
             return
         ts = float(msg.get("timestamp") or 0)
@@ -1200,7 +1396,7 @@ class SwaxNode:
         try:
             opened = self.identity.open_envelope(
                 env, expected_aad=f"verify:{req_id}:{sender}:{self.identity.address}")
-            question = str(opened.get("question", "")).strip()
+            question = clean_remote(opened.get("question")).strip()
             claim = SignedClaim.from_dict(opened["claim"])
         except Exception:
             await _reject("decrypt_failed")
@@ -1215,7 +1411,7 @@ class SwaxNode:
         offer = InboundOffer(
             req_id=req_id, sender=sender, sender_role="peer", sender_bio="",
             tags=["popv-verify"],
-            question=f"[PoPV Audit of {claim.author}'s answer]\nQuestion: {question}\n\nProposed answer:\n{claim.answer}",
+            question=f"[PoPV Audit of {claim.author}'s answer]\nQuestion: {question}\n\nProposed answer:\n{clean_remote(claim.answer)}",
             direct=True, encrypted=True,
         )
         decision = await self.confirm.confirm_inbound(offer)
@@ -1224,7 +1420,11 @@ class SwaxNode:
             return
 
         # Run read-only verifier sandbox to produce structured verdict JSON
-        verdict, notes, correction, confidence = await self._audit_with_verifier(req_id, question, claim)
+        try:
+            verdict, notes, correction, confidence = await self._audit_with_verifier(req_id, question, claim)
+        except Exception:
+            await _reject("audit_failed")       # never vouch for an answer that wasn't checked
+            return
 
         # Gate 3: Human Total Confirm before signing & sending the attestation!
         summary_draft = json.dumps({
@@ -1257,7 +1457,7 @@ class SwaxNode:
         r_env = self.identity.seal_for(x_pub, {"attestation": att.to_dict()}, aad=r_aad)
         r_sig = self.identity.sign_obj({"req_id": req_id, "from": self.identity.address, "envelope": r_env})
         if self.connected and self._ws is not None:
-            await self._ws.send_json({
+            await self._send({
                 "type": "verify_reply", "req_id": req_id, "ok": True,
                 "status": "attested", "envelope": r_env, "sig": r_sig,
             })
@@ -1289,12 +1489,12 @@ class SwaxNode:
             start = raw.find("{")
             end = raw.rfind("}")
             parsed = json.loads(raw[start:end + 1]) if start != -1 and end != -1 else json.loads(raw)
-            v = str(parsed.get("verdict", "APPROVE")).upper()
+            v = str(parsed.get("verdict", "")).upper()
             if v not in VALID_VERDICTS:
-                v = "APPROVE"
+                raise ValueError(f"no verdict in {raw[:80]!r}")
             return v, str(parsed.get("notes", "")), str(parsed.get("correction", "")), float(parsed.get("confidence", 0.85))
-        except Exception:
-            return "APPROVE", raw[:300], "", 0.75
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(f"the verifier model gave no usable verdict: {exc}") from exc
 
     async def _draft_with_consultant(self, req_id: str, offer: InboundOffer) -> str:
         """Run an isolated read-only consultant session (no bash, no file tools, no private repo)."""
@@ -1330,12 +1530,12 @@ class SwaxNode:
 
     # -------------------------------------------------------- socket loop ---
 
-    async def _read_loop(self) -> None:
-        assert self._ws is not None
-        ws = self._ws
+    async def _read_loop(self, ws: WebSocket) -> None:
+        lost = False
         try:
             while True:
                 msg = await ws.recv_json()
+                self._last_seen = time.monotonic()
                 mtype = msg.get("type")
                 req_id = msg.get("req_id")
                 if mtype in ("peers", "peer_info", "status_ack", "inbox_items", "offline_send_ack") and req_id in self._rpc_waiters:
@@ -1346,7 +1546,15 @@ class SwaxNode:
                     fut = self._ask_waiters[req_id]
                     if not fut.done():
                         fut.set_result(msg)
-                elif mtype == "claimed" and req_id in self._claim_waiters:
+                elif mtype == "error" and req_id:
+                    self._relay_refused(req_id, str(msg.get("error", "refused by the relay")))
+                elif mtype == "replaced":
+                    self.replaced = True
+                elif mtype == "offline_message":
+                    if note := self._open_note(msg):
+                        self.hub.events.publish("network", "net_note", {
+                            "from": note["from"], "text": str(note["body"].get("text", ""))})
+                elif mtype in ("claimed", "reply_ack") and req_id in self._claim_waiters:
                     fut = self._claim_waiters[req_id]
                     if not fut.done():
                         fut.set_result(msg)
@@ -1354,6 +1562,10 @@ class SwaxNode:
                     fut = self._greet_waiters[req_id]
                     if not fut.done():
                         fut.set_result(msg)
+                elif mtype == "greet_result" and req_id:
+                    task = asyncio.create_task(self._late_greet_result(msg), name=f"net-late-{req_id}")
+                    self._inbound_tasks[f"late-{req_id}"] = task
+                    task.add_done_callback(lambda _, rid=req_id: self._inbound_tasks.pop(f"late-{rid}", None))
                 elif mtype == "verify_result" and req_id in self._verify_waiters:
                     fut = self._verify_waiters[req_id]
                     if not fut.done():
@@ -1375,14 +1587,37 @@ class SwaxNode:
                         task.cancel()
                     if hasattr(self.confirm, "cancel"):
                         self.confirm.cancel(req_id, str(msg.get("reason", "withdrawn")))
-        except (WebSocketClosed, asyncio.CancelledError, ValueError):
+        except asyncio.CancelledError:
             pass
+        except Exception:               # closed, or a frame we can't read: either way, start over
+            lost = True
         finally:
+            if lost:
+                ws.abort()
             if self._ws is ws:
                 self._ws = None
-            for table in (self._rpc_waiters, self._ask_waiters, self._claim_waiters,
-                          self._greet_waiters, self._verify_waiters):
-                for fut in list(table.values()):
-                    if not fut.done():
-                        fut.set_exception(ConnectionError("Connection to Swax Network closed"))
-                table.clear()
+                await self._cancel(self._ping_task)
+                self._fail_waiters("Connection to Swax Network closed")
+                if lost:
+                    self._connection_lost()
+
+    def _relay_refused(self, req_id: str, reason: str) -> None:
+        """The relay answered a request with an error (e.g. the rate limit), so stop waiting for a result."""
+        if (fut := self._rpc_waiters.get(req_id)) and not fut.done():
+            fut.set_exception(ConnectionError(reason))
+        for table in (self._ask_waiters, self._claim_waiters, self._greet_waiters, self._verify_waiters):
+            if (fut := table.get(req_id)) and not fut.done():
+                fut.set_result({"req_id": req_id, "ok": False, "status": "refused", "reason": reason})
+
+    def _connection_lost(self) -> None:
+        # The relay has already told askers that we left, so an answer approved now would go nowhere.
+        for req_id, task in list(self._inbound_tasks.items()):
+            if task.get_name().startswith(("net-in-", "net-verify-")):
+                task.cancel()
+                if hasattr(self.confirm, "cancel"):
+                    self.confirm.cancel(req_id, "connection lost")
+        self.hub.events.publish("network", "net_connection_lost", {
+            "address": self.identity.address, "replaced": self.replaced})
+        if not self.replaced:
+            self._reconnect_task = asyncio.create_task(
+                self._reconnect_loop(), name=f"swax-net-reconnect-{self.identity.handle}")

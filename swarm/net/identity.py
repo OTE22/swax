@@ -22,9 +22,21 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-DEFAULT_HOME = Path.home() / ".swax"
-DEFAULT_IDENTITY_PATH = DEFAULT_HOME / "identity.json"
-DEFAULT_SHARED_SKILLS_DIR = DEFAULT_HOME / "shared_skills"
+from swarm import paths as _paths
+
+# 64 bits of the key's hash. Short enough to paste, long enough that nobody can search for
+# another key with the same address (4 hex characters took about 3 seconds to match).
+FINGERPRINT_HEX = 16
+_HELLO_CONTEXT = b"swax-net-hello-v1:"
+
+
+def default_identity_path() -> Path:
+    return _paths.swax_home() / "identity.json"
+
+
+def default_shared_skills_dir() -> Path:
+    return _paths.swax_home() / "shared_skills"
+
 
 _HANDLE_RE = re.compile(r"[^a-z0-9_-]+")
 
@@ -45,8 +57,8 @@ def _b64d(text: str) -> bytes:
 
 
 def fingerprint_from_pub(ed25519_pub_b64: str) -> str:
-    """Short 4-hex-char fingerprint derived directly from the Ed25519 public key."""
-    return hashlib.sha256(_b64d(ed25519_pub_b64)).hexdigest()[:4]
+    """Fingerprint derived directly from the Ed25519 public key."""
+    return hashlib.sha256(_b64d(ed25519_pub_b64)).hexdigest()[:FINGERPRINT_HEX]
 
 
 def canonical_bytes(obj: Any) -> bytes:
@@ -60,6 +72,22 @@ def verify_signature(ed25519_pub_b64: str, data: bytes, sig_b64: str) -> bool:
         return True
     except Exception:
         return False
+
+
+def hello_bytes(nonce: str) -> bytes:
+    """What a node signs to log in. The prefix stops a relay from passing off other data as the nonce
+    and collecting a signature on it."""
+    return _HELLO_CONTEXT + nonce.encode("utf-8")
+
+
+def _x25519_binding(x25519_pub_b64: str) -> bytes:
+    return canonical_bytes({"kind": "x25519_key_v1", "x25519_pub": x25519_pub_b64})
+
+
+def verify_encryption_key(ed25519_pub_b64: str, x25519_pub_b64: str, sig_b64: str) -> bool:
+    """True if the owner of the Ed25519 key vouches for this encryption key. Without this check a
+    relay could hand out its own key and read messages meant for someone else."""
+    return bool(x25519_pub_b64) and verify_signature(ed25519_pub_b64, _x25519_binding(x25519_pub_b64), sig_b64)
 
 
 def _derive_key(shared_secret: bytes, info: bytes) -> bytes:
@@ -84,6 +112,11 @@ class Identity:
         raw = self.x25519_priv.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         return _b64e(raw)
+
+    @property
+    def x25519_sig_b64(self) -> str:
+        """Our signature over our own encryption key (checked by verify_encryption_key)."""
+        return self.sign_bytes(_x25519_binding(self.x25519_pub_b64))
 
     @property
     def fingerprint(self) -> str:
@@ -140,7 +173,7 @@ class Identity:
     # ------------------------------------------------------------ storage ---
 
     def save(self, path: Path | None = None) -> Path:
-        target = Path(path or self.path or DEFAULT_IDENTITY_PATH)
+        target = Path(path or self.path or default_identity_path())
         target.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "handle": self.handle,
@@ -169,7 +202,7 @@ class Identity:
 
     @classmethod
     def load_or_create(cls, handle: str | None = None, path: str | Path | None = None) -> Identity:
-        target = Path(path) if path is not None else DEFAULT_IDENTITY_PATH
+        target = Path(path) if path is not None else default_identity_path()
         if target.is_file():
             raw = json.loads(target.read_text(encoding="utf-8"))
             ident = cls(
@@ -230,6 +263,14 @@ def sanitize_outbound(text: str) -> tuple[str, list[str]]:
     return redacted, hits
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_remote(text: Any) -> str:
+    """Text from another person, made safe to print: no terminal escape codes or direction overrides."""
+    return _CONTROL_RE.sub("", str(text or "").replace("\r\n", "\n"))
+
+
 # ---------------------------------------------------------- shared skills ---
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -238,7 +279,7 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 def save_shared_skill(question: str, answer: str, tags: list[str] | None = None, *,
                       title: str = "", skills_dir: Path | None = None) -> Path:
     """Save an approved senior answer as a reusable SKILL.md in ~/.swax/shared_skills/."""
-    root = Path(skills_dir) if skills_dir is not None else DEFAULT_SHARED_SKILLS_DIR
+    root = Path(skills_dir) if skills_dir is not None else default_shared_skills_dir()
     raw_title = (title or question.splitlines()[0] or "network-advice").strip()
     slug = _SLUG_RE.sub("-", raw_title.lower()).strip("-")[:40] or "network-advice"
     folder = root / slug
@@ -268,7 +309,7 @@ def list_shared_skills(skills_dir: Path | None = None) -> list[dict]:
     """List senior-approved shared skills available to sandboxed consultant sessions."""
     from swarm.context.skills import parse_frontmatter
 
-    root = Path(skills_dir) if skills_dir is not None else DEFAULT_SHARED_SKILLS_DIR
+    root = Path(skills_dir) if skills_dir is not None else default_shared_skills_dir()
     if not root.is_dir():
         return []
     out = []

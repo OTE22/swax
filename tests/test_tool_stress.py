@@ -25,6 +25,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from swarm.hub import Hub
 from swarm.security.permissions import PermissionPolicy
+from swarm.tools import search
 from swarm.tools.toolbox import Toolbox
 
 PY = f'"{sys.executable}"' if " " in sys.executable else sys.executable.replace("\\", "/")
@@ -470,6 +471,15 @@ def test_stress(group, tmp_path, web, monkeypatch):
     root = tmp_path / "work space"
     root.mkdir()
     CALLED.update(s[0] for s in play(root, GROUPS[group](root, web), name=group))
+
+
+def test_search_without_ripgrep(tmp_path, monkeypatch):
+    """Many machines have no ripgrep: the same searches must work, and none may hang."""
+    monkeypatch.setenv("SWAX_DISABLE_RG", "1")
+    monkeypatch.setattr(search, "SEARCH_TIMEOUT", 5.0)
+    root = tmp_path / "work space"
+    root.mkdir()
+    play(root, search_steps(root, ""), name="search-python")
 
 
 def test_every_tool_has_a_stress_case(tmp_path):

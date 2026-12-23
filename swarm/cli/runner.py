@@ -114,7 +114,8 @@ class Runner:
     def close(self) -> None:
         if getattr(self, "opik_tracer", None) is not None:
             try:
-                self.opik_tracer.stop()
+                if lost := self.opik_tracer.stop():
+                    ui.warn(f"Opik didn't get {lost} record(s) of this session.")
             except Exception:
                 pass
             self.opik_tracer = None
@@ -296,6 +297,32 @@ class Runner:
             # People read, draft and review before they answer, so wait longer than an agent would.
             self.hub.network.ask(from_session=SESSION, to=to, question=question, tags=tags, timeout=900.0), self.loop)
 
+    # ------------------------------------------------------------- /borrow
+
+    def borrow_blocked(self) -> str:
+        """A lender's answers choose what our tools do next, so somebody here has to be asked first."""
+        if self.permissions.mode == "yolo":
+            return "Borrowing is off in yolo mode, because the lender's side decides which commands to run. Use /permissions default."
+        if self.permissions.session_policy == "approved":
+            return "Borrowing is off while tools are approved for the whole session. Use /permissions session reset."
+        return ""
+
+    def borrow_use(self, loan) -> bool:
+        """Run this session on a loan from the next message on."""
+        from swarm.net.borrow import BorrowedModel
+        if why := self.borrow_blocked():
+            ui.warn(f"{why} Then run /borrow {loan.peer} to use your loan.")
+            return False
+        self.harness.use_borrowed_model(BorrowedModel(self.hub.network.loans, loan, self.borrow_blocked))
+        ui.ok(f"Now using {self.harness.model_name}: {loan.left:,} tokens, {loan.calls - loan.calls_used} requests. "
+              "/borrow stop goes back to your own model.")
+        return True
+
+    @property
+    def borrowing(self):
+        """The loan this session runs on, or None."""
+        return getattr(self.harness.model, "loan", None)
+
     def net_decide(self, req_id: str, decision: dict) -> bool:
         node = self.hub.network
         if node is None:
@@ -447,6 +474,33 @@ class Runner:
                 ui.show_agent_line("swax-net", "○", "connection lost, reconnecting…", dim=True)
         elif e.kind == "net_note":
             ui.show_remote(f"[cyan]✉ Note from {d['from']}:[/]", d["text"])
+        elif e.kind == "net_confirm_loan":
+            want = f"{d['asked']:,} tokens" if d["asked"] else "some tokens (you choose how many)"
+            over = f" That is over what your daily limit still allows ({d['room']:,})." if (d["asked"] or 0) > d["room"] else ""
+            ui.show_remote(f"[cyan]Loan request [{d['req_id']}] from {d['from']}:[/]",
+                           f"wants to borrow {want}. Their requests would run on your account, with {d['model']}.{over}",
+                           f"Use: /borrow approve {d['req_id']} [tokens] [--calls N]  |  /borrow decline {d['req_id']}\n"
+                           f"  Without a number they get {d['suggested']:,}. Check that your AI provider allows sharing.")
+        elif e.kind == "net_loan_answer":
+            if not d["ok"]:
+                ui.warn(f"{d['peer']} didn't lend you tokens: {d['reason']}.")
+            else:
+                ui.ok(f"{d['peer']} lent you {d['tokens']:,} tokens for 24 hours.")
+                self.borrow_use(self.hub.network.loans.loans[d["loan_id"]])
+        elif e.kind == "net_loan_given":
+            ui.show_agent_line("swax-net", "✓", f"lent {d['tokens']:,} tokens to {d['peer']} · /borrow revoke {d['peer']} stops it")
+        elif e.kind == "net_loan_call_failed":
+            ui.show_agent_line("swax-net", "✗", f"a request from {d['peer']} failed on your account: {d['reason']}", dim=True)
+        elif e.kind == "net_loan_over":
+            if d["side"] == "lent":
+                ui.show_agent_line("swax-net", "○", f"loan to {d['peer']} is over ({d['reason']}), {d['used']:,} tokens used")
+            else:
+                current = self.borrowing
+                back = current is not None and current.loan_id == d["loan_id"] and self.harness.use_own_model()
+                ui.warn(f"Your loan from {d['peer']} is over: {d['reason']}."
+                        + (f" Back to your own model, {self.harness.model_name}." if back else ""))
+        elif e.kind == "net_direct_dropped":
+            ui.warn(f"Ignored a message from {d['from']}: {d['reason']}. Is the clock right on both PCs?")
         elif e.kind == "net_friend_added":
             ui.show_agent_line("swax-net", "✓", f"{d['from']} accepted your friend request")
         elif e.kind == "net_reply_failed":
@@ -646,4 +700,12 @@ class Runner:
         ui.show_step_limit(d["max_steps"])
 
     def _on_error(self, d):
+        from swarm.net.borrow import is_out_of_tokens
         ui.show_model_error(d["exc"])
+        if self.borrowing is None and is_out_of_tokens(d["exc"]):
+            from swarm.net.social import FriendStore
+            node = self.hub.network
+            friends = (node.friends if node is not None else FriendStore()).friend_addresses()
+            if friends:
+                join = "" if node is not None and node.connected else "join with /net on <name>, then "
+                ui.info(f"Out of tokens? You can borrow from a friend: {join}/borrow {friends[0].partition('#')[0]} 200k")

@@ -580,8 +580,7 @@ def _tool_label(name, args):
     if name == "bash":
         return args.get("command", "")
     if name == "powershell":
-        first = str(args.get("script", "")).splitlines()[0] if args.get("script") else ""
-        return first
+        return next(iter(str(args.get("script") or args.get("command") or "").splitlines()), "")
     if name == "bash_background":
         lbl = f"[{args['name']}] " if args.get("name") else ""
         return lbl + str(args.get("command", ""))
@@ -776,7 +775,7 @@ def _tool_body(name, args, result, verbose):
             failed, badge = True, _badge("timeout", "red")
         else:
             badge = _badge("exit 0", "green")
-        cmd_str = args.get("command", "") if name == "bash" else args.get("script", "")
+        cmd_str = args.get("command", "") if name == "bash" else args.get("script") or args.get("command", "")
         lang = "bash" if name == "bash" else "powershell"
         prompt_sym = "$ " if name == "bash" else "PS> "
         body.append(Syntax(f"{prompt_sym}{cmd_str}", lang, theme="monokai",
@@ -1173,7 +1172,8 @@ def show_stopped():
 
 
 def show_step_limit(max_steps):
-    console.print(f"[yellow]Stopped after {max_steps} steps (safety limit).[/]")
+    console.print(f"[yellow]Stopped after {max_steps} steps (safety limit). The work so far is kept: say \"continue\" to go on, "
+                  "or start swax with --max-steps N.[/]")
 
 
 def show_model_error(exc):
@@ -1288,7 +1288,7 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 def show_help(commands):
     """commands: list of (name, description, when) tuples, rendered in categorized sections."""
     groups = [
-        ("◆ Model & keys",                 ["/model", "/connect"]),
+        ("◆ Model & keys",                 ["/model", "/connect", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
         ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
         ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),

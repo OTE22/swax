@@ -29,6 +29,8 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from swarm.workspace import Workspace
+
 if TYPE_CHECKING:
     from swarm.hub import Hub
 
@@ -104,9 +106,7 @@ def _is_inside(path_str: str, root: Path) -> bool:
     if not path_str:
         return True
     try:
-        p = Path(path_str)
-        full = (p if p.is_absolute() else root / p).resolve()
-        full.relative_to(root.resolve())
+        Workspace(root=root).path(path_str).resolve().relative_to(root.resolve())     # read it as the tools will
         return True
     except (ValueError, OSError):
         return False
@@ -153,9 +153,13 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         dangerous = detect_dangerous_command(target)
         suggested = _command_prefix_rule(tool, target)
     elif tool == "powershell":
-        target = str(args.get("script", "")).strip()
+        target = str(args.get("script") or args.get("command") or "").strip()      # the tool takes either name
         dangerous = detect_dangerous_command(target)
         suggested = _command_prefix_rule(tool, target)
+    elif tool == "bash_input":                  # what is typed can be a command for a running shell
+        target = f"{args.get('task_id', '')} <- {args.get('text', '')}".strip()
+        dangerous = detect_dangerous_command(str(args.get("text", "")))
+        suggested = f"{tool}:{args.get('task_id', '')} <- *"
     elif tool == "http_request":
         target = f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}".strip()
         suggested = f"http_request:{args.get('url', '')[:40]}*"

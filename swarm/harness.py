@@ -27,10 +27,12 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from typing import Any
 
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded
 from pydantic_ai.messages import (
+    ModelResponse,
     ModelMessage,
     PartDeltaEvent,
     PartStartEvent,
@@ -92,13 +94,16 @@ class Harness:
                  toolbox: Toolbox | None = None, listener: Listener | None = None,
                  workspace: Workspace | None = None, prompt: str | None = None,
                  sandboxed: bool = False, include_skills_tool: bool = True,
-                 include_todos: bool = True, max_steps: int = MAX_STEPS,
+                 include_todos: bool = True, max_steps: int | None = None,
                  max_tool_concurrency: int = 6,
                  permissions: Any = None, guardrails: Any = None,
                  status_provider: Callable[[], list[str]] | None = None):
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
+        if max_steps is None:
+            env = os.environ.get("SWAX_MAX_STEPS", "").strip()
+            max_steps = int(env) if env.isdecimal() and int(env) else MAX_STEPS
         self.max_steps = max(1, int(max_steps))
         self.model_spec = model if isinstance(model, str) else None
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
@@ -126,6 +131,7 @@ class Harness:
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
                            max_tool_concurrency=max(1, int(max_tool_concurrency)), retries=3)
+        self._own: tuple | None = None                  # (model, name, summary model) while borrowing
         self.history: list[ModelMessage] = []
         self.last_partial_text: str = ""
         self.last_steps: int = 0
@@ -146,9 +152,29 @@ class Harness:
         return await self.agent.__aexit__(*exc)
 
     def set_model(self, name: str) -> str:
-        self.model = make_model(name)
+        model = make_model(name)
+        self.use_own_model()
+        self.model = model
         self.model_name = display_name(name)
         return self.model_name
+
+    @property
+    def own_model(self) -> Any:
+        """The user's own model, also while a borrowed one is in use (/borrow)."""
+        return self._own[0] if self._own else self.model
+
+    def use_borrowed_model(self, model: Any) -> None:
+        """Takes effect at the next turn. Compaction follows, as our own account may be empty."""
+        if self._own is None:
+            self._own = (self.model, self.model_name, self.ce.summary_model)
+        self.model, self.model_name, self.ce.summary_model = model, model.model_name, None
+
+    def use_own_model(self) -> bool:
+        if self._own is None:
+            return False
+        self.model, self.model_name, self.ce.summary_model = self._own
+        self._own = None
+        return True
 
     async def turn(self, prompt: str) -> str | None:
         """One user turn. Follow-ups queued during it, and never delivered, run right after it."""
@@ -226,6 +252,10 @@ class Harness:
             if run_ref is not None:
                 try:
                     self.last_usage = run_ref.usage
+                    work = list(run_ref.all_messages())      # keep the work done, so "continue" can go on from it
+                    while work and isinstance(work[-1], ModelResponse) and work[-1].tool_calls:
+                        work.pop()                          # calls that never ran can't be continued from
+                    self.history = work or self.history
                 except Exception:
                     pass
             self._emit("step_limit", {"max_steps": self.max_steps})

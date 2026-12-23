@@ -28,8 +28,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from swarm.net.identity import scrub_keys
 
 DEFAULT_CANDIDATE_URLS = (
     "http://127.0.0.1:5173/api",
@@ -177,66 +180,45 @@ class OpikClient:
 
     # ------------------------------------------------- Traces, Spans & Scores
 
-    def log_trace(
-        self,
-        *,
-        name: str,
-        input_data: dict[str, Any],
-        output_data: dict[str, Any] | None = None,
-        start_time: str | None = None,
-        end_time: str | None = None,
-        tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-        error_info: dict[str, Any] | None = None,
-        trace_id: str | None = None,
-    ) -> tuple[bool, str]:
-        tid = trace_id or uuidv7()
+    def _record(self, kind: str, *, name: str, input_data: dict[str, Any] | None = None,
+                output_data: dict[str, Any] | None = None, start_time: str | None = None, end_time: str | None = None,
+                metadata: dict[str, Any] | None = None, error_info: dict[str, Any] | None = None,
+                trace_id: str | None = None, tags: list[str] | None = None, span_type: str = "tool") -> dict[str, Any]:
+        """The JSON Opik expects for one trace or span."""
         payload: dict[str, Any] = {
-            "id": tid,
-            "project_name": self.project,
-            "name": name,
-            "start_time": start_time or _now_iso(),
-            "end_time": end_time or _now_iso(),
-            "input": input_data,
-            "output": output_data or {},
-            "tags": tags or ["swax"],
-            "metadata": metadata or {},
+            "id": uuidv7(), "project_name": self.project, "name": name,
+            "start_time": start_time or _now_iso(), "end_time": end_time or _now_iso(),
+            "input": input_data or {}, "output": output_data or {}, "metadata": metadata or {},
         }
+        if kind == "trace":
+            payload |= {"id": trace_id or payload["id"], "tags": tags or ["swax"]}
+        else:
+            payload |= {"trace_id": trace_id, "type": span_type}
         if error_info:
             payload["error_info"] = error_info
-        code, _ = self._request("POST", "v1/private/traces", payload)
-        return (200 <= code < 300), tid
+        return payload
 
-    def log_span(
-        self,
-        *,
-        trace_id: str,
-        name: str,
-        span_type: str = "tool",
-        input_data: dict[str, Any] | None = None,
-        output_data: dict[str, Any] | None = None,
-        start_time: str | None = None,
-        end_time: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        error_info: dict[str, Any] | None = None,
-    ) -> tuple[bool, str]:
-        sid = uuidv7()
-        payload: dict[str, Any] = {
-            "id": sid,
-            "trace_id": trace_id,
-            "project_name": self.project,
-            "name": name,
-            "type": span_type,
-            "start_time": start_time or _now_iso(),
-            "end_time": end_time or _now_iso(),
-            "input": input_data or {},
-            "output": output_data or {},
-            "metadata": metadata or {},
-        }
-        if error_info:
-            payload["error_info"] = error_info
+    def log_trace(self, **data) -> tuple[bool, str]:
+        payload = self._record("trace", **data)
+        code, _ = self._request("POST", "v1/private/traces", payload)
+        return (200 <= code < 300), payload["id"]
+
+    def log_span(self, **data) -> tuple[bool, str]:
+        payload = self._record("span", **data)
         code, _ = self._request("POST", "v1/private/spans", payload)
-        return (200 <= code < 300), sid
+        return (200 <= code < 300), payload["id"]
+
+    def log_batch(self, kind: str, items: list[dict[str, Any]]) -> bool:
+        """Send many traces or spans in one request, trying again if Opik is busy. Resending is safe: same ids."""
+        payload = {f"{kind}s": [self._record(kind, **item) for item in items]}
+        for wait in (0, 0.5, 2):
+            time.sleep(wait)
+            code, _ = self._request("POST", f"v1/private/{kind}s/batch", payload, timeout=20)
+            if 200 <= code < 300:
+                return True
+            if 400 <= code < 500 and code != 429:
+                return False
+        return False
 
     def log_feedback_scores(self, trace_id: str, scores: list[dict[str, Any]]) -> bool:
         """Attach numerical feedback scores (0.0–1.0) to a trace in Opik."""
@@ -301,20 +283,20 @@ class OpikClient:
             ok_t, tid = self.log_trace(
                 name=f"eval:{case_id}",
                 input_data={"case_id": case_id, "category": row.get("category"), "model": row.get("model")},
-                output_data={"answer": str(row.get("answer") or "")[:4000], "passed": passed,
-                             "graders": row.get("graders") or []},
+                output_data={"answer": str(row.get("output") or "")[:4000], "passed": passed,
+                             "graders": row.get("grader_results") or []},
                 tags=["swax-eval", str(row.get("category") or "general"), "pass" if passed else "fail"],
                 metadata={
                     "run_id": run_id, "suite": suite_name, "model": row.get("model"),
                     "steps": row.get("steps"), "tokens": row.get("tokens"), "seconds": row.get("seconds"),
                 },
-                error_info=None if passed else {"exception_type": "EvalFailed", "message": str(row.get("graders"))[:400]},
+                error_info=None if passed else {"exception_type": "EvalFailed", "message": str(row.get("grader_results"))[:400], "traceback": ""},
             )
             if ok_t:
                 logged_traces += 1
                 self.log_feedback_scores(tid, [
                     {"name": "eval_pass", "value": 1.0 if passed else 0.0,
-                     "reason": f"{sum(1 for g in (row.get('graders') or []) if g.get('passed'))}/{len(row.get('graders') or [])} graders passed"},
+                     "reason": f"{sum(1 for g in (row.get('grader_results') or []) if g.get('passed'))}/{len(row.get('grader_results') or [])} graders passed"},
                     {"name": "steps", "value": float(row.get("steps") or 0)},
                     {"name": "tokens", "value": float(row.get("tokens") or 0)},
                 ])
@@ -420,11 +402,12 @@ class OpikClient:
 class OpikTracer:
     """Zero-latency background EventBus subscriber that streams live swax turns & spans to Opik."""
 
-    def __init__(self, hub, client: OpikClient, *, session_name: str = "main"):
+    def __init__(self, hub, client: OpikClient, *, session_name: str = "main", answer: Callable[[], str] | None = None):
         self.hub = hub
+        self._answer = answer or self._session_answer
         self.client = client
         self.session_name = session_name
-        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=500)
+        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=5000)
         self._unsub = None
         self._worker: threading.Thread | None = None
         self._active_trace_id: str | None = None
@@ -435,6 +418,7 @@ class OpikTracer:
         self._tool_errors: int = 0
         self._tests_passed: float | None = None
         self.enabled = False
+        self.lost = 0                   # records Opik didn't get
 
     def start(self) -> None:
         if self.enabled:
@@ -444,9 +428,10 @@ class OpikTracer:
         self._worker.start()
         self._unsub = self.hub.events.subscribe(self._on_event)
 
-    def stop(self) -> None:
+    def stop(self) -> int:
+        """Send what is left and stop. Returns how many records Opik didn't get."""
         if not self.enabled:
-            return
+            return self.lost
         self.enabled = False
         if self._unsub:
             try:
@@ -455,9 +440,18 @@ class OpikTracer:
                 pass
             self._unsub = None
         try:
-            self._queue.put_nowait(None)
-        except Exception:
+            self._queue.put(None, timeout=1)
+        except queue.Full:
             pass
+        if self._worker:                # let the last turn go out before the program ends
+            self._worker.join(timeout=10)
+            if self._worker.is_alive():
+                self.lost += max(1, self._queue.qsize())
+        return self.lost
+
+    def _session_answer(self) -> str:
+        session = getattr(self.hub, "sessions", {}).get(self.session_name)
+        return session.harness.last_partial_text if session else ""
 
     def _enqueue(self, action: str, payload: dict[str, Any]) -> None:
         if not self.enabled:
@@ -465,23 +459,28 @@ class OpikTracer:
         try:
             self._queue.put_nowait((action, payload))
         except queue.Full:
-            pass
+            self.lost += 1
 
     def _loop(self) -> None:
-        while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            action, data = item
+        last = False
+        while not last:
+            items = [self._queue.get()]
+            while len(items) < 100 and not self._queue.empty():
+                items.append(self._queue.get())
+            last = None in items
+            spans = [d for a, d in filter(None, items) if a == "span"]
+            traces = [d for a, d in filter(None, items) if a == "trace"]
             try:
-                if action == "trace":
-                    ok, tid = self.client.log_trace(**data["trace"])
-                    if ok and data.get("scores"):
-                        self.client.log_feedback_scores(tid, data["scores"])
-                elif action == "span":
-                    self.client.log_span(**data)
+                if spans and not self.client.log_batch("span", spans):
+                    self.lost += len(spans)
+                if traces and not self.client.log_batch("trace", [t["trace"] for t in traces]):
+                    self.lost += len(traces)
+                    traces = []
+                for t in traces:
+                    if t.get("scores"):
+                        self.client.log_feedback_scores(t["trace"]["trace_id"], t["scores"])
             except Exception:
-                pass
+                self.lost += len(spans) + len(traces)
 
     def _on_event(self, event) -> None:
         if event.session != self.session_name:
@@ -514,19 +513,29 @@ class OpikTracer:
                 "trace_id": self._active_trace_id,
                 "name": f"tool:{tool}",
                 "span_type": "tool",
-                "input_data": args,
-                "output_data": {"result": res[:2000]},
+                "input_data": scrub_keys(args),
+                "output_data": {"result": scrub_keys(res[:2000])},
                 "start_time": st_iso,
                 "end_time": _now_iso(),
             })
-        elif k == "guardrail_blocked":
-            self._guardrail_blocks += 1
-        elif k in ("done", "error", "stopped") and self._active_trace_id:
+        elif k in ("tool_failed", "perm_denied", "guardrail_blocked", "hook_blocked") and self._active_trace_id:
+            if k == "guardrail_blocked":
+                self._guardrail_blocks += 1
+            else:
+                self._tool_errors += 1
+            why = str(d.get("error") or d.get("reason") or d.get("output") or k)
+            _, started, args = self._tool_starts.pop(str(d.get("id")), ("", _now_iso(), dict(d.get("args") or {})))
+            self._enqueue("span", {
+                "trace_id": self._active_trace_id, "name": f"tool:{d.get('tool')}", "input_data": scrub_keys(args),
+                "output_data": {"result": scrub_keys(why[:2000])}, "start_time": started, "end_time": _now_iso(),
+                "error_info": {"exception_type": k, "message": scrub_keys(why[:400]), "traceback": ""},
+            })
+        elif k in ("done", "error", "stopped", "step_limit") and self._active_trace_id:
             tid = self._active_trace_id
             self._active_trace_id = None
             is_err = k == "error"
             scores: list[dict[str, Any]] = [
-                {"name": "turn_success", "value": 0.0 if (is_err or self._tool_errors > 0) else 1.0,
+                {"name": "turn_success", "value": 0.0 if (k in ("error", "step_limit") or self._tool_errors > 0) else 1.0,
                  "reason": f"status={k}, tool_errors={self._tool_errors}"},
                 {"name": "guardrail_clean", "value": 0.0 if self._guardrail_blocks > 0 else 1.0,
                  "reason": f"guardrail_blocks={self._guardrail_blocks}"},
@@ -537,14 +546,14 @@ class OpikTracer:
                 "trace": {
                     "trace_id": tid,
                     "name": f"swax:{self.session_name}",
-                    "input_data": {"prompt": self._turn_prompt[:4000]},
-                    "output_data": {"status": k, "steps": d.get("steps"), "tokens": d.get("tokens"),
+                    "input_data": {"prompt": scrub_keys(self._turn_prompt[:4000])},
+                    "output_data": {"answer": scrub_keys(str(self._answer() or "")[:8000]), "status": k, "steps": d.get("steps"), "tokens": d.get("tokens"),
                                     "model": d.get("model")},
                     "start_time": self._turn_start_iso or _now_iso(),
                     "end_time": _now_iso(),
-                    "tags": ["swax", "fail" if (is_err or self._tests_passed == 0.0) else "ok"],
+                    "tags": ["swax", "fail" if (k in ("error", "step_limit") or self._tests_passed == 0.0) else "ok"],
                     "metadata": {"seconds": d.get("seconds"), "tool_errors": self._tool_errors},
-                    "error_info": {"exception_type": "TurnError", "message": str(d.get("exc") or "")[:400]} if is_err else None,
+                    "error_info": {"exception_type": "TurnError", "message": scrub_keys(str(d.get("exc") or "")[:400]), "traceback": ""} if is_err else None,
                 },
                 "scores": scores,
             })

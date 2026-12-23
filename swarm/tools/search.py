@@ -123,24 +123,26 @@ def _grep_rg(pattern: str, root: Path, patterns: list[str], ignore_case: bool,
         cmd.extend(["-g", pat])
     cmd.extend(["--", pattern, str(root)])
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=20,
-        )
-    except (OSError, subprocess.SubprocessError):
+        # rg exits 0 (matches), 1 (no matches), 2 (regex/IO error). Its second engine knows look-around and
+        # back-references, and gives up on a pattern that explodes, where Python's would hang.
+        for extra in ([], ["--pcre2"]):
+            proc = subprocess.run(cmd[:1] + extra + cmd[1:], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=20)
+            if proc.returncode in (0, 1):
+                break
+        if proc.returncode == 2 and "limit" in proc.stderr:
+            raise ValueError(f"the pattern {pattern!r} takes too long to match. Use a simpler one.")
+    except subprocess.TimeoutExpired:
+        raise ValueError("the search took longer than 20 seconds. Narrow it with path or glob.") from None
+    except OSError:
         return None
-    # rg exits 0 (matches), 1 (no matches), 2 (regex/IO error -> fall back to Python)
     if proc.returncode not in (0, 1):
         return None
 
     by_file: dict[str, list[tuple[int, str]]] = {}
     counts: dict[str, int] = {}
     total = shown = 0
+    names: dict[str, str] = {}
     if proc.returncode == 0 and proc.stdout:
         for raw_line in proc.stdout.splitlines():
             # Format on Windows can start with drive letter e.g. E:\path\file.py:12:text
@@ -155,7 +157,7 @@ def _grep_rg(pattern: str, root: Path, patterns: list[str], ignore_case: bool,
             fpath, lno_s, text = raw_line[:c1], raw_line[c1 + 1:c2], raw_line[c2 + 1:]
             if not lno_s.isdigit():
                 continue
-            name = _rel(Path(fpath))
+            name = names.get(fpath) or names.setdefault(fpath, _rel(Path(fpath)))
             total += 1
             counts[name] = counts.get(name, 0) + 1
             if not files_only and shown < max_results:
@@ -170,6 +172,8 @@ def _grep_rg(pattern: str, root: Path, patterns: list[str], ignore_case: bool,
 def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = False,
          files_only: bool = False, max_results: int = 100) -> str:
     """Search file contents with a regular expression."""
+    if not pattern:
+        return "Error: provide a pattern to search for."
     try:
         regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
     except re.error as exc:

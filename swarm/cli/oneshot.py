@@ -17,6 +17,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from swarm import paths as _paths
@@ -81,6 +82,7 @@ async def run_oneshot(
     plain: bool = True,
     resume: str | None = None,
     session_id: str | None = None,
+    opik_url: str | None = None,
 ) -> dict[str, Any]:
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, session_id, guardrail_blocks}`."""
     from swarm.harness import base_prompt
@@ -94,12 +96,25 @@ async def run_oneshot(
     ws = Workspace(root=resolved_root, name="oneshot", sandbox=sb)
 
     events: list[tuple[str, dict]] = []
+    bus = tracer = None
+    if opik_url is not None:
+        from swarm.evals.opik_bridge import OpikClient, OpikTracer
+        from swarm.bus import EventBus
+        client, ping = OpikClient.auto_detect(opik_url)
+        if ping.get("ok"):
+            bus = EventBus()
+            tracer = OpikTracer(SimpleNamespace(events=bus), client, session_name="oneshot", answer=lambda: h.last_partial_text)
+            tracer.start()
+        else:
+            print(f"swax: Opik isn't reachable, so this run is not recorded: {ping.get('error')}", file=sys.stderr)
     streamed = [False]
     stream_filter = _PlainStreamFilter() if plain else None
     started = time.perf_counter()
 
     def _on_event(kind: str, data: dict) -> None:
         events.append((kind, data))
+        if bus is not None:
+            bus.publish("oneshot", kind, data)
         if stream_to is not None and kind == "text_delta":
             delta = data.get("delta", "")
             if stream_filter is not None:
@@ -136,8 +151,15 @@ async def run_oneshot(
         except FileNotFoundError:
             active_sid = session_id
 
-    async with h:
-        output = (await h.turn(prompt)) or ""
+    try:
+        if bus is not None:
+            bus.publish("oneshot", "turn_start", {"prompt": prompt})
+        async with h:
+            output = (await h.turn(prompt)) or ""
+    finally:
+        if tracer is not None:
+            if lost := await asyncio.to_thread(tracer.stop):
+                print(f"swax: Opik didn't get {lost} record(s) of this run.", file=sys.stderr)
 
     if stream_to is not None and stream_filter is not None:
         tail = stream_filter.flush()
@@ -160,7 +182,19 @@ async def run_oneshot(
     clean_answer = strip_markdown_bold(output.strip()) if plain else output.strip()
     seconds = round(time.perf_counter() - started, 2)
     guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
+    status, problem = "done", ""
+    for kind, data in events:
+        if kind == "error":
+            status, problem = "error", f"{type(data['exc']).__name__}: {data['exc']}"
+        elif kind == "step_limit":
+            status = "step_limit"
+            problem = (f"stopped after {data['max_steps']} steps, before the task was finished. Go on with "
+                       "`swax -c -p \"continue\"`, or allow more with --max-steps N.")
+        elif kind == "stopped":
+            status, problem = "stopped", "the run was stopped"
     return {
+        "status": status,
+        "problem": problem,
         "answer": clean_answer,
         "model": h.model_name,
         "steps": h.last_steps,
@@ -210,6 +244,7 @@ def main(
     as_json: bool = False,
     resume: str | None = None,
     session_id: str | None = None,
+    opik_url: str | None = None,
 ) -> int:
     import warnings
 
@@ -238,6 +273,7 @@ def main(
             stream_to=None,   # print ONLY the final answer, never intermediate tool-step thoughts
             resume=resume,
             session_id=session_id,
+            opik_url=opik_url,
         ))
     except KeyboardInterrupt:
         return 130
@@ -249,4 +285,7 @@ def main(
         print(json.dumps(res, ensure_ascii=False))
     else:
         print(res["answer"])
+    if res["status"] != "done":
+        print(f"swax -p: {res['problem']}", file=sys.stderr)
+        return 1
     return 0

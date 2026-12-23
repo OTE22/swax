@@ -142,7 +142,8 @@ async def run_subagent(
         from swarm.providers import fast_model_spec
         env_sub = (os.environ.get("SWAX_SUBAGENT_MODEL") or "").strip()
         fast_sub = fast_model_spec(getattr(parent, "model_spec", None)) if mode == "explore" else None
-        resolved_model = env_sub or fast_sub or parent.model
+        borrowing = parent.model is not getattr(parent, "own_model", parent.model)
+        resolved_model = parent.model if borrowing else env_sub or fast_sub or parent.model
 
     # Inherits parent's root & OS/Docker sandbox, with an isolated disposable scratch folder
     sub_ws = Workspace(root=parent.workspace.root, name=sub_id, sandbox=parent.workspace.sandbox)

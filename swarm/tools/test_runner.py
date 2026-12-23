@@ -188,6 +188,8 @@ def run_tests(
 ) -> str:
     """Run the project's test suite with auto-detected .venv/runner and structured failure tracebacks."""
     ws = workspace.current()
+    if target.strip().startswith("-"):
+        return "Error: `target` is a test file, folder or test id, not an option. Use bash for other options."
     kind, base_cmd = detect_test_runner(ws.root)
     cmd = list(base_cmd)
 

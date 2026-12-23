@@ -22,7 +22,7 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any
 
-from swarm.security.guardrails import SSRFGuard
+from swarm.security.guardrails import SSRFGuard, safe_urlopen
 
 USER_AGENT = "swax/0.1 (+https://github.com/OTE22/swax)"
 MAX_FETCH_BYTES = 1_500_000
@@ -214,9 +214,13 @@ def web_fetch(url: str, max_chars: int = DEFAULT_FETCH_CHARS, timeout: int = 15)
         return f"Error: {reason}"
 
     req = urllib.request.Request(target, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/json,text/plain,*/*"})
-    with urllib.request.urlopen(req, timeout=max(1, min(int(timeout), 60))) as resp:
+    with safe_urlopen(req, timeout=max(1, min(int(timeout), 60))) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
-        raw = resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace")
+        data = resp.read(MAX_FETCH_BYTES)
+        try:
+            raw = data.decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+        except LookupError:             # a charset Python doesn't know
+            raw = data.decode("utf-8", errors="replace")
 
     limit = max(500, min(int(max_chars), 50_000))
     if "html" in ctype or raw.lstrip().lower().startswith(("<!doctype", "<html")):

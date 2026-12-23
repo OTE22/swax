@@ -24,7 +24,9 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 import threading
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -157,12 +159,16 @@ class SSRFGuard:
             return False, f"SSRF guardrail blocked cloud metadata host {host!r}"
         # Check IP ranges
         try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                ip = ipaddress.ip_address(socket.inet_aton(host))      # 2852039166, 0xa9fea9fe: also IPv4
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if str(ip) in _BLOCKED_METADATA_HOSTS or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
                 return False, f"SSRF guardrail blocked link-local/special IP {host!r}"
             if block_private_ips and (ip.is_private or ip.is_loopback):
                 return False, f"SSRF guardrail blocked private/loopback IP {host!r}"
-        except ValueError:
+        except (ValueError, OSError):
             pass
         for pat in (deny_domains or []):
             if fnmatch(host, pat.lower()):
@@ -171,6 +177,33 @@ class SSRFGuard:
             if not any(fnmatch(host, pat.lower()) for pat in allow_domains):
                 return False, f"domain {host!r} not in allow_domains ({', '.join(allow_domains)})"
         return True, ""
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _refuse_unsafe(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _refuse_unsafe(url: str) -> None:
+    ok, why = SSRFGuard.check_url(url)
+    if ok:
+        try:                            # a harmless-looking name can point at a blocked address
+            found = socket.getaddrinfo(urlparse(url).hostname, None, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return
+        for address in {a[4][0].partition("%")[0] for a in found}:
+            ok, why = SSRFGuard.check_url(f"http://[{address}]/" if ":" in address else f"http://{address}/")
+            if not ok:
+                break
+    if not ok:
+        raise PermissionError(f"blocked: {why}")
+
+
+def safe_urlopen(request: urllib.request.Request, timeout: float):
+    """urlopen for addresses an agent chose: the first address and every redirect must pass the SSRF guard."""
+    _refuse_unsafe(request.full_url)
+    return urllib.request.build_opener(_CheckedRedirects).open(request, timeout=timeout)
 
 
 # ------------------------------- Layer 5: Static Code-Safety Scanner ---

@@ -738,7 +738,7 @@ class ContextEngineering(AbstractCapability[Any]):
 
     # ========================================================== 3. FILTER ===
 
-    def process_tool_result(self, name: str, args: dict, result: Any) -> Any:
+    def process_tool_result(self, name: str, args: dict, result: Any, call_id: str = "") -> Any:
         """What of a tool result enters the history. Works the same for local and MCP tools."""
         if name in EXPLORE_STREAK_TOOLS:
             self._explore_streak += 1
@@ -746,7 +746,7 @@ class ContextEngineering(AbstractCapability[Any]):
             self._explore_streak = 0
         self.track_files(name, args, result)
         text = result if isinstance(result, str) else _as_text(result)
-        self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text})   # the screen gets it all
+        self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text, "id": call_id})   # the screen gets it all
         content, info = scratch.offload(
             name, text, offload_bytes=self.offload_bytes, max_hard_chars=self.max_tool_chars)
         if info is None:
@@ -795,7 +795,7 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.guardrails is not None:
             pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
             result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
-        out = self.process_tool_result(call.tool_name, args, result)
+        out = self.process_tool_result(call.tool_name, args, result, call.tool_call_id)
         if self.hooks is not None:
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
             payload = {"tool": call.tool_name, "path": path_arg, "args": _plain_args(args)}
@@ -814,7 +814,23 @@ class ContextEngineering(AbstractCapability[Any]):
         async with self._serial_lock():
             return await self._execute_tool_guarded(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
+    async def on_tool_validate_error(self, ctx, *, call, tool_def, args, error):
+        self._tool_failed(call, args, error)
+        raise error
+
+    def _tool_failed(self, call, args, error: Exception) -> None:
+        self._emit("tool_failed", {"tool": call.tool_name, "id": call.tool_call_id, "error": str(error)[:2000],
+                                   "args": _plain_args(args) if isinstance(args, dict) else {"raw": str(args)[:2000]}})
+
     async def _execute_tool_guarded(self, ctx, *, call, tool_def, args, handler):
+        async def run_tool(args):
+            try:
+                return await handler(args)
+            except Exception as exc:        # ModelRetry included: the model gets the message and tries again
+                self._tool_failed(call, args, exc)
+                raise
+
+        who = {"id": call.tool_call_id, "args": _plain_args(args)}
         with self.inbox.lock:
             skip = self.inbox.skip_tools
         if skip:
@@ -824,12 +840,12 @@ class ContextEngineering(AbstractCapability[Any]):
             allowed, reason, assessment = await self.permissions.authorize(
                 call.tool_name, args, workspace.current().root)
             if not allowed:
-                self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason})
+                self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason, **who})
                 return f"[Permission denied: {reason}]"
         if self.guardrails is not None:
             dec = self.guardrails.check_pre_tool(call.tool_name, args)
             if not dec.allowed:
-                self._emit("guardrail_blocked", {"tool": call.tool_name, "layer": dec.layer, "reason": dec.reason})
+                self._emit("guardrail_blocked", {"tool": call.tool_name, "layer": dec.layer, "reason": dec.reason, **who})
                 return f"[Guardrail blocked ({dec.layer}): {dec.reason}]"
             if dec.warnings:
                 self._guardrail_warnings[call.tool_call_id] = dec.warnings
@@ -840,14 +856,14 @@ class ContextEngineering(AbstractCapability[Any]):
             })
             for hr in h_results:
                 if hr.blocked:
-                    self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output})
+                    self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
                     return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name not in ("bash", "powershell"):
-            return await handler(args)
+            return await run_tool(args)
         before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
         try:
-            return await handler(args)
+            return await run_tool(args)
         finally:
             await asyncio.to_thread(self.freshness.absorb, before)
             cmd_text = str(args.get("command") or args.get("script") or "")
@@ -1086,7 +1102,12 @@ def read_skill(name: str) -> str:
     Args:
         name: The skill name, exactly as listed.
     """
-    return skills.read_skill(name)
+    try:
+        return skills.read_skill(name)
+    except KeyError:
+        return f"Error: Unknown skill: {name}. Find one with search_skills."
+    except OSError as exc:
+        return f"Error: {exc}"
 
 
 # ------------------------------------------------------- history helpers ---

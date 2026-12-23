@@ -437,6 +437,25 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "Use `/merge <agent>` to merge and clean up a coding helper's worktree branch.",
     },
+    "/borrow": {
+        "summary": "Out of tokens? A friend on the Swax Network can run your model requests on their account. Their API key never leaves their PC; your tools still run on yours.",
+        "usage": "/borrow @friend [tokens] | status | stop | approve <id> [tokens] [--calls N] | decline <id> | limit <tokens|off> | revoke @friend",
+        "options": [
+            ("@friend [tokens]", "Ask for a loan, e.g. 200k or 1.5m. Without a number, the lender chooses. Picks up an open loan if you have one."),
+            ("status", "What you borrowed and lent, and how much is left."),
+            ("stop", "Go back to your own model, or withdraw a request. The rest of the loan stays available until it expires."),
+            ("approve <id> [tokens] [--calls N]", "Lender: accept, with your own numbers if you like (default 100 requests)."),
+            ("decline <id>", "Lender: say no."),
+            ("limit <tokens|off>", "Lender: the most each friend can borrow in a day (default 500k). `off` refuses every request."),
+            ("revoke @friend", "Lender: stop a loan now, including a request in progress."),
+        ],
+        "examples": [
+            ("/borrow @alice 200k", "Ask Alice for 200,000 tokens."),
+            ("/borrow approve 3f2a 50k", "Lend 50,000 tokens instead of what was asked."),
+            ("/borrow limit off", "Don't lend to anyone."),
+        ],
+        "tips": "Both sides need swax 0.2.0 and must be friends (`/net greet`). Loans last 24 hours. The lender can see the whole conversation, and their model chooses your agent's next steps, so borrowing is off in yolo mode. Input and output both count: an agent resends the conversation at every step. Lenders: check that your AI provider allows sharing.",
+    },
     "/net": {
         "summary": "Connect to and interact with the Swax Peer Network: opt-in discoverability, human-approved friends, E2EE direct/topic asks (3-Gate Total Confirm), Multi-Swax Council, Proof-of-Peer-Verification (PoPV), and offline E2EE inbox.",
         "usage": "/net <subcommand> [args...]",
@@ -540,6 +559,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/opik sync-evals evals", "Push eval suite results and model scores into Opik Experiments."),
             ("/opik pull-failures", "Export failing Opik traces into `evals/opik_regressions.json` for regression testing."),
             ("swax --eval --offline --suite evals --opik", "Run CI evals and log the experiment directly to Opik."),
+            ("swax -p \"fix the bug\" --opik", "Record a one-shot run in Opik, including tool calls that failed or were refused."),
         ],
         "tips": "Set `OPIK_URL_OVERRIDE=http://localhost:5173/api`, `OPIK_PROJECT_NAME=swax`, or `OPIK_ENABLED=1` in `.env`.",
     },

@@ -36,6 +36,7 @@ from swarm.net.identity import (
     verify_encryption_key,
     verify_signature,
 )
+from swarm.net.borrow import ANSWER_SECONDS, LoanBook, LoanDecision, LoanOffer
 from swarm.net.social import (
     VALID_VERDICTS,
     VALID_VISIBILITIES,
@@ -270,6 +271,9 @@ class QueueConfirmHandler:
             elif stage == "greet":
                 out.append({"req_id": req_id, "stage": stage, "from": payload.sender,
                             "tags": payload.sender_tags, "question": payload.intro})
+            elif stage == "loan":
+                out.append({"req_id": req_id, "stage": stage, "from": payload.sender,
+                            "question": f"wants to borrow {payload.asked or payload.suggested:,} tokens"})
         return out
 
     async def confirm_outbound(self, prompt: OutboundPrompt) -> OutboundDecision:
@@ -348,6 +352,20 @@ class QueueConfirmHandler:
             return GreetDecision(accepted=False)
 
 
+    async def confirm_loan(self, offer: LoanOffer) -> LoanDecision:
+        fut = self._wait(offer.req_id, "loan", offer, "net_confirm_loan", {
+            "from": offer.sender, "asked": offer.asked, "suggested": offer.suggested,
+            "room": offer.room, "model": offer.model,
+        })
+        try:
+            res = await asyncio.wait_for(fut, timeout=ANSWER_SECONDS)
+            return res if isinstance(res, LoanDecision) else LoanDecision(
+                approved=bool(res.get("approved")), tokens=res.get("tokens"), calls=res.get("calls"))
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            self.pending.pop(offer.req_id, None)
+            return LoanDecision(approved=False)
+
+
 # --------------------------------------------------------------- SwaxNode ---
 
 class SwaxNode:
@@ -358,7 +376,8 @@ class SwaxNode:
                  status: str = "online", visibility: VisibilityMode = "public",
                  model_family: str = "", confirm: ConfirmHandler | None = None,
                  consultant_model: Any = None, shared_skills_dir: Path | None = None,
-                 friends_path: Path | None = None, audit_path: Path | None = None):
+                 friends_path: Path | None = None, audit_path: Path | None = None,
+                 loans_path: Path | None = None):
         self.hub = hub
         self.identity = identity
         self.relay_url = normalize_relay_url(relay_url or os.environ.get("SWAX_RELAY") or DEFAULT_RELAY_URL)
@@ -375,6 +394,7 @@ class SwaxNode:
         self.replay = ReplayGuard()
         self._inbox_replay = ReplayGuard(INBOX_TTL_SECONDS + 3600)      # queued requests may be a day old
         self.audit = AuditLog(audit_path)
+        self.loans = LoanBook(self, loans_path)
 
         self._ws: WebSocket | None = None
         self._reader_task: asyncio.Task | None = None
@@ -504,6 +524,7 @@ class SwaxNode:
     async def disconnect(self) -> None:
         ws = self._ws
         self._ws = None
+        self.loans.connection_lost()
         for task in list(self._inbound_tasks.values()):
             task.cancel()
         self._inbound_tasks.clear()
@@ -717,6 +738,37 @@ class SwaxNode:
         except Exception:
             return None
         return {"kind": "note", "from": sender, "body": {**opened, "text": clean_remote(opened.get("text"))}}
+
+    async def send_direct(self, to: str, payload: dict) -> None:
+        """Send sealed, signed data to a friend who is online now. Raises if it can't be handed over."""
+        rec = self.friends.friends.get(to)
+        if rec is None:
+            raise LookupError(f"{to} is not in your friends list")
+        msg_id, ts = uuid.uuid4().hex, round(time.time(), 3)
+        env = self.identity.seal_for(rec.x25519_pub, payload, aad=f"direct:{msg_id}:{self.identity.address}:{to}")
+        sig = self.identity.sign_obj({"kind": "direct_v1", "msg_id": msg_id, "to": to, "timestamp": ts, "envelope": env})
+        try:
+            ack = await self._rpc({"type": "direct", "to": to, "msg_id": msg_id, "timestamp": ts,
+                                   "envelope": env, "sig": sig})
+        except asyncio.TimeoutError:
+            raise ConnectionError("the relay did not pass it on. It may need updating to swax 0.2.0") from None
+        if not ack.get("ok"):
+            raise ConnectionError(f"{to} is offline, or no longer has you as a friend")
+
+    async def _on_direct(self, msg: dict) -> None:
+        sender, env = str(msg.get("from", "")), msg.get("envelope")
+        msg_id, ts = str(msg.get("msg_id", "")), msg.get("timestamp")
+        rec = self.friends.friends.get(sender)
+        signed = {"kind": "direct_v1", "msg_id": msg_id, "to": self.identity.address, "timestamp": ts, "envelope": env}
+        if (rec is None or self.friends.is_blocked(sender) or not isinstance(env, dict)
+                or not verify_signature(rec.ed25519_pub, canonical_bytes(signed), str(msg.get("sig", "")))):
+            return
+        fresh, why = self.replay.check_and_record(msg_id, float(ts))
+        if not fresh:
+            self.hub.events.publish("network", "net_direct_dropped", {"from": sender, "reason": why})
+            return
+        payload = self.identity.open_envelope(env, expected_aad=f"direct:{msg_id}:{sender}:{self.identity.address}")
+        await self.loans.on_message(sender, payload)
 
     async def block(self, name: str) -> str:
         """Block a peer by address, or by handle if that names exactly one friend or online peer."""
@@ -1469,7 +1521,7 @@ class SwaxNode:
         model = self.consultant_model
         if model is None:
             main_sess = self.hub.sessions.get("main") or next(iter(self.hub.sessions.values()), None)
-            model = main_sess.harness.model if main_sess else "super-vl"
+            model = main_sess.harness.own_model if main_sess else "super-vl"
         tb = Toolbox(local=False, mcp_config=None, enable_mcp=False)
         session = await self.hub.spawn(
             f"verifier_{req_id[:8]}", model, toolbox=tb, prompt=VERIFIER_PROMPT,
@@ -1501,7 +1553,7 @@ class SwaxNode:
         model = self.consultant_model
         if model is None:
             main_sess = self.hub.sessions.get("main") or next(iter(self.hub.sessions.values()), None)
-            model = main_sess.harness.model if main_sess else "super-vl"
+            model = main_sess.harness.own_model if main_sess else "super-vl"
 
         # Locked-down toolbox: ZERO local filesystem/bash tools, ZERO MCP servers;
         # ONLY explicitly shared playbooks from ~/.swax/shared_skills/ if any exist.
@@ -1538,7 +1590,7 @@ class SwaxNode:
                 self._last_seen = time.monotonic()
                 mtype = msg.get("type")
                 req_id = msg.get("req_id")
-                if mtype in ("peers", "peer_info", "status_ack", "inbox_items", "offline_send_ack") and req_id in self._rpc_waiters:
+                if mtype in ("peers", "peer_info", "status_ack", "inbox_items", "offline_send_ack", "direct_ack") and req_id in self._rpc_waiters:
                     fut = self._rpc_waiters[req_id]
                     if not fut.done():
                         fut.set_result(msg)
@@ -1582,6 +1634,11 @@ class SwaxNode:
                     task = asyncio.create_task(self._handle_incoming_verify(msg), name=f"net-verify-{req_id}")
                     self._inbound_tasks[req_id] = task
                     task.add_done_callback(lambda _, rid=req_id: self._inbound_tasks.pop(rid, None))
+                elif mtype == "incoming_direct":
+                    key = f"direct-{uuid.uuid4().hex[:8]}"
+                    task = asyncio.create_task(self._on_direct(msg), name=key)
+                    self._inbound_tasks[key] = task
+                    task.add_done_callback(lambda _, k=key: self._inbound_tasks.pop(k, None))
                 elif mtype == "withdraw" and req_id:
                     if task := self._inbound_tasks.pop(req_id, None):
                         task.cancel()
@@ -1610,6 +1667,7 @@ class SwaxNode:
                 fut.set_result({"req_id": req_id, "ok": False, "status": "refused", "reason": reason})
 
     def _connection_lost(self) -> None:
+        self.loans.connection_lost()
         # The relay has already told askers that we left, so an answer approved now would go nowhere.
         for req_id, task in list(self._inbound_tasks.items()):
             if task.get_name().startswith(("net-in-", "net-verify-")):

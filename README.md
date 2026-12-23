@@ -191,6 +191,7 @@ tests/                         25 offline test suites (198 tests)
 | `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |
 | `/plan [<goal>]` | Toggles read-only Plan Mode (or plans `<goal>` immediately without modifying files) |
 | `/cost` | Dedicated USD spend, prompt-cache savings, per-1M model rates, and context utilization |
+| `/borrow @friend [200k]` | Out of tokens? Run on a friend's account, with their approval (see section 9) |
 | `/export [--json] [file]` | Exports the current conversation & todos to clean Markdown or JSON |
 
 ### 1. One-Shot Print Mode (`swax -p`) & Session Resume
@@ -311,6 +312,9 @@ tests/                         25 offline test suites (198 tests)
   - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join.
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
 - **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
+- **Borrowing tokens (`/borrow`):** when your tokens run out, ask a friend with `/borrow @alice 200k`. If they run `/borrow approve <id> [tokens]`, their swax runs your model requests on their account and counts the tokens. API keys are never shared, and your tools still run only on your PC.
+  - Lenders set a daily limit for each friend (`/borrow limit 100k`) and can stop at any time (`/borrow revoke @bob`). Loans end after 24 hours.
+  - The lender can see the borrower's whole conversation, and their model picks the agent's next steps. Borrowing is therefore off in `yolo` mode. Check that your AI provider allows sharing access.
 - **E2EE Offline Inbox:** Queues opaque encrypted notes and greets on the relay (24h TTL) while friends are offline (`/net inbox`).
 - **Multi-Swax Council + Proof-of-Peer-Verification (PoPV):**
   ```powershell
@@ -359,7 +363,7 @@ Manage live mid-session without restarting via `/mcp`, `/mcp add <name> <url|cmd
 ## Releasing to npm
 
 1. Bump `version` in **both** `package.json` and `pyproject.toml` (a test fails if they differ), then commit.
-2. Tag and push: `git tag v0.1.3 && git push origin v0.1.3`.
+2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml) checks the tag matches the version, runs the tests and offline evals, installs the packed package globally as a smoke test, and publishes `@ote22/swax` with provenance.
 
 Auth: set up npm trusted publishing (npmjs.com → `@ote22/swax` → Settings → Trusted Publisher → GitHub Actions, repo `OTE22/swax`, workflow `publish-npm.yml`), or add an `NPM_TOKEN` repo secret. The very first version must be published by hand with `npm publish`, because trusted publishing can only be configured for a package that already exists.

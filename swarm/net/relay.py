@@ -343,6 +343,14 @@ class Relay:
             await self._send_safe(peer, {"type": "status_ack", "req_id": msg.get("req_id"),
                                          "peer": peer.public_info()})
             return
+        if mtype == "direct":           # sealed friend-to-friend data; the relay can't tell what it is
+            target = self.peers.get(str(msg.get("to", "")))
+            sent = target is not None and peer.address in target.friends and await self._send_safe(target, {
+                "type": "incoming_direct", "from": peer.address, "msg_id": msg.get("msg_id"),
+                "timestamp": msg.get("timestamp"), "envelope": msg.get("envelope"), "sig": msg.get("sig"),
+            })
+            await self._send_safe(peer, {"type": "direct_ack", "req_id": msg.get("req_id"), "ok": bool(sent)})
+            return
         if mtype == "greet":
             await self._handle_greet(peer, msg)
             return

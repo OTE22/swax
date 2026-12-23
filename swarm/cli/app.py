@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 from swarm.cli import gui as ui
 from swarm.cli.runner import Runner
@@ -616,6 +617,7 @@ _NET_DECISIONS = {
                 "reply": {"action": "manual"}, "decline": {"action": "decline"}},
     "reply": {"approve": {"approved": True}, "send": {"approved": True}, "reply": {"approved": True},
               "decline": {"approved": False}},
+    "loan": {"approve": {"approved": True}, "decline": {"approved": False}},
     "greet": {"accept-friend": {"accepted": True}, "approve": {"accepted": True}, "decline": {"accepted": False}},
 }
 
@@ -645,6 +647,130 @@ def _net_decide(verb: str, rest: list[str], text: str) -> None:
         ui.ok(f"Recorded '{verb}' for {req_id}.")
     else:
         ui.warn(f"Request {req_id} has already expired.")
+
+
+def _show_loans():
+    from rich.markup import escape
+    from rich.table import Table
+    from swarm.net.borrow import LoanBook
+
+    node = runner.network
+    book = node.loans if node is not None else LoanBook(None)
+    current = runner.borrowing
+    if current is not None:
+        ui.info(f"Using {runner.harness.model_name}: {current.left:,} of {current.granted:,} tokens left. /borrow stop to go back.")
+    else:
+        ui.info(f"Using your own model, {runner.harness.model_name}.")
+    recent = sorted(book.loans.values(), key=lambda ln: -ln.created)[:12]
+    if recent:
+        tbl = Table(header_style="bold cyan", box=None, pad_edge=False)
+        for col in ("", "who", "tokens used", "requests", "state"):
+            tbl.add_column(col)
+        for ln in recent:
+            hours = max(0.0, (ln.expires - time.time()) / 3600)
+            tbl.add_row("lent to" if ln.side == "lent" else "borrowed from", escape(ln.peer), f"{ln.used:,} / {ln.granted:,}",
+                        f"{ln.calls_used} / {ln.calls}", escape(ln.problem()) or f"open, {hours:.0f}h left")
+        ui.console.print(tbl)
+    limit = f"{book.daily_limit:,} tokens a day for each friend" if book.daily_limit else "off"
+    ui.info(f"Lending: {limit}. You approve each loan. Change it with /borrow limit <tokens|off>.")
+
+
+def cmd_borrow(arg):
+    from swarm.net.borrow import parse_tokens
+
+    words = arg.split()
+    sub = words[0].lower() if words else "status"
+    rest = words[1:]
+    node = runner.network
+    try:
+        if sub == "status":
+            _show_loans()
+            return
+
+        if sub == "stop":
+            dropped = node.loans.forget_requests() if node is not None else 0
+            loan = runner.borrowing
+            if loan is not None and runner.harness.use_own_model():
+                ui.ok(f"Back to your own model, {runner.harness.model_name}."
+                      + (f" {loan.left:,} borrowed tokens stay available today: /borrow {loan.peer}" if not loan.problem() else ""))
+            elif dropped:
+                ui.ok("Loan request withdrawn.")
+            else:
+                ui.info("You aren't borrowing.")
+            return
+
+        if node is None or not node.connected:
+            ui.warn(node.offline_reason if node is not None else
+                    "Borrowing works between friends on the Swax Network. Join first with /net on <handle>.")
+            return
+
+        if sub in ("approve", "decline"):
+            handler = getattr(node.confirm, "fallback", node.confirm)
+            loans = [it["req_id"] for it in handler.list_pending() if it["stage"] == "loan"]
+            hits = [r for r in loans if rest and r.startswith(rest[0].strip("[]"))]
+            if len(hits) != 1:
+                ui.warn(f"Usage: /borrow {sub} <id>" + (" [tokens] [--calls N]" if sub == "approve" else "")
+                        + f". Waiting: {', '.join(loans) or 'nothing'}")
+                return
+            tokens = calls = None
+            if sub == "approve":
+                more = rest[1:]
+                if "--calls" in more:
+                    i = more.index("--calls")
+                    if i + 1 >= len(more) or not more[i + 1].isdecimal() or not 1 <= int(more[i + 1]) <= 100_000:
+                        ui.warn("--calls needs a number of requests, e.g. --calls 50")
+                        return
+                    calls = int(more[i + 1])
+                    del more[i:i + 2]
+                if len(more) > 1:
+                    ui.warn(f"I don't understand {' '.join(more[1:])!r}. Usage: /borrow approve <id> [tokens] [--calls N]")
+                    return
+                offer = handler.pending[hits[0]][1]
+                tokens = parse_tokens(more[0]) if more else offer.suggested
+                if tokens > offer.room:
+                    ui.warn(f"Your daily limit leaves {offer.room:,} tokens for {offer.sender}. "
+                            "Give less, or raise it with /borrow limit <tokens>.")
+                    return
+            if not runner.net_decide(hits[0], {"approved": sub == "approve", "tokens": tokens, "calls": calls}):
+                ui.warn(f"Request {hits[0]} has already expired.")
+            elif sub == "decline":
+                ui.ok("Declined.")
+            return
+
+        if sub == "limit":
+            if rest:
+                node.loans.set_limit(0 if rest[0].lower() in ("off", "0", "none") else parse_tokens(rest[0]))
+            n = node.loans.daily_limit
+            ui.ok(f"Each friend can borrow up to {n:,} tokens a day, if you approve." if n else "Lending is off.")
+            return
+
+        if sub == "revoke":
+            if not rest:
+                ui.warn("Usage: /borrow revoke <@friend>")
+                return
+            n = runner.call(node.loans.revoke(rest[0]), timeout=20)
+            ui.ok(f"Stopped {n} loan(s) to {rest[0]}.") if n else ui.info(f"{rest[0]} has no open loan from you.")
+            return
+
+        if not sub.startswith("@") or len(rest) > 1:
+            names = ", ".join(a.partition("#")[0] for a in node.friends.friend_addresses()[:5])
+            ui.warn("Usage: /borrow @friend [tokens] | status | stop | approve <id> [tokens] | decline <id> | "
+                    f"limit <tokens|off> | revoke @friend. Your friends: {names or 'none yet, see /net greet'}")
+            return
+        tokens = parse_tokens(rest[0]) if rest else None
+        if why := runner.borrow_blocked():
+            ui.warn(why)
+            return
+        loan = node.loans.usable(sub)
+        if loan is not None and (tokens is None or tokens <= loan.left):
+            runner.borrow_use(loan)
+            return
+        peer = runner.call(node.loans.ask(sub, tokens), timeout=20)
+        ui.ok(f"Asked {peer} for {f'{tokens:,} tokens' if tokens else 'tokens (they choose how many)'}.")
+        ui.warn(f"If they say yes, swax switches to their model. {peer.partition('#')[0]} will then be able to see this whole "
+                "conversation, including code and files your agent reads. /borrow stop cancels.")
+    except Exception as exc:
+        ui.warn(_exc_text(exc) or "No answer from the network.")
 
 
 def cmd_net(arg):
@@ -961,7 +1087,7 @@ def cmd_net(arg):
             ui.info("No pending Swax Network confirmations.")
         for it in items:
             verbs = " | ".join(f"/net {v} {it['req_id']}" for v in _NET_DECISIONS[it["stage"]] if v != "approve"
-                               or it["stage"] == "reply")
+                               or it["stage"] in ("reply", "loan"))
             ui.show_remote(f"{it.get('from') or it.get('to')}:", it.get("question", ""), verbs)
         return
 
@@ -1728,6 +1854,7 @@ COMMANDS = {
     "/subagent":     (cmd_subagent,    "Run a throwaway explorer subagent: /subagent [--keep] [--verify] <question>", ANY),
     "/to":           (cmd_to,          "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
     "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
+    "/borrow":   (cmd_borrow,   "Out of tokens? Use a friend's: /borrow @friend [200k] | status | stop | approve | limit | revoke", ANY),
     "/net":          (cmd_net,         "Swax Network: /net on <handle> [tags] [--senior] | peers | ask | off", ANY),
     "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
@@ -1902,6 +2029,8 @@ def parse_args(argv):
                         help="one-shot mode (like `claude -p`): run one question, print only the final answer, and exit")
     parser.add_argument("--json", dest="print_json", action="store_true",
                         help="with -p: print structured JSON {answer, model, steps, tokens, seconds} instead of plain text")
+    parser.add_argument("--max-steps", dest="max_steps", type=int, default=None, metavar="N",
+                        help="most model calls in one turn before swax stops (default: 40, or SWAX_MAX_STEPS)")
     parser.add_argument("--swarm", action="store_true",
                         help="main becomes a coordinator: it can spawn helper agents and delegate to them")
     parser.add_argument("--headless", action="store_true",
@@ -2010,6 +2139,11 @@ def main(argv=None):
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
     from swarm import auth as _auth
+    if args.max_steps is not None:
+        if args.max_steps < 1:
+            print("swax: --max-steps needs a number of 1 or more.", file=sys.stderr)
+            sys.exit(2)
+        os.environ["SWAX_MAX_STEPS"] = str(args.max_steps)
     chosen_model = args.model or _auth.load_default_model() or "super-vl"
     perm_mode = "yolo" if args.yolo else args.permissions
     resume_target = args.resume if args.resume is not None else ("latest" if args.continue_last else None)
@@ -2034,6 +2168,7 @@ def main(argv=None):
             as_json=args.print_json,
             resume=resume_target,
             session_id=args.session_id,
+            opik_url=(args.opik_url or "") if args.use_opik or os.environ.get("OPIK_ENABLED", "0") == "1" else None,
         ))
     if args.run_bench:
         from swarm import bench as _bench

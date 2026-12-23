@@ -263,6 +263,23 @@ def sanitize_outbound(text: str) -> tuple[str, list[str]]:
     return redacted, hits
 
 
+_KEY_PATTERNS = [(p, r) for label, p, r in _SECRET_PATTERNS if label not in ("env secret assignment", "local user path")]
+
+
+def scrub_keys(obj: Any) -> Any:
+    """Remove things that look like real keys from every string in a JSON value. Unlike sanitize_outbound,
+    code and paths stay as they are: a model that edits files must see them exactly."""
+    if isinstance(obj, str):
+        for pattern, repl in _KEY_PATTERNS:
+            obj = pattern.sub(repl, obj)
+        return obj
+    if isinstance(obj, list):
+        return [scrub_keys(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: v if obj.get("kind") == "binary" and k == "data" else scrub_keys(v) for k, v in obj.items()}
+    return obj
+
+
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 

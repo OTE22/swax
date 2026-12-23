@@ -291,7 +291,7 @@ class Hub:
                 item = {"task": item}
             prompt_text = str(item.get("task") or item.get("prompt") or "").strip()
             if not prompt_text:
-                continue
+                raise ValueError(f"Worker {idx} has no `task`.")
             w_name = _pick_name(str(item.get("name", "")), idx)
             w_wt = bool(item["worktree"]) if "worktree" in item else bool(worktree)
             specs.append({
@@ -507,7 +507,8 @@ def merge_worktree(
         raise RuntimeError(f"No worktree branch {branch!r} found for agent {clean!r}.")
 
     # Ensure main checkout is clean enough to merge safely
-    main_dirty = [l for l in _run_git(["status", "--porcelain"], top, check=False).stdout.splitlines() if l.strip()]
+    main_dirty = [l for l in _run_git(["status", "--porcelain"], top, check=False).stdout.splitlines()
+                  if l.strip() and not l.startswith("?? .agent/")]          # swax's own folder, worktrees included
     if main_dirty:
         raise RuntimeError(
             "Main working tree has uncommitted changes; commit or stash them before merging "

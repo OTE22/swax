@@ -27,6 +27,7 @@ class _MockOpikState:
         self.datasets: list[dict] = []
         self.experiments: list[dict] = []
         self.exp_items: list[dict] = []
+        self.batches = self.fail_first = 0
 
 
 def _start_mock_opik():
@@ -61,6 +62,14 @@ def _start_mock_opik():
             elif self.path == "/api/v1/private/spans":
                 state.spans.append(body)
                 self._send(201, {"id": body.get("id")})
+            elif self.path in ("/api/v1/private/spans/batch", "/api/v1/private/traces/batch"):
+                state.batches += 1
+                if state.batches <= state.fail_first:
+                    self._send(503, {"error": "busy"})
+                    return
+                state.spans.extend(body.get("spans") or [])
+                state.traces.extend(body.get("traces") or [])
+                self._send(204, {})
             elif self.path == "/api/v1/private/datasets":
                 state.datasets.append(body)
                 self._send(201, {"id": body.get("id")})
@@ -111,6 +120,7 @@ def test_opik_uuidv7_ping_eval_push_and_failure_pull(tmp_path, monkeypatch):
         assert len(state.experiments) == 1
         assert len(state.exp_items) == report["summary"]["total"]
         assert any(s["name"] == "eval_pass" for s in state.scores)
+        assert all(t["output"]["graders"] for t in state.traces) and any(t["output"]["answer"] for t in state.traces)
 
         # 2. Inject a failing trace into Opik and pull it back as a regression eval suite
         state.traces.append({
@@ -171,3 +181,85 @@ def test_opik_cli_command_and_describe_doc_registered():
     assert doc is not None and "Docker" in doc["summary"]
     args = cli_app.parse_args(["--eval", "--offline", "--opik", "--opik-url", "http://localhost:5173/api"])
     assert args.use_opik is True and args.opik_url == "http://localhost:5173/api"
+
+
+def test_tracer_loses_nothing_when_opik_is_busy_and_the_program_ends_at_once():
+    server, base_url, state = _start_mock_opik()
+    state.fail_first = 2
+    try:
+        hub = type("H", (), {"events": EventBus()})()
+        tracer = OpikTracer(hub, OpikClient(base_url), answer=lambda: "all good, key sk-or-v1-abcdefghijklmnop1234")
+        tracer.start()
+        hub.events.publish("main", "turn_start", {"prompt": "go"})
+        for i in range(700):
+            hub.events.publish("main", "tool_start", {"id": f"c{i}", "tool": "bash", "args": {"command": "x"}})
+            hub.events.publish("main", "tool_result", {"id": f"c{i}", "tool": "bash", "result": "ok"})
+        hub.events.publish("main", "done", {"steps": 700})
+        assert tracer.stop() == 0
+        assert len({s["id"] for s in state.spans}) == 700 and state.batches < 20
+        assert {s["trace_id"] for s in state.spans} == {state.traces[0]["id"]}
+        assert state.traces[0]["output"]["answer"].startswith("all good") and "abcdefgh" not in str(state.traces)
+        assert any(s["name"] == "turn_success" for s in state.scores)
+    finally:
+        server.shutdown()
+        server.server_close()
+    tracer = OpikTracer(hub, OpikClient("http://127.0.0.1:1", timeout=1))
+    tracer.start()
+    hub.events.publish("main", "turn_start", {"prompt": "go"})
+    hub.events.publish("main", "done", {})
+    assert tracer.stop() == 1           # and it says so when Opik is gone
+
+
+def test_one_shot_run_is_recorded(tmp_path, monkeypatch):
+    from pydantic_ai.models.function import FunctionModel
+
+    from swarm.cli.oneshot import run_oneshot
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
+
+    async def model(messages, info):
+        yield "forty-two"
+    server, base_url, state = _start_mock_opik()
+    try:
+        asyncio.run(run_oneshot("what is it?", model=FunctionModel(stream_function=model), root=tmp_path, sandbox_mode="off",
+                                opik_url=base_url))
+        assert state.traces[0]["input"]["prompt"] == "what is it?" and state.traces[0]["output"]["answer"] == "forty-two"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_one_shot_that_does_not_finish_says_so_and_can_be_continued(tmp_path, monkeypatch, capsys):
+    from pydantic_ai.exceptions import ModelHTTPError
+    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+    from swarm.cli import oneshot
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
+    monkeypatch.setenv("SWAX_MAX_STEPS", "3")
+    seen = []
+
+    async def busy(messages, info):
+        seen.append(len(messages))
+        if "go on" in str(messages[-1]):
+            yield "finished"
+        else:
+            yield {0: DeltaToolCall(name="list_dir", json_args="{}", tool_call_id=f"c{len(seen)}")}
+
+    async def broke(messages, info):
+        raise ModelHTTPError(401, "m", {"message": "bad key"})
+        yield
+
+    server, base_url, state = _start_mock_opik()
+    try:
+        common = {"root": tmp_path, "sandbox_mode": "off"}
+        assert oneshot.main("work", model=FunctionModel(stream_function=busy), opik_url=base_url, **common) == 1
+        assert "stopped after 3 steps" in capsys.readouterr().err
+        assert state.traces[-1]["output"]["status"] == "step_limit" and "fail" in state.traces[-1]["tags"]
+        assert oneshot.main("go on", model=FunctionModel(stream_function=busy), resume="latest", **common) == 0
+        assert seen[-1] > 6 and "finished" in capsys.readouterr().out          # it still had the earlier work
+        assert oneshot.main("x", model=FunctionModel(stream_function=broke), **common) == 1
+        assert "401" in capsys.readouterr().err
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -174,7 +174,7 @@ def test_friend_request_survives_a_long_time_offline_and_a_late_answer(net, monk
         await b.connect()
         assert [i["kind"] for i in await b.fetch_inbox()] == ["greet"]
         assert await n.until(lambda: a.friends.is_friend(b.identity.address) and b.friends.is_friend(a.identity.address))
-        assert "net_friend_added" in kinds(a)
+        assert await n.until(lambda: "net_friend_added" in kinds(a))
     net(scenario)
 
 

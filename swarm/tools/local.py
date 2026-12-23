@@ -10,6 +10,7 @@ bash_kill stop only that session's processes.
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import shutil
@@ -76,11 +77,17 @@ def _close_win_job(job) -> None:
 
 def _kill_tree(proc: subprocess.Popen, job=None) -> None:
     """Kill a shell and everything it started (cmd.exe /c x.exe needs the whole tree)."""
-    if proc.stdin is not None:
-        try:
-            proc.stdin.close()
-        except Exception:
-            pass
+    try:
+        _kill_processes(proc, job)
+    finally:
+        if proc.stdin is not None:      # only now: someone blocked writing to it lets go once the process is dead
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+
+def _kill_processes(proc: subprocess.Popen, job=None) -> None:
     if os.name == "nt":
         if job:
             try:
@@ -128,6 +135,22 @@ def kill_running(ws=None) -> bool:
     return True
 
 
+def _read_lines(stream, partial: list[str]):
+    """Yield a process's output line by line. partial[0] is the unfinished last line, e.g. a prompt."""
+    decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+    rest = ""
+    while chunk := stream.buffer.read1(65536):
+        *lines, rest = (rest + decode(chunk)).split("\n")
+        if len(rest) > MAX_SHELL_OUTPUT_BYTES:
+            lines, rest = [*lines, rest], ""
+        partial[0] = rest[-MAX_LINE_CHARS:]
+        for line in lines:
+            yield line.rstrip("\r")
+    partial[0] = ""
+    if rest:
+        yield rest.rstrip("\r")
+
+
 def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
                     env: dict[str, str] | None = None) -> str:
     ws = workspace.current()
@@ -135,10 +158,11 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     started = time.time()
     proc = subprocess.Popen(
         popen_args, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
-        env=env, stdin=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
+        env=env, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     job = _make_win_job(proc)
     ws.proc = proc
+    unfinished = [""]
     head_lines: list[str] = []
     tail_lines: deque[str] = deque(maxlen=MAX_SHELL_TAIL_LINES)
     captured_bytes = 0
@@ -152,8 +176,7 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     def pump():
         nonlocal captured_bytes, dropped_lines, dropped_bytes, capped
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
+        for line in _read_lines(proc.stdout, unfinished):
             with state_lock:
                 bg = promoted[0]
             if bg is not None:
@@ -217,6 +240,7 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
                 proc=proc,
                 started=started,
                 job=job,
+                partial=unfinished,
             )
             with state_lock:
                 snapshot_lines = list(head_lines) + list(tail_lines)
@@ -239,13 +263,13 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
 
     if promoted_task is not None:
         with state_lock:
-            partial = "\n".join((list(head_lines) + list(tail_lines))[-30:]).strip()
+            partial = "\n".join((list(head_lines) + list(tail_lines))[-30:] + unfinished).strip()
         head = (
             f"[Timed out after {timeout}s — moved to background: {promoted_task.task_id} "
             f"(pid {proc.pid})]\n"
-            f"Use bash_status({promoted_task.task_id!r}) to check output, "
-            f"bash_input({promoted_task.task_id!r}, '...') to send input, or "
-            f"bash_kill({promoted_task.task_id!r}) to stop it."
+            f"Use bash_status({promoted_task.task_id!r}) to check output, or "
+            f"bash_kill({promoted_task.task_id!r}) to stop it. "
+            "To answer a program that asks for input, start it with bash_background."
         )
         return f"{head}\n\nPartial output so far:\n{partial}" if partial else head
 
@@ -301,6 +325,8 @@ def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | N
 def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     ws = workspace.current()
+    if not (command or "").strip():
+        return "Error: provide a command to run."
     if ws.sandbox is not None:
         prep = ws.sandbox.prepare(command, ws.root, kind="bash")
         if (
@@ -363,6 +389,7 @@ class BackgroundTask:
     finished_at: float | None = None
     killed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
+    partial: list[str] = field(default_factory=lambda: [""])      # the unfinished last line, e.g. a prompt
 
     @property
     def running(self) -> bool:
@@ -384,6 +411,8 @@ def _safe_slug(name: str) -> str:
 def bash_background(command: str, name: str = "") -> str:
     """Start a long-running shell command in the background (dev server, watcher, relay)."""
     ws = workspace.current()
+    if not (command or "").strip():
+        return "Error: provide a command to run."
     active = [t for t in ws.bg_tasks.values() if t.running]
     if len(active) >= MAX_BG_TASKS:
         return f"Error: already running {len(active)} background tasks (max {MAX_BG_TASKS}). Kill one first."
@@ -408,10 +437,9 @@ def bash_background(command: str, name: str = "") -> str:
     def pump():
         try:
             assert proc.stdout is not None
-            for line in proc.stdout:
-                cleaned = line.rstrip("\r\n")
+            for line in _read_lines(proc.stdout, task.partial):
                 with task.lock:
-                    task.lines.append(cleaned)
+                    task.lines.append(line)
                     task.total_lines += 1
         finally:
             proc.wait()
@@ -435,10 +463,13 @@ def bash_status(task_id: str, tail_lines: int = 40) -> str:
     with task.lock:
         recent = list(task.lines)[-tail:]
         total = task.total_lines
+    waiting = task.partial[0]
     state = "running" if task.running else (
         f"killed (exit {task.exit_code})" if task.killed else f"exited (code {task.exit_code})")
     header = (f"[{task.task_id}] {state} · PID {task.proc.pid} · {task.elapsed():.1f}s · "
               f"{total} output line{'s' if total != 1 else ''}\n$ {task.command}")
+    if waiting:
+        recent, total = [*recent, waiting], total + 1
     if not recent:
         return header + "\n(no output yet)"
     prefix = f"… showing last {len(recent)} of {total} lines:\n" if total > len(recent) else ""
@@ -455,11 +486,22 @@ def bash_input(task_id: str, text: str) -> str:
         return f"Error: task {task_id} is not running (exit code {task.exit_code})."
     if task.proc.stdin is None:
         return f"Error: task {task_id} has no stdin pipe."
-    try:
-        task.proc.stdin.write(text)
-        task.proc.stdin.flush()
-    except OSError as exc:
-        return f"Error: could not write to {task_id}: {exc}"
+    failed: list[Exception] = []
+
+    def write():
+        try:
+            task.proc.stdin.write(text)
+            task.proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            failed.append(exc)
+
+    writer = threading.Thread(target=write, daemon=True)     # a program that never reads would block us forever
+    writer.start()
+    writer.join(timeout=5)
+    if writer.is_alive():
+        return f"Error: {task_id} is not reading its input, so the text is stuck. Use bash_kill to stop it."
+    if failed:
+        return f"Error: could not write to {task_id}: {failed[0]}"
     return f"Sent {len(text)} char(s) to {task_id} stdin."
 
 
@@ -634,7 +676,15 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
     One read returns at most MAX_READ_BYTES, and without a limit at most
     MAX_READ_LINES lines, with a note saying how to read the rest.
     """
-    with open(workspace.current().path(file_path), "r", encoding="utf-8", errors="replace") as file:
+    target = workspace.current().path(file_path)
+    if target.is_dir():
+        return f"Error: {file_path} is a folder. Use list_dir to see what is in it."
+    with open(target, "rb") as f:
+        start_bytes = f.read(4096)
+    utf16 = start_bytes.startswith((b"\xff\xfe", b"\xfe\xff"))        # what `>` writes in Windows PowerShell
+    if b"\0" in start_bytes and not utf16:
+        return f"Error: {file_path} is a binary file ({_size_str(target.stat().st_size)}), so it can't be shown as text."
+    with open(target, "r", encoding="utf-16" if utf16 else "utf-8", errors="replace") as file:
         text = file.read()
     lines = text.splitlines()
     start = max(1, int(offset or 1))
@@ -665,6 +715,7 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
 def _post_edit_syntax_check(path: Path, content: str) -> str:
     """Instant (<1ms) syntax check for Python and JSON files after editing."""
     ext = path.suffix.lower()
+    content = content.removeprefix("\ufeff")
     if ext == ".py":
         import ast
         try:
@@ -732,12 +783,48 @@ def _fuzzy_line_replace(content: str, old: str, new: str) -> tuple[str | None, i
     return rebuilt, 1
 
 
+def _read_for_edit(target: Path, path: str) -> str:
+    try:
+        return target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{path} is not a UTF-8 text file, so editing it here would damage it") from None
+
+
+def _with_line_endings(raw: str, edited: str) -> str:
+    """The edited text (with \\n endings) in the line endings of the original file, even when it mixes them."""
+    if "\r\n" not in raw:
+        return edited
+    before = raw.splitlines(keepends=True)
+    if all(ln.endswith("\r\n") for ln in before[:-1]):
+        return edited.replace("\n", "\r\n")
+    old = [ln.replace("\r\n", "\n") for ln in before]
+    new = edited.splitlines(keepends=True)
+    head = 0
+    while head < min(len(old), len(new)) and old[head] == new[head]:
+        head += 1
+    tail = 0
+    while tail < min(len(old), len(new)) - head and old[-1 - tail] == new[-1 - tail]:
+        tail += 1
+    end = "\r\n" if raw.count("\r\n") * 2 > raw.count("\n") else "\n"
+    middle = [ln.replace("\n", end) for ln in new[head:len(new) - tail]]
+    if len(new) == len(old):        # lines were only changed: each keeps its own ending
+        middle = [ln.replace("\n", "\r\n" if was.endswith("\r\n") else "\n")
+                  for ln, was in zip(new[head:len(new) - tail], before[head:len(old) - tail], strict=True)]
+    return "".join(before[:head] + middle + (before[len(before) - tail:] if tail else []))
+
+
 def write_file(file_path: str, content: str) -> str:
     """Write content to a file (UTF-8), creating folders if needed, with instant syntax validation."""
     target = workspace.current().path(file_path)
+    if target.is_dir():
+        return f"Error: {file_path or 'the path'!r} is a folder."
     target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, "w", encoding="utf-8") as file:
-        file.write(content)
+    out = content
+    if "\r" not in content and target.is_file():       # keep a Windows file's line endings
+        was = target.read_bytes()
+        if b"\r\n" in was and was.count(b"\r\n") == was.count(b"\n"):
+            out = content.replace("\n", "\r\n")
+    target.write_bytes(out.encode("utf-8"))
     warn = _post_edit_syntax_check(target, content)
     return f"Wrote {len(content)} characters to {file_path}{warn}"
 
@@ -745,8 +832,9 @@ def write_file(file_path: str, content: str) -> str:
 def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -> str:
     """Swap text in a file (CRLF-safe, unique trailing-whitespace fallback, instant syntax check)."""
     target = workspace.current().path(path)
-    raw = target.read_bytes().decode("utf-8")
-    uses_crlf = "\r\n" in raw
+    if not old:
+        return "Error: `old` is empty. Give the text to replace, or use write_file for a whole file."
+    raw = _read_for_edit(target, path)
     content = raw.replace("\r\n", "\n")
     old_norm = old.replace("\r\n", "\n")
     new_norm = new.replace("\r\n", "\n")
@@ -768,7 +856,7 @@ def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -
     else:
         content = content.replace(old_norm, new_norm)
 
-    out_bytes = (content.replace("\n", "\r\n") if uses_crlf else content).encode("utf-8")
+    out_bytes = _with_line_endings(raw, content).encode("utf-8")
     target.write_bytes(out_bytes)
     warn = _post_edit_syntax_check(target, content)
     note = " (matched ignoring trailing whitespace)" if used_fuzzy else ""
@@ -783,8 +871,7 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
     if not edits:
         return "Error: edits list is empty."
     target = workspace.current().path(path)
-    raw = target.read_bytes().decode("utf-8")
-    uses_crlf = "\r\n" in raw
+    raw = _read_for_edit(target, path)
     original = raw.replace("\r\n", "\n")
 
     updated = original
@@ -813,7 +900,7 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
 
     if errors:
         return "Error: no edits applied:\n" + "\n".join(f"- {e}" for e in errors)
-    out_bytes = (updated.replace("\n", "\r\n") if uses_crlf else updated).encode("utf-8")
+    out_bytes = _with_line_endings(raw, updated).encode("utf-8")
     target.write_bytes(out_bytes)
     warn = _post_edit_syntax_check(target, updated)
     return f"Applied {len(edits)} atomic edit(s) to {path}.{warn}"
@@ -828,6 +915,12 @@ def move_path(src: str, dst: str) -> str:
         return f"Error: source not found: {src}"
     if not _inside_workspace(source, ws) or not _inside_workspace(dest, ws):
         return "Error: move_path only operates inside the session workspace root."
+    if source.resolve() == ws.root.resolve():
+        return "Error: refusing to move the workspace root."
+    if dest.is_dir() and not dest.samefile(source):
+        dest = dest / source.name                           # like mv: into the folder
+    if os.path.lexists(dest) and not (dest.exists() and dest.samefile(source)):
+        return f"Error: {ws.rel(dest)} already exists. Delete it first if you want to replace it."
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(source), str(dest))
     return f"Moved {ws.rel(source)} -> {ws.rel(dest)}"
@@ -837,8 +930,17 @@ def delete_path(path: str, recursive: bool = False) -> str:
     """Safely delete a file or folder strictly inside the session's workspace root."""
     ws = workspace.current()
     target = ws.path(path)
-    if not target.exists():
+    try:
+        is_link = bool(os.readlink(target))                 # also a Windows junction, on every Python version
+    except (OSError, ValueError):
+        is_link = False
+    if not target.exists() and not is_link:
         return f"Error: path not found: {path}"
+    if is_link:                                             # remove the link, never what it points to
+        if not _inside_workspace(target.parent, ws):
+            return "Error: refusing to delete a path outside the workspace."
+        target.rmdir() if target.is_dir() and os.name == "nt" else target.unlink()
+        return f"Deleted link {path}"
     resolved = target.resolve()
     root = ws.root.resolve()
     if resolved == root or not _inside_workspace(resolved, ws):

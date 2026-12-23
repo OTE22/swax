@@ -13,6 +13,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 from swarm import workspace
+from swarm.security.guardrails import safe_urlopen
 
 GIT_TIMEOUT = 15
 MAX_HTTP_BYTES = 200_000
@@ -22,7 +23,7 @@ def _git(*args: str) -> tuple[int, str, str]:
     ws = workspace.current()
     try:
         r = subprocess.run(
-            ["git", *args], cwd=ws.root, capture_output=True, stdin=subprocess.DEVNULL,
+            ["git", "-c", "core.quotepath=false", *args], cwd=ws.root, capture_output=True, stdin=subprocess.DEVNULL,
             timeout=GIT_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -43,6 +44,8 @@ def git_diff(path: str = "", staged: bool = False, base: str = "", max_lines: in
     args = ["diff"]
     if staged:
         args.append("--cached")
+    if base.strip().startswith("-"):           # git would read it as an option, e.g. --output=<any file>
+        return f"Error: {base.strip()!r} is not a branch or commit."
     if base.strip():
         args.append(base.strip())
     if path.strip():
@@ -95,7 +98,7 @@ def http_request(url: str, method: str = "GET", headers: dict[str, str] | None =
     req = urllib.request.Request(url.strip(), data=data, headers=req_headers, method=verb)
     wait = max(1, min(int(timeout), 60))
     try:
-        with urllib.request.urlopen(req, timeout=wait) as resp:
+        with safe_urlopen(req, timeout=wait) as resp:
             status = resp.status
             ctype = resp.headers.get("Content-Type", "")
             raw = resp.read(MAX_HTTP_BYTES + 1)

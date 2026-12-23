@@ -1,7 +1,7 @@
 name: Publish to npm
 
 # Release: bump "version" in package.json AND pyproject.toml (same number), commit, then
-#   git tag v0.1.3 && git push origin v0.1.3
+#   git tag v0.2.0 && git push origin v0.2.0
 # This workflow tests, checks the versions match the tag, and publishes @ote22/swax.
 #
 # Auth, either one:

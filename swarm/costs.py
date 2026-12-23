@@ -29,6 +29,8 @@ MODEL_PRICING: list[tuple[str, tuple[float, float, float]]] = [
 
 def pricing_for(model_name: str) -> tuple[float, float, float]:
     m = (model_name or "").strip().lower()
+    if " via @" in m:           # borrowed: the lender pays
+        return (0.0, 0.0, 0.0)
     for token, rates in MODEL_PRICING:
         if token in m:
             return rates

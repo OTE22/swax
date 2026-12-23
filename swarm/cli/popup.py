@@ -281,6 +281,9 @@ class DesktopConfirmHandler:
         async with self._lock:
             return await asyncio.to_thread(_dialog_reply, draft)
 
+    async def confirm_loan(self, offer):
+        return await self.fallback.confirm_loan(offer)      # answered with /borrow approve <id> [tokens]
+
     async def confirm_greet(self, offer: GreetOffer) -> GreetDecision:
         if not self._gui_ok:
             return await self.fallback.confirm_greet(offer)

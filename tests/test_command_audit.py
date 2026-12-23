@@ -255,3 +255,19 @@ def test_export_command_explains_a_refused_path(tmp_path, monkeypatch, screen):
     cli_app.cmd_export("../out.md")
     assert "only writes inside the workspace" in " ".join(screen.getvalue().split())
     assert not (tmp_path.parent / "out.md").exists()
+
+
+# ------------------------------------------------- terminal commands in chat ---
+
+@pytest.mark.parametrize("line", ["swax --relay", " SWAX --relay ", "swax --relay --host 0.0.0.0 --port 9000",
+                                  "swax.exe --relay --port=9000"])
+def test_relay_command_typed_in_the_chat_is_explained_not_sent_to_the_model(screen, line):
+    assert cli_app.is_command(line)
+    cli_app.handle_command(line)
+    out = screen.getvalue()
+    assert "second terminal" in out and line.strip() in out and "/net on <name>" in out
+
+
+@pytest.mark.parametrize("line", ["swax --relay fails, why?", "what does swax --relay do", "swax", "swax --relays"])
+def test_questions_about_the_relay_still_reach_the_model(line):
+    assert not cli_app.is_command(line)

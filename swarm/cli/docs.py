@@ -481,7 +481,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/net council --save Best pattern for idempotent Stripe webhooks?", "Ask multiple diverse peers, cross-verify via PoPV, and save a verified skill."),
             ("/net verify-receipt ~/.swax/shared_skills/idempotent-webhooks/receipt.json", "Verify the Ed25519 signature chain completely offline."),
         ],
-        "tips": "Two PCs talk through a relay that both can reach. Same network: run `swax --relay` on one PC and use the `ws://` address it prints on both. Different networks: run the relay on a server with a public address, behind a TLS proxy or tunnel, and join with `--relay wss://your-host`. Questions to `@name` and all replies are end-to-end encrypted; `?topic` questions can be read by the relay. A dropped connection reconnects by itself.",
+        "tips": "Two PCs talk through a relay that both can reach. Same network: run `swax --relay` in a second terminal (not in this chat) on one PC, leave it open, and use the `ws://` address it prints on both. Different networks: run the relay on a server with a public address, behind a TLS proxy or tunnel, and join with `--relay wss://your-host`. Questions to `@name` and all replies are end-to-end encrypted; `?topic` questions can be read by the relay. A dropped connection reconnects by itself.",
     },
     "/sandbox": {
         "summary": "Inspect or switch the execution sandbox wrapping shell commands (`bash`, `powershell`, `bash_background`) and subagents. Probes workspace-local binaries, `~/.swax/bin`, and system `PATH`.",

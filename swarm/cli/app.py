@@ -14,6 +14,7 @@ open while it works. While it is busy:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 
@@ -822,8 +823,8 @@ def cmd_net(arg):
             why = _exc_text(exc) or "no answer (timed out)"
             ui.error(f"Could not join Swax Network: {why}")
             if isinstance(exc, (OSError, TimeoutError)):
-                ui.info("Check that the relay is running (swax --relay), that the address after --relay is right, "
-                        "and that a firewall isn't blocking the port.")
+                ui.info("Is the relay running? Start it with `swax --relay` in a second terminal (not in this chat) and "
+                        "leave that open. Also check the address after --relay, and that no firewall blocks the port.")
         return
 
     if sub == "off":
@@ -1883,14 +1884,24 @@ ARG_ALIASES = {"/remember": ("/memory", "add")}
 COMMAND_NAMES = list(COMMANDS) + ["/quit", "/models", "/remember", "/usage"]
 
 
+# `swax --relay` typed in the chat is meant for a terminal; the model could only guess what to do with it.
+# Only the bare command counts: "swax --relay fails, why?" is a question and still goes to the model.
+_RELAY_IN_CHAT = re.compile(r"swax(?:\.\w+)?\s+--relay(?:\s+--(?:host|port)(?:\s+|=)\S+)*", re.IGNORECASE)
+
+
 def is_command(line):
     line = line.strip()
-    return line.startswith("/") or line.lower() in ALIASES
+    return line.startswith("/") or line.lower() in ALIASES or bool(_RELAY_IN_CHAT.fullmatch(line))
 
 
 def handle_command(line):
     from swarm.cli.docs import get_command_doc, is_describe_request
 
+    if _RELAY_IN_CHAT.fullmatch(line.strip()):
+        ui.warn("That is a terminal command, so nothing was started. The relay keeps running, so it needs its own window.")
+        ui.info(f"Open a second terminal, run `{line.strip()}` there and leave it open. "
+                "Then come back here and type /net on <name>.")
+        return
     word, _, arg = line.strip().partition(" ")
     if word.lower() in ARG_ALIASES and not is_describe_request(arg):
         word, first = ARG_ALIASES[word.lower()]

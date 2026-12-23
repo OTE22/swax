@@ -78,6 +78,23 @@ def _make_window(title: str, width: int = 600, height: int = 440):
     return tk, root
 
 
+def _button_row(tk, frame):
+    """The row for the buttons. Made before the rest: when space is short, tkinter cuts what was packed last."""
+    row = tk.Frame(frame, bg=BG)
+    row.pack(side="bottom", fill="x", pady=(10, 0))
+    return row
+
+
+def _fit(root) -> None:
+    """Make the window, and the smallest it can be resized to, big enough for the contents at any display scaling."""
+    root.update_idletasks()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    need_w, need_h = min(root.winfo_reqwidth(), sw - 40), min(root.winfo_reqheight(), sh - 120)
+    w, h = max(root.winfo_width(), need_w), max(root.winfo_height(), need_h)
+    root.minsize(need_w, need_h)
+    root.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(20, (sh - h) // 2)}")
+
+
 def _dialog_outbound(prompt: OutboundPrompt) -> OutboundDecision:
     _beep()
     tk, root = _make_window("Swax Network · Confirm Outbound Question", 620, 440)
@@ -85,6 +102,7 @@ def _dialog_outbound(prompt: OutboundPrompt) -> OutboundDecision:
 
     frame = tk.Frame(root, bg=BG, padx=16, pady=14)
     frame.pack(fill="both", expand=True)
+    btns = _button_row(tk, frame)
 
     tk.Label(frame, text="Confirm Sending to Swax Network", bg=BG, fg=ACCENT,
              font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x")
@@ -103,12 +121,9 @@ def _dialog_outbound(prompt: OutboundPrompt) -> OutboundDecision:
 
     box = tk.Text(frame, bg=INPUT_BG, fg=FG, insertbackground=FG, relief="flat",
                   highlightthickness=1, highlightbackground=BORDER, wrap="word",
-                  font=("Consolas", 10), padx=8, pady=8)
+                  font=("Consolas", 10), padx=8, pady=8, height=8)
     box.insert("1.0", prompt.question)
     box.pack(fill="both", expand=True)
-
-    btns = tk.Frame(frame, bg=BG, pady=10)
-    btns.pack(fill="x")
 
     def on_send():
         nonlocal result
@@ -125,6 +140,7 @@ def _dialog_outbound(prompt: OutboundPrompt) -> OutboundDecision:
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
     root.protocol("WM_DELETE_WINDOW", on_cancel)
+    _fit(root)
     root.mainloop()
     return result
 
@@ -136,6 +152,7 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
 
     frame = tk.Frame(root, bg=BG, padx=16, pady=14)
     frame.pack(fill="both", expand=True)
+    btns = _button_row(tk, frame)
 
     badge = f"Incoming Swax Question from {offer.sender}"
     if offer.encrypted:
@@ -163,9 +180,6 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
                    bg=BG, fg=MUTED, selectcolor=CARD, activebackground=BG, activeforeground=FG,
                    font=("Segoe UI", 8)).pack(anchor="w", pady=(4, 0))
 
-    btns = tk.Frame(frame, bg=BG, pady=10)
-    btns.pack(fill="x")
-
     def on_draft():
         nonlocal result
         result = InboundDecision(action="draft")
@@ -191,6 +205,7 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
     root.protocol("WM_DELETE_WINDOW", on_decline)
+    _fit(root)
     root.mainloop()
     return result
 
@@ -202,6 +217,7 @@ def _dialog_reply(draft: ReplyDraft) -> ReplyDecision:
 
     frame = tk.Frame(root, bg=BG, padx=16, pady=14)
     frame.pack(fill="both", expand=True)
+    btns = _button_row(tk, frame)
 
     tk.Label(frame, text=f"Total Confirm: Review Answer Before Sending to {draft.sender}",
              bg=BG, fg=ACCENT, font=("Segoe UI", 11, "bold"), anchor="w").pack(fill="x")
@@ -213,7 +229,7 @@ def _dialog_reply(draft: ReplyDraft) -> ReplyDecision:
 
     box = tk.Text(frame, bg=INPUT_BG, fg=FG, insertbackground=FG, relief="flat",
                   highlightthickness=1, highlightbackground=BORDER, wrap="word",
-                  font=("Consolas", 10), padx=8, pady=8)
+                  font=("Consolas", 10), padx=8, pady=8, height=8)
     box.insert("1.0", draft.draft_answer)
     box.pack(fill="both", expand=True)
 
@@ -221,9 +237,6 @@ def _dialog_reply(draft: ReplyDraft) -> ReplyDecision:
     tk.Checkbutton(frame, text="Save approved guidance as a reusable skill (~/.swax/shared_skills)",
                    variable=save_var, bg=BG, fg=FG, selectcolor=CARD,
                    activebackground=BG, activeforeground=FG, font=("Segoe UI", 9)).pack(anchor="w", pady=(6, 0))
-
-    btns = tk.Frame(frame, bg=BG, pady=10)
-    btns.pack(fill="x")
 
     def on_approve():
         nonlocal result
@@ -241,8 +254,20 @@ def _dialog_reply(draft: ReplyDraft) -> ReplyDecision:
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
     root.protocol("WM_DELETE_WINDOW", on_cancel)
+    _fit(root)
     root.mainloop()
     return result
+
+
+async def _ask(handler, dialog, item, fallback):
+    """Ask in a popup, or in the chat if there is no display or the window can't be opened this time."""
+    if handler._gui_ok:
+        try:
+            async with handler._lock:
+                return await asyncio.to_thread(dialog, item)
+        except Exception:
+            pass
+    return await fallback(item)
 
 
 class DesktopConfirmHandler:
@@ -264,31 +289,19 @@ class DesktopConfirmHandler:
         self.fallback.cancel(req_id, reason)
 
     async def confirm_outbound(self, prompt: OutboundPrompt) -> OutboundDecision:
-        if not self._gui_ok:
-            return await self.fallback.confirm_outbound(prompt)
-        async with self._lock:
-            return await asyncio.to_thread(_dialog_outbound, prompt)
+        return await _ask(self, _dialog_outbound, prompt, self.fallback.confirm_outbound)
 
     async def confirm_inbound(self, offer: InboundOffer) -> InboundDecision:
-        if not self._gui_ok:
-            return await self.fallback.confirm_inbound(offer)
-        async with self._lock:
-            return await asyncio.to_thread(_dialog_inbound, offer)
+        return await _ask(self, _dialog_inbound, offer, self.fallback.confirm_inbound)
 
     async def confirm_reply(self, draft: ReplyDraft) -> ReplyDecision:
-        if not self._gui_ok:
-            return await self.fallback.confirm_reply(draft)
-        async with self._lock:
-            return await asyncio.to_thread(_dialog_reply, draft)
+        return await _ask(self, _dialog_reply, draft, self.fallback.confirm_reply)
 
     async def confirm_loan(self, offer):
         return await self.fallback.confirm_loan(offer)      # answered with /borrow approve <id> [tokens]
 
     async def confirm_greet(self, offer: GreetOffer) -> GreetDecision:
-        if not self._gui_ok:
-            return await self.fallback.confirm_greet(offer)
-        async with self._lock:
-            return await asyncio.to_thread(_dialog_greet, offer)
+        return await _ask(self, _dialog_greet, offer, self.fallback.confirm_greet)
 
 
 def _dialog_greet(offer: GreetOffer) -> GreetDecision:
@@ -297,6 +310,7 @@ def _dialog_greet(offer: GreetOffer) -> GreetDecision:
     result = GreetDecision(accepted=False)
     frame = tk.Frame(root, bg=BG, padx=16, pady=14)
     frame.pack(fill="both", expand=True)
+    btns = _button_row(tk, frame)
 
     tk.Label(frame, text=f"Friend Request from {offer.sender} ({offer.sender_role})",
              bg=BG, fg=ACCENT, font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x")
@@ -309,9 +323,6 @@ def _dialog_greet(offer: GreetOffer) -> GreetDecision:
     box.insert("1.0", offer.intro or "(no intro message)")
     box.configure(state="disabled")
     box.pack(fill="both", expand=True, pady=(0, 10))
-
-    btns = tk.Frame(frame, bg=BG)
-    btns.pack(fill="x")
 
     def on_accept():
         nonlocal result
@@ -335,6 +346,7 @@ def _dialog_greet(offer: GreetOffer) -> GreetDecision:
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
     root.protocol("WM_DELETE_WINDOW", on_decline)
+    _fit(root)
     root.mainloop()
     return result
 
@@ -353,6 +365,7 @@ def _dialog_permission(req):
 
     frame = tk.Frame(root, bg=BG, padx=16, pady=14)
     frame.pack(fill="both", expand=True)
+    btns = _button_row(tk, frame)
 
     head_col = RED if is_danger else ACCENT
     tk.Label(frame, text=f"Tool Permission Request: {req.tool}  [{a.category}]",
@@ -371,9 +384,6 @@ def _dialog_permission(req):
 
     tk.Label(frame, text=f"Rule if saved: {a.suggested_rule}", bg=BG, fg=MUTED,
              font=("Consolas", 8), anchor="w").pack(fill="x", pady=(6, 0))
-
-    btns = tk.Frame(frame, bg=BG, pady=10)
-    btns.pack(fill="x")
 
     def choose(action: str):
         nonlocal result
@@ -396,6 +406,7 @@ def _dialog_permission(req):
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
     root.protocol("WM_DELETE_WINDOW", lambda: choose("deny"))
+    _fit(root)
     root.mainloop()
     return result
 
@@ -416,7 +427,4 @@ class DesktopPermissionPrompter:
         return self._gui_ok
 
     async def ask_permission(self, req):
-        if not self._gui_ok:
-            return await self.fallback.ask_permission(req)
-        async with self._lock:
-            return await asyncio.to_thread(_dialog_permission, req)
+        return await _ask(self, _dialog_permission, req, self.fallback.ask_permission)

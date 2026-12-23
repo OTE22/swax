@@ -16,6 +16,7 @@ import os
 import random
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -410,6 +411,7 @@ class SwaxNode:
         self._inbound_tasks: dict[str, asyncio.Task] = {}
         self.peers_online: int = 0
         self.inbox_count: int = 0
+        self._notes_seen: deque[str] = deque(maxlen=500)    # the relay may send a note twice, never lose it
 
     def _infer_model_family(self) -> str:
         sess = self.hub.sessions.get("main") or next(iter(self.hub.sessions.values()), None)
@@ -692,6 +694,14 @@ class SwaxNode:
         """Retrieve queued offline greets / E2EE messages from the relay."""
         resp = await self._rpc({"type": "fetch_inbox"})
         raw_items = list(resp.get("items") or [])
+        for _ in range(50):                     # a big inbox comes in parts
+            if not resp.get("more"):
+                break
+            try:
+                resp = await self._rpc({"type": "fetch_inbox"})
+            except (ConnectionError, asyncio.TimeoutError):
+                break                           # keep what arrived; the rest still waits on the relay
+            raw_items += resp.get("items") or []
         self.inbox_count = 0
         processed: list[dict] = []
         for item in raw_items:
@@ -737,6 +747,9 @@ class SwaxNode:
                 env, expected_aad=f"offline:{sender}:{self.identity.address}")
         except Exception:
             return None
+        if item["sig"] in self._notes_seen:
+            return None
+        self._notes_seen.append(item["sig"])
         return {"kind": "note", "from": sender, "body": {**opened, "text": clean_remote(opened.get("text"))}}
 
     async def send_direct(self, to: str, payload: dict) -> None:

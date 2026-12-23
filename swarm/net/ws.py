@@ -53,6 +53,13 @@ class WebSocket:
         self._is_client = is_client
         self._send_lock = asyncio.Lock()
         self.closed = False
+        self._pongs: dict[bytes, asyncio.Future[bool]] = {}
+
+    def _mark_closed(self) -> None:
+        self.closed = True
+        for fut in self._pongs.values():
+            if not fut.done():
+                fut.set_result(False)
 
     async def _send_frame(self, opcode: int, payload: bytes) -> None:
         if self.closed:
@@ -83,7 +90,7 @@ class WebSocket:
                 self._writer.write(bytes(header) + body)
                 await self._writer.drain()
             except (ConnectionError, OSError) as exc:
-                self.closed = True
+                self._mark_closed()
                 raise WebSocketClosed(str(exc)) from exc
 
     async def send_text(self, text: str) -> None:
@@ -95,11 +102,27 @@ class WebSocket:
     async def ping(self, payload: bytes = b"swax") -> None:
         await self._send_frame(OP_PING, payload)
 
+    async def confirm(self) -> bool:
+        """True once the other side has read everything sent so far; False if the line closed first.
+
+        Frames are handled in order, so a pong proves that what went before the ping arrived. Someone
+        must be reading this socket meanwhile, and the caller sets the time limit.
+        """
+        token = os.urandom(8).hex().encode()
+        fut = self._pongs[token] = asyncio.get_running_loop().create_future()
+        try:
+            await self.ping(token)
+            return await fut
+        except WebSocketClosed:
+            return False
+        finally:
+            self._pongs.pop(token, None)
+
     async def _recv_frame(self) -> tuple[bool, int, bytes]:
         try:
             head = await self._reader.readexactly(2)
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
-            self.closed = True
+            self._mark_closed()
             raise WebSocketClosed("connection closed") from exc
         b1, b2 = head[0], head[1]
         fin = bool(b1 & 0x80)
@@ -117,7 +140,7 @@ class WebSocket:
             mask = await self._reader.readexactly(4) if masked else b""
             payload = await self._reader.readexactly(length) if length else b""
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
-            self.closed = True
+            self._mark_closed()
             raise WebSocketClosed("connection closed") from exc
         if masked:
             payload = _mask_bytes(payload, mask)
@@ -136,6 +159,9 @@ class WebSocket:
                         pass
                 continue
             if opcode == OP_PONG:
+                fut = self._pongs.get(payload)
+                if fut is not None and not fut.done():
+                    fut.set_result(True)
                 continue
             if opcode == OP_CLOSE:
                 await self.close()
@@ -158,7 +184,7 @@ class WebSocket:
 
     def abort(self) -> None:
         """Drop the connection at once, without waiting for a peer that may be gone."""
-        self.closed = True
+        self._mark_closed()
         self._writer.transport.abort()
 
     async def close(self, code: int = 1000) -> None:
@@ -169,7 +195,7 @@ class WebSocket:
             await self._send_frame(OP_CLOSE, struct.pack("!H", code))
         except Exception:
             pass
-        self.closed = True
+        self._mark_closed()
         try:
             self._writer.close()
             await self._writer.wait_closed()

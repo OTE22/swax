@@ -8,6 +8,7 @@ import time
 import pytest
 
 import swarm.net.node as node_mod
+import swarm.net.relay as relay_mod
 from swarm.hub import Hub
 from swarm.net.identity import Identity, clean_remote, default_identity_path, fingerprint_from_pub
 from swarm.net.node import (
@@ -190,6 +191,74 @@ def test_notes_reach_online_friends_and_only_friends(net):
         await a.send_offline_note("@bob", "again")
         await b.list_peers()
         assert kinds(b).count("net_note") == 1
+    net(scenario)
+
+
+def test_note_to_a_friend_who_is_just_leaving_waits_in_the_inbox(net):
+    async def scenario(n):
+        a, b = await n.node("alice"), await n.node("bob")
+        assert (await a.greet("@BOB"))["ok"]
+        # Bob's program has stopped reading, but the relay still has him online.
+        line = b._ws
+        await b._cancel(b._reader_task)
+        b._ws = line
+        sending = asyncio.create_task(a.send_offline_note("@bob", "don't lose me"))
+        await asyncio.sleep(0.2)
+        assert b.identity.address in n.relay.peers
+        await b.disconnect()
+        ack = await sending
+        assert ack["queued"] is True and ack["delivered"] is False
+        assert (await b.connect())["inbox_count"] == 1
+        assert [i["body"]["text"] for i in await b.fetch_inbox()] == ["don't lose me"]
+    net(scenario)
+
+
+def test_silent_friend_does_not_block_others_and_a_note_sent_twice_shows_once(net, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CONFIRM_TIMEOUT", 0.5)
+
+    async def scenario(n):
+        a, b = await n.node("alice"), await n.node("bob")
+        assert (await a.greet("@BOB"))["ok"]
+        # Both at once: neither side's wait may hold up the other's pong.
+        acks = await asyncio.gather(a.send_offline_note("@bob", "one"), b.send_offline_note("@alice", "two"))
+        assert all(x["delivered"] for x in acks)
+        real = n.relay.peers[b.identity.address].ws.confirm
+
+        async def lost_pong():
+            await real()
+            await asyncio.sleep(5)
+        n.relay.peers[b.identity.address].ws.confirm = lost_pong
+        sending = asyncio.create_task(a.send_offline_note("@bob", "three"))
+        await asyncio.sleep(0.1)
+        await a.list_peers()
+        assert not sending.done()
+        assert (await sending)["queued"]
+        n.relay.peers[b.identity.address].ws.confirm = real
+        assert await b.fetch_inbox() == []
+        assert kinds(b).count("net_note") == 2
+    net(scenario)
+
+
+def test_inbox_survives_a_cut_while_it_is_fetched_and_big_ones_come_in_parts(net, monkeypatch):
+    async def scenario(n):
+        a, b = await n.node("alice"), await n.node("bob")
+        assert (await a.greet("@BOB"))["ok"]
+        await b.disconnect()
+        for i in range(4):
+            assert (await a.send_offline_note("@bob", f"note {i} " + "x" * 300))["queued"]
+        await b.connect()
+        line = b._ws
+        await b._cancel(b._reader_task)
+        b._ws = line
+        await b._send({"type": "fetch_inbox", "req_id": "gone"})
+        await asyncio.sleep(0.2)
+        await b.disconnect()
+        assert await n.until(lambda: len(n.relay.offline_inbox.get(b.identity.address, [])) == 4)
+        await b.connect()
+        monkeypatch.setattr(relay_mod, "MAX_INBOX_REPLY", 2500)
+        got = [i["body"]["text"][:6] for i in await b.fetch_inbox()]
+        assert got == [f"note {i}" for i in range(4)]
+        assert not n.relay.offline_inbox
     net(scenario)
 
 

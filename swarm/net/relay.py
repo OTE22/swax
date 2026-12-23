@@ -13,10 +13,12 @@ Design properties:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import time
 from collections import deque
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 
 from swarm.net.identity import (
@@ -26,7 +28,7 @@ from swarm.net.identity import (
     verify_encryption_key,
     verify_signature,
 )
-from swarm.net.ws import WebSocket, WebSocketClosed, WSServer, ws_serve
+from swarm.net.ws import MAX_FRAME_BYTES, WebSocket, WebSocketClosed, WSServer, ws_serve
 
 VALID_STATUSES = {"online", "idle-only", "dnd"}
 VALID_VISIBILITIES = {"private", "friends-of-friends", "public"}
@@ -39,6 +41,8 @@ MAX_INBOX_PER_SENDER = 10       # so one stranger can't fill somebody's inbox
 MAX_INBOXES = 10_000
 IDLE_TIMEOUT = 90.0             # nodes ping every 25s; a silent one is gone
 SEND_TIMEOUT = 10.0
+CONFIRM_TIMEOUT = 8.0           # for a note to be confirmed; less than a node waits for its answer (15s)
+MAX_INBOX_REPLY = MAX_FRAME_BYTES - 64 * 1024
 
 
 @dataclass
@@ -99,6 +103,7 @@ class Relay:
         self.pending_verifies: dict[str, tuple[str, str]] = {}   # req_id -> (requester_addr, verifier_addr)
         self.pending_greets: dict[str, tuple[str, str, float]] = {}   # req_id -> (sender, target, time)
         self.offline_inbox: dict[str, list[dict]] = {}           # recipient_addr -> opaque E2EE/signed items
+        self._deliveries: set[asyncio.Task] = set()
         self._server: WSServer | None = None
 
     @property
@@ -114,6 +119,8 @@ class Relay:
         return self
 
     async def close(self) -> None:
+        for task in list(self._deliveries):
+            task.cancel()
         for peer in list(self.peers.values()):
             await peer.ws.close()
         self.peers.clear()
@@ -130,6 +137,45 @@ class Relay:
             return True
         except Exception:
             return False
+
+    async def _send_confirmed(self, peer: _Peer, msg: dict) -> bool:
+        """Send and wait until the peer has read it: a write to a line that is just closing also "works"."""
+        async def go() -> bool:
+            await peer.ws.send_json(msg)
+            return await peer.ws.confirm()
+        try:
+            return await asyncio.wait_for(go(), CONFIRM_TIMEOUT)
+        except Exception:
+            return False
+
+    def _in_background(self, coro: Coroutine) -> None:
+        """Waiting for a pong inside a reader would stop that peer's own pongs from being read."""
+        task = asyncio.create_task(coro)
+        self._deliveries.add(task)
+        task.add_done_callback(self._deliveries.discard)
+
+    async def _deliver_note(self, sender: _Peer, to: str, packet: dict, req_id: object) -> None:
+        online = self.peers.get(to)
+        delivered = online is not None and await self._send_confirmed(online, packet)
+        queued = not delivered and self._enqueue_offline(to, packet)
+        await self._send_safe(sender, {"type": "offline_send_ack", "req_id": req_id,
+                                       "delivered": delivered, "queued": queued})
+
+    async def _deliver_inbox(self, peer: _Peer, req_id: object) -> None:
+        waiting = list(self._prune_inbox(peer.address))
+        items, size = [], 0
+        while waiting:
+            size += len(json.dumps(waiting[0], ensure_ascii=False).encode("utf-8")) + 2
+            if items and size > MAX_INBOX_REPLY:
+                break
+            items.append(waiting.pop(0))
+        if waiting:
+            self.offline_inbox[peer.address] = waiting
+        else:
+            self.offline_inbox.pop(peer.address, None)
+        reply = {"type": "inbox_items", "req_id": req_id, "items": items, "more": bool(waiting)}
+        if not await self._send_confirmed(peer, reply) and items and size <= MAX_INBOX_REPLY:
+            self.offline_inbox[peer.address] = items + self.offline_inbox.get(peer.address, [])
 
     async def _handle_ws(self, ws: WebSocket) -> None:
         nonce = os.urandom(24).hex()
@@ -376,20 +422,10 @@ class Relay:
                 "envelope": msg.get("envelope"),
                 "sig": msg.get("sig"),
             }
-            online = self.peers.get(target_addr)
-            if online is not None:
-                await self._send_safe(online, packet)
-                await self._send_safe(peer, {"type": "offline_send_ack", "req_id": msg.get("req_id"),
-                                             "delivered": True, "queued": False})
-            else:
-                ok = self._enqueue_offline(target_addr, packet)
-                await self._send_safe(peer, {"type": "offline_send_ack", "req_id": msg.get("req_id"),
-                                             "delivered": False, "queued": ok})
+            self._in_background(self._deliver_note(peer, target_addr, packet, msg.get("req_id")))
             return
         if mtype == "fetch_inbox":
-            items = list(self._prune_inbox(peer.address))
-            self.offline_inbox.pop(peer.address, None)
-            await self._send_safe(peer, {"type": "inbox_items", "req_id": msg.get("req_id"), "items": items})
+            self._in_background(self._deliver_inbox(peer, msg.get("req_id")))
             return
         if mtype == "ask":
             await self._handle_ask(peer, msg)

@@ -1277,6 +1277,57 @@ def cmd_net(arg):
             "inbox | send | draft | reply | approve | decline | accept-friend | council | verify-receipt | skills")
 
 
+def _start_docker_and_wait() -> bool:
+    from swarm import machine
+
+    ui.set_status("Starting Docker… (this can take a minute or two, Ctrl+C to stop waiting)")
+    try:
+        problem = machine.start_docker()
+        if not problem and not machine.wait_for_docker():
+            problem = "Docker is not ready yet. Look at its window, then try again."
+    except KeyboardInterrupt:
+        problem = "Stopped waiting. Docker goes on starting by itself."
+    finally:
+        ui.set_status(None)
+    if problem:
+        ui.warn(problem)
+        return False
+    runner.sandbox.docker_refused = False
+    runner.sandbox.refresh()
+    ui.ok("Docker is ready.")
+    return True
+
+
+def cmd_docker(arg):
+    """/docker shows whether Docker runs; /docker start starts it and waits."""
+    from swarm import machine
+
+    sub = arg.strip().lower()
+    if sub not in ("", "status", "start"):
+        ui.warn("Usage: /docker [status | start]")
+        return
+    running, detail = machine.docker_state(timeout=20)
+    if sub == "start":
+        if running:
+            ui.ok(f"Docker is already {detail}.")
+        else:
+            ui.info(machine.WARNING)
+            _start_docker_and_wait()
+        return
+    ui.ok(f"Docker: {detail}.") if running else ui.info(f"Docker: {detail}." + (
+        "" if detail == "not installed" else " Start it with /docker start"))
+    sb = runner.sandbox
+    ui.info(f"Commands run {'in the image ' + sb.docker_image if sb.in_container else 'on this PC'} (/sandbox to change it).")
+
+
+def _tip_image(sb) -> None:
+    from swarm import machine
+
+    image, why = machine.suggest_image(os.getcwd())
+    if image and image != sb.docker_image:
+        ui.info(f"For this project {image} fits better ({why}): /sandbox image {image}. The first use downloads it, often over 1 GB.")
+
+
 def cmd_sandbox(arg):
     words = arg.split()
     sb = runner.sandbox
@@ -1299,6 +1350,10 @@ def cmd_sandbox(arg):
             ui.warn("Usage: /sandbox net on|off")
         return
     if sub == "image" and len(words) >= 2:
+        from swarm.machine import valid_image
+        if not valid_image(words[1]):
+            ui.warn(f"{words[1]!r} is not an image name. Example: /sandbox image node:22")
+            return
         sb.docker_image, sb.image_chosen = words[1].strip(), True
         ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {sb.docker_image}")
         if sb.mode == "auto":
@@ -1309,14 +1364,26 @@ def cmd_sandbox(arg):
         return
     if sub == "image":
         ui.info(f"Sandbox image: {sb.docker_image}. Change it with /sandbox image <name>")
+        _tip_image(sb)
         return
     if sub == "refresh":
         sb.refresh()
         ui.show_sandbox(sb.describe())
         return
+    if sub == "docker" and ui.INTERACTIVE:
+        from swarm import machine
+        from swarm.cli.picker import Choice, pick
+        running, detail = machine.docker_state(timeout=20)
+        if not running and detail != "not installed":
+            yes = pick("Docker is off. Start it now?", [Choice(True, "Yes, start Docker", machine.WARNING), Choice(False, "No")])
+            if not yes or not _start_docker_and_wait():
+                ui.info(f"The sandbox stays {sb.mode}.")
+                return
     try:
         active = sb.set_mode(sub)
         ui.ok(f"Sandbox mode set to {sb.mode} (active backend: {active}).")
+        if sb.in_container:
+            _tip_image(sb)
     except Exception as exc:
         ui.error(str(exc))
 
@@ -2021,7 +2088,7 @@ def cmd_exit(_):
 COMMANDS = {
     "/help":     (cmd_help,     "Show this list",                                          ANY),
     "/init":     (cmd_init,     "Scan repo & generate SWAX.md project guide: /init [--force]", IDLE),
-    "/doctor":   (cmd_doctor,   "10-point environment, API key, sandbox, rg & MCP health check", ANY),
+    "/doctor":   (cmd_doctor,   "11-point environment, API key, sandbox, rg & MCP health check", ANY),
     "/status":   (cmd_status,   "Unified session HUD (model, session, git, sandbox, cost)",  ANY),
     "/diff":     (cmd_diff,     "Show syntax-highlighted git diff: /diff [--staged|--stat|FILE]", ANY),
     "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>]",   IDLE),
@@ -2056,6 +2123,7 @@ COMMANDS = {
     "/chat":         (cmd_chat,        "Talk to a friend by just typing: /chat @name, /chat off to leave", ANY),
     "/net":          (cmd_net,         "Swax Network: /net host | invite | join | on <handle> | peers | ask | off", ANY),
     "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
+    "/docker":       (cmd_docker,      "Docker: is it running? /docker start starts it and waits", ANY),
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
     "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
     "/eval":         (cmd_eval,        "Eval Harness: /eval [offline [suite] | run <suite> [--models m1,m2] [--baseline FILE]]", IDLE),

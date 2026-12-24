@@ -1311,7 +1311,7 @@ def show_help(commands):
                                              "/board", "/autopilot"]),
         ("● Session",                      ["/status", "/cost", "/sessions", "/resume", "/export", "/verbose",
                                              "/clear", "/help", "/exit"]),
-        ("⛨ Safety",                       ["/permissions", "/sandbox", "/guardrails", "/hooks"]),
+        ("⛨ Safety",                       ["/permissions", "/sandbox", "/docker", "/guardrails", "/hooks"]),
         ("⚙ Dev tools & network",          ["/doctor", "/eval", "/replay", "/opik", "/bench", "/update", "/web", "/net"]),
     ]
     by_name = {name: (desc, when) for name, desc, when in commands}

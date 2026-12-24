@@ -45,7 +45,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "tips": "`SWAX.md` is automatically loaded into the system prompt of every session and subagent. Use `/memory add` to append extra rules anytime.",
     },
     "/doctor": {
-        "summary": "Run a 10-point diagnostic health check on your swax environment: Python version, configured API keys, git status, ripgrep (`rg`), `~/.swax` home writability, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.",
+        "summary": "Run an 11-point diagnostic health check on your swax environment: Python version, configured API keys, git status, ripgrep (`rg`), terminals, `~/.swax` home writability, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.",
         "usage": "/doctor",
         "options": [],
         "examples": [
@@ -525,6 +525,19 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/sandbox image node:22-slim", "Use Node 22 image for container sandbox runs."),
         ],
         "tips": "Alias: `/sb`. Secret env vars (`API_KEY`, `TOKEN`, `PASSWORD`, etc.) are automatically scrubbed in every sandbox mode except `off`.",
+    },
+    "/docker": {
+        "summary": "Show whether Docker is running, or start it and wait until it is ready.",
+        "usage": "/docker [status | start]",
+        "options": [
+            ("(no args) | status", "Is Docker installed and running, and where do commands run now?"),
+            ("start", "Start Docker (Docker Desktop on Windows and macOS). On Linux it shows the command to run."),
+        ],
+        "examples": [
+            ("/docker", "Check Docker."),
+            ("/docker start", "Start Docker and wait for it."),
+        ],
+        "tips": "swax never starts Docker without asking: containers that restart by themselves start with it, with everything they publish. When your sandbox is Docker and Docker is off, the agent's first command asks you too.",
     },
     "/permissions": {
         "summary": "Inspect or change the 4-mode tool permission engine, session-wide execution control (`approved` | `always-ask` | `deny`), and allow/ask/deny rules.",

@@ -185,7 +185,8 @@ tests/                         25 offline test suites (198 tests)
 | Command | Purpose |
 |---|---|
 | `/init [--force]` | Auto-scans the repo and generates a tailored `SWAX.md` project memory guide |
-| `/doctor` | 10-point health check (Python, API keys, git, `rg`, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
+| `/docker` | Is Docker running? `/docker start` starts it and waits (swax never starts it without asking) |
+| `/doctor` | 11-point health check (Python, API keys, git, `rg`, terminals, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
 | `/status` | Unified session HUD (model, fast tier, session ID, git branch, sandbox, permissions, MCP, net, context, cost) |
 | `/diff [--staged\|--stat\|FILE]` | Syntax-highlighted `git status` + `git diff` with zero LLM token usage |
 | `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |

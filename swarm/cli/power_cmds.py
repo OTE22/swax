@@ -1,6 +1,6 @@
 """High-impact Claude Code & Codex CLI power commands for `swax`:
   /init    — auto-scan repo and generate SWAX.md project memory
-  /doctor  — 10-point environment, key, sandbox, ripgrep, MCP & cache health check
+  /doctor  — 11-point environment, key, sandbox, ripgrep, MCP & cache health check
   /diff    — instant git diff (--staged, --stat, <file>) with zero LLM tokens
   /review  — senior code-review prompt builder for working tree, staged, or branch diff
   /export  — export current conversation to Markdown (.md) or JSON (--json)
@@ -125,7 +125,7 @@ def generate_swax_md(root: Path, *, force: bool = False) -> dict[str, Any]:
 # ---------------------------------------------------------------- /doctor ---
 
 def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]:
-    """Run a 10-point diagnostic health check and return `[{check, status, detail, fix}]`."""
+    """Run an 11-point diagnostic health check and return `[{check, status, detail, fix}]`."""
     ws_root = (root or (runner.harness.workspace.root if runner else Path.cwd())).resolve()
     checks: list[dict[str, str]] = []
 
@@ -164,6 +164,14 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
         "status": "ok" if has_rg else "warn",
         "detail": f"ripgrep active ({shutil.which('rg')})" if has_rg else "Using Python os.scandir fallback",
         "fix": "" if has_rg else "Install ripgrep (`rg`) for 10x-50x faster grep",
+    })
+
+    from swarm import machine
+    checks.append({
+        "check": "Terminals",
+        "status": "ok",
+        "detail": ", ".join(machine.terminals()),
+        "fix": "" if os.name != "nt" or "Git Bash" in machine.terminals() else "Install Git for Windows to get Git Bash",
     })
 
     # 5. Global ~/.swax home writability

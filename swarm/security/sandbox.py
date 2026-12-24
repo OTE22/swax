@@ -378,6 +378,8 @@ class Sandbox:
     lazy: bool = False
     _probe: dict[str, Any] = field(default_factory=dict, repr=False)
     _docker_checked: bool = field(default=False, repr=False)
+    docker_refused: bool = False                 # the user said no to starting Docker
+    docker_lock: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         m = _MODE_ALIASES.get(str(self.mode).strip().lower(), str(self.mode).strip().lower())
@@ -415,6 +417,14 @@ class Sandbox:
     def _ensure_docker_probed(self) -> None:
         if not self._docker_checked and self.mode in ("auto", "docker", "gvisor", "microvm"):
             self.refresh(check_docker=True)
+
+    @property
+    def docker_ready(self) -> bool:
+        return bool(self._probe.get("docker_ready"))
+
+    @property
+    def docker_installed(self) -> bool:
+        return bool(self._probe.get("backends", {}).get("docker", {}).get("path"))
 
     @property
     def os(self) -> str:
@@ -459,7 +469,7 @@ class Sandbox:
         if self.active_backend != wanted:
             why = self._probe["backends"].get(wanted, {}).get("detail", "not available")
             raise SandboxUnavailable(f"the {self.mode} sandbox is not available ({why}), so the command was not run. "
-                                     "Ask the user to start it, or to choose another with /sandbox auto.")
+                                     "Ask the user to start it (for Docker: /docker start), or to choose another with /sandbox auto.")
 
     @property
     def in_container(self) -> bool:
@@ -499,7 +509,7 @@ class Sandbox:
             self.refresh()
             if not self._probe.get("docker_ready"):
                 detail = self._probe["backends"]["docker"]["detail"]
-                raise RuntimeError(f"Docker sandbox unavailable ({detail}). Start Docker or use /sandbox os.")
+                raise RuntimeError(f"Docker sandbox unavailable ({detail}). Start it with /docker start, or use /sandbox os.")
         elif m == "bubblewrap" and not b.get("bwrap", {}).get("available"):
             self.refresh()
             b = self._probe["backends"]
@@ -513,6 +523,7 @@ class Sandbox:
                 detail = b.get("sandbox-exec", {}).get("detail", "unavailable")
                 raise RuntimeError(f"Apple Seatbelt (sandbox-exec) unavailable ({detail}).")
         self.mode = m  # type: ignore[assignment]
+        self.docker_refused = False
         return self.active_backend
 
     def describe(self) -> dict[str, Any]:

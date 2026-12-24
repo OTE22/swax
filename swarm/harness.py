@@ -59,15 +59,16 @@ Listener = Callable[[str, dict], None]
 
 
 def base_prompt(root) -> str:
+    from swarm.machine import facts
     from swarm.security.sandbox import os_kind
 
     host_os = os_kind()
-    shell_hint = "cmd.exe (prefer `powershell` for UTF-8 pipelines, JSON, or complex scripts)" if host_os == "windows" else "sh"
     return f"""You are swax, a production coding agent. Your job is to understand the codebase, plan cleanly, write correct code, and verify your changes.
 
 ## Workspace & Environment
 - Working directory: {root} (all relative paths resolve against it).
-- Host OS: {host_os} · Default shell: {shell_hint}.
+- Host OS: {host_os}.
+{facts()}
 - Read the `<live_context>` block before every step: it gives your live git branch, sandbox backend, permission mode, running background tasks, sibling agents, MCP servers, Swax Network status, context budget, stale files, active todos, and `plan.md` notes. Always trust `<live_context>` over older messages.
 
 ## Tools & Best Practices

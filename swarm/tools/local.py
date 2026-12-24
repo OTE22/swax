@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from swarm import workspace
+from swarm import machine, workspace
 from swarm.security.sandbox import SandboxUnavailable
 from swarm.tools.search import SKIP_DIRS
 
@@ -352,20 +352,42 @@ def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | N
     return out
 
 
+def _explain(sandbox, ran: str, output: str) -> str:
+    """Say it when a command failed only because of where it ran."""
+    if sandbox is not None and sandbox.in_container:
+        return _container_hint(sandbox, output)
+    if "[exit code " not in output[-40:] and ran != "powershell":     # PowerShell can fail and still exit 0
+        return output
+    hint = machine.wrong_shell_hint(ran, output[-4000:])
+    return _add_note(output, hint) if hint else output
+
+
+def _add_note(output: str, note: str) -> str:
+    """Put a note before "[exit code N]": the screen and the guardrails look for that at the very end."""
+    body, mark, code = output.rpartition("\n[exit code ")
+    return f"{body}\n[{note}]{mark}{code}" if mark else f"{output}\n[{note}]"
+
+
 def _container_hint(sandbox, output: str) -> str:
     """A missing program in a container looks like a missing program on the PC. Say which one it is."""
     if "[exit code 127]" not in output or not sandbox.in_container:
         return output
-    return (output + f"\n[This ran in the container {sandbox.docker_image}, which has only its own programs, not the "
+    image, _ = machine.suggest_image(workspace.current().root)
+    better = image if image and image != sandbox.docker_image else "<an image that has them>"
+    return _add_note(output, f"This ran in the container {sandbox.docker_image}, which has only its own programs, not the "
             "ones on this PC. Don't try to install them there: ask the user to run /sandbox os, or /sandbox image "
-            "<an image that has them>.]")
+                     f"{better}.")
 
 
-def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
+def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     ws = workspace.current()
     if not (command or "").strip():
         return "Error: provide a command to run."
+    unix = os.name == "nt" and (shell == "bash" or (shell != "cmd" and _wants_git_bash(command)))
+    if shell == "bash" and os.name == "nt" and _find_git_bash() is None:
+        return "Error: Git Bash is not installed on this PC. Use shell=\"cmd\" or the powershell tool."
+    native = "cmd" if os.name == "nt" else "bash"
     if ws.sandbox is not None:
         try:
             prep = ws.sandbox.prepare(command, ws.root, kind="bash")
@@ -374,21 +396,21 @@ def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
         if (
             prep.shell
             and isinstance(prep.args, str)
-            and _wants_git_bash(command)
+            and unix
         ):
             res = _run_posix_on_windows(command, timeout=timeout, env=prep.env)
             if res is not None:
-                return res
-        return _container_hint(ws.sandbox, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command,
-                                                           env=prep.env))
-    if _wants_git_bash(command):
+                return _explain(ws.sandbox, "bash", res)
+        return _explain(ws.sandbox, native, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command,
+                                                            env=prep.env))
+    if unix:
         res = _run_posix_on_windows(command, timeout=timeout)
         if res is not None:
-            return res
+            return _explain(None, "bash", res)
         # Fallback inside restricted Windows sandboxes: PowerShell supports pwd/ls/cat/rm/cp/mv natively
         if command.strip() in ("pwd", "ls", "ls ."):
             return powershell(command.strip(), timeout=timeout)
-    return _run_foreground(command, shell=True, timeout=timeout, label=command)
+    return _explain(None, native, _run_foreground(command, shell=True, timeout=timeout, label=command))
 
 
 def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "") -> str:
@@ -406,17 +428,17 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
             prep = ws.sandbox.prepare(body, ws.root, kind="powershell", ps_exe=exe)
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
-        return _container_hint(ws.sandbox, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label,
-                                                           env=prep.env))
+        return _explain(ws.sandbox, "powershell", _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label,
+                                                                  env=prep.env))
     wrapped = (
         "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$ErrorActionPreference = 'Continue'; "
         + body
     )
-    return _run_foreground(
+    return _explain(None, "powershell", _run_foreground(
         [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],
         shell=False, timeout=timeout, label=label,
-    )
+    ))
 
 
 # -------------------------------------------- background shell processes ---
@@ -615,10 +637,12 @@ def env_check(binaries: list[str] | None = None) -> str:
         f"OS: {sys.platform} ({os.name})",
         f"Python: {sys.version.split()[0]} ({sys.executable})",
         f"Workspace root: {ws.root}",
+        "Terminals:",
+        *(f"  - {name}: {how}" for name, how in machine.terminals().items()),
         "Binaries:",
     ]
     for name in targets[:25]:
-        found = shutil.which(name)
+        found = machine.find_program(name)
         lines.append(f"  - {name}: {found or '(not found)'}")
     return "\n".join(lines)
 

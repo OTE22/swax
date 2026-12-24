@@ -56,7 +56,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
-from swarm import workspace
+from swarm import machine, workspace
 from swarm.context import scratch, skills
 from swarm.context.todos import Todo, TodoList
 
@@ -866,6 +866,8 @@ class ContextEngineering(AbstractCapability[Any]):
                 if hr.blocked:
                     self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
                     return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
+        if call.tool_name in ("bash", "powershell", "bash_background"):
+            await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name not in ("bash", "powershell"):
             return await run_tool(args)

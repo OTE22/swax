@@ -828,6 +828,13 @@ class Runner:
         ui.info(f"{ui.short_model(d['from'])} {d['why']}. This turn uses {ui.short_model(d['to'])} instead, also free. "
                 "Choose another with /model.")
 
+    def _on_docker_starting(self, d):
+        ui.set_status("Starting Docker… (this can take a minute or two, /stop to cancel)")
+
+    def _on_docker_started(self, d):
+        ui.set_status(None)
+        ui.ok("Docker is ready.") if d["ok"] else ui.warn(d["problem"])
+
     def _on_error(self, d):
         from swarm.net.borrow import is_out_of_tokens
         ui.show_model_error(d["exc"])

@@ -212,7 +212,8 @@ def start_docker(*, run_fn=subprocess.run, popen=subprocess.Popen, platform: str
     return "Docker Desktop was not found. Start it yourself, then try again."
 
 
-def wait_for_docker(seconds: float = START_SECONDS, *, state=docker_state, pause: float = 2) -> bool:
+def wait_for_docker(seconds: float = START_SECONDS, *, state=None, pause: float = 2) -> bool:
+    state = state or docker_state               # looked up now, so a test can replace it
     end = time.monotonic() + seconds
     while not (ready := state()[0]) and time.monotonic() < end:
         time.sleep(pause)

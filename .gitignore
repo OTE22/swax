@@ -28,3 +28,4 @@ wheels/
 # Test cache
 .pytest_cache/
 .agent/pytest-tmp/
+.agent/pytest-full.log

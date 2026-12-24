@@ -113,6 +113,10 @@ async def run_oneshot(
 
     def _on_event(kind: str, data: dict) -> None:
         events.append((kind, data))
+        if kind == "model_wait":
+            print(f"swax: too many requests this minute, going on in {max(1, round(data['seconds']))}s", file=sys.stderr)
+        elif kind == "model_switched":
+            print(f"swax: {data['from']} is not answering, using {data['to']} (also free)", file=sys.stderr)
         if bus is not None:
             bus.publish("oneshot", kind, data)
         if stream_to is not None and kind == "text_delta":

@@ -727,8 +727,16 @@ def lan_addresses() -> list[str]:
     try:
         found = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
     except OSError:
-        return []
-    return sorted(a for a in found if not ipaddress.ip_address(a).is_loopback)
+        found = set()
+    main = ""
+    try:                                    # the address of the real network, not of a VPN or a virtual machine
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))        # UDP: this only picks a route, nothing is sent
+            main = probe.getsockname()[0]
+            found.add(main)
+    except OSError:
+        pass
+    return sorted((a for a in found if not ipaddress.ip_address(a).is_loopback), key=lambda a: (a != main, a))
 
 
 async def serve_forever(host: str = "0.0.0.0", port: int = 8765) -> int:

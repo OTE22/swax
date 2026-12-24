@@ -24,7 +24,9 @@ import asyncio
 import json
 import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from difflib import get_close_matches
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -50,6 +52,16 @@ READ_TOOLS = {
 WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
 EXEC_TOOLS = {"bash", "powershell", "bash_background", "bash_input", "bash_kill", "http_request"}
 SWARM_TOOLS = {"spawn_agent", "message_agent", "close_agent", "send_message", "swarm_run", "merge_agent"}
+_OTHER_NAMES = (            # what people and other agents call our tools
+    ({"shell", "run_shell", "run_command", "terminal", "sh", "exec", "cmd"}, "bash"),
+    ({"pwsh", "ps"}, "powershell"),
+    ({"read", "open", "cat"}, "read_file"),
+    ({"write", "create"}, "write_file"),
+    ({"edit", "update", "replace"}, "str_replace"),
+    ({"delete", "rm", "remove"}, "delete_path"),
+    ({"fetch", "webfetch"}, "web_fetch"),
+    ({"websearch"}, "web_search"),
+)
 
 # Secret / credential files that escalate even read_file to require explicit approval
 _SENSITIVE_FILE_RE = re.compile(
@@ -202,6 +214,39 @@ def matches_rule(rule: str, assessment: ToolAssessment) -> bool:
         return fnmatch(assessment.tool, r)
     tool_pat, _, arg_pat = r.partition(":")
     return fnmatch(assessment.tool, tool_pat) and fnmatch(assessment.target, arg_pat)
+
+
+def rule_problem(rule: str, tools: Iterable[str] = (), servers: Iterable[str] = ()) -> str:
+    """Why this rule could never match a tool call, with the right way to write it. "" when it is fine."""
+    known = {*READ_TOOLS, *WRITE_TOOLS, *EXEC_TOOLS, *SWARM_TOOLS, *tools}
+    tool_pat, colon, target = rule.strip().partition(":")
+    if any(fnmatch(t, tool_pat) for t in known):
+        return ""
+    if tool_pat.startswith("mcp") or any(fnmatch(f"{s}_", tool_pat[:len(s) + 1]) for s in servers):
+        return ""                               # tools of a server that may be offline now
+    called = re.fullmatch(r"\s*(\w+)\s*\((.*)\)\s*", rule)       # the style of other agents: Bash(git push*)
+    if called:
+        name, inside = called[1].lower(), called[2].replace(":*", "*")
+        tool = name if name in known else next((t for words, t in _OTHER_NAMES if name in words), "bash")
+        hint = f"{tool}:{inside}" if inside else tool
+    elif " " in tool_pat:                       # a bare command: git push*
+        hint = f"bash:{rule.strip()}"
+    elif near := next((t for words, t in _OTHER_NAMES if tool_pat.lower() in words), ""):
+        hint = f"{near}{colon}{target}"
+    else:
+        close = get_close_matches(tool_pat, known, n=1)
+        hint = f"{close[0]}{colon}{target}" if close else "bash:git push*"
+    return f"there is no tool named {tool_pat!r}, so this rule would never apply. Did you mean: {hint}"
+
+
+def rule_gap(rule: str) -> str:
+    """A deny or ask rule on one shell leaves the others open. Say so."""
+    tool_pat, _, target = rule.replace("--save", "").strip().partition(":")
+    shells = ("bash", "powershell", "bash_background")
+    missed = [t for t in shells if not fnmatch(t, tool_pat)]
+    if not target or not missed or len(missed) == len(shells):
+        return ""
+    return f"This covers {tool_pat} only. For {' and '.join(missed)} too, use: *:{target}"
 
 
 class QueuePermissionPrompter:

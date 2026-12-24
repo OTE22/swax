@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm import workspace
+from swarm.security.sandbox import SandboxUnavailable
 from swarm.tools.search import SKIP_DIRS
 
 BASH_TIMEOUT = 180
@@ -80,11 +81,23 @@ def _kill_tree(proc: subprocess.Popen, job=None) -> None:
     try:
         _kill_processes(proc, job)
     finally:
+        _remove_container(proc)
         if proc.stdin is not None:      # only now: someone blocked writing to it lets go once the process is dead
             try:
                 proc.stdin.close()
             except Exception:
                 pass
+
+
+def _remove_container(proc: subprocess.Popen) -> None:
+    """Killing `docker run` leaves its container going: stop that too, without waiting for Docker."""
+    args = proc.args
+    if isinstance(args, list) and args[:2] == ["docker", "run"] and "--name" in args:
+        try:
+            subprocess.Popen(["docker", "rm", "-f", args[args.index("--name") + 1]], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
 
 
 def _kill_processes(proc: subprocess.Popen, job=None) -> None:
@@ -296,10 +309,22 @@ _GIT_BASH_PATHS = (
     r"C:\Program Files (x86)\Git\bin\bash.exe",
 )
 _POSIX_HINT_RE = re.compile(
-    r"(?:^|[;&|]\s*)(?:ls|pwd|cat|head|tail|grep|find|wc|sed|awk|touch|which|uname|chmod|export)\b"
-    r"|2>/dev/null|>/dev/null|\bmkdir\s+-p\b|\brm\s+-[rf]+",
+    r"(?:^|[;&|]\s*)(?:ls|pwd|sleep|cat|head|tail|grep|find|wc|sed|awk|touch|which|uname|chmod|export)\b"
+    r"|2>/dev/null|>/dev/null|\bmkdir\s+-p\b|\brm\s+-[rf]+"
+    r"|(?:^|[\s=])'[^']*'(?=$|[\s;&|)])"               # 'one argument': cmd.exe doesn't know single quotes
+    r"|\$[A-Za-z_({]|`[^`]+`|;\s*(?:do|then)\b|(?:^|[;&|]\s*)(?:\[\s|source\b|[A-Za-z_]\w*=\S*\s*(?:;|\S))"
+    r"|;\s+[A-Za-z]"                                     # a; b
+    r"|<<-?\s*['\"]?\w",
 )
-_CMD_ONLY_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%|\b(?:dir|type|copy|xcopy|robocopy|tasklist)\b", re.IGNORECASE)
+# as the name of a command only: `find . -type f` and `grep copy` are not cmd.exe
+_CMD_ONLY_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%"
+                          r"|(?:^|[;&|(]\s*)(?:dir|type|copy|xcopy|robocopy|tasklist|powershell|pwsh|cmd|set)(?:\.exe)?(?:\s|$)",
+                          re.IGNORECASE)
+
+
+def _wants_git_bash(command: str) -> bool:
+    """Is this written for a Unix shell, on Windows, where the default is cmd.exe?"""
+    return os.name == "nt" and bool(_POSIX_HINT_RE.search(command)) and not _CMD_ONLY_RE.search(command)
 
 
 def _find_git_bash() -> str | None:
@@ -308,7 +333,12 @@ def _find_git_bash() -> str | None:
     for p in _GIT_BASH_PATHS:
         if os.path.isfile(p):
             return p
-    return shutil.which("bash")
+    if git := shutil.which("git"):              # Git installed somewhere else: ...\Git\cmd\git.exe
+        near = Path(git).resolve().parent.parent / "bin" / "bash.exe"
+        if near.is_file():
+            return str(near)
+    found = shutil.which("bash")                # Windows' own bash.exe is WSL: another system, other programs
+    return None if found and re.search(r"(?i)\\(?:system32|windowsapps)\\", found) else found
 
 
 def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | None = None) -> str | None:
@@ -322,25 +352,36 @@ def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | N
     return out
 
 
+def _container_hint(sandbox, output: str) -> str:
+    """A missing program in a container looks like a missing program on the PC. Say which one it is."""
+    if "[exit code 127]" not in output or not sandbox.in_container:
+        return output
+    return (output + f"\n[This ran in the container {sandbox.docker_image}, which has only its own programs, not the "
+            "ones on this PC. Don't try to install them there: ask the user to run /sandbox os, or /sandbox image "
+            "<an image that has them>.]")
+
+
 def bash(command: str, timeout: int = BASH_TIMEOUT) -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     ws = workspace.current()
     if not (command or "").strip():
         return "Error: provide a command to run."
     if ws.sandbox is not None:
-        prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        try:
+            prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        except SandboxUnavailable as exc:
+            return f"Error: {exc}"
         if (
-            os.name == "nt"
-            and prep.shell
+            prep.shell
             and isinstance(prep.args, str)
-            and _POSIX_HINT_RE.search(command)
-            and not _CMD_ONLY_RE.search(command)
+            and _wants_git_bash(command)
         ):
             res = _run_posix_on_windows(command, timeout=timeout, env=prep.env)
             if res is not None:
                 return res
-        return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command, env=prep.env)
-    if os.name == "nt" and _POSIX_HINT_RE.search(command) and not _CMD_ONLY_RE.search(command):
+        return _container_hint(ws.sandbox, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command,
+                                                           env=prep.env))
+    if _wants_git_bash(command):
         res = _run_posix_on_windows(command, timeout=timeout)
         if res is not None:
             return res
@@ -361,8 +402,12 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
     ws = workspace.current()
     label = body.splitlines()[0][:80]
     if ws.sandbox is not None:
-        prep = ws.sandbox.prepare(body, ws.root, kind="powershell", ps_exe=exe)
-        return _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label, env=prep.env)
+        try:
+            prep = ws.sandbox.prepare(body, ws.root, kind="powershell", ps_exe=exe)
+        except SandboxUnavailable as exc:
+            return f"Error: {exc}"
+        return _container_hint(ws.sandbox, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label,
+                                                           env=prep.env))
     wrapped = (
         "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$ErrorActionPreference = 'Continue'; "
@@ -421,10 +466,15 @@ def bash_background(command: str, name: str = "") -> str:
     slug = _safe_slug(name)
     task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
     if ws.sandbox is not None:
-        prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        try:
+            prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+        except SandboxUnavailable as exc:
+            return f"Error: {exc}"
         popen_args, use_shell, env = prep.args, prep.shell, prep.env
     else:
         popen_args, use_shell, env = command, True, None
+    if use_shell and _wants_git_bash(command) and (git_bash := _find_git_bash()):
+        popen_args, use_shell = [git_bash, "-c", command], False
     proc = subprocess.Popen(
         popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.PIPE, cwd=ws.root, env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,

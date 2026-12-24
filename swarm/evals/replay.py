@@ -10,12 +10,14 @@ DLP-scrubbed Session Tape (`~/.swax/replays/<tape-id>.json`), and lets developer
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -45,11 +47,17 @@ def _scrub_obj(obj: Any) -> Any:
     if isinstance(obj, str):
         redacted, _ = DLPScanner.redact(obj)
         return redacted
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple, set, frozenset)):
         return [_scrub_obj(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: _scrub_obj(v) for k, v in obj.items()}
-    return obj
+        return {str(k): _scrub_obj(v) for k, v in obj.items()}
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):         # e.g. a real model's usage
+        return {f.name: _scrub_obj(getattr(obj, f.name, None)) for f in dataclasses.fields(obj)}
+    if isinstance(obj, Decimal):
+        return float(obj)
+    return _scrub_obj(str(obj))             # a tape is JSON: anything else goes in as its text
 
 
 @dataclass
@@ -157,6 +165,7 @@ class ReplayRecorder:
         self._lock = threading.Lock()
         self._active: dict[str, Any] | None = None
         self.last_tape: SessionTape | None = None
+        self.save_error = ""                # why the last tape is not on disk
         self._unsub = hub.events.subscribe(self._on_event)
 
     def close(self) -> None:
@@ -259,8 +268,10 @@ class ReplayRecorder:
                 self._active = None
                 try:
                     self.last_tape = self.store.save(tape)
-                except Exception:
+                    self.save_error = ""
+                except Exception as exc:
                     self.last_tape = tape
+                    self.save_error = f"{type(exc).__name__}: {exc}"
 
 
 class ReplayStore:

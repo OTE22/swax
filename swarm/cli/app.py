@@ -50,6 +50,7 @@ def _split(arg: str) -> list[str]:
     lex = shlex.shlex(arg, posix=True)
     lex.whitespace_split = True
     lex.escape = ""
+    lex.commenters = ""         # a # is just a character here
     try:
         return list(lex)
     except ValueError:
@@ -137,7 +138,10 @@ def _print_model_table(tier):
     from rich.table import Table
     from swarm import auth as _auth
 
-    items = _auth.all_catalog_models("all" if tier == "connected" else tier)
+    from swarm import catalog
+
+    offered = {e.spec for e in catalog.still_offered(catalog.curated(), catalog.cached_openrouter())}
+    items = [(p, m) for p, m in _auth.all_catalog_models("all" if tier == "connected" else tier) if m.spec in offered]
     if tier == "connected":
         items = [(p, m) for p, m in items if _auth.key_source(p.id)]
         if not items:
@@ -774,6 +778,190 @@ def cmd_borrow(arg):
         ui.warn(_exc_text(exc) or "No answer from the network.")
 
 
+def cmd_chat(arg):
+    chat = runner.chat
+    name, _, text = arg.partition(" ")
+    if not name:
+        chat.show_friends()
+    elif name.lower() == "off":
+        if not chat.close():
+            ui.info("You aren't in a chat.")
+    elif name.lower() in ("send", "drop"):
+        draft = chat.take_draft()
+        chat.forget_offer()
+        if not draft:
+            ui.info("There is no draft for this chat. @me <request> asks your agent for one.")
+        elif name.lower() == "send":
+            _say(draft)
+        else:
+            ui.ok("Draft dropped.")
+    elif chat.open(name) and text.strip():
+        _say(text.strip())
+
+
+def _say(text):
+    future = runner.chat.say(text)
+    if future is not None and not ui.INTERACTIVE:       # piped input: one after another
+        try:
+            future.result(20)
+        except Exception:
+            pass                                        # the chat reports it
+
+
+def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="private", popup=True) -> bool:
+    """Join, remember how, and say so."""
+    from swarm.net import prefs
+    if not relay_url and runner.relay is not None:
+        relay_url = runner.relay.url
+    if not relay_url and not os.environ.get("SWAX_RELAY"):
+        relay_url = prefs.load().relay or None
+    try:
+        first = not prefs.load().auto
+        info = runner.net_connect(handle, relay_url=relay_url, tags=list(tags), role=role,
+                                  visibility=visibility, popup=popup, remember=True)
+        mode = "desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else "CLI /net fallback"
+        ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
+              f"· {info['peers_online']} online")
+        if first:
+            ui.info("Swax will join by itself from now on. /net off stops that.")
+        return True
+    except Exception as exc:
+        why = _exc_text(exc) or "no answer (timed out)"
+        ui.error(f"Could not join Swax Network: {why}")
+        if isinstance(exc, (OSError, TimeoutError)):
+            ui.info("Is a relay running? /net host starts one in this swax, and `swax --relay` in a second terminal "
+                    "(not in this chat) runs one on its own. Also check the address after --relay, and that no firewall blocks the port.")
+        return False
+
+
+def _net_known() -> bool:
+    from swarm.net import prefs
+    return bool(prefs.load().handle)
+
+
+def _net_rejoin(relay_url=None) -> bool:
+    """Join as we joined last time."""
+    from swarm.net import prefs
+    p = prefs.load()
+    return _net_join(p.handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility, popup=p.popup)
+
+
+def _net_host(rest):
+    from swarm.net import prefs
+    from swarm.net.relay import lan_addresses
+    word = rest[0].lower() if rest else ""
+    if word == "off":
+        remembered = prefs.load().host_port
+        prefs.update(host_port=0)
+        if runner.net_host_stop():
+            ui.ok("Your relay is stopped. Everyone who used it is disconnected.")
+        else:
+            ui.info("Swax won't start a relay any more." if remembered else "You aren't running a relay.")
+        return
+    if word and not (word.isdigit() and 0 < int(word) < 65536):
+        ui.warn("Usage: /net host [port] | /net host off")
+        return
+    try:
+        port = runner.net_host(int(word) if word else prefs.load().host_port or 8765)
+    except Exception as exc:
+        ui.error(f"Your relay didn't start: {_exc_text(exc)}.")
+        ui.info("If it is your own relay, just use /net on <name>. Otherwise pick another port, e.g. /net host 9000.")
+        return
+    prefs.update(host_port=port)
+    ui.ok(f"Your relay is running on port {port}. It starts and stops with swax. /net host off ends it.")
+    where = lan_addresses()
+    ui.info(f"People on your network can reach it at ws://{where[0]}:{port}. If Windows Firewall asks, allow private networks."
+            if where else "This PC has no network address, so only this PC can reach it.")
+    ui.info("It has no password: anyone on your network can join it. They can't read your messages.")
+    node = runner.network
+    if node is not None and node.connected:
+        if node.relay_url != runner.relay.url:
+            ui.info(f"You are still connected to {node.relay_url}. To move here: /net on {node.identity.handle} --relay {runner.relay.url}")
+            return
+    elif not _net_known():
+        ui.info("Now choose your name: /net on <name>. Then /net invite shows the line to send a friend.")
+        return
+    elif not _net_rejoin(runner.relay.url):
+        return
+    ui.info("/net invite shows the line to send a friend.")
+
+
+def _net_invite():
+    from urllib.parse import urlsplit
+    from swarm.net.relay import lan_addresses
+    node = runner.network
+    if node is None or not node.connected:
+        ui.warn("Connect first: /net on <name>, or /net host to run the relay here too.")
+        return
+    url = urlsplit(node.relay_url)
+    relays = [node.relay_url]
+    if url.hostname in ("127.0.0.1", "localhost", "::1"):
+        relays = [f"{url.scheme}://{a}:{url.port or 80}" for a in lan_addresses()]
+        if not relays:
+            ui.warn("The relay is on this PC, and this PC has no network address others could use.")
+            return
+    ui.info("Send this line to your friend. They paste it into their swax:")
+    ui.console.print(f"  /net join {relays[0]} {node.identity.address}", markup=False, soft_wrap=True)
+    if len(relays) > 1:
+        ui.info(f"If it can't connect, use one of these addresses instead: {', '.join(relays[1:])}")
+    if url.hostname != urlsplit(relays[0]).hostname:
+        ui.info("This works for a PC on the same network as yours.")
+
+
+def _net_accept_invite(rest):
+    """/net join <relay> <@friend#fingerprint> [--as name]"""
+    from swarm.net import prefs
+    from swarm.net.node import normalize_relay_url
+    handle = prefs.load().handle
+    if "--as" in rest:
+        i = rest.index("--as")
+        handle = rest[i + 1] if i + 1 < len(rest) else ""
+        rest = rest[:i] + rest[i + 2:]
+    if len(rest) != 2 or not re.fullmatch(r"@[a-z0-9_-]+#[0-9a-f]+", rest[1].lower()):
+        ui.warn("Usage: /net join <relay> <@friend#fingerprint> [--as yourname]. Your friend gets this line from /net invite.")
+        return
+    if not handle:
+        ui.warn("Choose your name too: add --as and a name to the end of that line, e.g. --as walid")
+        return
+    relay_url, friend = normalize_relay_url(rest[0]), rest[1].lower()
+    node = runner.network
+    if node is None or not node.connected or node.relay_url != relay_url or node.identity.handle != handle.lower().lstrip("@"):
+        p = prefs.load()
+        if not _net_join(handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility, popup=p.popup):
+            return
+        node = runner.network
+    if friend == node.identity.address:
+        ui.warn("That is your own invitation. Send it to a friend.")
+    elif node.friends.is_friend(friend):
+        ui.ok(f"You are already friends. Type /chat {runner.chat.short(friend)}")
+    else:
+        _net_greet(friend, "")
+
+
+def _net_greet(target, intro):
+    def done(f):
+        try:
+            res = f.result()
+        except Exception as exc:
+            ui.error(_exc_text(exc) or type(exc).__name__)
+            return
+        st = res.get("status")
+        if res.get("ok") and st == "accepted":
+            who = res.get("from", target)
+            ui.ok(f"You and {who} are now friends (keys pinned in ~/.swax/friends.json)! Type /chat {runner.chat.short(who)}")
+        elif st == "queued_offline":
+            ui.info(f"{target} is offline. Your request waits on the relay for up to 24 hours.")
+        elif st == "waiting":
+            ui.info(f"Friend request to {target}: {res['reason']}")
+        else:
+            ui.warn(f"Friend request to {target}: {res.get('reason') or st}")
+    try:
+        runner.net_greet(target, intro).add_done_callback(done)
+        ui.info(f"Friend request sent to {target}. Waiting for them to accept…")
+    except Exception as exc:
+        ui.error(_exc_text(exc))
+
+
 def cmd_net(arg):
     from swarm.net.identity import list_shared_skills
 
@@ -783,7 +971,23 @@ def cmd_net(arg):
     parts = arg.split(None, 2)
     text = parts[2].strip() if len(parts) > 2 else ""       # everything after the 2nd word, spacing kept
 
+    if sub == "host":
+        _net_host(rest)
+        return
+    if sub == "invite":
+        _net_invite()
+        return
+    if sub == "join":
+        try:
+            _net_accept_invite(rest)
+        except ValueError as exc:
+            ui.warn(str(exc))
+        return
+
     if sub == "on":
+        if not rest and _net_known():
+            _net_rejoin()
+            return
         if not rest or rest[0].startswith("--"):
             ui.warn("Usage: /net on <handle> [tag1,tag2] [--senior] [--discoverable] [--relay ws://...] [--no-popup]")
             return
@@ -812,26 +1016,20 @@ def cmd_net(arg):
             else:
                 tags += [t.strip().lower() for t in tok.split(",") if t.strip()]
             i += 1
-        try:
-            info = runner.net_connect(handle, relay_url=relay_url, tags=tags, role=role,
-                                      visibility=visibility, popup=popup)
-            mode = "desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else "CLI /net fallback"
-            inbox_note = f" · {info['inbox_count']} offline msg(s) (/net inbox)" if info.get("inbox_count") else ""
-            ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
-                  f"· {info['peers_online']} online{inbox_note}")
-        except Exception as exc:
-            why = _exc_text(exc) or "no answer (timed out)"
-            ui.error(f"Could not join Swax Network: {why}")
-            if isinstance(exc, (OSError, TimeoutError)):
-                ui.info("Is the relay running? Start it with `swax --relay` in a second terminal (not in this chat) and "
-                        "leave that open. Also check the address after --relay, and that no firewall blocks the port.")
+        _net_join(handle, relay_url=relay_url, tags=tags, role=role, visibility=visibility, popup=popup)
         return
 
     if sub == "off":
+        from swarm.net import prefs
+        auto = prefs.load().auto
+        if auto:
+            prefs.update(auto=False)
         if runner.net_disconnect():
-            ui.ok("Disconnected from Swax Network.")
+            ui.ok("Disconnected from Swax Network." + (" Swax won't join by itself any more. /net on joins again." if auto else ""))
         else:
-            ui.info("Not connected to Swax Network.")
+            ui.info("Not connected to Swax Network." + (" Swax won't join by itself any more." if auto else ""))
+        if runner.relay is not None:
+            ui.info("Your relay is still running for others. /net host off stops it.")
         return
 
     if sub == "skills":
@@ -929,6 +1127,9 @@ def cmd_net(arg):
             return
         try:
             runner.net_visibility(vis)
+            from swarm.net import prefs
+            if prefs.load().auto:
+                prefs.update(visibility=vis)
             ui.ok(f"Swax Network visibility set to: {vis}.")
         except Exception as exc:
             ui.error(str(exc))
@@ -938,28 +1139,7 @@ def cmd_net(arg):
         if not rest:
             ui.warn("Usage: /net greet @handle[#fp] [intro message]")
             return
-        target = rest[0]
-
-        def _done_greet(f):
-            try:
-                res = f.result()
-            except Exception as exc:
-                ui.error(_exc_text(exc) or type(exc).__name__)
-                return
-            st = res.get("status")
-            if res.get("ok") and st == "accepted":
-                ui.ok(f"You and {res.get('from', target)} are now friends (keys pinned in ~/.swax/friends.json)!")
-            elif st == "queued_offline":
-                ui.info(f"{target} is offline. Your request waits on the relay for up to 24 hours.")
-            elif st == "waiting":
-                ui.info(f"Friend request to {target}: {res['reason']}")
-            else:
-                ui.warn(f"Friend request to {target}: {res.get('reason') or st}")
-        try:
-            runner.net_greet(target, text).add_done_callback(_done_greet)
-            ui.info(f"Friend request sent to {target}. Waiting for them to accept…")
-        except Exception as exc:
-            ui.error(_exc_text(exc))
+        _net_greet(rest[0], text)
         return
 
     if sub == "friends":
@@ -1092,7 +1272,7 @@ def cmd_net(arg):
             ui.show_remote(f"{it.get('from') or it.get('to')}:", it.get("question", ""), verbs)
         return
 
-    ui.warn("Usage: /net on <handle> [--senior] [--discoverable] [--relay URL] | off | status [online|idle-only|dnd] | "
+    ui.warn("Usage: /net host | invite | join | on <handle> [--senior] [--discoverable] [--relay URL] | off | status [online|idle-only|dnd] | "
             "peers | discover | discoverable on|off|fof | greet | friends | unfriend | block | unblock | ask | note | "
             "inbox | send | draft | reply | approve | decline | accept-friend | council | verify-receipt | skills")
 
@@ -1111,16 +1291,21 @@ def cmd_sandbox(arg):
             ui.ok("Sandbox network access: enabled.")
         elif val in ("off", "false", "deny", "block"):
             sb.allow_network = False
-            ui.ok("Sandbox network access: blocked (isolated).")
+            if sb.network == "blocked":
+                ui.ok("Sandbox network access: blocked (isolated).")
+            else:
+                ui.warn(f"Off, but the {sb.active_backend} sandbox can't block the network. /sandbox docker can.")
         else:
             ui.warn("Usage: /sandbox net on|off")
         return
     if sub == "image" and len(words) >= 2:
-        sb.docker_image = words[1].strip()
+        sb.docker_image, sb.image_chosen = words[1].strip(), True
         ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {sb.docker_image}")
+        if sb.mode == "auto":
+            ui.info("In auto mode, commands now run in this image whenever Docker is running. /sandbox os runs them on this PC.")
         return
     if sub == "net":
-        ui.info(f"Sandbox network access: {'enabled' if sb.allow_network else 'blocked'}. Change it with /sandbox net on|off")
+        ui.info(f"Sandbox network access: {sb.network}. Change it with /sandbox net on|off")
         return
     if sub == "image":
         ui.info(f"Sandbox image: {sb.docker_image}. Change it with /sandbox image <name>")
@@ -1235,6 +1420,8 @@ def cmd_resume(arg):
 
 
 def cmd_permissions(arg):
+    from swarm.security.permissions import rule_gap, rule_problem
+
     words = arg.split()
     pm = runner.permissions
     if not words:
@@ -1257,6 +1444,14 @@ def cmd_permissions(arg):
         except ValueError as exc:
             ui.warn(str(exc))
         return
+    if sub in ("allow", "deny", "ask") and rest:
+        known = [t for source in runner.harness.toolbox.describe() for t in source["tools"]]
+        servers = [s["name"] for s in runner.harness.toolbox.mcp.describe()]
+        if problem := rule_problem(rest.replace("--save", "").strip(), known, servers):
+            ui.warn(f"Not saved: {problem}")
+            return
+        if sub != "allow" and (note := rule_gap(rest)):
+            ui.info(note)
     if sub == "allow" and rest:
         pm.add_allow(rest, persist=True)
         ui.ok(f"Saved allow rule: {rest}")
@@ -1373,6 +1568,8 @@ def cmd_replay(arg):
     if not words or words[0].lower() == "list":
         failed_only = "--failed" in words
         tapes = store.list(failed_only=failed_only)
+        if problem := getattr(getattr(runner, "recorder", None), "save_error", ""):
+            ui.warn(f"The last turn could not be saved: {problem}")
         if not tapes:
             ui.info("No matching session tapes recorded yet (tapes auto-save in ~/.swax/replays/ after each turn).")
             return
@@ -1408,7 +1605,7 @@ def cmd_replay(arg):
 
 
 def cmd_mcp(arg):
-    words = arg.split()
+    words = _split(arg)
     mcp = runner.harness.toolbox.mcp
     if not words or words[0].lower() == "status":
         ui.show_mcp(mcp.describe(), mcp.config_path)
@@ -1738,7 +1935,7 @@ def cmd_status(_):
     tbl.add_row("Model / Fast tier", f"{c['model']}  ·  fast={fast}")
     tbl.add_row("Session ID", runner.session_id or "(unsaved until first turn)")
     tbl.add_row("Workspace / Git", f"{ws_root}  ·  branch={branch if rc == 0 else 'n/a'}")
-    tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={'on' if runner.sandbox.allow_network else 'off'}")
+    tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={runner.sandbox.network}")
     tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode} · guardrails={runner.guardrails.profile}")
     tbl.add_row("Swarm / MCP / Net", f"helpers={helpers} · mcp={len(mcp_rows)} · swax-net={net_s}")
     tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · ${c['cost_usd']:.4f} (saved ${c['cache_saved_usd']:.4f})")
@@ -1856,7 +2053,8 @@ COMMANDS = {
     "/to":           (cmd_to,          "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
     "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
     "/borrow":   (cmd_borrow,   "Out of tokens? Use a friend's: /borrow @friend [200k] | status | stop | approve | limit | revoke", ANY),
-    "/net":          (cmd_net,         "Swax Network: /net on <handle> [tags] [--senior] | peers | ask | off", ANY),
+    "/chat":         (cmd_chat,        "Talk to a friend by just typing: /chat @name, /chat off to leave", ANY),
+    "/net":          (cmd_net,         "Swax Network: /net host | invite | join | on <handle> | peers | ask | off", ANY),
     "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
     "/guardrails":   (cmd_guardrails,  "6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test | clear-taint]", ANY),
@@ -1979,7 +2177,24 @@ def hud_info():
         "net_status": node.status if (node is not None and node.connected) else "",
         "sandbox": runner.sandbox.active_backend,
         "perm": runner.permissions.mode,
+        "unread": sum(runner.chat.unread.values()),
+        "chat": runner.chat.name,
     }
+
+
+def route(line):
+    """Send one line where it belongs: a command, the friend being chatted with, or the agent."""
+    chat = runner.chat
+    if chat.is_message(line):
+        if line.lower() in ("exit", "quit"):        # leaves the chat, not swax
+            chat.close()
+        elif not chat.call_agent(line, start_task):
+            _say(line)
+        chat.forget_offer()
+    elif is_command(line):
+        handle_command(line)
+    else:
+        start_task(line)                            # the prompt refuses plain text while busy
 
 
 def main_piped():
@@ -1991,24 +2206,25 @@ def main_piped():
             break
         if not line:
             continue
-        if is_command(line):
-            try:
-                handle_command(line)
-            except SystemExit:
-                break
-            continue
-        start_task(line)
+        try:
+            route(line)
+        except SystemExit:
+            break
 
 
 def main_interactive():
-    read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts, hud_info=hud_info)
+    read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts, hud_info=hud_info,
+                          chatting=lambda: runner.chat.name, take_draft=lambda: runner.chat.take_draft())
+    runner.chat.on_draft = read.offer_draft
     with ui.output_guard():                  # agent output prints above the input line
         while True:
             try:
                 line = read().strip()
-            except KeyboardInterrupt:        # Ctrl+C: stop the task, or quit when idle
+            except KeyboardInterrupt:        # Ctrl+C: stop the task, or leave a chat, or quit when idle
                 if busy():
                     cmd_stop("")
+                    continue
+                if runner.chat.close():
                     continue
                 break
             except EOFError:                 # Ctrl+D
@@ -2017,14 +2233,12 @@ def main_interactive():
                     runner.wait(5)
                 break
             if not line:
+                runner.chat.forget_offer()
                 continue
-            if is_command(line):
-                try:
-                    handle_command(line)
-                except SystemExit:
-                    break
-                continue
-            start_task(line)                 # the prompt refuses plain text while busy
+            try:
+                route(line)
+            except SystemExit:
+                break
 
 
 def parse_args(argv):
@@ -2032,6 +2246,7 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(prog="swax", description="A coding agent in the terminal.")
     parser.add_argument("model", nargs="?", default=None,
                         help="super-vl (default), ultra, openai:<model>, anthropic:<model>, ollama:<model>, compat:<model>, test")
+    parser.add_argument("--model", dest="model_option", default=None, metavar="MODEL", help="the same, as an option")
     from swarm.updater import package_version
     parser.add_argument("-V", "--version", action="version", version=f"swax {package_version()}")
     parser.add_argument("--setup", "--login", dest="run_setup", action="store_true",
@@ -2101,7 +2316,9 @@ def parse_args(argv):
     parser.add_argument("--opik-url", dest="opik_url", default=None,
                         help="Opik API URL override (default: OPIK_URL_OVERRIDE or http://localhost:5173/api)")
     parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.model = args.model or args.model_option
+    return args
 
 
 def _setup(reason: str = "", console=None):
@@ -2278,6 +2495,8 @@ def main(argv=None):
             ui.warn(resume_warn)
         if net_warn:
             ui.warn(net_warn)
+        if ui.INTERACTIVE and not args.net:
+            runner.net_autostart()
         main_interactive() if ui.INTERACTIVE else main_piped()
     finally:
         if busy():

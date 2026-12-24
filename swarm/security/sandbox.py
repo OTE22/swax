@@ -2,8 +2,9 @@
 gVisor, microVM, Docker, Bubblewrap, Apple Seatbelt, Firejail, Unshare, and Windows Job Object.
 
 Selectable modes (`--sandbox` or `/sandbox`):
-    auto        Strongest available isolation automatically:
-                gVisor (Docker+runsc) -> microVM (Kata/SWAX_MICROVM_CMD) -> Docker -> OS native -> workspace
+    auto        gVisor (Docker+runsc) or microVM (Kata/SWAX_MICROVM_CMD) when you set one up
+                -> Docker when you chose an image (SWAX_DOCKER_IMAGE or /sandbox image) -> OS native -> workspace.
+                Docker merely running is not enough: the default image has no git, node or project tools.
     gvisor      gVisor user-space kernel (`docker --runtime=runsc` / `runsc`)
     microvm     Hardware-virtualized microVM (Kata Containers, Firecracker, Cloud Hypervisor, Lima, Multipass, WSL2)
     docker      Hardened ephemeral Docker container (--read-only, --cap-drop ALL, --network none)
@@ -26,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -100,21 +102,22 @@ def _find_binary(
 
 
 def _docker_daemon_info(which_fn=shutil.which, run_fn=subprocess.run,
-                        workspace_root: Path | None = None) -> tuple[bool, str, set[str], str | None]:
+                        workspace_root: Path | None = None,
+                        timeout: float = 3) -> tuple[bool, str, set[str], str | None]:
     """Return (ready, detail, runtimes, docker_exe) for Docker availability + registered OCI runtimes."""
     exe, _ = _find_binary("docker", workspace_root=workspace_root, which_fn=which_fn)
     if not exe:
         return False, "not installed", set(), None
     try:
         r = run_fn([exe, "info", "--format", "{{.ServerVersion}}"],
-                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=3)
+                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
         if r.returncode != 0 or not (r.stdout or "").strip():
             return False, "installed (daemon not running)", set(), exe
         version = r.stdout.strip()
         runtimes: set[str] = set()
         try:
             rt = run_fn([exe, "info", "--format", "{{json .Runtimes}}"],
-                        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=3)
+                        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
             if rt.returncode == 0 and (rt.stdout or "").strip().startswith("{"):
                 parsed = json.loads(rt.stdout.strip())
                 if isinstance(parsed, dict):
@@ -210,6 +213,7 @@ def detect_backends(
     which_fn=shutil.which,
     run_fn=subprocess.run,
     check_docker: bool = True,
+    docker_timeout: float = 3,
 ) -> dict[str, Any]:
     """Probe workspace, ~/.swax/bin, and host OS for gVisor, microVM, Docker, Bubblewrap, Seatbelt, and native tools."""
     kind = os_kind(platform_name)
@@ -218,7 +222,7 @@ def detect_backends(
 
     if check_docker:
         d_ok, d_detail, d_runtimes, d_exe = _docker_daemon_info(
-            which_fn=which_fn, run_fn=run_fn, workspace_root=ws_root)
+            which_fn=which_fn, run_fn=run_fn, workspace_root=ws_root, timeout=docker_timeout)
     else:
         d_ok, d_detail, d_runtimes, d_exe = False, "skipped", set(), None
     backends["docker"] = {
@@ -347,6 +351,10 @@ def _seatbelt_profile(root: Path, allow_network: bool) -> str:
     )
 
 
+class SandboxUnavailable(RuntimeError):
+    """The isolation the user chose by name can't be used, so nothing may run."""
+
+
 @dataclass
 class PreparedCommand:
     """How subprocess.Popen should launch a sandboxed command."""
@@ -364,6 +372,7 @@ class Sandbox:
     mode: SandboxMode = "auto"
     allow_network: bool = False
     docker_image: str = DEFAULT_DOCKER_IMAGE
+    image_chosen: bool = field(default_factory=lambda: bool(os.environ.get("SWAX_DOCKER_IMAGE")))
     platform_name: str | None = None
     workspace_root: Path | None = None
     lazy: bool = False
@@ -396,6 +405,8 @@ class Sandbox:
         self._probe = detect_backends(
             platform_name=self.platform_name, workspace_root=self.workspace_root,
             which_fn=which_fn, run_fn=run_fn, check_docker=check_docker,
+            # a busy Docker answers slowly: wait for it when the user asked for a container
+            docker_timeout=20 if self.image_chosen or self.mode in ("docker", "gvisor", "microvm") else 3,
         )
         if check_docker:
             self._docker_checked = True
@@ -429,14 +440,42 @@ class Sandbox:
             return "sandbox-exec" if b.get("sandbox-exec", {}).get("available") else self._probe["native_default"]
         if self.mode == "os":
             return self._probe["native_default"]
-        # mode == "auto": strongest available isolation automatically
+        # mode == "auto": a container only when the user set it up for their project
         if self._probe.get("gvisor_ready"):
             return "gvisor"
         if self._probe.get("microvm_auto_ready"):
             return "microvm"
-        if self._probe.get("docker_ready"):
+        if self.image_chosen and self._probe.get("docker_ready"):
             return "docker"
         return self._probe["native_default"]
+
+    def _require_chosen_backend(self) -> None:
+        """A sandbox chosen by name is a promise: never run the command somewhere less isolated instead."""
+        wanted = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm",
+                  "bubblewrap": "bwrap", "seatbelt": "sandbox-exec"}.get(self.mode)
+        if wanted is None or self.active_backend == wanted:
+            return
+        self.refresh()                          # it may have been started since
+        if self.active_backend != wanted:
+            why = self._probe["backends"].get(wanted, {}).get("detail", "not available")
+            raise SandboxUnavailable(f"the {self.mode} sandbox is not available ({why}), so the command was not run. "
+                                     "Ask the user to start it, or to choose another with /sandbox auto.")
+
+    @property
+    def in_container(self) -> bool:
+        """Do commands see the programs of a container image instead of this PC's?"""
+        active = self.active_backend
+        return active in ("docker", "gvisor") or (
+            active == "microvm" and self._probe["backends"].get("microvm", {}).get("engine") == "kata")
+
+    @property
+    def network(self) -> str:
+        """"allowed" | "blocked" | "not blocked": the last when this backend has no way to block it."""
+        if self.allow_network:
+            return "allowed"
+        if self.in_container or self.active_backend in ("bwrap", "sandbox-exec", "firejail", "unshare"):
+            return "blocked"
+        return "not blocked"
 
     def set_mode(self, mode: str) -> str:
         raw = mode.strip().lower()
@@ -483,6 +522,7 @@ class Sandbox:
             "mode": self.mode,
             "active": self.active_backend,
             "allow_network": self.allow_network,
+            "network": self.network,
             "docker_image": self.docker_image,
             "workspace_root": self._probe.get("workspace_root", ""),
             "backends": self._probe["backends"],
@@ -492,7 +532,8 @@ class Sandbox:
         self, command: str, resolved_root: Path, *, kind: Literal["bash", "powershell"],
         runtime: str | None = None,
     ) -> list[str]:
-        docker_args = ["docker", "run", "--rm", "-i"]
+        # the name lets us stop the container itself: killing `docker run` leaves it going
+        docker_args = ["docker", "run", "--rm", "-i", "--name", f"swax-{uuid.uuid4().hex[:12]}"]
         if runtime:
             docker_args.extend(["--runtime", runtime])
         docker_args.extend([
@@ -518,6 +559,7 @@ class Sandbox:
                 ps_exe: str | None = None) -> PreparedCommand:
         """Wrap a shell command for the active sandbox backend."""
         self._ensure_docker_probed()
+        self._require_chosen_backend()
         backend = self.active_backend
         resolved_root = Path(root).resolve()
 

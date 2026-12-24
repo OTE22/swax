@@ -81,7 +81,7 @@ class FakeRunner:
     def __init__(self):
         self.web_cockpit = None
         self.started = []
-        self.sandbox = SimpleNamespace(allow_network=False, docker_image="python:3.12-slim")
+        self.sandbox = SimpleNamespace(allow_network=False, docker_image="python:3.12-slim", network="blocked")
 
     def start_web(self, port):
         self.started.append(port)

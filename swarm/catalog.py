@@ -117,15 +117,31 @@ def same_model(a: str, b: str) -> bool:
         return a == b
 
 
+def still_offered(entries: list[Entry], live: list[Entry]) -> list[Entry]:
+    """Leave out hand-picked OpenRouter models that its own list no longer has. No list: keep them all."""
+    from swarm.providers import resolve
+    offered = {resolve(e.spec) for e in live}
+    return [e for e in entries if not offered or e.provider != "openrouter" or resolve(e.spec) in offered]
+
+
+def cached_openrouter() -> list[Entry]:
+    """The last list we fetched, whatever its age, without using the network."""
+    try:
+        return parse_openrouter(json.loads(_cache_file().read_text(encoding="utf-8")).get("data") or {})
+    except Exception:
+        return []
+
+
 def all_models(*, live: bool = True, refresh: bool = False) -> tuple[list[Entry], str]:
     """Curated first, then live/local models not already listed. Returns (entries, status line)."""
     entries = curated()
     status = ""
     extra: list[Entry] = []
+    from swarm.providers import resolve
     if live:
         extra, status = openrouter_models(refresh=refresh)
+        entries = still_offered(entries, extra)
         extra += ollama_models()
-    from swarm.providers import resolve
     seen = set()
     for e in entries:
         try:

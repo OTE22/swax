@@ -54,7 +54,7 @@ def _fake_model(*steps):
 
 # ----------------------------------------- 1. OS & Docker Sandbox Engine ---
 
-def test_sandbox_auto_prefers_docker_when_daemon_running_across_all_oses(tmp_path):
+def test_sandbox_auto_uses_docker_with_a_chosen_image_across_all_oses(tmp_path):
     def fake_which(name):
         return f"/usr/bin/{name}" if name in ("docker", "bwrap", "sandbox-exec") else None
 
@@ -62,7 +62,7 @@ def test_sandbox_auto_prefers_docker_when_daemon_running_across_all_oses(tmp_pat
         return subprocess.CompletedProcess(cmd, 0, stdout="27.3.1\n", stderr="")
 
     for plat in ("win32", "darwin", "linux"):
-        sb = Sandbox(mode="auto", platform_name=plat, _probe=detect_backends(
+        sb = Sandbox(mode="auto", platform_name=plat, image_chosen=True, _probe=detect_backends(
             platform_name=plat, which_fn=fake_which, run_fn=fake_run))
         assert sb.active_backend == "docker"
         prep = sb.prepare("echo hi", tmp_path, kind="bash")
@@ -308,7 +308,7 @@ def test_system_prompt_and_live_block_reflect_full_environment_and_todos(tmp_pat
         ])
         with workspace.use(s_main.workspace):
             live = s_main.harness.ce.live_block("1.0k of 64k")
-        assert "sandbox=workspace (net=blocked)" in live
+        assert "sandbox=workspace (net=not blocked)" in live
         assert "permissions=plan [READ-ONLY]" in live
         assert "sibling agents: scout (idle)" in live
         assert "todos (1/2 done" in live and "[~] Fix parser" in live

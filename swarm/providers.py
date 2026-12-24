@@ -15,7 +15,6 @@ Keys come from the environment or .env. They are only read, never printed.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import os
 import re
 import weakref
@@ -39,19 +38,26 @@ FAST_TIER_MAP = {
 }
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
 OLLAMA_URL = "http://localhost:11434/v1"
-_HAS_HTTP2 = importlib.util.find_spec("h2") is not None
+try:
+    import h2.config                                # not just any folder named h2
+    _HAS_HTTP2 = True
+except ImportError:
+    _HAS_HTTP2 = False
 _POOL_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = weakref.WeakKeyDictionary()
 
 
 def pooled_http_client():
-    """Return a warm keep-alive (and HTTP/2 when `h2` is installed) httpx.AsyncClient per event loop, or None."""
+    """Return a warm keep-alive (and HTTP/2 when `h2` is installed) AsyncClient per event loop, or None."""
     try:
-        import httpx
+        import httpx2 as httpx              # what the installed openai and pydantic-ai use
     except ImportError:
-        return None
+        try:
+            import httpx                    # older versions of them
+        except ImportError:
+            return None
 
     limits = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0)
-    timeout = httpx.Timeout(60.0, connect=10.0, read=60.0)
+    timeout = httpx.Timeout(600.0, connect=10.0)      # like openai's own: a big model can think for minutes
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

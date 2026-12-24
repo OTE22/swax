@@ -262,9 +262,9 @@ tests/                         25 offline test suites (198 tests)
 ### 6. Execution Sandboxing, 4-Mode Permissions & 6-Layer AI Guardrails
 - **Sandbox backends (`--sandbox` / `/sandbox`):**
   Probes workspace-local binaries (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
-  - `auto` (default): `gvisor` → `microvm` (Kata / `SWAX_MICROVM_CMD`) → `docker` → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
+  - `auto` (default): `gvisor` or `microvm` (Kata / `SWAX_MICROVM_CMD`) if you set one up → `docker` if you chose an image (`SWAX_DOCKER_IMAGE` or `/sandbox image`) → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
   - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
-  - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks network by default (`/sandbox net on|off`, `/sandbox image <name>`).
+  - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
 - **Permissions (`--permissions` / `/permissions`):**
   - `default`, `auto-edit`, `plan` (read-only), `yolo`.
   - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
@@ -305,6 +305,15 @@ tests/                         25 offline test suites (198 tests)
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
+- **Quick start with a friend on the same network:**
+  ```text
+  you:     /net host            run the relay inside your swax
+           /net on omar         choose your name (once)
+           /net invite          shows one line to send your friend
+  friend:  /net join ws://192.168.1.5:8765 @omar#… --as walid
+  both:    /chat @walid         then just type; /chat off goes back to your agent
+  ```
+  Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first.
 - **Connecting two PCs:** both join the same relay (`swax --relay`), a small server that passes messages along.
   - *Same network:* run `swax --relay` on one PC. It prints the address to use: `/net on alice --relay ws://192.168.1.5:8765`.
   - *Different networks:* the relay needs an address both PCs can reach: a server with a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.

@@ -1,0 +1,444 @@
+"""Things that broke with a real model: busy or missing models, /stop, tapes, memory, rules, the sandbox image."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+from swarm import catalog
+from swarm.cli import app as cli_app
+from swarm.harness import Harness
+from swarm.security.permissions import PermissionPolicy
+from swarm.security.sandbox import Sandbox
+from swarm.tools.toolbox import Toolbox
+from swarm.workspace import Workspace
+
+
+def too_many(seconds: float) -> ModelHTTPError:
+    """OpenRouter's real answer when the 20 free calls of this minute are used up."""
+    return ModelHTTPError(429, "a:free", {"message": "Rate limit exceeded: free-models-per-min.", "code": 429, "metadata": {
+        "headers": {"X-RateLimit-Limit": "20", "X-RateLimit-Reset": str(int((time.time() + seconds) * 1000))}}})
+
+
+class Flaky(FunctionModel):
+    """Raises the given errors first, one a request, then answers."""
+
+    def __init__(self, name, errors=(), reply=None):
+        self.errors, self.requests = list(errors), 0
+
+        async def stream(messages, info):
+            out = reply(messages) if reply else "hello"
+            if isinstance(out, str):
+                yield out
+            else:
+                yield {0: DeltaToolCall(name=out[0], json_args=json.dumps(out[1]), tool_call_id=f"c{len(messages)}")}
+        super().__init__(stream_function=stream, model_name=name)
+
+    @asynccontextmanager
+    async def request_stream(self, *args, **kwargs):
+        self.requests += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        async with super().request_stream(*args, **kwargs) as stream:
+            yield stream
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    from swarm import resilience
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(resilience, "_down_until", {})
+    monkeypatch.setattr(resilience.random, "uniform", lambda a, b: 0.0)
+    monkeypatch.setattr(resilience, "BUSY_WAITS", (0.01, 0.01))
+    root = tmp_path / "proj"
+    root.mkdir()
+
+    def make(model, **kw):
+        events = []
+        h = Harness(model, workspace=Workspace(root=root), toolbox=Toolbox(local=True, mcp_config=None, enable_mcp=False),
+                    listener=lambda k, d: events.append((k, d)), permissions=PermissionPolicy(mode="yolo", root=root), **kw)
+        return h, events
+    return SimpleNamespace(make=make, root=root, resilience=resilience)
+
+
+def kinds(events):
+    return [k for k, _ in events if k in ("model_wait", "model_switched", "error", "stopped", "done")]
+
+
+# ------------------------------------------------------- 1. busy or missing models ---
+
+def test_a_minute_limit_is_waited_out_and_the_same_request_is_sent_again(lab):
+    model = Flaky("a:free", [too_many(0.3)])
+    h, events = lab.make(model)
+    started = time.time()
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_wait", "done"] and model.requests == 2
+    assert time.time() - started >= 0.25
+
+
+def test_a_daily_limit_is_not_waited_for_and_says_when_it_opens(lab):
+    h, events = lab.make(Flaky("a:free", [too_many(5 * 3600)]))
+    assert asyncio.run(h.turn("hi")) is None
+    assert kinds(events) == ["error"]
+    assert "opens again at" in lab.resilience.explain(dict(events)["error"]["exc"])
+
+
+def test_a_missing_free_model_is_replaced_by_a_free_one_for_this_and_the_next_turn(lab, monkeypatch):
+    gone, up = Flaky("gone:free", [ModelHTTPError(404, "gone:free")] * 9), Flaky("up:free")
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [gone, up])
+    h, events = lab.make(gone)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_switched", "done"]
+    assert dict(events)["done"]["model"] == "up:free"           # say who answered
+    assert h.model is gone                                      # the user's choice itself is untouched
+    assert asyncio.run(h.turn("again")) == "hello"
+    assert gone.requests == 1 and up.requests == 2              # the missing one isn't asked again right away
+
+
+def test_nothing_is_swapped_for_or_from_a_paid_model(lab, monkeypatch):
+    paid, free = Flaky("vendor/paid", [ModelHTTPError(404, "vendor/paid")]), Flaky("up:free")
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [free])
+    h, events = lab.make(paid)
+    assert asyncio.run(h.turn("hi")) is None
+    assert kinds(events) == ["error"] and free.requests == 0
+
+    gone, paid = Flaky("gone:free", [ModelHTTPError(404, "gone:free")]), Flaky("vendor/paid")
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [paid])
+    h, events = lab.make(gone)
+    assert asyncio.run(h.turn("hi")) is None and paid.requests == 0
+
+
+def test_an_eval_never_answers_with_another_model(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    h, events = lab.make(Flaky("gone:free", [ModelHTTPError(404, "gone:free")]), stand_ins=False)
+    assert asyncio.run(h.turn("hi")) is None and kinds(events) == ["error"]
+
+
+def test_an_overloaded_free_model_gets_two_more_tries_then_another_one_answers(lab, monkeypatch):
+    busy = Flaky("busy:free", [ModelHTTPError(429, "busy:free", {"message": "temporarily rate-limited upstream"})] * 9)
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    h, events = lab.make(busy)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_wait", "model_wait", "model_switched", "done"] and busy.requests == 3
+
+
+def test_no_credit_is_not_retried(lab):
+    model = Flaky("a:free", [ModelHTTPError(402, "a:free", {"message": "insufficient credits"})])
+    h, events = lab.make(model)
+    asyncio.run(h.turn("hi"))
+    assert kinds(events) == ["error"] and model.requests == 1
+    assert "no credit" in lab.resilience.explain(dict(events)["error"]["exc"])
+
+
+def test_stop_ends_the_wait_at_once(lab):
+    async def main():
+        h, events = lab.make(Flaky("a:free", [too_many(50)]))
+        turn = asyncio.create_task(h.turn("hi"))
+        while "model_wait" not in kinds(events):
+            await asyncio.sleep(0.01)
+        assert h.stop()
+        await asyncio.wait_for(turn, 5)
+        assert kinds(events) == ["model_wait", "stopped"]
+    asyncio.run(main())
+
+
+def test_work_done_before_a_model_error_is_kept(lab):
+    (lab.root / "a.txt").write_text("the fact", encoding="utf-8")
+    model = Flaky("vendor/paid", reply=lambda messages: ("read_file", {"file_path": "a.txt"}))
+    h, events = lab.make(model)
+    real = model.request_stream
+
+    def second_fails(*a, **k):
+        if model.requests == 1:
+            model.errors.append(ModelHTTPError(400, "vendor/paid"))
+        return real(*a, **k)
+    model.request_stream = second_fails
+    asyncio.run(h.turn("read it"))
+    assert kinds(events) == ["error"]
+    returns = [p for m in h.history if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert returns and "the fact" in str(returns[0].content)
+
+
+def test_reset_time_is_read_in_every_form():
+    from swarm.resilience import seconds_until_reset
+    assert 19 < seconds_until_reset(too_many(20)) <= 20.1
+    assert seconds_until_reset(ModelHTTPError(429, "m", None, headers={"retry-after": "7"})) == 7
+    assert seconds_until_reset(ModelHTTPError(429, "m", {"message": "busy"})) is None
+    assert seconds_until_reset(ModelHTTPError(429, "m", {"metadata": {"headers": {"X-RateLimit-Reset": "soon"}}})) is None
+
+
+# ------------------------------------------------------------- 2. the sandbox image ---
+
+def probe(platform="win32", docker=True):
+    from swarm.security.sandbox import detect_backends
+    return detect_backends(platform_name=platform, which_fn=lambda n: n if docker and n == "docker" else None,
+                           run_fn=lambda cmd, **k: SimpleNamespace(returncode=0, stdout="29.0\n"))
+
+
+def test_auto_uses_docker_only_with_an_image_the_user_chose(monkeypatch):
+    monkeypatch.delenv("SWAX_DOCKER_IMAGE", raising=False)
+    sb = Sandbox(mode="auto", platform_name="win32", _probe=probe())
+    assert sb.active_backend == "win-job" and not sb.in_container and sb.network == "not blocked"
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(sandbox=sb))
+    cli_app.cmd_sandbox("image node:22")
+    assert sb.active_backend == "docker" and sb.in_container and sb.network == "blocked"
+    sb.allow_network = True
+    assert sb.network == "allowed"
+    assert Sandbox(mode="docker", platform_name="win32", _probe=probe()).active_backend == "docker"
+    monkeypatch.setenv("SWAX_DOCKER_IMAGE", "node:22")
+    assert Sandbox(mode="auto", platform_name="win32", _probe=probe()).active_backend == "docker"
+
+
+def test_a_program_missing_in_the_container_is_explained():
+    from swarm.tools.local import _container_hint
+    box = Sandbox(mode="docker", platform_name="win32", _probe=probe())
+    out = _container_hint(box, "sh: 1: git: not found\n[exit code 127]")
+    assert "python:3.12-slim" in out and "/sandbox os" in out
+    assert _container_hint(box, "fine") == "fine"
+    here = Sandbox(mode="os", platform_name="win32", _probe=probe())
+    assert _container_hint(here, "x\n[exit code 127]") == "x\n[exit code 127]"
+
+
+def test_a_sandbox_chosen_by_name_never_falls_back_to_the_pc(tmp_path, monkeypatch):
+    from swarm import workspace
+    from swarm.tools import local
+    monkeypatch.setattr(Sandbox, "refresh", lambda self, **k: self._probe)
+    ws = Workspace(root=tmp_path, sandbox=Sandbox(mode="docker", platform_name="win32", _probe=probe(docker=False)))
+    with workspace.use(ws):
+        for run in (local.bash, local.powershell, local.bash_background):
+            assert "was not run" in run("echo hi > made.txt")
+    assert not (tmp_path / "made.txt").exists() and not ws.bg_tasks
+
+
+def test_stopping_a_command_stops_its_container(monkeypatch, tmp_path):
+    from swarm.tools import local
+    box = Sandbox(mode="docker", platform_name="win32", _probe=probe())
+    args = box.prepare("sleep 99", tmp_path).args
+    started = []
+    monkeypatch.setattr(local.subprocess, "Popen", lambda a, **k: started.append(a))
+    monkeypatch.setattr(local, "_kill_processes", lambda proc, job: None)
+    local._kill_tree(SimpleNamespace(args=args, stdin=None))
+    assert started == [["docker", "rm", "-f", args[args.index("--name") + 1]]]
+    local._kill_tree(SimpleNamespace(args="echo hi", stdin=None))
+    assert len(started) == 1
+    assert args != box.prepare("sleep 99", tmp_path).args               # a name of its own each time
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe or Git Bash is a question on Windows only")
+def test_each_command_goes_to_the_shell_it_was_written_for(tmp_path):
+    from swarm import workspace
+    from swarm.tools import local
+    unix = ["for i in 1 2; do echo $i; done", "git commit -m 'fix the bug'", "python -c 'print(1)'", "find . -type f",
+            "grep -rn type src", "ls | grep copy", "x=5; echo $x", "echo $(date)", "[ -f a ] && echo y", "sleep 2; echo done", "cd src; python app.py", "cat <<EOF\nhi\nEOF"]
+    dos = ["dir /b", "type a.txt", "echo %OS%", "echo it's ok", "python -c \"print('x')\"", "npm test", "pytest -q && echo ok",
+           "powershell -Command \"$x=3; $x\"", "cd src && copy a b", "python src\\app.py"]
+    assert [c for c in unix if not local._wants_git_bash(c)] == []
+    assert [c for c in dos if local._wants_git_bash(c)] == []
+    if local._find_git_bash() is None:
+        pytest.skip("Git Bash is not installed")
+    with workspace.use(Workspace(root=tmp_path, sandbox=Sandbox(mode="os", workspace_root=tmp_path))):
+        assert local.bash("for i in 1 2; do echo n$i; done").split() == ["n1", "n2"]
+        task = local.bash_background("for i in 1 2; do echo n$i; done").split()[3]
+        deadline = time.time() + 10
+        while "exited" not in (out := local.bash_status(task)) and time.time() < deadline:
+            time.sleep(0.05)
+        assert "n1" in out and "n2" in out
+
+
+# ----------------------------------------------------------------------- 3. /stop ---
+
+def test_a_follow_up_does_not_run_after_stop(lab):
+    prompts = []
+
+    def reply(messages):
+        prompts.append(str(messages[-1]))
+        return ("list_dir", {"path": "."})
+
+    async def main():
+        h, events = lab.make(Flaky("vendor/m", reply=reply), max_steps=50)
+        turn = asyncio.create_task(h.turn("first"))
+        while not prompts:
+            await asyncio.sleep(0.01)
+        assert h.ce.followup("SECOND TASK")
+        assert h.stop()
+        await asyncio.wait_for(turn, 10)
+        assert kinds(events) == ["stopped"]
+        assert not any("SECOND TASK" in p for p in prompts)
+    asyncio.run(main())
+
+
+# --------------------------------------------------------------------- 4. /replay ---
+
+@dataclass
+class Usage:
+    cost: Decimal
+    raw: object
+
+
+def test_a_turn_of_a_real_model_is_recorded(tmp_path):
+    from swarm.bus import EventBus
+    from swarm.evals.replay import ReplayRecorder
+    bus = EventBus()
+    hub = SimpleNamespace(events=bus, sessions={})
+    rec = ReplayRecorder(hub, session_name="main", base_dir=tmp_path)
+    secret = "sk-or-v1-" + "ab12" * 16
+
+    class Odd:
+        def __str__(self):
+            return f"key {secret}"
+    bus.publish("main", "turn_start", {"prompt": "hi"})
+    bus.publish("main", "usage", {"usage": Usage(Decimal("0.25"), Odd()), "pair": (1, None, True)})
+    bus.publish("main", "answer", {"text": "hello"})
+    bus.publish("main", "done", {"tokens": 3})
+    bus.publish("main", "idle", {})
+    assert rec.save_error == ""
+    [tape] = rec.store.list()
+    data = tape.events[0]["data"] if tape.events[0]["kind"] == "usage" else tape.events[1]["data"]
+    assert data["usage"]["cost"] == 0.25 and data["pair"] == [1, None, True]
+    assert secret not in json.dumps(tape.to_dict())
+
+
+def test_a_tape_that_cannot_be_saved_says_so(tmp_path, monkeypatch):
+    from swarm.bus import EventBus
+    from swarm.evals.replay import ReplayRecorder
+    bus = EventBus()
+    rec = ReplayRecorder(SimpleNamespace(events=bus, sessions={}), session_name="main", base_dir=tmp_path)
+    monkeypatch.setattr(rec.store, "save", lambda tape: (_ for _ in ()).throw(OSError("disk full")))
+    bus.publish("main", "turn_start", {"prompt": "hi"})
+    bus.publish("main", "idle", {})
+    assert "disk full" in rec.save_error
+
+
+# --------------------------------------------------------------------- 5. /memory ---
+
+def test_memory_added_between_turns_reaches_the_next_turn(lab):
+    from swarm import workspace
+    from swarm.context import memory
+    seen = []
+
+    async def stream(messages, info):
+        seen.append(info.instructions or "")
+        yield "ok"
+
+    async def main():
+        h, _ = lab.make(FunctionModel(stream_function=stream))
+        await h.turn("one")
+        with workspace.use(h.workspace):
+            memory.remember(h.workspace.root, "The deploy word is ZEBRA")
+        await h.turn("two")
+    asyncio.run(main())
+    assert "ZEBRA" not in seen[0] and "ZEBRA" in seen[1]
+
+
+# ---------------------------------------------------------------- 6. /permissions ---
+
+@pytest.mark.parametrize("rule, hint", [
+    ("run_shell(git push*)", "bash:git push*"), ("Bash(git push:*)", "bash:git push*"), ("git push*", "bash:git push*"),
+    ("Read(.env)", "read_file:.env"), ("PowerShell(rm *)", "powershell:rm *"), ("shell:rm*", "bash:rm*"),
+    ("wirte_file", "write_file"),
+])
+def test_a_rule_that_could_never_match_is_refused_with_the_right_form(rule, hint):
+    from swarm.security.permissions import rule_problem
+    assert hint in rule_problem(rule)
+    assert rule_problem(hint) == ""
+
+
+def test_real_rules_are_accepted_and_the_gap_between_shells_is_named():
+    from swarm.security.permissions import rule_gap, rule_problem
+    for rule in ("bash:git push*", "*:git push*", "mcp_*", "web_*", "github_create_issue", "read_agent_file"):
+        assert rule_problem(rule, tools=["read_agent_file"], servers=["github"]) == ""
+    assert "powershell" in rule_gap("bash:git push*") and "*:git push*" in rule_gap("bash:git push*")
+    assert rule_gap("*:git push*") == rule_gap("write_file") == ""
+
+
+def test_the_command_does_not_save_a_useless_rule(tmp_path, monkeypatch):
+    pm = PermissionPolicy(root=tmp_path)
+    box = SimpleNamespace(describe=lambda: [], mcp=SimpleNamespace(describe=lambda: []))
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(permissions=pm, harness=SimpleNamespace(toolbox=box)))
+    for sub in ("deny", "allow", "ask"):
+        cli_app.cmd_permissions(f"{sub} run_shell(git push*)")
+    assert pm.deny_rules == pm.allow_rules == pm.session_ask == []
+    cli_app.cmd_permissions("deny *:git push*")
+    assert pm.deny_rules == ["*:git push*"]
+    assert all(pm.evaluate(t, {"command": "git push origin"}, tmp_path)[0] == "deny" for t in ("bash", "powershell", "bash_background"))
+
+
+# ----------------------------------------------------------------- 7. model list ---
+
+def test_models_openrouter_no_longer_has_are_left_out(monkeypatch):
+    specs = {e.spec for e in catalog.curated()}
+    for gone in ("anthropic/claude-sonnet-4-5", "deepseek/deepseek-r1:free", "google/gemini-2.5-pro",
+                 "meta-llama/llama-3.3-70b-instruct:free", "qwen/qwen3-coder:free"):
+        assert f"openrouter:{gone}" not in specs
+    live = catalog.parse_openrouter({"data": [{"id": "nvidia/nemotron-3.5-super-vl:free"}, {"id": "new/model"}]})
+    monkeypatch.setattr(catalog, "openrouter_models", lambda **_: (live, ""))
+    monkeypatch.setattr(catalog, "ollama_models", lambda **_: [])
+    shown = {e.spec for e in catalog.all_models()[0]}
+    assert "super-vl" in shown and "ultra" not in shown and "openrouter:new/model" in shown
+    assert "openai:gpt-4.1" in shown                                    # other providers are not judged by this list
+    monkeypatch.setattr(catalog, "openrouter_models", lambda **_: ([], "offline"))
+    assert "ultra" in {e.spec for e in catalog.all_models()[0]}
+
+
+# ------------------------------------------------------------------------ 8. /mcp ---
+
+def test_mcp_add_keeps_quoted_paths_and_hashes_whole(monkeypatch):
+    calls = []
+    runner = SimpleNamespace(harness=SimpleNamespace(toolbox=SimpleNamespace(mcp=None)),
+                             mcp_add=lambda name, words: calls.append((name, words)) or {"status": "connected", "name": name, "tools": []})
+    monkeypatch.setattr(cli_app, "runner", runner)
+    cli_app.cmd_mcp(r'add files "C:\Program Files\nodejs\npx.cmd" -y server "D:\My Docs" #1 end')
+    assert calls == [("files", [r"C:\Program Files\nodejs\npx.cmd", "-y", "server", r"D:\My Docs", "#1", "end"])]
+
+
+# -------------------------------------------------------- 9. and 10. network, pool ---
+
+def test_the_answer_for_a_friend_follows_the_length_asked_for():
+    from swarm.net.node import CONSULTANT_PROMPT
+    assert "length" in CONSULTANT_PROMPT and "one sentence" in CONSULTANT_PROMPT
+
+
+def test_models_share_one_warm_connection_pool(monkeypatch):
+    from swarm.providers import make_model, pooled_http_client
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+
+    async def main():
+        client = pooled_http_client()
+        assert client is not None and client is pooled_http_client()
+        assert client.timeout.read >= 600                               # big models think for minutes
+        a, b = make_model("super-vl"), make_model("ultra")
+        assert a.client._client is client and b.client._client is client
+        await client.aclose()
+        assert pooled_http_client() is not client
+    asyncio.run(main())
+
+
+def test_a_folder_named_h2_does_not_turn_http2_on(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+    if subprocess.run([sys.executable, "-c", "import h2.config"], capture_output=True).returncode == 0:
+        pytest.skip("h2 is installed")
+    (tmp_path / "h2").mkdir()
+    code = "from swarm import providers; assert providers._HAS_HTTP2 is False; assert providers.pooled_http_client()"
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(Path(__file__).parent.parent)])}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+    assert out.returncode == 0, out.stderr[-500:]
+
+
+def test_model_can_be_given_as_an_option():
+    """argparse used to read --model as short for --models, and the default model started without a word."""
+    assert cli_app.parse_args(["--model", "ultra"]).model == cli_app.parse_args(["ultra"]).model == "ultra"
+    assert cli_app.parse_args([]).model is None
+    assert cli_app.parse_args(["--models", "a,b"]).models == "a,b"

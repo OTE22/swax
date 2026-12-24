@@ -249,6 +249,8 @@ def _toolbar(pending, hud_info=None):
             items.append(("bold ansicyan", f" ⬡ {net_addr}{st} "))
         else:
             items.append(("ansigray", " ⬡ net:off "))
+        if unread := hud.get("unread"):
+            items.append(("bold ansiyellow", f" ✉ {unread} new · /chat "))
         return items
 
     if _status:
@@ -269,7 +271,7 @@ def _toolbar(pending, hud_info=None):
     parts += _pills()
     if followups:  # notes/steers are always empty when idle (they become follow-ups)
         parts.append(("bold ansicyan", f" ↪ {followups} followup "))
-    parts.append(("ansigray", " │ /agents · /net · /help · /exit "))
+    parts.append(("ansigray", " │ /chat off to leave the chat " if hud.get("chat") else " │ /agents · /net · /help · /exit "))
     return parts
 
 
@@ -1082,6 +1084,15 @@ def show_remote(header, text, hint=""):
         info(f"  {hint}")
 
 
+def show_chat(name, text, *, mine=False, hint=""):
+    """One chat message. The text is another person's, so it is never read as styling."""
+    line = Text(f"{name}: ", style="bold cyan" if mine else "bold magenta")
+    line.append(str(text).replace("\n", "\n  "), style="not bold default")
+    if hint:
+        line.append(f"   ({hint})", style="not bold dim")
+    console.print(line)
+
+
 def show_agents(rows):
     """/agents: every session in the hub."""
     table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD)
@@ -1177,7 +1188,11 @@ def show_step_limit(max_steps):
 
 
 def show_model_error(exc):
-    console.print(Panel(f"{type(exc).__name__}: {exc}", title="[bold red]Model error[/]",
+    from swarm.resilience import explain
+    detail = f"{type(exc).__name__}: {exc}"
+    help_text = explain(exc)
+    body = Text.assemble((help_text, "bold"), "\n", (detail[:400], "dim")) if help_text else Text(detail)
+    console.print(Panel(body, title="[bold red]Model error[/]",
                         title_align="left", border_style="red"))
 
 
@@ -1559,8 +1574,7 @@ def show_sandbox(info):
         ("OS: ", "bold cyan"), (info["os"], "bold white"),
         ("   ·   mode: ", "dim"), (info["mode"], "bold yellow"),
         ("   ·   active: ", "dim"), (info["active"], "bold green" if info["active"] != "off" else "bold red"),
-        ("   ·   network: ", "dim"), ("allowed" if info["allow_network"] else "blocked (isolated)",
-                                      "yellow" if info["allow_network"] else "green"),
+        ("   ·   network: ", "dim"), (info["network"], "green" if info["network"] == "blocked" else "yellow"),
     )
     tip = Text(
         "Switch: /sandbox auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off\n"
@@ -1810,44 +1824,66 @@ def show_shared_skills(items):
     console.print(table)
 
 
+DRAFT_PAUSE = 1.0           # seconds in which Enter doesn't send a draft that has just appeared under the user's fingers
 BUSY_HINT = ("Agent is busy: /steer <msg> to change course now · /btw <msg> to add info "
              "without interrupting · /followup <msg> to send after the final answer")
 
 
-def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=None):
+def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=None, chatting=lambda: "",
+                take_draft=lambda: ""):
     """Build the input line.
 
     is_busy():        True while the agent works
     is_command(text): True when the text is a /command
     pending_counts(): (queued steers, queued btw notes, queued follow-ups) for the toolbar
     hud_info():       optional dict {helpers, net_addr, net_status} for live HUD pills
+    chatting():       the friend's name while in /chat, else "". Text then goes to them, busy or not
+    take_draft():     text to put in the input line for the user to check and send, or ""
 
     While the agent is busy, Enter on plain text is refused (the text stays in
     the box) and BUSY_HINT is shown, so nothing reaches the model by accident.
-    Returns a function that reads one line.
+    Returns a function that reads one line. Its `offer_draft()` says that take_draft() has something.
     """
     if not INTERACTIVE:
-        return lambda: input()
+        def plain():
+            return input()
+        plain.offer_draft = lambda: None
+        return plain
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
     from prompt_toolkit.completion import WordCompleter
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.styles import Style
-    from prompt_toolkit.validation import Validator
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.validation import ValidationError, Validator
 
     def allowed(text):
         text = text.strip()
-        return not (is_busy() and text and not is_command(text))
+        return bool(chatting()) or not (is_busy() and text and not is_command(text))
+
+    filled_at = 0.0             # when a draft was last put in the input line
+
+    class Check(Validator):
+        def validate(self, document):
+            if document.text.strip() and time.monotonic() - filled_at < DRAFT_PAUSE:
+                raise ValidationError(len(document.text), "This draft just arrived. Read it, then press Enter to send it.")
+            if not allowed(document.text):
+                raise ValidationError(len(document.text), BUSY_HINT)
+
+    class History(FileHistory):
+        def store_string(self, string):
+            if not chatting():                  # private messages don't belong in the prompt history on disk
+                super().store_string(string)
 
     hist_file = _history_file()
     hist_file.parent.mkdir(parents=True, exist_ok=True)
     session = PromptSession(
-        history=FileHistory(str(hist_file)),
+        history=History(str(hist_file)),
         auto_suggest=AutoSuggestFromHistory(),
         completer=WordCompleter(list(command_names), sentence=True),
         complete_while_typing=True,
-        validator=Validator.from_callable(allowed, error_message=BUSY_HINT, move_cursor_to_end=True),
+        validator=Check(),
         validate_while_typing=False,
         bottom_toolbar=lambda: _toolbar(pending_counts, hud_info),
         refresh_interval=0.2,       # keeps the spinner, timer and live tool output moving
@@ -1856,11 +1892,31 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
     )
 
     def mark():  # re-evaluated on every redraw, so it changes as soon as the agent starts/ends
+        if name := chatting():
+            return [("bold ansimagenta", f"you → {name} ❯ ")]
         return [("bold ansiyellow", "⋯ ")] if is_busy() else [("bold ansicyan", "❯ ")]
 
-    def read():
-        return session.prompt(mark)
+    def draft():
+        nonlocal filled_at
+        text = take_draft()
+        if text:
+            filled_at = time.monotonic()
+        return text
 
+    def read():
+        return session.prompt(mark, default=draft())
+
+    def offer_draft():
+        """From any thread: show the draft now if the input line is empty, else after the current line."""
+        def fill():
+            buffer = session.default_buffer
+            if not buffer.text and (text := draft()):
+                buffer.document = Document(text)
+        loop = session.app.loop
+        if session.app.is_running and loop is not None:
+            loop.call_soon_threadsafe(fill)
+
+    read.offer_draft = offer_draft
     return read
 
 

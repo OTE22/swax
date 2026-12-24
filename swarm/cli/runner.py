@@ -31,9 +31,11 @@ class Runner:
                  permission_mode: str = "default", guardrail_profile: str = "standard"):
         from swarm import paths as _paths
         from swarm.checkpoints import CheckpointManager
+        from swarm.cli.chat import Chat
         from swarm.cli.popup import DesktopPermissionPrompter
         from swarm.evals.replay import ReplayRecorder
         from swarm.security.guardrails import GuardrailEngine
+        from swarm.net.prefs import WindowLock
         from swarm.sessions import SessionStore
 
         _paths.ensure_home_dirs()
@@ -52,6 +54,11 @@ class Runner:
         self.checkpoints = CheckpointManager(Path.cwd())
         self.web_cockpit: Any = None
         self.opik_tracer: Any = None
+        self.chat = Chat(self)
+        self.relay: Any = None                            # a relay run by this window (/net host)
+        self._say_lock = asyncio.Lock()                   # chat messages leave in the order they were typed
+        self._net_lock = WindowLock()
+        self._tasks: set[asyncio.Task] = set()
 
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop_main, daemon=True, name="agent-loop").start()
@@ -134,6 +141,8 @@ class Runner:
             self.call(self.hub.close(), timeout=15)
         except Exception:
             pass
+        self.net_host_stop()
+        self._net_lock.release()
         self.loop.call_soon_threadsafe(self.loop.stop)
 
     def start_web(self, host: str = "127.0.0.1", port: int = 8787) -> str:
@@ -217,8 +226,10 @@ class Runner:
 
     def net_connect(self, handle: str, *, relay_url: str | None = None, tags: list[str] | None = None,
                     role: str = "dev", bio: str = "", status: str = "online",
-                    visibility: str = "private", popup: bool = True) -> dict:
+                    visibility: str = "private", popup: bool = True, remember: bool = False,
+                    keep_trying: bool = False) -> dict:
         from swarm.cli.popup import DesktopConfirmHandler
+        from swarm.net import prefs
         from swarm.net.identity import Identity
         from swarm.net.node import SwaxNode
 
@@ -228,7 +239,104 @@ class Runner:
         confirm = DesktopConfirmHandler(self.hub, allow_gui=popup and ui.INTERACTIVE)
         node = SwaxNode(self.hub, ident, relay_url=relay_url, tags=tags, role=role,
                         bio=bio, status=status, visibility=visibility, confirm=confirm)  # type: ignore[arg-type]
-        return self.call(node.connect(), timeout=20)
+        self._net_lock.acquire()
+        if keep_trying:
+            self.call(node.connect_or_keep_trying(), timeout=25)
+            return node._info()
+        info = self.call(node.connect(), timeout=20)
+        if remember:
+            prefs.update(handle=ident.handle, relay=node.relay_url, tags=node.tags, role=node.role,
+                         visibility=node.visibility, popup=popup, auto=True)
+        return info
+
+    def net_autostart(self):
+        """Join the network the way it was joined last time, in the background. Returns the thread, if any."""
+        from swarm.net import prefs
+
+        saved = prefs.load()
+        wants_net = saved.auto and saved.handle
+        if not wants_net and not saved.host_port:
+            return None
+        if not self._net_lock.acquire():
+            ui.info("Another swax window is on the Swax Network, so this one stays offline. /net on moves it here.")
+            return None
+
+        def go():
+            if saved.host_port:
+                try:
+                    self.net_host(saved.host_port)
+                    ui.info(f"Your relay is running on port {saved.host_port}, for people on your network. /net host off stops it.")
+                except Exception as exc:
+                    ui.warn(f"Your relay didn't start: {exc}")
+            if wants_net:
+                try:
+                    self.net_connect(saved.handle, relay_url=saved.relay or None, tags=saved.tags, role=saved.role,
+                                     visibility=saved.visibility, popup=saved.popup, keep_trying=True)
+                    if not self.network.connected:
+                        ui.info(f"The relay at {self.network.relay_url} doesn't answer yet. Swax keeps trying. /net off stops that.")
+                except Exception as exc:
+                    ui.warn(f"Could not join the Swax Network: {exc}. Type /net on to try again.")
+        thread = threading.Thread(target=go, daemon=True, name="net-autostart")
+        thread.start()
+        return thread
+
+    def net_host(self, port: int = 8765) -> int:
+        """Run a relay in this window. Returns its port."""
+        from swarm.net.relay import Relay
+
+        if self.relay is None:
+            relay = Relay("0.0.0.0", port)
+            try:
+                self.call(relay.start(), timeout=10)
+            except OSError as exc:
+                raise OSError(f"port {port} can't be used ({exc.strerror or exc}). A relay may already be running there") from None
+            self.relay = relay
+        return self.relay.port
+
+    def net_host_stop(self) -> bool:
+        relay, self.relay = self.relay, None
+        if relay is None:
+            return False
+        try:
+            self.call(relay.close(), timeout=5)
+        except Exception:
+            pass
+        return True
+
+    def net_say(self, to: str, text: str):
+        """Send a chat message in the background. Returns a future."""
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError(self._net_offline())
+
+        async def go():
+            async with self._say_lock:
+                return await self.hub.network.send_offline_note(to, text)
+        return asyncio.run_coroutine_threadsafe(go(), self.loop)
+
+    def net_ask_agent(self, to: str, question: str):
+        """Ask for an answer from a friend's agent, which the friend approves. The user has just typed and sent
+        this, so there is no second confirmation. The future gives {from, answer, drafted} or {error}."""
+        if self.hub.network is None or not self.hub.network.connected:
+            raise ConnectionError(self._net_offline())
+
+        async def go():
+            details: dict = {}
+            said = await self.hub.network.ask(from_session=SESSION, to=to, question=question, timeout=900.0,
+                                              confirmed=True, details=details)
+            return details if "answer" in details else {**details, "error": said}
+        return asyncio.run_coroutine_threadsafe(go(), self.loop)
+
+    async def _collect_waiting(self, node) -> None:
+        """Show what arrived while we were offline. Friend requests ask by themselves."""
+        try:
+            items = await node.fetch_inbox()
+        except Exception:
+            return                              # still on the relay; /net inbox fetches it too
+        for item in items:
+            if item["kind"] == "note":
+                self.chat.receive(item["from"], str(item["body"].get("text", "")))
+            elif item["kind"] == "greet_accepted":
+                ui.show_agent_line("swax-net", "✓", f"{item['from']} accepted your friend request")
 
     def _net_offline(self) -> str:
         node = self.hub.network
@@ -277,6 +385,7 @@ class Runner:
         if self.hub.network is None:
             return False
         self.call(self.hub.network.disconnect(), timeout=10)
+        self._net_lock.release()
         return True
 
     def net_peers(self, tag: str = "") -> list[dict]:
@@ -465,15 +574,20 @@ class Runner:
         d = e.data
         if e.kind == "net_connected":
             ui.show_agent_line("swax-net", "●", f"connected as {d['address']} ({d['role']}) -> {d['relay']}")
+            if d.get("inbox_count"):
+                task = self.loop.create_task(self._collect_waiting(self.hub.network))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
         elif e.kind == "net_disconnected":
             ui.show_agent_line("swax-net", "○", f"disconnected ({d['address']})", dim=True)
         elif e.kind == "net_connection_lost":
             if d.get("replaced"):
+                self._net_lock.release()
                 ui.warn("Swax Network: this identity joined from another swax, so this one was signed out.")
             else:
                 ui.show_agent_line("swax-net", "○", "connection lost, reconnecting…", dim=True)
         elif e.kind == "net_note":
-            ui.show_remote(f"[cyan]✉ Note from {d['from']}:[/]", d["text"])
+            self.chat.receive(d["from"], d["text"])
         elif e.kind == "net_confirm_loan":
             want = f"{d['asked']:,} tokens" if d["asked"] else "some tokens (you choose how many)"
             over = f" That is over what your daily limit still allows ({d['room']:,})." if (d["asked"] or 0) > d["room"] else ""
@@ -502,7 +616,7 @@ class Runner:
         elif e.kind == "net_direct_dropped":
             ui.warn(f"Ignored a message from {d['from']}: {d['reason']}. Is the clock right on both PCs?")
         elif e.kind == "net_friend_added":
-            ui.show_agent_line("swax-net", "✓", f"{d['from']} accepted your friend request")
+            ui.show_agent_line("swax-net", "✓", f"{d['from']} accepted your friend request · /chat {self.chat.short(d['from'])}")
         elif e.kind == "net_reply_failed":
             ui.warn(f"Your reply to {d['to']} was not delivered: {d['reason']}")
         elif e.kind == "net_claim_lost":
@@ -558,6 +672,10 @@ class Runner:
         elif e.kind in ("stopped", "step_limit", "error", "rejected"):
             detail = d.get("exc") or d.get("reason") or ""
             ui.show_agent_line(name, "✗", f"{e.kind} {detail}".strip())
+        elif e.kind == "model_wait":
+            ui.show_agent_line(name, "◌", f"too many requests, going on in {max(1, round(d['seconds']))}s", dim=True)
+        elif e.kind == "model_switched":
+            ui.show_agent_line(name, "◌", f"{d['from']} is not answering, using {d['to']}", dim=True)
         elif e.kind == "closed":
             ui.show_agent_line(name, "■", "closed", dim=True)
 
@@ -698,6 +816,17 @@ class Runner:
 
     def _on_step_limit(self, d):
         ui.show_step_limit(d["max_steps"])
+
+    def _on_model_wait(self, d):
+        ui.stream_end()
+        ui.info(f"Too many requests this minute for {ui.short_model(d['model'])}. Going on by itself in "
+                f"{max(1, round(d['seconds']))}s (/stop to cancel).")
+        ui.set_status("Waiting for the model…")
+
+    def _on_model_switched(self, d):
+        ui.stream_end()
+        ui.info(f"{ui.short_model(d['from'])} {d['why']}. This turn uses {ui.short_model(d['to'])} instead, also free. "
+                "Choose another with /model.")
 
     def _on_error(self, d):
         from swarm.net.borrow import is_out_of_tokens

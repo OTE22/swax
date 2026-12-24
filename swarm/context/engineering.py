@@ -539,6 +539,7 @@ class ContextEngineering(AbstractCapability[Any]):
     last_report: dict = field(default_factory=dict)
     _explore_streak: int = 0
     _last_tokens: int = 0
+    _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
@@ -598,7 +599,13 @@ class ContextEngineering(AbstractCapability[Any]):
         ]))
 
     def get_instructions(self):
-        return self.system_prompt()
+        # A function, not the text: the agent is built once, but memory and SWAX.md can change between turns.
+        # Read once a turn, so the start of the prompt stays the same (and cached) while the agent works.
+        def current(ctx) -> str:
+            if self._instructions is None:
+                self._instructions = self.system_prompt()
+            return self._instructions
+        return current
 
     def live_block(self, context_line: str = "") -> str:
         """Fresh facts for this request only. Never in the system prompt, so the prefix stays cached."""
@@ -612,8 +619,9 @@ class ContextEngineering(AbstractCapability[Any]):
         ws = workspace.current()
         env_bits: list[str] = []
         if ws.sandbox is not None:
-            net_s = "net=on" if ws.sandbox.allow_network else "net=blocked"
-            env_bits.append(f"sandbox={ws.sandbox.active_backend} ({net_s})")
+            inside = f", commands run in the Linux container {ws.sandbox.docker_image} and see only its programs" \
+                if ws.sandbox.in_container else ""
+            env_bits.append(f"sandbox={ws.sandbox.active_backend} (net={ws.sandbox.network}{inside})")
         if self.permissions is not None:
             mode = self.permissions.mode
             env_bits.append(f"permissions={mode}" + (" [READ-ONLY]" if mode == "plan" else ""))
@@ -872,6 +880,7 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def begin_turn(self) -> None:
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
+        self._instructions = None
         with self.inbox.lock:
             self.inbox.accepting = True
 

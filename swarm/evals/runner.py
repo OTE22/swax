@@ -298,6 +298,7 @@ class EvalRunner:
                 max_steps=case.max_steps,
                 permissions=perms,
                 guardrails=gr,
+                stand_ins=False,            # an eval must measure the model it names
             )
             error_msg = ""
             output = ""

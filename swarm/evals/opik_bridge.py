@@ -500,7 +500,8 @@ class OpikTracer:
         elif k == "tool_result" and self._active_trace_id:
             tool = str(d.get("tool") or "tool")
             res = str(d.get("result") or "")
-            if res.startswith(("Error:", "[Permission denied", "[Guardrail blocked")):
+            failed = res.startswith(("Error:", "[Permission denied", "[Guardrail blocked"))
+            if failed:
                 self._tool_errors += 1
             if tool == "run_tests":
                 if "[run_tests · PASS]" in res:
@@ -517,6 +518,7 @@ class OpikTracer:
                 "output_data": {"result": scrub_keys(res[:2000])},
                 "start_time": st_iso,
                 "end_time": _now_iso(),
+                "error_info": {"exception_type": "ToolError", "message": scrub_keys(res[:400]), "traceback": ""} if failed else None,
             })
         elif k in ("tool_failed", "perm_denied", "guardrail_blocked", "hook_blocked") and self._active_trace_id:
             if k == "guardrail_blocked":

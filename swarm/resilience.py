@@ -1,0 +1,166 @@
+"""Keep a turn alive when the model provider says "wait" or "this model is down".
+
+    too many requests a minute   wait until the provider's own reset time, then send the same request again
+    a free model is down         carry on with another free model for this turn, and say so
+    anything else                raise it, as before
+
+A paid model is never swapped for another one, and nothing free is ever swapped for something paid.
+Only a request that has not started answering is sent again, so no text is shown twice and no tool runs twice.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import re
+import sys
+import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelQuotaExceededError
+from pydantic_ai.models.wrapper import WrapperModel
+
+MAX_WAIT = 75.0                 # longer than a one-minute limit needs; a daily limit is not worth waiting for
+MAX_TOTAL_WAIT = 240.0          # per request
+BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
+FREE_MODELS = ("super-vl", "ultra", "free")
+DOWN_FOR = 600.0                # don't ask a model that was gone again for this long
+
+_down_until: dict[str, float] = {}
+
+
+def is_free(model_id: str) -> bool:
+    return model_id.endswith(":free") or model_id == "openrouter/free"
+
+
+def seconds_until_reset(exc: BaseException) -> float | None:
+    """How long the provider asks us to wait, or None when it doesn't say."""
+    if (after := getattr(exc, "retry_after", None)) is not None:
+        return max(0.0, float(after))
+    found = {str(k).lower(): v for k, v in (getattr(exc, "headers", None) or {}).items()}
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else {}
+    meta = error.get("metadata") if isinstance(error, dict) else None
+    if isinstance(meta, dict) and isinstance(meta.get("headers"), dict):
+        found |= {str(k).lower(): v for k, v in meta["headers"].items()}
+    raw = str(found.get("retry-after") or found.get("x-ratelimit-reset") or "").strip()
+    if not re.fullmatch(r"\d+(\.\d+)?", raw):
+        return None
+    value = float(raw)
+    if value > 1e11:                            # milliseconds since 1970
+        value /= 1000
+    return max(0.0, value - time.time()) if value > 1e8 else value
+
+
+def is_down(exc: BaseException) -> bool:
+    """The model itself can't answer now; another one could."""
+    return isinstance(exc, ModelHTTPError) and exc.status_code in (404, 500, 502, 503, 504, 529)
+
+
+def explain(exc: BaseException) -> str:
+    """One plain sentence on what to do about a model error, or "" when we know nothing better."""
+    if not isinstance(exc, ModelAPIError):
+        return ""
+    code = getattr(exc, "status_code", None)
+    name = getattr(exc, "model_name", "") or "The model"
+    if code == 401:
+        return "The provider refused your API key. Set a new one with /connect."
+    if isinstance(exc, ModelQuotaExceededError) or code == 402:
+        return "Your account has no credit left for this model. Choose a free one with /model free."
+    if code == 429:
+        wait = seconds_until_reset(exc)
+        if wait and wait > MAX_WAIT:
+            at = time.strftime("%H:%M", time.localtime(time.time() + wait))
+            return f"You have used up a limit of this provider. It opens again at {at}. Or choose another model with /model."
+        return f"{name} is getting too many requests. Try again in a minute, or choose another model with /model."
+    if is_down(exc):
+        return f"{name} is not available right now. Choose another model with /model, or try again later."
+    return ""
+
+
+class PatientModel(WrapperModel):
+    """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
+
+    def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None):
+        super().__init__(wrapped)
+        self._emit, self._stand_ins = emit, stand_ins or self._free_models
+        if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
+            self._switch("did not answer a moment ago")
+
+    def _free_models(self) -> list:
+        from swarm.providers import make_model
+        models = []
+        for spec in FREE_MODELS:
+            try:
+                models.append(make_model(spec))
+            except ValueError:                  # no key for it
+                pass
+        return models
+
+    def _switch(self, why: str) -> bool:
+        """Use another free model from now on. Only ever free to free."""
+        old = self.wrapped.model_name
+        if not is_free(old):
+            return False
+        for model in self._stand_ins():
+            name = model.model_name
+            if name != old and is_free(name) and _down_until.get(name, 0) <= time.time():
+                self.wrapped = model
+                self._emit("model_switched", {"from": old, "to": name, "why": why})
+                return True
+        return False
+
+    async def _recover(self, exc: Exception, waits: list[float]) -> bool:
+        """True when the same request should be sent again."""
+        if isinstance(exc, ModelQuotaExceededError) or not isinstance(exc, ModelHTTPError):
+            return False
+        if exc.status_code == 429:
+            asked = seconds_until_reset(exc)
+            if asked is None:
+                wait = BUSY_WAITS[len(waits)] if len(waits) < len(BUSY_WAITS) else None
+            else:
+                wait = asked + random.uniform(0.5, 2.0)         # agents that wait together don't return together
+            if wait is not None and wait <= MAX_WAIT and sum(waits) + wait <= MAX_TOTAL_WAIT:
+                waits.append(wait)
+                self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})
+                await asyncio.sleep(wait)
+                return True
+            if asked is None and self._switch("is overloaded"):
+                waits.clear()
+                return True
+            return False
+        if is_down(exc) and is_free(self.wrapped.model_name):
+            _down_until[self.wrapped.model_name] = time.time() + (DOWN_FOR if exc.status_code == 404 else 60)
+            return self._switch("is not available right now")
+        return False
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        waits: list[float] = []
+        while True:
+            try:
+                return await self.wrapped.request(messages, model_settings, model_request_parameters)
+            except ModelHTTPError as exc:
+                if not await self._recover(exc, waits):
+                    raise
+
+    @asynccontextmanager
+    async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+        waits: list[float] = []
+        while True:
+            opened = self.wrapped.request_stream(messages, model_settings, model_request_parameters, run_context)
+            try:
+                stream = await opened.__aenter__()
+            except ModelHTTPError as exc:
+                if not await self._recover(exc, waits):
+                    raise
+                continue
+            try:                                # from here on text may have been shown: no second try
+                yield stream
+            except BaseException:
+                if not await opened.__aexit__(*sys.exc_info()):
+                    raise
+            else:
+                await opened.__aexit__(None, None, None)
+            return

@@ -205,7 +205,7 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
         checks.append({
             "check": "Execution sandbox",
             "status": "ok" if sb.mode != "off" else "warn",
-            "detail": f"mode={sb.mode}, backend={sb.active_backend}, net={'on' if sb.allow_network else 'off'}",
+            "detail": f"mode={sb.mode}, backend={sb.active_backend}, net={sb.network}",
             "fix": "" if sb.mode != "off" else "Run `/sandbox auto` to re-enable sandboxing",
         })
         pm = runner.permissions

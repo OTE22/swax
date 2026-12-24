@@ -220,7 +220,7 @@ class Headless:
                 if "allow_network" in msg:
                     self.sandbox.allow_network = bool(msg["allow_network"])
                 if "docker_image" in msg:
-                    self.sandbox.docker_image = str(msg["docker_image"])
+                    self.sandbox.docker_image, self.sandbox.image_chosen = str(msg["docker_image"]), True
                 if "mode" in msg:
                     self.sandbox.set_mode(str(msg["mode"]))
                 self.reply(rid, self.sandbox.describe())

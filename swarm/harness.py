@@ -47,6 +47,7 @@ from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
 from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
+from swarm.resilience import PatientModel
 from swarm.security.guardrails import GuardrailEngine
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
@@ -97,7 +98,9 @@ class Harness:
                  include_todos: bool = True, max_steps: int | None = None,
                  max_tool_concurrency: int = 6,
                  permissions: Any = None, guardrails: Any = None,
-                 status_provider: Callable[[], list[str]] | None = None):
+                 status_provider: Callable[[], list[str]] | None = None,
+                 stand_ins: bool = True):
+        """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
@@ -139,6 +142,7 @@ class Harness:
         self.last_hit_limit: bool = False
         self.last_cancelled: bool = False
         self._child_subagents: set[Harness] = set()
+        self._stand_ins = stand_ins
 
     def _emit(self, kind: str, data: dict) -> None:
         if self.listener:
@@ -181,7 +185,8 @@ class Harness:
         output = None
         while prompt is not None:
             output, left = await self._run(prompt)
-            followups = [text for kind, text in left if kind == "followup"]
+            # after /stop nothing queued may start: the user was told it was dropped
+            followups = [] if self.last_cancelled else [text for kind, text in left if kind == "followup"]
             prompt = "\n\n".join(followups) if followups else None
             if prompt:
                 self._emit("delivered", {"kind": "followup", "text": prompt})
@@ -207,7 +212,8 @@ class Harness:
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
             max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
-            async with self.agent.iter(prompt_payload, message_history=self.history, model=self.model,
+            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
+            async with self.agent.iter(prompt_payload, message_history=self.history, model=model,
                                        model_settings={"max_tokens": max_out},
                                        usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
                 run_ref = run
@@ -239,7 +245,8 @@ class Harness:
             if isinstance(output, str) and output.strip():
                 self.last_partial_text = output.strip()
             self._emit("done", {"usage": run.result.usage, "seconds": time.perf_counter() - started,
-                                "steps": step, "model": self.model_name,
+                                "steps": step,          # the one that answered, when another stood in
+                                "model": self.model_name if model.wrapped is self.model else model.model_name,
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
             if self.hooks is not None:
                 await self.hooks.trigger("OnTurnDone", {"steps": step, "model": self.model_name})
@@ -250,20 +257,26 @@ class Harness:
         except UsageLimitExceeded:
             self.last_hit_limit = True
             if run_ref is not None:
-                try:
-                    self.last_usage = run_ref.usage
-                    work = list(run_ref.all_messages())      # keep the work done, so "continue" can go on from it
-                    while work and isinstance(work[-1], ModelResponse) and work[-1].tool_calls:
-                        work.pop()                          # calls that never ran can't be continued from
-                    self.history = work or self.history
-                except Exception:
-                    pass
+                self._keep_work(run_ref)
             self._emit("step_limit", {"max_steps": self.max_steps})
-        except Exception as exc:                        # rate limit, network: the history stays as it was
+        except Exception as exc:                        # rate limit, network
+            if run_ref is not None and step > 1:        # after the first step there is work worth keeping
+                self._keep_work(run_ref)
             self._emit("error", {"exc": exc})
         finally:
             left = self.ce.detach()
         return output, left
+
+    def _keep_work(self, run) -> None:
+        """Keep what a cut-off run did, so "continue" can go on from it."""
+        try:
+            self.last_usage = run.usage
+            work = list(run.all_messages())
+            while work and isinstance(work[-1], ModelResponse) and work[-1].tool_calls:
+                work.pop()                          # calls that never ran can't be continued from
+            self.history = work or self.history
+        except Exception:
+            pass
 
     def _emit_response(self, response, step: int) -> None:
         text = "".join(p.content for p in response.parts if isinstance(p, TextPart)).strip()

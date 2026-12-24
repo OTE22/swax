@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -338,7 +339,9 @@ def scrub_env(env: dict[str, str] | None = None, *, extra_allow: set[str] | None
 
 def _seatbelt_profile(root: Path, allow_network: bool) -> str:
     """macOS sandbox-exec SBPL profile: read system, read/write workspace + /tmp, control network."""
-    esc = str(root.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    def quoted(path) -> str:
+        return str(Path(path).resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    esc, temp = quoted(root), quoted(tempfile.gettempdir())     # a Mac's temp folder is /var/folders/..., not /tmp
     net_rule = "(allow network*)" if allow_network else "(deny network*)"
     return (
         "(version 1)\n"
@@ -346,7 +349,7 @@ def _seatbelt_profile(root: Path, allow_network: bool) -> str:
         "(allow process*)\n"
         "(allow sysctl-read)\n"
         "(allow file-read*)\n"
-        f'(allow file-write* (subpath "{esc}") (subpath "/tmp") (subpath "/private/tmp") (subpath "/dev/null"))\n'
+        f'(allow file-write* (subpath "{esc}") (subpath "/tmp") (subpath "/private/tmp") (subpath "{temp}") (subpath "/dev/null"))\n'
         f"{net_rule}\n"
     )
 

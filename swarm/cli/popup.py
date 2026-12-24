@@ -53,6 +53,8 @@ def _beep() -> None:
 
 
 def _can_use_tk() -> bool:
+    if sys.platform == "darwin":        # macOS ends the whole program when a window opens outside the main
+        return False                    # thread, and the main thread belongs to the prompt: ask in the chat
     try:
         import tkinter as tk
         root = tk.Tk()

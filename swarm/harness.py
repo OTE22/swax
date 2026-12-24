@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import UsageLimits
 
+from swarm import late_model
 from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
@@ -213,6 +214,7 @@ class Harness:
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
             max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
+            await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
             model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
             async with self.agent.iter(prompt_payload, message_history=self.history, model=model,
                                        model_settings={"max_tokens": max_out},

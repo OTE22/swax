@@ -89,7 +89,8 @@ def _save_disk_cache(cache: dict[str, dict]) -> None:
         p = _disk_cache_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        # default=str: YAML turns `date_added: 2026-01-31` into a date, which JSON does not know
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, default=str), encoding="utf-8")
         tmp.replace(p)
     except Exception:
         pass

@@ -17,11 +17,13 @@ import os
 import re
 import sys
 import time
+from typing import TYPE_CHECKING
 
 from swarm.cli import gui as ui
-from swarm.cli.runner import Runner
 from swarm.context import scratch, skills
-from swarm.harness import MODELS
+
+if TYPE_CHECKING:
+    from swarm.cli.runner import Runner         # loads Pydantic AI (seconds): main() imports it when it is needed
 
 IDLE, BUSY, ANY = "idle", "busy", "any"   # when a command may be used
 runner: Runner | None = None
@@ -2418,6 +2420,24 @@ def _utf8_output() -> None:
                 pass
 
 
+def _start_runner(model, **options) -> Runner:
+    """Load the agent. Says so on a terminal, because it takes a few seconds."""
+    import gc
+    if ui.INTERACTIVE:
+        sys.stdout.write("Starting swax...")
+        sys.stdout.flush()
+    gc.disable()                                # it would search thousands of new classes for garbage, again and again
+    try:
+        from swarm.cli.runner import Runner
+        return Runner(model, **options)
+    finally:
+        gc.enable()
+        gc.freeze()                             # what is loaded now stays: later searches skip it
+        if ui.INTERACTIVE:
+            sys.stdout.write("\r" + " " * 16 + "\r")   # spaces: an old console shows escape codes as text
+            sys.stdout.flush()
+
+
 def main(argv=None):
     global runner
     _utf8_output()
@@ -2511,8 +2531,8 @@ def main(argv=None):
         else:
             ui.error(f"No API key configured for `{chosen_model}`. Run `swax --setup` to choose a provider/model and paste your API key.")
             sys.exit(1)
-    runner = Runner(chosen_model, swarm=args.swarm, sandbox_mode=args.sandbox,
-                    permission_mode=perm_mode, guardrail_profile=args.guardrails)
+    runner = _start_runner(chosen_model, swarm=args.swarm, sandbox_mode=args.sandbox,
+                           permission_mode=perm_mode, guardrail_profile=args.guardrails)
     try:
         net_warn = None
         resume_note = None
@@ -2565,7 +2585,12 @@ def main(argv=None):
             ui.warn(net_warn)
         if ui.INTERACTIVE and not args.net:
             runner.net_autostart()
-        main_interactive() if ui.INTERACTIVE else main_piped()
+        if ui.INTERACTIVE:
+            from swarm import late_model
+            late_model.warm_up(runner.harness.own_model)
+            main_interactive()
+        else:
+            main_piped()
     finally:
         if busy():
             runner.send("stop")

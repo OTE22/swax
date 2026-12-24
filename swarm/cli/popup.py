@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from swarm.net.node import (
@@ -278,8 +279,12 @@ class DesktopConfirmHandler:
     def __init__(self, hub: "Hub", *, allow_gui: bool = True):
         self.hub = hub
         self._lock = asyncio.Lock()
-        self._gui_ok = allow_gui and _can_use_tk()
+        self._allow_gui = allow_gui
         self.fallback = QueueConfirmHandler(hub)
+
+    @cached_property
+    def _gui_ok(self) -> bool:                  # opens a hidden window: checked at the first question, not at start
+        return self._allow_gui and _can_use_tk()
 
     @property
     def uses_popup(self) -> bool:
@@ -419,8 +424,12 @@ class DesktopPermissionPrompter:
 
         self.hub = hub
         self._lock = asyncio.Lock()
-        self._gui_ok = allow_gui and _can_use_tk()
+        self._allow_gui = allow_gui
         self.fallback = QueuePermissionPrompter(hub)
+
+    @cached_property
+    def _gui_ok(self) -> bool:                  # opens a hidden window: checked at the first question, not at start
+        return self._allow_gui and _can_use_tk()
 
     @property
     def uses_popup(self) -> bool:

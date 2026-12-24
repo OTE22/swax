@@ -116,7 +116,7 @@ def _key(provider: str, *names: str) -> str:
 
 
 def make_model(spec: str):
-    from pydantic_ai.models.openai import OpenAIChatModel
+    """The model for a spec. A missing key is reported here; the openai library is loaded later (late_model.py)."""
     from swarm.auth import apply_saved_auth_to_env
 
     load_dotenv()
@@ -125,33 +125,33 @@ def make_model(spec: str):
     if provider == "test":
         from pydantic_ai.models.test import TestModel
         return TestModel(call_tools=[], custom_output_text=model)
-    client = pooled_http_client()
-    extra = {"http_client": client} if client is not None else {}
     if provider == "openrouter":
-        from pydantic_ai.providers.openrouter import OpenRouterProvider
-        return OpenAIChatModel(model, provider=OpenRouterProvider(
-            api_key=_key(provider, "OPENROUTER_API_KEY", "API_KEY"),
-            app_title="swax",
-            **extra))
-    if provider == "openai":
-        from pydantic_ai.providers.openai import OpenAIProvider
-        return OpenAIChatModel(model, provider=OpenAIProvider(
-            api_key=_key(provider, "OPENAI_API_KEY"),
-            base_url=os.environ.get("OPENAI_BASE_URL"),
-            **extra))
-    if provider == "ollama":
-        from pydantic_ai.providers.ollama import OllamaProvider
-        return OpenAIChatModel(model, provider=OllamaProvider(
-            base_url=os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL),
-            **extra))
-    if provider == "compat":
-        from pydantic_ai.providers.openai import OpenAIProvider
-        return OpenAIChatModel(model, provider=OpenAIProvider(
-            base_url=_key(provider, "BASE_URL"),
-            api_key=_key(provider, "API_KEY"),
-            **extra))
-    from pydantic_ai.models import infer_model
-    try:
-        return infer_model(f"{provider}:{model}")
-    except ImportError as exc:
-        raise ValueError(f"provider {provider!r} needs its extra: uv add 'pydantic-ai-slim[{provider}]'") from exc
+        options = {"api_key": _key(provider, "OPENROUTER_API_KEY", "API_KEY"), "app_title": "swax"}
+    elif provider == "openai":
+        options = {"api_key": _key(provider, "OPENAI_API_KEY"), "base_url": os.environ.get("OPENAI_BASE_URL")}
+    elif provider == "ollama":
+        options = {"base_url": os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL)}
+    elif provider == "compat":
+        options = {"base_url": _key(provider, "BASE_URL"), "api_key": _key(provider, "API_KEY")}
+    else:
+        from pydantic_ai.models import infer_model
+        try:
+            return infer_model(f"{provider}:{model}")
+        except ImportError as exc:
+            raise ValueError(f"provider {provider!r} needs its extra: uv add 'pydantic-ai-slim[{provider}]'") from exc
+    client = pooled_http_client()               # now, as it belongs to the running event loop
+    if client is not None:
+        options["http_client"] = client
+
+    def build():
+        from pydantic_ai.models.openai import OpenAIChatModel
+        if provider == "openrouter":
+            from pydantic_ai.providers.openrouter import OpenRouterProvider as Provider
+        elif provider == "ollama":
+            from pydantic_ai.providers.ollama import OllamaProvider as Provider
+        else:
+            from pydantic_ai.providers.openai import OpenAIProvider as Provider
+        return OpenAIChatModel(model, provider=Provider(**options))
+
+    from swarm.late_model import LateModel, openai_loaded
+    return build() if client is None or openai_loaded() else LateModel(model, build)

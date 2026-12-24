@@ -10,12 +10,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from swarm import workspace
+from swarm.security.sandbox import SandboxUnavailable, scrub_env
 from swarm.tools import local as _local
 
 _PYTEST_HEADER_RE = re.compile(r"^_{3,}\s+(.+?)\s+_{3,}$")
@@ -23,7 +25,7 @@ _PYTEST_LOC_RE = re.compile(r"^([^\s:]+\.py):(\d+):(?:\s+in\s+(\S+))?")
 _PYTEST_SUMMARY_RE = re.compile(r"={3,}\s+(.+?in\s+[\d.]+s.*?)\s+={3,}")
 
 
-def detect_test_runner(root: Path, *, which_fn=shutil.which) -> tuple[str, list[str]]:
+def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = True) -> tuple[str, list[str]]:
     """Detect the best test runner for `root`. Returns `(kind, base_cmd)`."""
     root = Path(root).resolve()
 
@@ -34,7 +36,7 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which) -> tuple[str, list[
         root / "venv" / "Scripts" / "pytest.exe",
         root / "venv" / "bin" / "pytest",
     ]
-    for cand in venv_candidates:
+    for cand in venv_candidates if use_venv else ():
         if cand.is_file():
             return "pytest", [str(cand)]
 
@@ -178,6 +180,19 @@ def format_pytest_digest(output: str, *, runner_cmd: str, exit_code: int) -> str
     return "\n".join(parts).strip()
 
 
+def _where(sandbox) -> tuple[bool, bool]:
+    """(run inside the sandbox?, does it have other programs than this PC?)
+
+    A sandbox chosen by name, or a container, holds for tests as it does for the shell tools. The one `auto` picks
+    from the system stays out of the way here: test runners need their caches and often a local port.
+    """
+    if sandbox is None:
+        return False, False
+    sandbox._ensure_docker_probed()
+    elsewhere = sandbox.in_container or sandbox.mode in ("docker", "gvisor", "microvm")
+    return elsewhere or sandbox.mode in ("bubblewrap", "seatbelt"), elsewhere
+
+
 def run_tests(
     target: str = "",
     *,
@@ -190,7 +205,11 @@ def run_tests(
     ws = workspace.current()
     if target.strip().startswith("-"):
         return "Error: `target` is a test file, folder or test id, not an option. Use bash for other options."
-    kind, base_cmd = detect_test_runner(ws.root)
+    boxed, elsewhere = _where(ws.sandbox)
+    if elsewhere:       # this PC's .venv does not work there, and uv would want to download one
+        kind, base_cmd = detect_test_runner(ws.root, use_venv=False, which_fn=lambda n: None if n in ("uv", "pytest") else n)
+    else:
+        kind, base_cmd = detect_test_runner(ws.root)
     cmd = list(base_cmd)
 
     if kind == "pytest":
@@ -207,35 +226,50 @@ def run_tests(
         cmd.append(target.strip())
 
     cmd_str = " ".join(cmd)
-    env = dict(os.environ)
-    env.setdefault("PYTHONUTF8", "1")
     # No .pyc: an edit made within the same second that keeps the file size would otherwise
     # be hidden behind the bytecode cached by the previous run.
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    if ws.sandbox is not None:
-        from swarm.security.sandbox import scrub_env
+    extra = {"PYTHONUTF8": os.environ.get("PYTHONUTF8", "1"), "PYTHONDONTWRITEBYTECODE": "1"}
+    args: Any = cmd
+    env = dict(os.environ) | extra
+    if boxed:
+        try:
+            prep = ws.sandbox.prepare(shlex.join(["env", *(f"{k}={v}" for k, v in extra.items()), *cmd]), ws.root)
+        except SandboxUnavailable as exc:
+            return f"Error: {exc}"
+        args, env = prep.args, prep.env
+    elif ws.sandbox is not None:
         env = scrub_env(env)
 
+    ws.killed = False
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(ws.root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(5, int(timeout)),
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        return f"[run_tests · TIMEOUT after {timeout}s] cmd: {cmd_str}\nNarrow with `target='tests/test_x.py'` or `fail_fast=True`."
+        proc = subprocess.Popen(args, cwd=str(ws.root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError as exc:
         return f"Error: test runner not found ({exc}). Command was: {cmd_str}"
     except Exception as exc:
         return f"Error running tests ({type(exc).__name__}: {exc})"
+    job = _local._make_win_job(proc)
+    ws.proc = proc                              # so /stop can end it
+    try:
+        out, err = proc.communicate(timeout=max(5, int(timeout)))
+    except subprocess.TimeoutExpired:
+        _local._kill_tree(proc, job=job)        # the tests too, not only the `uv` or `npm` that started them
+        job = None
+        return f"[run_tests · TIMEOUT after {timeout}s] cmd: {cmd_str}\nNarrow with `target='tests/test_x.py'` or `fail_fast=True`."
+    finally:
+        ws.proc = None
+        if job:
+            _local._close_win_job(job)
 
-    combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    combined = ((out or "") + ("\n" + err if err else "")).strip()
+    if ws.killed:
+        return f"[run_tests · STOPPED by the user] cmd: {cmd_str}\n" + "\n".join(combined.splitlines()[-20:])
+    if elsewhere and proc.returncode and ("No module named pytest" in combined or proc.returncode in (126, 127)):
+        return (f"Error: the tests did not run. The {ws.sandbox.active_backend} sandbox"
+                + (f" uses the image {ws.sandbox.docker_image}, which" if ws.sandbox.in_container else "")
+                + f" has no test runner for this project ({cmd_str}). Don't try to install it there: ask the user to run "
+                  "/sandbox os to test on this PC, or /sandbox image <an image with the project's packages>.\n"
+                + "\n".join(combined.splitlines()[-5:]))
     if kind == "pytest":
         return format_pytest_digest(combined, runner_cmd=cmd_str, exit_code=proc.returncode)
 

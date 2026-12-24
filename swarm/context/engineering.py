@@ -866,7 +866,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 if hr.blocked:
                     self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
                     return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
-        if call.tool_name in ("bash", "powershell", "bash_background"):
+        if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name not in ("bash", "powershell"):

@@ -239,6 +239,9 @@ def run_tests(
         args, env = prep.args, prep.env
     elif ws.sandbox is not None:
         env = scrub_env(env)
+    note = ""
+    if not elsewhere:
+        env, note = _local._with_pytest_room(env)
 
     ws.killed = False
     try:
@@ -271,7 +274,8 @@ def run_tests(
                   "/sandbox os to test on this PC, or /sandbox image <an image with the project's packages>.\n"
                 + "\n".join(combined.splitlines()[-5:]))
     if kind == "pytest":
-        return format_pytest_digest(combined, runner_cmd=cmd_str, exit_code=proc.returncode)
+        digest = format_pytest_digest(combined, runner_cmd=cmd_str, exit_code=proc.returncode)
+        return f"{digest}\n[{note}]" if note else digest
 
     status = "PASS" if proc.returncode == 0 else f"FAIL (exit {proc.returncode})"
     tail = "\n".join(combined.splitlines()[-60:])

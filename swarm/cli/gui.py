@@ -775,6 +775,8 @@ def _tool_body(name, args, result, verbose):
             badge = _badge("stopped", "yellow")
         elif re.search(r"(^|\n)Command timed out after \d+s: [^\n]*$", output):
             failed, badge = True, _badge("timeout", "red")
+        elif output.startswith("Error: nothing was run"):
+            badge = _badge("not run", "yellow")
         else:
             badge = _badge("exit 0", "green")
         cmd_str = args.get("command", "") if name == "bash" else args.get("script") or args.get("command", "")

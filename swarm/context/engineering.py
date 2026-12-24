@@ -844,6 +844,13 @@ class ContextEngineering(AbstractCapability[Any]):
         if skip:
             self._emit("skipped", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return SKIPPED
+        if call.tool_name in ("bash", "powershell", "bash_background"):
+            box = workspace.current().sandbox
+            elsewhere = "" if box is not None and box.mode in ("docker", "gvisor", "microvm") else machine.right_terminal(
+                call.tool_name, str(args.get("script") or args.get("command") or ""), str(args.get("shell") or "auto"))
+            if elsewhere:                       # before the user is asked about a command that can't work
+                self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+                return f"Error: nothing was run. {elsewhere}"
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
                 call.tool_name, args, workspace.current().root)

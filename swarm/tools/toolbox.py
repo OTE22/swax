@@ -72,7 +72,8 @@ def bash(command: str, timeout: int = 180, shell: Literal["auto", "bash", "cmd"]
 
 
 def powershell(script: str = "", timeout: int = 180, command: str = "") -> str:
-    """Run a PowerShell script with UTF-8 output (prefer over bash for complex Windows pipelines/JSON).
+    """Run a PowerShell script with UTF-8 output: for Windows itself (services, registry, permissions, processes, .ps1).
+    Use `bash` for git, tests, builds and Unix-style commands.
 
     Args:
         script: PowerShell script or command to execute.

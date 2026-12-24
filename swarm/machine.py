@@ -1,7 +1,9 @@
 """What this PC has: terminals, programs and Docker, so the agent picks the right one the first time.
 
     facts()               one block for the system prompt: terminals and programs, found once per run
+    right_terminal()      before a command runs: is it written for another terminal than the one it was given to?
     wrong_shell_hint()    a command failed because it was written for another terminal: which one to use
+    pytest_room()         pytest's own temp folder is locked: another one for it
     suggest_image()       a container image that suits the project
     start_docker()        start Docker; only ever called after the user said yes
     offer_docker()        the agent needs the Docker sandbox and Docker is off: ask the user, start it, wait
@@ -15,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -85,8 +88,18 @@ def facts() -> str:
     if not any("PowerShell" in line for line in lines):
         lines.append("  - PowerShell is not installed: don't use the `powershell` tool")
     return ("- Terminals on this PC (in a container sandbox only the container's own programs exist):\n" + "\n".join(lines)
+            + which_one()
             + f"\n- Programs on this PC: {', '.join(have) or 'none of the usual ones'}."
             + (f" Not installed: {', '.join(missing)}." if missing else ""))
+
+
+def which_one() -> str:
+    """The rule for choosing, when there is a choice."""
+    if os.name != "nt" or not (shutil.which("pwsh") or shutil.which("powershell")):
+        return ""
+    return ("\n- Which one: `bash` for git, uv, python, node, tests, builds, and anything with && or grep, head, tail. `powershell` "
+            "for Windows itself: services, processes, the registry, permissions (Get-Acl), $env:NAME, .ps1 files, objects "
+            "passed through a pipe. Write each command in the language of the tool you give it to.")
 
 
 # --------------------------------------------------------------- wrong terminal ---
@@ -101,6 +114,49 @@ _NOT_FOUND = (
     re.compile(r"(?m)^\S*sh: \d+: ([\w.+-]+): not found\s*$"),                                   # sh on Debian, Ubuntu
     re.compile(r"The term '([^'\n]+)' is not\s+recognized"),                                     # PowerShell
 )
+
+
+_VERBS = ("Add|Clear|Compare|Compress|Convert|ConvertFrom|ConvertTo|Copy|Disable|Enable|Expand|Export|Find|ForEach|Format|Get|Group|"
+          "Import|Install|Invoke|Join|Measure|Move|New|Out|Pop|Push|Read|Register|Remove|Rename|Resolve|Restart|Resume|Select|Set|"
+          "Show|Sort|Split|Start|Stop|Suspend|Tee|Test|Uninstall|Unregister|Update|Wait|Where|Write")
+_PS_COMMAND = re.compile(rf"(?:{_VERBS})-[A-Z][A-Za-z]+")
+_QUOTED = re.compile(r"@'.*?\n'@|@\".*?\n\"@|'[^']*'|\"(?:[^\"\\]|\\.)*\"", re.S)
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?(?:\n\s*\2(?=\s|$)|\Z)", re.S)
+_NOT_IN_POWERSHELL = {"grep", "sed", "awk", "head", "tail", "wc", "touch", "which", "xargs", "chmod", "uname", "export", "source"}
+
+
+def _first_words(code: str) -> list[str]:
+    """The name of each command in a line of commands."""
+    parts = re.split(r"[;|&\n(){}]+", code)
+    return [words[0] for part in parts if (words := part.split()) and words[1:2] != ["="]]
+
+
+def right_terminal(tool: str, command: str, shell: str = "auto") -> str:
+    """Why `command` belongs in another terminal than `tool`, or "" to run it. Asked before anything runs.
+
+    Only what surely fails is stopped. Text in quotes is left out: `git commit -m "Get-Item && x"` is fine anywhere.
+    """
+    if os.name != "nt" or not (shutil.which("pwsh") or shutil.which("powershell")):
+        return ""                               # one terminal: nothing to choose
+    code = _QUOTED.sub("''", command if tool == "powershell" else _HEREDOC.sub(r"<<\2\3", command))
+    code = re.sub(r"(?m)(^|\s)#.*$", r"\1", code)
+    names = _first_words(code)
+    if tool != "powershell":
+        name = next((n for n in names if _PS_COMMAND.fullmatch(n) and not shutil.which(n)), "")
+        if not name and re.search(r"(?:^|[;\n])\s*&\s+\S", code):
+            name = "`& program`"
+        if not name and shell != "cmd" and (m := re.search(r"\$env:\w+", code)):
+            name = m[0]
+        return f"{name} is PowerShell. Send this to the `powershell` tool." if name else ""
+    if "Git Bash" not in terminals():
+        return ""
+    why = next((n for n in names if n in _NOT_IN_POWERSHELL and not shutil.which(n)
+                and not re.search(rf"\bfunction\s+{n}\b|\b(?:Set|New)-Alias\b.*\b{n}\b", code)), "")
+    if not why and not shutil.which("pwsh") and (m := re.search(r"&&|\|\|", code)):
+        why = m[0]
+    if not why and (m := re.search(r"\d?>\s*/dev/null|<<-?\s*(?=\w|'')|\bif\s+\[\[?\s|\bfor\s+\w+\s+in\s|\brm\s+-(?:rf|fr)\b", code)):
+        why = m[0].strip()
+    return f"`{why}` does not work in this PowerShell. Send this to the `bash` tool, or write it in PowerShell." if why else ""
 
 
 def wrong_shell_hint(ran: str, output: str) -> str:
@@ -125,6 +181,43 @@ def wrong_shell_hint(ran: str, output: str) -> str:
     if re.fullmatch(r"[\w.+-]+", name) and not find_program(name):
         return f"{name} is not installed on this PC, or not on its PATH. Another terminal won't have it either."
     return ""
+
+
+# ------------------------------------------------------------- pytest's temp folder ---
+
+def pytest_room() -> tuple[dict[str, str], str]:
+    """({variable for pytest: another folder}, what to tell) when pytest's own temp folder is locked, else ({}, "").
+
+    Tests that once ran as administrator leave a folder only administrators can open. From then on every test that
+    asks for a temp folder fails with "Access is denied", and no change to the code can help.
+    """
+    if os.environ.get("PYTEST_DEBUG_TEMPROOT"):
+        return {}, ""                           # the user has chosen one
+    import getpass
+    try:
+        user = getpass.getuser()
+    except Exception:                           # what pytest does too
+        user = "unknown"
+    temp = Path(tempfile.gettempdir())
+    folder = temp / f"pytest-of-{user}"
+    try:
+        with os.scandir(folder):
+            return {}, ""
+    except PermissionError:
+        pass
+    except OSError:                             # not there yet: pytest makes it
+        return {}, ""
+    other = temp / f"swax-pytest-{user}"
+    try:
+        other.mkdir(exist_ok=True)
+        with os.scandir(other):
+            pass
+    except OSError:
+        return {}, ""
+    return {"PYTEST_DEBUG_TEMPROOT": str(other)}, (
+        f"This account can't open pytest's temp folder {folder}, probably because tests once ran as administrator. That is not "
+        f"a bug in the project: don't change code for it. swax let pytest use {other} instead. To repair it, the user can "
+        "delete the locked folder from a terminal run as administrator.")
 
 
 # -------------------------------------------------------------- container image ---

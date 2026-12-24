@@ -31,3 +31,6 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# a test that hangs: show where every thread is stuck, then stop
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true

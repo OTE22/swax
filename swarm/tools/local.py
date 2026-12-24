@@ -164,8 +164,27 @@ def _read_lines(stream, partial: list[str]):
         yield rest.rstrip("\r")
 
 
+_told_about_pytest = False
+
+
+def _with_pytest_room(env: dict[str, str] | None) -> tuple[dict[str, str] | None, str]:
+    """(environment for a child process, note): another temp folder for pytest when its own is locked."""
+    extra, note = machine.pytest_room()
+    return ({**(os.environ if env is None else env), **extra} if extra else env), note
+
+
 def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
                     env: dict[str, str] | None = None) -> str:
+    global _told_about_pytest
+    env, note = _with_pytest_room(env)
+    output = _run_and_wait(popen_args, shell=shell, timeout=timeout, label=label, env=env)
+    if note and not _told_about_pytest and "pytest" in label:
+        _told_about_pytest = True               # once is enough
+        return _add_note(output, note)
+    return output
+
+
+def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env: dict[str, str] | None) -> str:
     ws = workspace.current()
     ws.killed = False
     started = time.time()
@@ -497,6 +516,7 @@ def bash_background(command: str, name: str = "") -> str:
         popen_args, use_shell, env = command, True, None
     if use_shell and _wants_git_bash(command) and (git_bash := _find_git_bash()):
         popen_args, use_shell = [git_bash, "-c", command], False
+    env, _ = _with_pytest_room(env)
     proc = subprocess.Popen(
         popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.PIPE, cwd=ws.root, env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,

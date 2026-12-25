@@ -19,7 +19,7 @@
     agent: 'M8 1.500l2.600 1.500v3L8 7.500 5.400 6V3zM4.900 7.700l2.600 1.500v3l-2.600 1.500-2.600-1.500v-3zM11.100 7.700l2.600 1.500v3l-2.600 1.500-2.600-1.500v-3z', other: 'M8 5.500a2.500 2.500 0 100 5 2.500 2.500 0 000-5z',
     chev: 'M6 3.500L10.500 8 6 12.500', down: 'M3.500 6L8 10.500 12.500 6', check: 'M3 8.500l3.300 3.300L13 5', x: 'M4 4l8 8M12 4l-8 8', copy: 'M5.500 5.500h8v8h-8zM3.500 10.500h-1v-8h8v1', insert: 'M8 2v8M4.800 7L8 10.200 11.200 7M2.500 13.500h11',
     steer: 'M3 2.500v4.300a3 3 0 003 3h7.200M10 6.600l3.200 3.200L10 13', up: 'M8 13V3.500M3.800 7.500L8 3.300l4.200 4.200', stop: 'M4.500 4.500h7v7h-7z', undo: 'M5.500 3L2.500 6l3 3M2.500 6h7a4 4 0 010 8H6', code: 'M5.500 4.500L2 8l3.500 3.500M10.500 4.500L14 8l-3.500 3.500', image: 'M2 3h12v10H2zM2 11l3.500-3.500L9 11l2-2 3 3M10.500 6h.01',
-    clock: 'M8 1.800a6.200 6.200 0 100 12.400A6.200 6.200 0 008 1.800zM8 4.500V8l2.500 1.500', files: 'M5 1.800h5.500l2.500 2.500v7H5zM3 4.500v9.700h7.500', warn: 'M8 2L1.500 13.500h13zM8 6.500v3.300M8 11.700v.01', list: 'M6 4h8M6 8h8M6 12h8M2.500 4h.01M2.500 8h.01M2.500 12h.01', plus: 'M8 3v10M3 8h10', circle: 'M8 3a5 5 0 100 10A5 5 0 008 3z', shield: 'M8 1.700l5 1.800v4c0 3.400-2.200 5.700-5 6.800-2.800-1.100-5-3.400-5-6.800v-4z', chip: 'M4 4h8v8H4zM6.500 1.500V4M9.500 1.500V4M6.500 12v2.500M9.500 12v2.500M1.500 6.500H4M1.500 9.500H4M12 6.500h2.500M12 9.500h2.500', fold: 'M8 1.500v4M5.800 3.500L8 5.700l2.200-2.200M8 14.500v-4M5.800 12.500L8 10.300l2.200 2.200M2 8h12',
+    right: 'M3 8h10M9 4l4 4-4 4', effort: 'M2.800 12.200a6.200 6.200 0 1110.400 0M8 9.300l2.800-3.300M8 9.300v.01', clock: 'M8 1.800a6.200 6.200 0 100 12.400A6.200 6.200 0 008 1.800zM8 4.500V8l2.500 1.500', files: 'M5 1.800h5.500l2.500 2.500v7H5zM3 4.500v9.700h7.500', warn: 'M8 2L1.500 13.500h13zM8 6.500v3.300M8 11.700v.01', list: 'M6 4h8M6 8h8M6 12h8M2.500 4h.01M2.500 8h.01M2.500 12h.01', plus: 'M8 3v10M3 8h10', circle: 'M8 3a5 5 0 100 10A5 5 0 008 3z', shield: 'M8 1.700l5 1.800v4c0 3.400-2.200 5.700-5 6.800-2.800-1.100-5-3.400-5-6.800v-4z', chip: 'M4 4h8v8H4zM6.500 1.500V4M9.500 1.500V4M6.500 12v2.500M9.500 12v2.500M1.500 6.500H4M1.500 9.500H4M12 6.500h2.500M12 9.500h2.500', fold: 'M8 1.500v4M5.800 3.500L8 5.700l2.200-2.200M8 14.500v-4M5.800 12.500L8 10.300l2.200 2.200M2 8h12',
   };
   const SVG = 'http://www.w3.org/2000/svg';
   function svg(attrs, ...paths) {
@@ -108,20 +108,21 @@
   const banner = el('div'), scroll = el('div.scroll', { tabIndex: -1 }), feed = el('div.feed', { role: 'log', 'aria-label': 'Conversation' }), hello = el('div.hello');
   const dock = el('div.dock'), strips = el('div.strips'), askBox = el('div');
   const jump = el('button.jump', { title: 'Jump to the latest', 'aria-label': 'Jump to the latest', hidden: true, onclick: () => { stick = true; toEnd(); } }, icon('down'));
-  const chips = el('div.chips');
+  const chips = el('div.chips'), maskBox = el('div.maskbox', { hidden: true });
   const input = el('textarea', { rows: 1, dir: 'auto', placeholder: 'Ask swax to build, fix or explain…', 'aria-label': 'Message to swax' });
   const addButton = el('button.pick.addpick', { 'aria-label': 'Add to your message', 'aria-haspopup': 'true', onclick: () => addMenu() }, icon('plus'));
   const modeButton = el('button.pick.mode', { onclick: () => modesMenu() });
   const modelButton = el('button.pick', { onclick: () => modelsMenu() });
+  const effortButton = el('button.pick.effortpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => effortMenu() });
   const computerButton = el('button.pick.maskpick', { hidden: true, onclick: () => send('computer') });
-  const maskButton = el('button.pick.maskpick', { hidden: true, onclick: () => send('mask') });
+  const maskButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => maskMenu() });
   const netButton = el('button.pick.netpick', { hidden: true, onclick: () => window.SwaxUI.network() });
   const voiceButton = el('button.pick.maskpick.voicepick', { hidden: true, 'aria-label': 'Speak' });
   const cacheButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => cacheMenu() });
   const usageButton = el('button.pick.usage', { onclick: () => usageMenu() });
   const go = el('button.go', { onclick: () => (chat() && chat().busy && !hasDraft() ? send('stop') : submit()) });
-  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, modeButton, modelButton, el('div.gapper'), computerButton, maskButton, netButton, cacheButton, usageButton, go));
-  dock.append(jump, strips, askBox, composer);
+  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, modeButton, modelButton, effortButton, el('div.gapper'), computerButton, maskButton, netButton, cacheButton, usageButton, go));
+  dock.append(jump, strips, askBox, maskBox, composer);
   $app.append(banner, scroll, dock);
   scroll.append(hello);
 
@@ -236,12 +237,12 @@
     multi_edit: ['Edited', 'Editing', (i) => base(i.path)], delete_path: ['Deleted', 'Deleting', (i) => base(i.path)], move_path: ['Moved', 'Moving', (i) => `${base(i.src)} → ${i.dst}`],
     bash: ['Ran', 'Running', (i) => i.command], powershell: ['Ran', 'Running', (i) => i.script], bash_background: ['Started', 'Starting', (i) => i.command], run_tests: ['Ran tests', 'Running tests', (i) => i.target],
     list_dir: ['Listed', 'Listing', (i) => (i.path && i.path !== '.' ? i.path : 'this folder')], glob: ['Found files', 'Finding files', (i) => i.pattern], grep: ['Searched', 'Searching', (i) => i.pattern], file_info: ['Checked', 'Checking', (i) => base(i.path)],
-    task: ['Asked a helper', 'A helper is working', (i) => i.description], http_request: ['Fetched', 'Fetching', (i) => i.url], web_search: ['Searched the web', 'Searching the web', (i) => i.query], web_fetch: ['Fetched', 'Fetching', (i) => i.url],
+    ask_user: ['Asked you:', 'Asking you:', (i) => i.question], task: ['Asked a helper', 'A helper is working', (i) => i.description], http_request: ['Fetched', 'Fetching', (i) => i.url], web_search: ['Searched the web', 'Searching the web', (i) => i.query], web_fetch: ['Fetched', 'Fetching', (i) => i.url],
     git_status: ['Checked git status', 'Checking git status', () => ''], git_diff: ['Looked at the changes', 'Looking at the changes', () => ''], git_log: ['Read the git log', 'Reading the git log', () => ''], read_skill: ['Read a skill', 'Reading a skill', (i) => i.name],
   };
   // a step in one of the user's apps comes in plain words: Click “Send” in Mail
   const STEPS = [['Look at', 'Looked at', 'Looking at'], ['List', 'Listed', 'Listing'], ['Click', 'Clicked', 'Clicking'], ['Right-click', 'Right-clicked', 'Right-clicking'], ['Double-click', 'Double-clicked', 'Double-clicking'],
-    ['Type', 'Typed', 'Typing'], ['Press', 'Pressed', 'Pressing'], ['Scroll', 'Scrolled', 'Scrolling'], ['Open', 'Opened', 'Opening']];
+    ['Type', 'Typed', 'Typing'], ['Press', 'Pressed', 'Pressing'], ['Scroll', 'Scrolled', 'Scrolling'], ['Wait for', 'Waited for', 'Waiting for'], ['Open', 'Opened', 'Opening']];
   function label(e) {
     if (/^computer_/.test(e.tool)) {
       const said = e.step || e.title || '', s = STEPS.find((x) => said.startsWith(`${x[0]} `));
@@ -305,6 +306,7 @@
       case 'answered': asks.delete(e.key); showAsk(); break;
       case 'cmd': case 'cmdout': case 'cmdstat': case 'cmdend': command(e); break;
       case 'note': put(el('div.note', null, e.text)); break;
+      case 'mask': put(el('div.note.masknote', null, icon('masked'), el('span', null, `Hidden from the model: ${L.maskKinds(e.kinds)}`), el('button.linkish', { onclick: () => window.SwaxUI.masking('chat') }, 'See how'))); break;
       case 'error': put(el('div.error', { role: 'alert' }, el('b', null, 'swax hit a problem'), e.text,
         el('div.acts', null, e.key && el('button.btn', { onclick: () => send('setup') }, 'Set up API key'), e.mask
           ? el('button.btn', { onclick: () => send('mask', { on: false }) }, 'Turn masking off') : el('button.btn', { onclick: () => modelsMenu() }, 'Choose another model')))); break;
@@ -388,6 +390,10 @@
       return;
     }
     const text = L.plainOutput(e.text || '').trim();
+    if (s.e.tool === 'ask_user' && !failed) {
+      const own = text.startsWith('The user answered: ') ? text.slice(19) : text.startsWith('The user skipped') ? 'Skipped' : text;
+      s.body.replaceChildren(el('div.answer', { dir: 'auto' }, own)); s.side.replaceChildren(); s.toggle(true); return;
+    }
     if (command) { shell(s); s.res.textContent = text; s.pre.scrollTop = 0; } else if (text) {
       s.fill = () => { s.fill = null; s.body.replaceChildren(s.e.tool === 'task' ? el('div.md', null, L.markdown(text).map(fromTree)) : el('pre.out', { tabIndex: 0 }, el('span.res', null, text))); };
     } else s.row.disabled = true;
@@ -413,12 +419,30 @@
 
   // ----------------------------------------------------------- permission ---
 
+  /** The question of the model that waits for an answer, if one is next. What is typed in the message box is the answer then. */
+  const openQuestion = () => { const [q] = asks.values(); return q && q.ask ? q : null; };
+  function questionCard(q) {
+    const answer = (option) => { send('answer', { key: q.key, option }); input.focus(); };
+    const card = el('div.ask.question', { tabIndex: -1, role: 'dialog', 'aria-label': q.question },
+      el('h3', null, el('span', { dir: 'auto' }, q.question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
+      el('div.choices', null, q.options.map((o, i) => el('button.choice', { dir: 'auto', onclick: () => answer(o.id) }, el('kbd', null, String(i + 1)), el('span', null, o.name)))),
+      el('div.rule', null, q.options.length ? 'Or write your own answer below.' : 'Write your answer below.', el('button.btn', { title: 'swax goes on without your answer', onclick: () => answer('') }, 'Skip')));
+    card.addEventListener('keydown', (ev) => {
+      const o = q.options[Number(ev.key) - 1];
+      if (o && !ev.ctrlKey && !ev.altKey && !ev.metaKey) { ev.preventDefault(); answer(o.id); }
+    });
+    if (!hasDraft() && document.hasFocus()) setTimeout(() => (q.options.length ? card : input).focus());
+    return card;
+  }
+
   function showAsk() {
     const [q] = asks.values();
     if ((askBox.dataset.key || '') === (q ? q.key : '') && askBox.childElementCount === (q ? 1 : 0)) return;
     askBox.dataset.key = q ? q.key : '';
     askBox.replaceChildren();
+    drawGo();
     if (!q) return;
+    if (q.ask) { askBox.append(questionCard(q)); return; }
     const command = commandOf(q.input), d = q.diffs[0], name = d ? d.name : label(q)[2];
     const more = q.tool === 'more_files', computer = /^computer_/.test(q.tool);
     const question = q.question || (more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`);
@@ -520,9 +544,9 @@
     maskButton.hidden = !k.able || !c; maskButton.className = 'pick maskpick' + (k.on ? ' on' : ''); maskButton.setAttribute('aria-pressed', String(Boolean(k.on)));
     maskButton.replaceChildren(icon(k.on ? 'masked' : 'eye'), k.on && k.count ? el('span.num', null, String(k.count)) : '');
     maskButton.setAttribute('aria-label', 'Data masking');
-    maskButton.title = k.on ? `Data masking is on\nThe model gets placeholders instead of e-mails, phones, cards, ID numbers, keys, and names in data\n${k.count ? `Hidden in this chat: ${k.count}` : 'Nothing to hide so far'}\nNot hidden: pictures, and names in sentences. Add names in /settings\nClick to turn it off`
+    maskButton.title = k.on ? `Data masking is on\nThe model gets placeholders instead of names, e-mails, phones, addresses, cards, ID numbers and keys\n${k.count ? `Hidden in this chat: ${k.count}` : 'Nothing to hide so far'}\nNot hidden: pictures, and unusual names that nothing introduces. Add names in /settings\nClick to see what the model gets, or to turn it off`
       : 'Data masking is off\nThe model sees your messages and files as they are\nClick to hide personal data from it';
-    drawCache(); drawVoice();
+    drawCache(); drawVoice(); drawEffort();
     const p = state.computer || {};
     computerButton.hidden = !p.able || !c; computerButton.className = 'pick maskpick' + (p.on ? ' on' : ''); computerButton.setAttribute('aria-pressed', String(Boolean(p.on)));
     computerButton.replaceChildren(icon(p.on ? 'computing' : 'computer')); computerButton.setAttribute('aria-label', 'Computer');
@@ -553,6 +577,16 @@
       : `Speak\nClick to start and to stop, or hold while you speak${v.downloading ? `\nThe speech model is being downloaded: ${Math.round(100 * v.part)}%` : v.ready ? '\nIt stays on this computer' : ''}`;
     if (on) voiceTimer = setTimeout(drawVoice, 250);
   }
+  const effortNow = (e) => e.levels.find((x) => x.id === e.now);
+  function drawEffort() {
+    const c = chat(), e = c && c.effort, has = Boolean(e && e.levels.length);
+    effortButton.hidden = !has; if (!has) return;
+    const now = effortNow(e), name = now ? now.name : e.default;
+    effortButton.className = 'pick effortpick' + (now ? ' on' : '');
+    effortButton.replaceChildren(icon('effort'), el('span', null, name || 'Effort'));
+    effortButton.setAttribute('aria-label', `Effort: ${name || "the model's own choice"}`);
+    effortButton.title = `Effort: ${now ? now.name : `the model's own choice${e.default ? ` (${e.default})` : ''}`}\nHow hard the model thinks before it answers\nClick to choose`;
+  }
   let cacheTimer = 0;
   function drawCache() {
     const k = state.cache || {}, c = chat(), v = L.cacheView(c && c.cache, k.keep);
@@ -567,10 +601,18 @@
   const shortModel = (n) => String(n || '').split('/').pop().replace(/^[a-z]+:(?=.)/, '').replace(/:free$/, '');
 
   function drawGo() {
-    const c = chat(), halt = Boolean(c && c.busy && !hasDraft()), text = halt ? 'Stop (Esc)' : c && c.busy ? 'Send when swax is done (Enter)' : 'Send (Enter)';
+    const c = chat(), halt = Boolean(c && c.busy && !hasDraft()), q = openQuestion(), text = halt ? 'Stop (Esc)' : q ? 'Answer (Enter)' : c && c.busy ? 'Send when swax is done (Enter)' : 'Send (Enter)';
     go.className = 'go' + (halt ? ' halt' : ''); go.title = text; go.setAttribute('aria-label', text); go.disabled = !halt && (!hasDraft() || reading().length > 0);
     go.replaceChildren(icon(halt ? 'stop' : 'up'));
-    if (state.selection && state.selection.lines) input.placeholder = 'Ask about the selected code…'; else input.placeholder = c && c.busy ? 'Add something for swax to do next…' : 'Ask swax to build, fix or explain…';
+    if (q) input.placeholder = 'Write your own answer…'; else if (state.selection && state.selection.lines) input.placeholder = 'Ask about the selected code…'; else input.placeholder = c && c.busy ? 'Add something for swax to do next…' : 'Ask swax to build, fix or explain…';
+  }
+
+  /** What masking does with a table that was just added, before it is sent. */
+  let checked = [];
+  function drawChecked() {
+    maskBox.hidden = !checked.length || !(state.mask || {}).on;
+    maskBox.replaceChildren(...checked.map((f) => el('div.maskline', { role: 'status' }, icon('masked'), el('span', null, f.error ? `${f.name}: ${f.error}` : f.hidden ? `${f.name}: ${L.maskKinds(f.kinds)} will be hidden` : `${f.name}: nothing personal found`),
+      !f.error && el('button.linkish', { onclick: () => window.postMessage({ t: 'maskFile', file: f, show: true }, '*') }, 'Compare'), iconButton('x', 'Dismiss', () => { checked = checked.filter((x) => x !== f); drawChecked(); }))));
   }
 
   function drawChips() {
@@ -730,6 +772,26 @@
       { group, title: '1 hour', note: 'Keeping costs about twice as much. Good if you take breaks between messages', icon: 'clock', current: keep === '1h', run: () => send('cache', { keep: '1h' }) }] });
     p.index = ['', '5m', '1h'].indexOf(keep); p.draw(); input.focus();
   }
+  function effortMenu() {
+    const c = chat(); if (!c) return;
+    if (pop && pop.kind === 'effort') { closePop(true); return; }
+    const e = c.effort || { levels: [] }, group = 'How hard the model thinks before it answers';
+    if (!e.levels.length) { openPop({ kind: 'effort', head: el('div.cachesay', { role: 'status' }, `${shortModel(c.model)} has no effort to choose. Other models do.`) }); input.focus(); return; }
+    const p = openPop({ kind: 'effort', items: [
+      { group, title: "Model's own choice", note: e.default ? `${e.default}, for this model` : 'swax asks for nothing', icon: 'circle', current: !e.now, run: () => send('effort', { level: '' }) },
+      ...e.levels.map((x) => ({ group, title: x.name, note: x.note, icon: 'effort', current: x.id === e.now, run: () => send('effort', { level: x.id }) }))] });
+    p.index = 1 + e.levels.findIndex((x) => x.id === e.now); p.draw(); input.focus();
+  }
+  function maskMenu() {
+    const c = chat(), k = state.mask || {}; if (!c) return;
+    if (!k.view) { send('mask'); return; }
+    if (pop && pop.kind === 'mask') { closePop(true); return; }
+    const group = 'Personal data in your messages and files';
+    openPop({ kind: 'mask', items: [
+      { group, title: k.on ? 'Hide it from the model: on' : 'Hide it from the model', note: k.on ? 'Click to turn it off. The model then gets everything as it is' : 'The model gets placeholders. You and your files keep the real values', icon: k.on ? 'masked' : 'eye', current: k.on, run: () => send('mask') },
+      { group, title: 'See what the model got', note: k.count ? `${k.count} ${k.count === 1 ? 'value' : 'values'} hidden in this chat, and how they come back` : 'Your data, the placeholders, the answer, and how the values come back', icon: 'list', run: () => window.SwaxUI.masking('chat') },
+      { group, title: 'Check a file: Word, Excel, CSV, PDF, JSON, database', note: 'Shows it next to what the model would get. Nothing is sent', icon: 'files', run: () => send('maskFile') }] }); input.focus();
+  }
   function usageMenu() {
     const c = chat(); if (!c) return;
     if (pop && pop.kind === 'usage') { closePop(true); return; }
@@ -744,9 +806,10 @@
     ['/list', 'Choose a model', 'list', () => modelsMenu()], ['/provider', 'Connect, test or remove model providers and their keys', 'insert', () => send('provider')],
     ['/clear', 'Start again with an empty chat', 'delete', () => send('new')],
     ['/mode', 'Choose what swax may do without asking', 'shield', () => modesMenu()], ['/usage', 'Show context and tokens', 'circle', () => usageMenu()], ['/compact', 'Summarize older messages to make room', 'fold', () => send('compact')],
+    ['/effort', 'Choose how hard the model thinks', 'effort', () => effortMenu()],
     ['/cache', 'Choose how long the provider keeps the prompt', 'clock', () => cacheMenu()],
     ['/add', 'Add files, pictures, voice or video', 'plus', () => send('add')], ['/voice', 'Speak a message instead of typing it', 'mic', () => send('voice', { what: 'start' })], ['/find', 'Search everything by meaning', 'search', () => send('find')],
-    ['/help', 'Show all commands', 'search', () => showCommands()], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/mask', 'Hide personal data from the model, or stop hiding it', 'masked', () => send('mask')], ['/computer', 'Let swax use your Windows apps, or stop it', 'computer', () => send('computer')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
+    ['/help', 'Show all commands', 'search', () => showCommands()], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/mask', 'Hide personal data from the model, and see what it gets', 'masked', () => maskMenu()], ['/computer', 'Let swax use your Windows apps, or stop it', 'computer', () => send('computer')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
   ];
 
   // The rest comes from swax: all the commands of its terminal.
@@ -804,8 +867,9 @@
     if (more && chat()) { input.value = ''; changed(); closePop(); if (more[1].toLowerCase() === 'model') send('model', { id: more[2] }); else modelsMenu(more[2]); return; }
     const c = COMMANDS.find((x) => x[0] === ({ '/models': '/list', '/key': '/provider', '/connect': '/provider' }[typed] || typed));
     if (!c && (!state.ready || reading().length)) return;
-    const text = input.value, sent = { images, files };
-    input.value = ''; images = []; files = []; changed(); closePop(); stick = true;
+    const text = input.value, sent = { images, files }, q = c ? null : openQuestion();
+    if (q && text.trim() && !images.length && !files.length) { said.push(text); back = -1; input.value = ''; changed(); closePop(); stick = true; send('answer', { key: q.key, option: '', text }); return; }
+    input.value = ''; images = []; files = []; checked = []; drawChecked(); changed(); closePop(); stick = true;
     if (c) c[3](); else { if (text.trim()) said.push(text); back = -1; send('send', { text, ...sent, selection: useSelection }); }
   }
   const said = []; let back = -1;
@@ -864,16 +928,18 @@
     else if (m.t === 'event') { draw(m.event, m.event.t); if (!feed.isConnected) drawState(); else if (!['text', 'think', 'out'].includes(m.event.k)) { drawWorking(); drawStrips(); } }
     else if (m.t === 'state') {
       state = m.state;
-      if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); }
+      if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); checked = []; }
+      drawChecked();
       drawState();
-    } else if (m.t === 'models') gotModels(m);
+    } else if (m.t === 'maskChecked') { checked = [...checked.filter((x) => x.name !== m.file.name), m.file].slice(-3); drawChecked(); }
+    else if (m.t === 'models') gotModels(m);
     else if (m.t === 'history') gotHistory(m);
     else if (m.t === 'commands') { listed = m.list; canRun = m.able; }
     else if (m.t === 'files') gotFiles(m);
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }
     else if (m.t === 'insert') { input.value = [m.text, input.value].filter(Boolean).join('\n\n'); images = [...(m.images || []), ...images].slice(0, 8); files = [...(m.files || []), ...files]; changed(); if (m.focus) { input.focus(); input.setSelectionRange(m.text.length, m.text.length); } }
-    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
+    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
   });
 
   // ------------------------------------------------------------ tooltips ---

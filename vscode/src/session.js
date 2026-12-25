@@ -16,6 +16,7 @@ class Session {
     this.modes = []; this.mode = 'default'; this.models = []; this.model = '';
     this.usage = { used: 0, size: 0, input: 0, output: 0, thinking: 0, cached: 0, cost: 0 };
     this.masked = 0;                      // how many values data masking has hidden from the model
+    this.effort = null;                   // how hard the model may be told to think: {levels, default, now}
     this.cache = null;                    // what the provider said about its prompt cache, with the last answer
     this.nextKey = 1;
   }
@@ -46,7 +47,10 @@ class Session {
 
   setup(result) {
     if (result.modes) { this.modes = result.modes.availableModes; this.mode = result.modes.currentModeId; }
-    if (result.models) { this.models = result.models.availableModels; this.model = result.models.currentModelId; }
+    if (result.models) {
+      if (this.model !== result.models.currentModelId) this.effort = null;
+      this.models = result.models.availableModels; this.model = result.models.currentModelId;
+    }
   }
 
   /** After each answer of the model. The time counts from when the request left. */
@@ -125,10 +129,23 @@ class Session {
     });
   }
 
-  answer(key, optionId) {
+  /** A question of the model (ask_user), not one about permission. The answer is one of the options or the user's own words. */
+  askUser(params, answer) {
+    const key = `p${this.nextKey++}`, options = (params.options || []).map(String);
+    this.questions.set(key, { options, answer });
+    this.add({ k: 'ask', ask: true, key, id: params.toolCallId, tool: 'ask_user', title: params.question || '', kind: 'other', input: { question: params.question || '' }, question: params.question || '',
+      options: options.map((name, i) => ({ id: String(i), name })), diffs: [], text: '' });
+  }
+
+  answer(key, optionId, text = '') {
     const reply = this.questions.get(key);
     if (!reply) return;
     this.questions.delete(key);
+    if (typeof reply !== 'function') {
+      reply.answer({ answer: text.trim() || reply.options[optionId === '' ? -1 : Number(optionId)] || null });
+      this.add({ k: 'answered', key, option: optionId || '' });
+      return;
+    }
     reply({ outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } });
     this.add({ k: 'answered', key, option: optionId || '' });
   }

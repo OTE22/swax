@@ -179,6 +179,46 @@ def cmd_model(arg):
     _switch_model(spec)
 
 
+def cmd_effort(arg):
+    """/effort shows how hard the model thinks and lets the user choose; /effort high sets it."""
+    from swarm import catalog, effort
+    from swarm.cli.picker import Choice, pick
+
+    h = runner.harness
+    if not h.model_name:
+        ui.info("No model selected")
+        return
+    try:
+        can = effort.choices(h.model, h.model_name)
+    except (ValueError, ImportError) as exc:
+        ui.warn(str(exc))
+        return
+    name = catalog.describe(h.model_name)[0]
+    if not can.levels:
+        ui.info(f"{name} has no effort to choose. /list shows other models.")
+        return
+    now, own = effort.chosen(h.model_name), "The model's own choice" + (f" ({effort.LABELS[can.default]})" if can.default else "")
+    now = now if now in can.levels else ""
+    level = arg.strip()
+    if not level:
+        ui.info(f"Effort of {name}: {effort.LABELS.get(now, own)}")
+        if not ui.INTERACTIVE:
+            ui.info(f"Choose with /effort <{' | '.join(can.levels)} | default>")
+            return
+        used = lambda x: "✓ in use" if x == now else ""
+        level = pick("How hard should the model think?", [Choice("default", own, status=used("")),
+                                                          *(Choice(x, effort.LABELS[x], effort.NOTES[x], status=used(x)) for x in can.levels)])
+        if level is None:
+            return
+    try:
+        level = effort.understood(level, can)
+    except ValueError as exc:
+        ui.warn(str(exc))
+        return
+    effort.choose(h.model_name, level)
+    ui.ok(f"Effort of {name}: {effort.LABELS.get(level, own)}, from the next message on.")
+
+
 def _provider_id(word: str) -> str | None:
     """The provider someone means: its id or name, in any case."""
     from swarm import auth as _auth
@@ -2356,6 +2396,7 @@ COMMANDS = {
     "/pending":  (cmd_pending,  "Show queued steer, btw and follow-up messages",           ANY),
     "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
     "/model":    (cmd_model,    "The model in use, or switch: /model [<provider>/<id> | default]", ANY),
+    "/effort":   (cmd_effort,   "How hard the model thinks: /effort [off | low | medium | high | ... | default]", ANY),
     "/list":     (cmd_list,     "Choose a model: /list [free | paid | plan | local | connected | <provider>]", ANY),
     "/provider": (cmd_provider, "Providers and keys: /provider [connect | list | test | refresh | usage | disconnect ...]", ANY),
     "/find":     (cmd_find,     "Search by meaning: /find <words | @file> | setup [folder] | add <file> | on | off | forget", ANY),

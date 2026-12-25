@@ -109,3 +109,8 @@ test('the cache clock shows only a time the provider confirmed', () => {
   assert.match(L.cacheView(null, '1h', now).say, /starts with the next answer/);
   assert.equal(L.cacheView(null, '', now).say, '');
 });
+
+test('hidden values are named in plain words', () => {
+  assert.equal(L.maskKinds({ email: 1, name: 3, card: 2 }), '3 names, 2 bank cards, 1 e-mail');
+  assert.equal(L.maskKinds({ new_kind: 2 }), '2 new_kind'); assert.equal(L.maskKinds(undefined), '');
+});

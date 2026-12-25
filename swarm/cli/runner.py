@@ -22,6 +22,8 @@ from swarm.cli import gui as ui
 from swarm.hub import Hub
 from swarm.security.permissions import PermissionPolicy
 from swarm.security.sandbox import Sandbox
+from swarm.tools import ask
+from swarm.tools.toolbox import Toolbox
 
 SESSION = "main"
 
@@ -75,8 +77,11 @@ class Runner:
         self.guardrails = GuardrailEngine(profile=guardrail_profile, root=Path.cwd())  # type: ignore[arg-type]
         self.recorder = ReplayRecorder(self.hub, session_name=self.name)
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
+        toolbox = Toolbox(mcp_config=Path.cwd() / ".agent" / "mcp.json")
+        if ui.INTERACTIVE:                                     # nobody sits in front of a pipe
+            toolbox.add_toolset("ask", ask.toolset(self.permissions.prompter.ask_user), [ask.TOOL])
         self.session = self.call(self.hub.spawn(
-            self.name, model, coordinator=swarm, sandbox=self.sandbox,
+            self.name, model, coordinator=swarm, sandbox=self.sandbox, toolbox=toolbox,
             permissions=self.permissions, guardrails=self.guardrails))
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce

@@ -386,6 +386,10 @@ class GuardrailEngine:
         self._edited_files_turn.clear()
         self._more_files, self._files_refused = 0, False
 
+    def forget_repeats(self) -> None:
+        """The user was asked about them."""
+        self._recent_calls.clear()
+
     def over_file_cap(self, tool: str, args: dict[str, Any]) -> int:
         """How many files were edited this turn, if this call would go over the limit. Otherwise 0."""
         path = _edit_path(args) if tool in EDITS else ""
@@ -511,7 +515,7 @@ class GuardrailEngine:
             if repeats >= (max(8, cfg.doom_loop_threshold) if tool.startswith("computer_") else cfg.doom_loop_threshold):   # the same scroll, again and again, is normal
                 self.violation_count += 1
                 reason = (f"doom-loop breaker: `{tool}` called identically {repeats + 1} times in a row. "
-                          "Stop repeating the same call and try a different approach or ask the user.")
+                          "Stop repeating the same call and try a different approach or ask the user, with ask_user if you have it.")
                 self._audit("doom_loop", "block", {"tool": tool, "repeats": repeats + 1})
                 return GuardrailDecision(allowed=False, reason=reason, layer="doom_loop")
 

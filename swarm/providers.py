@@ -50,6 +50,9 @@ _NATIVE = {
     "together": (("TOGETHER_API_KEY",), ("openai", "OpenAIChatModel"), ("together", "TogetherProvider")),
     "fireworks": (("FIREWORKS_API_KEY",), ("openai", "OpenAIChatModel"), ("fireworks", "FireworksProvider")),
 }
+# GPT-5.4 and later: OpenAI refuses tools together with thinking over its older API
+OPENAI_URL = "https://api.openai.com"
+ONLY_RESPONSES = "openai_chat_function_tools_require_reasoning_off"
 _BY_ADDRESS = ("nvidia", "siliconflow", "lmstudio", "vllm")     # they talk like OpenAI, at the address in swarm/adapters.py
 _OWN_CLIENT = ("groq", "mistral")               # their libraries only take a client of their own kind
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
@@ -196,7 +199,10 @@ def make_model(spec: str):
             from pydantic_ai.providers.ollama import OllamaProvider as Provider
         else:
             from pydantic_ai.providers.openai import OpenAIProvider as Provider
-        return (OpenAIResponsesModel if api == "responses" else OpenAIChatModel)(model, provider=Provider(**options))
+        made = Provider(**options)
+        newer = (provider == "openai" and (options["base_url"] or OPENAI_URL).startswith(OPENAI_URL)     # another server may only know the older one
+                 and (made.model_profile(model) or {}).get(ONLY_RESPONSES))
+        return (OpenAIResponsesModel if newer or api == "responses" else OpenAIChatModel)(model, provider=made)
 
     from swarm.late_model import LateModel, openai_loaded
     return build() if client is None or openai_loaded() and provider not in _NATIVE else LateModel(model, build)

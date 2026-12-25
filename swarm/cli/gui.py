@@ -1357,7 +1357,7 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 def show_help(commands):
     """commands: list of (name, description, when) tuples, rendered in categorized sections."""
     groups = [
-        ("◆ Model & keys",                 ["/model", "/list", "/provider", "/borrow"]),
+        ("◆ Model & keys",                 ["/model", "/effort", "/list", "/provider", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
         ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
         ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),

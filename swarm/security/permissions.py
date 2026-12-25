@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from swarm.tools import computer as _computer
+from swarm.tools.ask import TOOL as ASK_USER
 from swarm.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -155,7 +156,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     """Classify a tool call's risk category, target, workspace boundary, and suggested allow-rule."""
     if tool in _computer.TOOLS:
         return _assess_computer(tool, args)
-    if tool in READ_TOOLS:
+    if tool in READ_TOOLS or tool == ASK_USER:
         category: Literal["read", "write", "exec", "swarm", "mcp"] = "read"
     elif tool in WRITE_TOOLS:
         category = "write"

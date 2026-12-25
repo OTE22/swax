@@ -38,9 +38,11 @@ function route(line) {
     case '/permissions': case '/perm': return first === 'yolo' ? { do: 'yolo' } : swax;
     case '/compact': return { do: 'compact', text: rest };
     case '/cache': return !rest ? { do: 'show', what: 'cache' } : first in KEEP ? { do: 'cache', keep: KEEP[first] } : { do: 'about', text: OWN[word] };
+    case '/effort': return rest ? swax : { do: 'show', what: 'effort' };
     case '/add': return { do: 'add' };
     case '/voice': return { do: 'voice' };
-    case '/mask': case '/computer': return rest && onOff === undefined ? { do: 'about', text: OWN[word] } : { do: word.slice(1), on: onOff };
+    case '/mask': if (!rest) return { do: 'show', what: 'mask' };      // falls through
+    case '/computer': return rest && onOff === undefined ? { do: 'about', text: OWN[word] } : { do: word.slice(1), on: onOff };
     case '/find': return first === 'setup' && !more ? { do: 'findSetup' } : FIND_WORDS.includes(first) && (!more || first === 'setup' || first === 'add') ? swax : { do: 'find', text: rest };
     case '/net': case '/chat': return rest ? swax : { do: 'show', what: 'network' };
     case '/stop': return { do: 'stop' };
@@ -112,7 +114,7 @@ class Commands {
     }
     const quiet = r.prompt && !s.log.some((e) => e.k === 'cmdout' && e.id === id);
     s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || 'page' in r });
-    s.setup(r); s.usage.used = r.used; s.usage.size = r.size;
+    s.setup(r); if (h.askEffort) h.askEffort(s); s.usage.used = r.used; s.usage.size = r.size;
     h.refresh();
     if (r.open) await h.open(r.open);
     else if ('page' in r) { await h.network.open(r.page); }

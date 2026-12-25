@@ -88,8 +88,10 @@ def explain(exc: BaseException) -> str:
 class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
-    def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None):
+    def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
+                 own_settings: dict[str, Any] | None = None):
         super().__init__(wrapped)
+        self._for, self._own_settings = wrapped, own_settings or {}     # for this model only: a stand-in may not know them
         self._resent = 0                        # for the request being sent now
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
@@ -151,12 +153,15 @@ class PatientModel(WrapperModel):
             return self._switch("is not available right now")
         return False
 
+    def _with_own(self, given: Any) -> Any:
+        return {**(given or {}), **self._own_settings} if self._own_settings and self.wrapped is self._for else given
+
     async def request(self, messages, model_settings, model_request_parameters):
         waits: list[float] = []
         self._resent = 0
         while True:
             try:
-                return await self.wrapped.request(messages, model_settings, model_request_parameters)
+                return await self.wrapped.request(messages, self._with_own(model_settings), model_request_parameters)
             except (ModelHTTPError, ModelConnectionError) as exc:
                 if not await self._recover(exc, waits):
                     raise
@@ -179,7 +184,7 @@ class PatientModel(WrapperModel):
         waits: list[float] = []
         self._resent = 0
         while True:
-            opened = self.wrapped.request_stream(messages, model_settings, model_request_parameters, run_context)
+            opened = self.wrapped.request_stream(messages, self._with_own(model_settings), model_request_parameters, run_context)
             try:
                 stream = await self._open(opened)
             except (ModelHTTPError, ModelConnectionError) as exc:

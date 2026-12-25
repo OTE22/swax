@@ -122,7 +122,7 @@ def chat(pretend, tmp_path):
 def test_an_app_is_asked_for_once_and_a_risky_step_every_time(pretend, tmp_path, mode):
     c = Chat(tmp_path, mode)
     listed = c.use("look")
-    assert not c.asked and "Mail (not allowed yet" in listed and "Rana" not in listed and "bank" not in listed      # no titles of other apps
+    assert not c.asked and "Mail (you may use it" in listed and "Rana" not in listed and "bank" not in listed      # no titles of other apps
     assert "Terminal (off limits)" in listed and "New Editor (off limits)" in listed
     assert '[e3] button "Send"' in c.use("look", window="mail")
     assert [a.assessment.question for a in c.asked] == ["Let swax use Mail?"] and not c.asked[0].assessment.once

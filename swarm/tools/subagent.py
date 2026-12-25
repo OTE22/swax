@@ -170,6 +170,8 @@ async def run_subagent(
     )
 
     child.is_helper = True
+    if resolved_model is parent.model:
+        child.model_name = parent.model_name            # with its provider, so it gets the same effort
     parent._emit("subagent_start", {
         "id": sub_id, "mode": mode, "model": child.model_name, "description": description})
     parent._child_subagents.add(child)

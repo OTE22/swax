@@ -43,6 +43,8 @@ class Model:
     api: str = ""                       # the protocol and its address, where one provider has several
     base: str = ""
     note: str = ""
+    efforts: list[str] | None = None    # how hard it can be told to think ("none": not at all), and what it does when not told
+    effort: str = ""
 
 
 @dataclass
@@ -211,11 +213,24 @@ class OpenRouter(Adapter):
         can = m.get("supported_parameters")
         name = str(m.get("name") or "").strip()
         maker, colon, rest = name.partition(": ")                       # "Anthropic: Claude Sonnet 5.6"
+        efforts, usual = self.thinks(m.get("reasoning"))
         return Model(id, self.id, (rest if colon else name).removesuffix(" (free)"), FREE if free else PAID if known or -1 in cost else UNKNOWN,
                      cost[0] * 1e6 if known else None, cost[1] * 1e6 if known else None, _count(m.get("context_length")),
                      _count((m.get("top_provider") or {}).get("max_completion_tokens")),
                      "tools" in can if isinstance(can, list) else None, "image" in (what.get("input_modalities") or []) if what else None,
-                     "reasoning" in can if isinstance(can, list) else None, note="price varies" if -1 in cost else "")
+                     "reasoning" in can if isinstance(can, list) else None, note="price varies" if -1 in cost else "",
+                     efforts=efforts, effort=usual)
+
+    @staticmethod
+    def thinks(says: Any) -> tuple[list[str] | None, str]:
+        """(the efforts it takes, the one it uses when not told). A model that only thinks or doesn't has "on" and "none"."""
+        if not isinstance(says, dict):
+            return None, ""
+        must, on, named = says.get("mandatory"), says.get("default_enabled"), says.get("supported_efforts")
+        named = [str(x) for x in named if x != "none" or not must] if isinstance(named, list) else []
+        if not named:
+            return (None, "") if must else (["on", "none"], {True: "on", False: "off"}.get(on, ""))
+        return named, "off" if on is False else str(says.get("default_effort") or "") if on or must else ""
 
     def check(self, model=""):
         fetch(self.address() + "/key", self.headers())

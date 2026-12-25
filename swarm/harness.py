@@ -45,7 +45,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import UsageLimits
 
-from swarm import late_model, prompt_cache
+from swarm import effort, late_model, prompt_cache
 from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
@@ -54,6 +54,7 @@ from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
 from swarm.resilience import PatientModel
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.masking import Mask, MaskedModel
+from swarm.tools.ask import Circles
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -137,6 +138,8 @@ class Harness:
                                      include_todos=include_todos, permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,
                                      status_provider=status_provider)
+        if (asks := self.toolbox.sources.get("ask")) is not None:
+            self.ce.circles = Circles(asks.toolset.ask_one, self.ce._emit)
         # Main defaults to 1 so /steer skips queued tools cleanly; read-only explore subagents pass 4 for parallel reads.
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
@@ -219,9 +222,11 @@ class Harness:
             prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
-            max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
+            fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
+            max_out = int(fixed or "16384")
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
-            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
+            thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out)
+            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
                                        model_settings={"max_tokens": max_out, **cache},

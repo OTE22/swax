@@ -388,6 +388,13 @@
     return { clock, low: left > 0 && left <= 60, say, chosen: KEEP[keep] || KEEP[''] };
   }
 
-  const api = { ansi, cacheView, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
+  /** What kind of value a placeholder stands for, in words. */
+  const HIDDEN = { email: ['e-mail', 'e-mails'], name: ['name', 'names'], phone: ['phone number', 'phone numbers'], card: ['bank card', 'bank cards'], iban: ['bank account', 'bank accounts'], ssn: ['social security number', 'social security numbers'],
+    id: ['ID number', 'ID numbers'], address: ['address', 'addresses'], born: ['birth date', 'birth dates'], secret: ['key or password', 'keys or passwords'], ip: ['IP address', 'IP addresses'], money: ['salary or amount', 'salaries or amounts'] };
+  const maskKind = (kind, n = 1) => (HIDDEN[kind] || [kind, kind])[n === 1 ? 0 : 1];
+  /** {name: 2, email: 1} -> "2 names, 1 e-mail" */
+  const maskKinds = (kinds) => Object.entries(kinds || {}).sort((a, b) => b[1] - a[1]).map(([kind, n]) => `${n} ${maskKind(kind, n)}`).join(', ');
+
+  const api = { ansi, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

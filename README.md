@@ -118,11 +118,13 @@ swarm/
   bench.py                     Built-in local speed benchmark (`swax --bench` / `/bench`)
   updater.py                   Self-updater (`/update`, `swax --update`, `--check-update`) for git/uv/pipx/npm/pip
   providers.py                 Model spec resolver, pooled HTTP keep-alive/HTTP2 client & fast-model tier router
+  effort.py                    How hard a model thinks (`/effort`): the levels each model has, the user's choice, the request settings
   context/
     engineering.py             ContextEngineering: cache-stable prompt, parallel read-batch / steer-safe write lock,
                                <live_context>, offload, trim, summary, steering
     memory.py                  Auto-loads SWAX.md / AGENTS.md / CLAUDE.md + durable ~/.swax/memory/ rules
     vision.py                  Multimodal @image.png attachment loader (BinaryContent)
+    documents.py               The text of Word, Excel, PowerPoint, PDF and SQLite files, for attachments and read_file
     scratch.py                 Universal tool output capping + scratchpad offload + plan.md
     todos.py                   Session TodoList (write_todos)
     skills.py                  Fast zero-YAML parser + persistent mtime disk cache (~/.swax/cache/skills_index.json)
@@ -138,6 +140,7 @@ swarm/
     agents.py                  Coordinator tools (swarm_run, merge_agent, spawn_agent, message_agent, wait_for_agents) + send_message
     computer.py                The Computer button of the VS Code extension: look, click, type, press, scroll and open in the user's
                                apps, with a question for every new app and every risky step
+    ask.py                     ask_user: the model asks, the user clicks an answer or writes one
     computer_apps.py           The programs it never touches, and those it asks about at every step
     screens.py                 How a step goes on every system: check the target again, type letter by letter, read back,
                                give way to a user who types
@@ -154,6 +157,8 @@ swarm/
     permissions.py             4-mode permission engine (default, auto-edit, plan, yolo), dangerous-cmd & secret checks
     guardrails.py              6-layer AI Guardrails (injection quarantine, DLP/secrets, SSRF, exfil, loop/budget, audit log)
     masking.py                 Personal data becomes placeholders on the way to the model, and real values again on the way back
+    said.py, people.py         Personal data in ordinary sentences ("my name is ... and my id is ..."), and the word lists for it
+    mask_view.py               What masking did, for the user's own screen: messages, CSV files and SQLite databases, real and masked
   evals/
     replay.py                  Flight-recorder session traces (`~/.swax/replays/`), deterministic replay, fork & export-eval
     runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports

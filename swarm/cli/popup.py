@@ -18,6 +18,7 @@ import weakref
 from functools import cached_property
 from typing import TYPE_CHECKING
 
+from swarm.tools.ask import NotPossible
 from swarm.net.node import (
     GreetDecision,
     GreetOffer,
@@ -469,6 +470,38 @@ def _dialog_permission(req):
     return result
 
 
+def _dialog_question(q) -> str | None:
+    """A question of the model: answers to click, and a line for another one."""
+    result: str | None = None
+    tk, root = _make_window("swax has a question", 560, 320)
+    _beep()
+    frame = tk.Frame(root, bg=BG, padx=18, pady=16)
+    frame.pack(fill="both", expand=True)
+    row = _button_row(tk, frame)
+    tk.Label(frame, text=q.text, bg=BG, fg=FG, font=("Segoe UI", 12, "bold"), justify="left", wraplength=510, anchor="w").pack(fill="x", pady=(0, 10))
+
+    def done(answer: str | None):
+        nonlocal result
+        result = answer
+        root.destroy()
+
+    for option in q.options:
+        tk.Button(frame, text=option, command=lambda o=option: done(o), bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG, relief="flat",
+                  font=("Segoe UI", 10), justify="left", wraplength=490, anchor="w", padx=12, pady=7).pack(fill="x", pady=(0, 6))
+    line = tk.Entry(row, bg=INPUT_BG, fg=FG, insertbackground=FG, relief="flat", highlightthickness=1, highlightbackground=BORDER, font=("Segoe UI", 10))
+    send = lambda *_: line.get().strip() and done(line.get().strip())       # noqa: E731
+    tk.Button(row, text="Skip", command=lambda: done(None), bg=CARD, fg=FG, relief="flat", padx=12, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(6, 0))
+    tk.Button(row, text="Answer", command=send, bg=GREEN, fg="white", activebackground=GREEN_HOVER, relief="flat", padx=14, pady=6,
+              font=("Segoe UI", 9, "bold")).pack(side="right", padx=(8, 0))
+    line.pack(side="left", fill="x", expand=True, ipady=6)
+    line.bind("<Return>", send)
+    line.focus_set()
+    root.protocol("WM_DELETE_WINDOW", lambda: done(None))
+    _fit(root)
+    root.mainloop()
+    return result
+
+
 class DesktopPermissionPrompter:
     """Native tkinter permission prompt with automatic QueuePermissionPrompter fallback."""
 
@@ -490,3 +523,8 @@ class DesktopPermissionPrompter:
 
     async def ask_permission(self, req):
         return await _ask(self, _dialog_permission, req, self.fallback.ask_permission)
+
+    async def ask_user(self, question) -> str | None:
+        async def nobody(_):
+            raise NotPossible
+        return await _ask(self, _dialog_question, question, nobody)

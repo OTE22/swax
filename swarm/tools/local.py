@@ -774,7 +774,7 @@ def file_info(path: str) -> str:
 
 
 def read_file(file_path: str, offset: int | None = None, limit: int | None = None) -> str:
-    """Read a file. offset = first line (1-based), limit = number of lines.
+    """Read a file: text, Word, Excel, PowerPoint, PDF or SQLite. offset = first line (1-based), limit = number of lines.
 
     One read returns at most MAX_READ_BYTES, and without a limit at most
     MAX_READ_LINES lines, with a note saying how to read the rest.
@@ -785,10 +785,22 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
     with open(target, "rb") as f:
         start_bytes = f.read(4096)
     utf16 = start_bytes.startswith((b"\xff\xfe", b"\xfe\xff"))        # what `>` writes in Windows PowerShell
-    if b"\0" in start_bytes and not utf16:
+    from swarm.context import documents
+    made = ""
+    if documents.is_document(target):
+        try:
+            made = documents.text(target)
+        except ValueError as exc:
+            return f"Error: {file_path}: {exc}"
+    elif b"\0" in start_bytes and not utf16:
+        if target.suffix.lower() in documents.OLD:
+            return f"Error: {file_path}: swax can't read {target.suffix} files. Save it as {documents.OLD[target.suffix.lower()]} first."
         return f"Error: {file_path} is a binary file ({_size_str(target.stat().st_size)}), so it can't be shown as text."
-    with open(target, "r", encoding="utf-16" if utf16 else "utf-8", errors="replace") as file:
-        text = file.read()
+    if made:
+        text = made
+    else:
+        with open(target, "r", encoding="utf-16" if utf16 else "utf-8", errors="replace") as file:
+            text = file.read()
     lines = text.splitlines()
     start = max(1, int(offset or 1))
     if start > max(len(lines), 1):

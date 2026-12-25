@@ -192,6 +192,23 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "An id that OpenRouter lists is taken from OpenRouter; the confirmation always names the provider. `/model free`, `paid`, `connected` and `list` open /list.",
     },
+    "/effort": {
+        "summary": "Choose how hard the model thinks before it answers. More effort gives better answers to hard questions, and takes longer and costs more. Only models that offer such a choice have it, each with its own levels. It is remembered for this model, in the terminal and in VS Code, and used from the next message on.",
+        "usage": "/effort [<level> | default]",
+        "options": [
+            ("(no args)", "Show the effort in use and the levels this model has."),
+            ("off", "Answer without thinking first, where the model allows it."),
+            ("on", "Think, for models that only know on and off."),
+            ("minimal | low | medium | high | xhigh | max", "From the fastest to the most thorough. No model has all of them."),
+            ("default", "What the model does by itself."),
+        ],
+        "examples": [
+            ("/effort", "Effort of Nemotron 3 Ultra: The model's own choice (High)"),
+            ("/effort medium", "Faster answers from the next message on."),
+            ("/effort default", "Back to the model's own choice."),
+        ],
+        "tips": "Helpers with the same model use the same effort. A free model that stands in for another one keeps its own.",
+    },
     "/list": {
         "summary": "Choose a model from a searchable list: the models of your providers as they list them themselves, every OpenRouter model, and those on this computer, with class, price, context and abilities as far as the provider says so. Choosing one switches to it.",
         "usage": "/list [free | paid | plan | local | connected | <provider>]",

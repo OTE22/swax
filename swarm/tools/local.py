@@ -1000,6 +1000,47 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
     return f"Applied {len(edits)} atomic edit(s) to {path}.{warn}"
 
 
+def planned_edit(ws, tool: str, args: dict[str, Any]) -> tuple[Path, str | None, str] | None:
+    """What an edit tool would do, without doing it: (file, text now or None if new, text after).
+
+    None when it can't be shown: another tool, a folder, a binary file, or an edit that won't apply.
+    """
+    path = str(args.get("file_path") if tool == "write_file" else args.get("path") or "")
+    if tool not in ("write_file", "str_replace", "multi_edit", "delete_path") or not path:
+        return None
+    try:
+        target = ws.path(path)
+        if target.is_dir():
+            return None
+        now = target.read_bytes().decode("utf-8").replace("\r\n", "\n") if target.is_file() else None
+    except (OSError, ValueError):
+        return None
+    if tool == "write_file":
+        return target, now, str(args.get("content") or "").replace("\r\n", "\n")
+    if now is None:
+        return None
+    if tool == "delete_path":
+        return target, now, ""
+    edits = args.get("edits") if tool == "multi_edit" else [args]
+    after = now
+    for item in edits if isinstance(edits, list) else []:
+        old, new = (item.get("old"), item.get("new")) if isinstance(item, dict) else (None, None)
+        if not isinstance(old, str) or not isinstance(new, str) or not old:
+            return None
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+        hits = after.count(old)
+        if hits == 0:
+            fuzzy, n = _fuzzy_line_replace(after, old, new)
+            if fuzzy is None or n != 1:
+                return None
+            after = fuzzy
+        elif hits > 1 and not item.get("allow_multi_edit"):
+            return None
+        else:
+            after = after.replace(old, new)
+    return target, now, after
+
+
 def move_path(src: str, dst: str) -> str:
     """Move or rename a file or folder inside the workspace."""
     ws = workspace.current()

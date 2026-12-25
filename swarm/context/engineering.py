@@ -853,7 +853,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 return f"Error: nothing was run. {elsewhere}"
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
-                call.tool_name, args, workspace.current().root)
+                call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "")
             if not allowed:
                 self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason, **who})
                 return f"[Permission denied: {reason}]"

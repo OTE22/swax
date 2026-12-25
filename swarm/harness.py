@@ -38,6 +38,8 @@ from pydantic_ai.messages import (
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
     ToolCallPart,
 )
 from pydantic_ai.usage import UsageLimits
@@ -233,6 +235,10 @@ class Harness:
                                     self._emit("text_delta", {"step": step, "delta": ev.part.content})
                                 elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
                                     self._emit("text_delta", {"step": step, "delta": ev.delta.content_delta})
+                                elif isinstance(ev, PartStartEvent) and isinstance(ev.part, ThinkingPart) and ev.part.content:
+                                    self._emit("thinking_delta", {"step": step, "delta": ev.part.content})
+                                elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
+                                    self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
                     elif Agent.is_call_tools_node(node):
                         txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
                         if txt:

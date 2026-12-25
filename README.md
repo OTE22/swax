@@ -349,6 +349,7 @@ tests/                         25 offline test suites (198 tests)
     }
   }
   ```
+- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker and chat history. Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.0.vsix`.
 - **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout synchronized via `EventBus` (monotonic `seq` + write lock) and `MessageBus` (per-session mailboxes + futures).
 
 ---

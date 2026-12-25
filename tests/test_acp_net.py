@@ -1,0 +1,242 @@
+"""The Swax Network in an editor: `_swax/net` over `swax --acp`, against a live relay on this PC."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+
+import pytest
+from pydantic_ai.messages import ModelResponse, TextPart
+from test_acp_editor import Client, model_of
+
+from swarm.hub import Hub
+from swarm.net import prefs
+from swarm.net.identity import Identity
+from swarm.net.node import QueueConfirmHandler, SwaxNode
+from swarm.net.relay import Relay
+
+
+async def until(check, seconds=10.0):
+    async with asyncio.timeout(seconds):
+        while not (found := check()):
+            await asyncio.sleep(0.02)
+        return found
+
+
+class Desk:
+    """The editor's side: calls actions and keeps the last state it was sent."""
+
+    def __init__(self, client):
+        self.c = client
+
+    async def __call__(self, action, ok=True, **params):
+        r = await self.c.call("_swax/net", {"action": action, **params})
+        assert ("result" in r) is ok, r
+        return r["result"] if ok else r["error"]["message"]
+
+    @property
+    def sent(self):
+        return [m["params"] for m in self.c.wire.messages if m.get("method") == "_swax/net"]
+
+    @property
+    def state(self):
+        both = (m.get("params") or m.get("result") or {} for m in reversed(self.c.wire.messages))
+        return next(x["state"] for x in both if "state" in x)
+
+    def notes(self):
+        return [m["event"]["text"] for m in self.sent if m.get("event", {}).get("kind") == "note"]
+
+    async def request(self, stage):
+        return await until(lambda: next((r for r in self.state["requests"] if r["stage"] == stage), None))
+
+
+@pytest.fixture
+def net(tmp_path, monkeypatch):
+    """scenario(desk, walid): our editor and a friend's swax, both on one relay. They are not friends yet."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("SWAX_HOME", str(home))
+    monkeypatch.delenv("SWAX_RELAY", raising=False)
+
+    def go(scenario, model=None, connect=True):
+        async def main():
+            relay = await Relay("127.0.0.1", 0).start()
+            hub = Hub()
+            walid = SwaxNode(hub, Identity.generate("walid"), relay_url=relay.url, visibility="public",
+                             confirm=QueueConfirmHandler(hub, timeout=20), friends_path=tmp_path / "wf.json",
+                             audit_path=tmp_path / "wa.jsonl", loans_path=tmp_path / "wl.json")
+            walid.notes = []
+            hub.events.subscribe(lambda e: walid.notes.append(e.data["text"]) if e.kind == "net_note" else None)
+            await walid.connect()
+            try:
+                async with Client(tmp_path, model or model_of()) as c:
+                    desk = Desk(c)
+                    try:
+                        if connect:
+                            await desk("connect", handle="omar", relay=relay.url)
+                        await scenario(desk, walid)
+                    finally:
+                        if c.srv.net:
+                            await c.srv.net.close()
+            finally:
+                await hub.close()
+                await relay.close()
+        asyncio.run(asyncio.wait_for(main(), 40))
+    return go
+
+
+async def befriend(desk, walid):
+    await desk("join", invite=f"/net join {walid.relay_url} {walid.identity.address}")
+    req = await until(lambda: next(iter(walid.confirm.pending), None))
+    walid.confirm.decide(req, {"accepted": True})
+    await until(lambda: desk.state["friends"] and desk.state["friends"][0]["status"] == "online")
+    return walid.identity.address
+
+
+def test_nothing_connects_before_the_person_asks(net):
+    async def scenario(desk, walid):
+        caps = (await desk.c.call("initialize", {"protocolVersion": 1}))["result"]["agentCapabilities"]
+        assert caps["_meta"]["swax"]["network"] == 1
+        s = (await desk("state"))["state"]
+        assert (s["status"], s["handle"], s["friends"]) == ("off", "", [])
+        assert "not connected" in await desk("say", ok=False, to="@walid#1", text="hi")
+        assert "Start a network" in await desk("connect", ok=False, handle="omar")
+        assert "Handle must be" in await desk("connect", ok=False, handle="!", relay=walid.relay_url)
+        assert not (await desk("state"))["state"]["handle"]
+    net(scenario, connect=False)
+
+
+def test_an_invitation_connects_and_makes_friends_and_messages_flow_both_ways(net):
+    async def scenario(desk, walid):
+        await desk("join", invite=f"/net join {walid.relay_url} {walid.identity.address} --as omar")
+        req = await until(lambda: next(iter(walid.confirm.pending), None))
+        walid.confirm.decide(req, {"accepted": True})
+        await until(lambda: desk.state["friends"] and desk.state["friends"][0]["status"] == "online")
+        assert prefs.load().handle == "omar" and not prefs.load().auto
+        address = walid.identity.address
+
+        await desk("say", to=address, text="my key is sk-or-v1-abcdefghijklmnopqrstuvwxyz0123")
+        await until(lambda: desk.state["friends"][0]["log"][0]["sent"] == "yes")
+        assert desk.state["friends"][0]["log"][0]["removed"] and "sk-or" not in walid.notes[0]
+
+        await walid.send_offline_note("@omar", "hello <b>you</b>")
+        friend = await until(lambda: next((f for f in desk.state["friends"] if f["unread"]), None))
+        assert (friend["name"], friend["log"][-1]["text"], friend["log"][-1]["mine"]) == ("@walid", "hello <b>you</b>", False)
+        assert (await desk("read", to=address))["state"]["friends"][0]["unread"] == 0
+
+        await walid.disconnect()
+        await desk("say", to=address, text="later")
+        await until(lambda: desk.state["friends"][0]["log"][-1]["sent"] == "waiting")
+        assert (await desk("refresh"))["state"]["friends"][0]["status"] == "offline"
+        assert "invitation" in await desk("join", ok=False, invite="hello")
+    net(scenario, connect=False)
+
+
+def test_a_question_from_a_friend_is_drafted_changed_and_approved_here(net, tmp_path):
+    async def scenario(desk, walid):
+        await desk.c.new()
+        await befriend(desk, walid)
+        asking = asyncio.create_task(walid.ask(from_session="x", to="@omar", question="Which port?", confirmed=True, timeout=15))
+        r = await desk.request("inbound")
+        assert (r["name"], r["question"], r["friend"]) == ("@walid", "Which port?", True)
+        assert "Write an answer" in await desk("decide", ok=False, id=r["id"], choice="accept")
+        await desk("decide", id=r["id"], choice="draft")
+        r = await desk.request("reply")
+        assert r["draft"] == "Port 80" and not desk.state["drafting"]
+        assert not asking.done()                                    # nothing left before the person approved it
+        await desk("decide", id=r["id"], choice="accept", text="Port 8080")
+        assert "Port 8080" in await asking
+        await until(lambda: any("answer was sent" in t for t in desk.notes()))
+        assert "already closed" in await desk("decide", ok=False, id=r["id"], choice="accept", text="again")
+    net(scenario, model=model_of(ModelResponse(parts=[TextPart("Port 80")])))
+
+
+def test_a_failed_draft_is_said_and_does_not_hang(net):
+    async def scenario(desk, walid):
+        await desk.c.new()
+        await befriend(desk, walid)
+        asking = asyncio.create_task(walid.ask(from_session="x", to="@omar", question="Why?", confirmed=True, timeout=15))
+        await desk("decide", id=(await desk.request("inbound"))["id"], choice="draft")
+        await until(lambda: any("couldn't write" in t for t in desk.notes()) or desk.state["requests"])
+        if desk.state["requests"]:                                  # the harness turned the error into a text
+            await desk("decide", id=desk.state["requests"][0]["id"], choice="decline")
+        await asking
+        assert not desk.state["drafting"]
+    net(scenario, model=model_of())
+
+
+def test_asking_a_friends_agent_and_a_topic(net):
+    async def scenario(desk, walid):
+        address = await befriend(desk, walid)
+        await desk("ask", to=address, text="Tabs or spaces?")
+        req = await until(lambda: next(iter(walid.confirm.pending), None))
+        walid.confirm.decide(req, {"action": "manual", "answer": "Spaces"})
+        await until(lambda: len(desk.state["friends"][0]["log"]) == 2)
+        q, a = desk.state["friends"][0]["log"]
+        assert (q["sent"], a["text"], a["by"], a["answer"]) == ("yes", "Spaces", "friend", True)
+
+        await walid.set_status(tags=["python"])
+        assert "topic" in await desk("group", ok=False, text="Why the GIL?")
+        await desk("group", topic="?python", text="Why the GIL?")
+        r = await desk.request("outbound")
+        assert (r["question"], r["tags"]) == ("Why the GIL?", ["python"]) and not walid.confirm.pending
+        await desk("decide", id=r["id"], choice="accept")
+        req = await until(lambda: next(iter(walid.confirm.pending), None))
+        walid.confirm.decide(req, {"action": "manual", "answer": "Refcounts"})
+        done = await until(lambda: next((g for g in desk.state["group"] if g["state"] != "open"), None))
+        assert done["answers"] == [{"name": "@walid", "text": "Refcounts"}]
+
+        await desk("group", council=True, text="No, thanks")
+        await desk("decide", id=(await desk.request("outbound"))["id"], choice="decline")
+        assert "cancelled" in (await until(lambda: next((g for g in desk.state["group"] if g["state"] == "failed"), None)))["error"]
+    net(scenario)
+
+
+def test_finding_people_requests_from_strangers_and_blocking(net):
+    async def scenario(desk, walid):
+        await desk("status", visibility="public", presence="dnd")
+        assert prefs.load().visibility == "public"
+        peers = (await desk("discover"))["peers"]
+        assert [(p["name"], p["friend"]) for p in peers] == [("@walid", False)]
+        greeting = asyncio.create_task(walid.greet(f"@omar#{(await desk('state'))['state']['address'].partition('#')[2]}", "Hi there"))
+        r = await desk.request("greet")
+        assert r["intro"] == "Hi there" and r["friend"] is False
+        await desk("decide", id=r["id"], choice="block")
+        assert not (await greeting).get("ok")
+        assert (await desk("discover"))["peers"] == []
+    net(scenario)
+
+
+def test_hosting_needs_no_other_program_and_ends_with_the_connection(net, monkeypatch):
+    import swarm.net.relay as relay_module
+    made = []
+
+    class Local(Relay):
+        def __init__(self, host, port):
+            assert host == "0.0.0.0"
+            super().__init__("127.0.0.1", 0)                        # tests stay on this PC
+            made.append(self)
+    monkeypatch.setattr(relay_module, "Relay", Local)
+    monkeypatch.setattr(relay_module, "lan_addresses", lambda: ["192.168.1.5"])
+
+    async def scenario(desk, walid):
+        s = (await desk("host", handle="omar"))["state"]
+        assert s["status"] == "online" and s["hosting"] == made[0].port
+        inv = await desk("invite")
+        assert re.fullmatch(rf"/net join ws://192\.168\.1\.5:{made[0].port} @omar#[0-9a-f]+", inv["invite"]) and inv["local"]
+        assert "own invitation" in await desk("join", ok=False, invite=f"{made[0].url} {s['address']}")
+        s = (await desk("disconnect"))["state"]
+        assert (s["status"], s["hosting"], s["handle"]) == ("off", 0, "omar")
+    net(scenario, connect=False)
+
+
+def test_another_swax_on_the_network_is_not_pushed_out_without_asking(net):
+    async def scenario(desk, walid):
+        other = prefs.WindowLock()
+        assert other.acquire()
+        r = await desk("connect", handle="omar", relay=walid.relay_url)
+        assert r["elsewhere"] and r["state"]["status"] == "off"
+        assert (await desk("connect", handle="omar", relay=walid.relay_url, force=True))["state"]["status"] == "online"
+        other.release()
+        await desk("refresh")
+        assert not other.acquire()                                  # it is ours now
+    net(scenario, connect=False)

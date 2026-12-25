@@ -1332,6 +1332,7 @@ class SwaxNode:
             try:
                 draft_text = await self._draft_with_consultant(req_id, offer)
             except Exception as exc:
+                self.hub.events.publish("network", "net_draft_failed", {"req_id": req_id, "from": sender, "reason": str(exc)})
                 await self._send_decline(req_id, f"draft_failed: {exc}")
                 return
 

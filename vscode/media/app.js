@@ -1,0 +1,674 @@
+// The chat panel. It draws the list of events it gets from the extension and sends back what the user does.
+(function () {
+  'use strict';
+  const L = window.SwaxLib, vscode = acquireVsCodeApi(), $app = document.getElementById('app');
+  const send = (t, more) => vscode.postMessage({ t, ...more });
+
+  // ---------------------------------------------------------------- pieces ---
+
+  const ICONS = {
+    net: 'M8 1.700a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM3.600 10.300a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM12.400 10.300a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM7.100 5.300l-2.600 5.200M8.900 5.300l2.600 5.200M5.500 12.200h5', left: 'M10 3.500L5.500 8l4.500 4.500', off: 'M8 2v5.500M4.700 4.200a5.200 5.200 0 106.600 0',
+    block: 'M8 2.200a5.800 5.800 0 100 11.600A5.800 5.800 0 008 2.200zM4 4l8 8', unfriend: 'M6.500 2.500a2.600 2.600 0 100 5.200 2.600 2.600 0 000-5.200zM1.800 13.500c0-2.600 2-4 4.700-4s4.700 1.400 4.700 4M10.500 6h4', bolt: 'M9 1.800L3.500 9H8l-1 5.200L12.500 7H8z',
+    read: 'M9.5 1.8h-6v12.4h9V4.8zM9.5 1.8v3h3M5.7 8h4.6M5.7 10.8h4.6', edit: 'M10.9 2.4l2.7 2.7-8 8-3.3.6.6-3.3zM9.3 4l2.7 2.7', execute: 'M1.8 3h12.4v10H1.8zM4.3 6l2.2 2-2.2 2M8 10.2h3.3',
+    search: 'M7 2.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM10.3 10.3l3.4 3.4', delete: 'M2.8 4.2h10.4M6 4.2V2.5h4v1.7M4.2 4.2l.6 9.3h6.4l.6-9.3', move: 'M2 8h11M9.5 4.5L13 8l-3.5 3.5',
+    fetch: 'M8 1.8a6.2 6.2 0 100 12.4A6.2 6.2 0 008 1.8zM1.8 8h12.4M8 1.8c4 3.6 4 8.800 0 12.400M8 1.800c-4 3.600-4 8.800 0 12.400', think: 'M8 1.600l1.500 4.900L14.400 8l-4.900 1.500L8 14.400l-1.500-4.900L1.600 8l4.900-1.500z',
+    agent: 'M8 1.500l2.600 1.500v3L8 7.500 5.400 6V3zM4.900 7.700l2.600 1.500v3l-2.600 1.500-2.600-1.500v-3zM11.100 7.700l2.600 1.500v3l-2.600 1.500-2.600-1.500v-3z', other: 'M8 5.500a2.500 2.500 0 100 5 2.500 2.500 0 000-5z',
+    chev: 'M6 3.500L10.500 8 6 12.500', down: 'M3.500 6L8 10.500 12.500 6', check: 'M3 8.500l3.300 3.300L13 5', x: 'M4 4l8 8M12 4l-8 8', copy: 'M5.500 5.500h8v8h-8zM3.500 10.500h-1v-8h8v1', insert: 'M8 2v8M4.800 7L8 10.200 11.200 7M2.500 13.500h11',
+    steer: 'M3 2.500v4.300a3 3 0 003 3h7.200M10 6.600l3.200 3.200L10 13', up: 'M8 13V3.500M3.800 7.500L8 3.300l4.200 4.200', stop: 'M4.500 4.500h7v7h-7z', undo: 'M5.500 3L2.500 6l3 3M2.500 6h7a4 4 0 010 8H6', code: 'M5.500 4.500L2 8l3.500 3.500M10.500 4.500L14 8l-3.500 3.500', image: 'M2 3h12v10H2zM2 11l3.500-3.500L9 11l2-2 3 3M10.500 6h.01',
+    clock: 'M8 1.800a6.200 6.200 0 100 12.400A6.200 6.200 0 008 1.800zM8 4.500V8l2.500 1.500', files: 'M5 1.800h5.500l2.500 2.500v7H5zM3 4.500v9.700h7.500', warn: 'M8 2L1.500 13.500h13zM8 6.500v3.300M8 11.700v.01', list: 'M6 4h8M6 8h8M6 12h8M2.500 4h.01M2.500 8h.01M2.500 12h.01', plus: 'M8 3v10M3 8h10', circle: 'M8 3a5 5 0 100 10A5 5 0 008 3z', shield: 'M8 1.700l5 1.800v4c0 3.400-2.200 5.700-5 6.800-2.800-1.100-5-3.400-5-6.800v-4z', chip: 'M4 4h8v8H4zM6.500 1.500V4M9.500 1.500V4M6.500 12v2.500M9.500 12v2.500M1.500 6.500H4M1.500 9.500H4M12 6.500h2.500M12 9.500h2.500', fold: 'M8 1.500v4M5.800 3.500L8 5.700l2.200-2.200M8 14.500v-4M5.800 12.500L8 10.300l2.200 2.200M2 8h12',
+  };
+  const SVG = 'http://www.w3.org/2000/svg';
+  function svg(attrs, ...paths) {
+    const s = document.createElementNS(SVG, 'svg');
+    for (const [k, v] of Object.entries(attrs)) s.setAttribute(k, v);
+    for (const [tag, a] of paths) { const p = document.createElementNS(SVG, tag); for (const [k, v] of Object.entries(a)) p.setAttribute(k, v); s.append(p); }
+    s.setAttribute('aria-hidden', 'true');
+    return s;
+  }
+  const icon = (name, cls = 'i') => svg({ viewBox: '0 0 16 16', class: name === 'chev' ? 'i chev' : cls }, ['path', { d: ICONS[name] || ICONS.other }]);
+
+  /** el('div.a.b', {title, onclick...}, ...children) */
+  function el(spec, props, ...kids) {
+    const [tag, ...cls] = spec.split('.'), e = document.createElement(tag || 'div');
+    if (cls.length) e.className = cls.join(' ');
+    if (tag === 'button') e.type = 'button';
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k in e && !k.startsWith('aria')) e[k] = v; else e.setAttribute(k, v);
+    }
+    e.append(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false && k !== ''));
+    return e;
+  }
+  const iconButton = (name, label, onclick, cls = '') => el('button.ib' + cls, { title: label, 'aria-label': label, onclick }, icon(name));
+
+  function copyButton(text) {
+    const b = iconButton('copy', 'Copy', (e) => {
+      e.stopPropagation(); send('copy', { text: typeof text === 'function' ? text() : text });
+      b.replaceChildren(icon('check')); setTimeout(() => b.replaceChildren(icon('copy')), 1200);
+    });
+    return b;
+  }
+
+  const PATHY = /^(?:[\w.@~-]+[\\/])*[\w.@-]+\.[A-Za-z]\w{0,7}(?::\d+(?:[-:]\d+)?)?$/;
+  function fromTree(node) {
+    if (typeof node === 'string') return document.createTextNode(node);
+    const [tag, a, ...kids] = node;
+    if (tag === 'pre') return codeBlock(kids[0], a.lang, a.open);
+    if (tag === 'table') return el('div.tablebox', null, el('table', null, kids.map(fromTree)));
+    if (tag === 'code' && PATHY.test(kids[0]) && (kids[0].includes('/') || kids[0].includes(':') || L.langOf(kids[0]))) {
+      return el('a', { title: 'Open file', tabIndex: 0, onclick: () => send('file', { name: kids[0] }) }, el('code', null, kids[0]));
+    }
+    const e = document.createElement(tag);
+    if (a.href) { e.href = a.href; e.title = a.href; e.addEventListener('click', (ev) => { ev.preventDefault(); send('link', { href: a.href }); }); }
+    if (a.file) { e.tabIndex = 0; e.title = a.file; e.addEventListener('click', () => send('file', { name: a.file })); }
+    if (a.align) e.dataset.align = a.align;
+    if (a.start) e.start = a.start;
+    if (a.task) e.className = 'task ' + a.task;
+    e.append(...kids.map(fromTree));
+    return e;
+  }
+  const paint = (text, lang, mark) => L.withMark(L.colour(text, lang), mark).map(([c, s, m]) => {
+    const t = c ? el('span.tk-' + c, null, s) : document.createTextNode(s);
+    return m ? el('mark', null, t) : t;
+  });
+  function codeBlock(text, lang, open) {
+    return el('div.block', null,
+      el('header', null, el('span', null, lang || 'text'), !open && iconButton('insert', 'Insert at the cursor', () => send('insert', { text })), copyButton(text)),
+      el('pre', { tabIndex: 0 }, el('code', null, paint(text, L.langOf(lang)))));
+  }
+
+  const CAP = 14;
+  function diffView(d, { full = false } = {}) {
+    const all = L.diffLines(d.old, d.new), rows = L.hunks(all), lang = L.langOf(d.name), inner = el('div');
+    const draw = (list) => list.map((r) => (r.type === 'gap'
+      ? el('div.gap', null, `${r.count} unchanged line${r.count > 1 ? 's' : ''}`)
+      : el('div.ln' + (r.type === '+' ? '.p' : r.type === '-' ? '.m' : ''), null, el('i', null, d.part ? '' : String(r.b || r.a)), el('span', null, paint(r.text, r.text.length < 600 ? lang : '', r.mark)))));
+    const first = full || rows.length <= CAP + 6 ? rows.length : CAP, LIMIT = 3000;
+    inner.append(...draw(rows.slice(0, Math.min(first, LIMIT))));
+    const hidden = rows.length - first;
+    const more = hidden > 0 && el('button', { onclick: (e) => { inner.append(...draw(rows.slice(first, LIMIT))); e.target.remove(); } }, `Show ${hidden} more lines`);
+    return el('div.diff' + (d.part ? '.part' : ''), null, el('div.lines', { tabIndex: 0, role: 'group', 'aria-label': `Changes to ${d.name}` }, inner),
+      el('div.bar', null, more, el('button', { onclick: () => send('diff', { path: d.path, old: d.old, new: d.new }) }, 'Open diff'),
+        el('button', { onclick: () => send('file', { name: d.path }) }, 'Open file')));
+  }
+  function counts(diffs) {
+    const c = { added: 0, removed: 0 };
+    for (const d of diffs) { const n = L.countChanges(L.diffLines(d.old, d.new)); c.added += n.added; c.removed += n.removed; }
+    return countText(c);
+  }
+  const countText = (c) => [c.added > 0 && el('span.plus.num', null, `+${c.added}`), c.removed > 0 && el('span.minus.num', null, `−${c.removed}`)];
+
+  // --------------------------------------------------------- the skeleton ---
+
+  const banner = el('div'), scroll = el('div.scroll', { tabIndex: -1 }), feed = el('div.feed', { role: 'log', 'aria-label': 'Conversation' }), hello = el('div.hello');
+  const dock = el('div.dock'), strips = el('div.strips'), askBox = el('div');
+  const jump = el('button.jump', { title: 'Jump to the latest', 'aria-label': 'Jump to the latest', hidden: true, onclick: () => { stick = true; toEnd(); } }, icon('down'));
+  const chips = el('div.chips');
+  const input = el('textarea', { rows: 1, placeholder: 'Ask swax to build, fix or explain…', 'aria-label': 'Message to swax' });
+  const modeButton = el('button.pick.mode', { onclick: () => modesMenu() });
+  const modelButton = el('button.pick', { onclick: () => modelsMenu() });
+  const netButton = el('button.pick.netpick', { hidden: true, onclick: () => window.SwaxUI.network() });
+  const usageButton = el('button.pick.usage', { onclick: () => usageMenu() });
+  const go = el('button.go', { onclick: () => (chat() && chat().busy && !hasDraft() ? send('stop') : submit()) });
+  const composer = el('div.composer', null, chips, input, el('div.tools', null, modeButton, modelButton, el('div.gapper'), netButton, usageButton, go));
+  dock.append(jump, strips, askBox, composer);
+  $app.append(banner, scroll, dock);
+  scroll.append(hello);
+
+  let state = {}, images = [], files = [], useSelection = true, stick = true, pop = null, openStrips = new Set(), recent = null;
+  const chat = () => state.chat;
+  const hasDraft = () => Boolean(input.value.trim() || images.length);
+
+  let lastTop = 0;
+  scroll.addEventListener('scroll', () => {
+    const atEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40;
+    if (atEnd) stick = true; else if (scroll.scrollTop < lastTop) stick = false;      // only the user scrolls up
+    lastTop = scroll.scrollTop;
+    jump.hidden = stick || !feed.isConnected;
+  });
+  const toEnd = () => { scroll.scrollTop = scroll.scrollHeight; lastTop = scroll.scrollTop; jump.hidden = true; };
+  new ResizeObserver(() => { if (stick) toEnd(); }).observe(feed);
+  new ResizeObserver(() => { if (stick && feed.isConnected) toEnd(); }).observe(scroll);
+
+  // ------------------------------------------------------- the conversation ---
+
+  let cur = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '';
+
+  function reset(log) {
+    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); plan = null; working = null; lastText = '';
+    for (const e of log) draw(e, e.t, e.end);
+    if (cur && !(chat() && chat().busy)) settle();
+    stick = true;
+    showAsk(); drawState(); toEnd();
+  }
+
+  /** The current text or thinking block is finished. */
+  function settle(at) {
+    if (cur && cur.kind === 'think') {
+      cur.step.box.classList.remove('live', 'open');
+      cur.step.verb.textContent = cur.end - cur.t > 900 ? `Thought for ${L.duration((at || cur.end) - cur.t)}` : 'Thought';
+    } else if (cur && cur.kind === 'text') cur.render();
+    cur = null;
+  }
+
+  const put = (node) => { if (working) working.box.before(node); else feed.append(node); return node; };
+
+  function step(iconName, verb, target = '') {
+    const s = { diffs: [], text: '', live: '' };
+    s.verb = el('span.verb', null, verb); s.target = el('span.target', null, target); s.side = el('span.side.num'); s.body = el('div.body'); s.icon = icon(iconName);
+    s.row = el('button.row', { 'aria-expanded': 'false', onclick: () => { s.touched = true; s.toggle(); } }, s.icon, el('span.what', null, s.verb, s.target), s.side, icon('chev'));
+    s.box = el('div.step', null, s.row, s.body);
+    s.toggle = (open = !s.box.classList.contains('open')) => {
+      s.box.classList.toggle('open', open); s.row.setAttribute('aria-expanded', open);
+      if (open && s.fill) { s.fill(); }
+    };
+    return s;
+  }
+
+  const base = (p) => String(p || '').split(/[\\/]/).pop();
+  const LABELS = {
+    read_file: ['Read', 'Reading', (i) => base(i.file_path) + (i.offset ? `:${i.offset}` : '')], write_file: ['Wrote', 'Writing', (i) => base(i.file_path)], str_replace: ['Edited', 'Editing', (i) => base(i.path)],
+    multi_edit: ['Edited', 'Editing', (i) => base(i.path)], delete_path: ['Deleted', 'Deleting', (i) => base(i.path)], move_path: ['Moved', 'Moving', (i) => `${base(i.src)} → ${i.dst}`],
+    bash: ['Ran', 'Running', (i) => i.command], powershell: ['Ran', 'Running', (i) => i.script], bash_background: ['Started', 'Starting', (i) => i.command], run_tests: ['Ran tests', 'Running tests', (i) => i.target],
+    list_dir: ['Listed', 'Listing', (i) => (i.path && i.path !== '.' ? i.path : 'this folder')], glob: ['Found files', 'Finding files', (i) => i.pattern], grep: ['Searched', 'Searching', (i) => i.pattern], file_info: ['Checked', 'Checking', (i) => base(i.path)],
+    task: ['Asked a helper', 'A helper is working', (i) => i.description], http_request: ['Fetched', 'Fetching', (i) => i.url], web_search: ['Searched the web', 'Searching the web', (i) => i.query], web_fetch: ['Fetched', 'Fetching', (i) => i.url],
+    git_status: ['Checked git status', 'Checking git status', () => ''], git_diff: ['Looked at the changes', 'Looking at the changes', () => ''], git_log: ['Read the git log', 'Reading the git log', () => ''], read_skill: ['Read a skill', 'Reading a skill', (i) => i.name],
+  };
+  function label(e) {
+    const l = LABELS[e.tool], first = (v) => String(v ?? '').split('\n').find((x) => x.trim()) || '';
+    if (l) return [l[0], l[1], first(l[2](e.input || {}))];
+    const name = (e.tool || e.title || 'tool').replace(/_/g, ' ');
+    return [name[0].toUpperCase() + name.slice(1), name[0].toUpperCase() + name.slice(1), first(Object.values(e.input || {}).find((v) => typeof v === 'string'))];
+  }
+  const commandOf = (i) => i && (i.command || i.script);
+
+  function draw(e, t, end) {
+    if (e.k !== 'text' && e.k !== 'think' && e.k !== 'out') settle(t);
+    switch (e.k) {
+      case 'user': {
+        const body = el('div', null, e.text);
+        put(el('div.me', null, body, e.text.length > 700 || e.text.split('\n').length > 8 ? (body.className = 'long', el('button.more', { onclick: (ev) => { body.className = ''; ev.target.remove(); } }, 'Show all')) : null,
+          e.chips && e.chips.length ? el('div.chips', null, e.chips.map((c) => el('span.chip', null, c.data ? el('img', { src: c.data, alt: '' }) : icon(c.kind === 'image' ? 'image' : 'code'), el('span', null, c.name)))) : null));
+        stick = true; break;
+      }
+      case 'text': {
+        if (!cur || cur.kind !== 'text') {
+          settle(t);
+          const box = put(el('div.say.md')), me = cur = { kind: 'text', text: '', box };
+          me.render = () => { me.timer = 0; box.replaceChildren(...L.markdown(me.text).map(fromTree)); };
+          lastText = '';
+        }
+        cur.text += e.d; lastText = cur.text;
+        if (!cur.timer) cur.timer = setTimeout(cur.render, cur.text.length > 20000 ? 250 : 50);
+        break;
+      }
+      case 'think': {
+        if (!cur || cur.kind !== 'think') {
+          settle(t);
+          const s = step('think', 'Thinking'); s.thought = el('div.thought'); s.body.append(s.thought); s.box.classList.add('live');
+          s.toggle(true); put(s.box); cur = { kind: 'think', step: s, t, end: t };
+        }
+        cur.end = end || t;
+        const th = cur.step.thought; th.append(e.d); if (cur.step.box.classList.contains('live')) th.scrollTop = th.scrollHeight;
+        break;
+      }
+      case 'tool': tool(e, t); break;
+      case 'toolup': { const s = steps.get(e.id); if (s) finish(s, e, t); break; }
+      case 'out': { const s = steps.get(e.id); if (s) { s.live = (s.live + e.d).slice(-30000); if (s.res) { s.res.textContent = L.plainOutput(s.live).trimEnd(); s.pre.scrollTop = s.pre.scrollHeight; } } break; }
+      case 'plan': plan = e.entries; if (openStrips.touched === undefined) openStrips.add('plan'); drawStrips(); break;
+      case 'ask': {
+        asks.set(e.key, e);
+        if (!steps.has(e.id)) tool({ ...e, status: 'pending' }, t);
+        showAsk(); break;
+      }
+      case 'answered': asks.delete(e.key); showAsk(); break;
+      case 'note': put(el('div.note', null, e.text)); break;
+      case 'error': put(el('div.error', { role: 'alert' }, el('b', null, 'swax hit a problem'), e.text,
+        el('div.acts', null, e.key && el('button.btn', { onclick: () => send('setup') }, 'Set up API key'), el('button.btn', { onclick: () => modelsMenu() }, 'Choose another model')))); break;
+      case 'end': ended(e); break;
+      default:
+    }
+  }
+
+  function tool(e, t) {
+    if (e.tool === 'write_todos') return;
+    let s = steps.get(e.id);
+    const [, doing, target] = label(e);
+    if (!s) {
+      s = step(e.tool === 'task' ? 'agent' : ICONS[e.kind] ? e.kind : 'other', doing, target);
+      s.target.classList.toggle('mono', Boolean(commandOf(e.input))); s.t = t;
+      if (e.sub) s.box.classList.add('sub');
+      steps.set(e.id, s); put(s.box);
+    }
+    Object.assign(s, { e, t: s.waited ? t : s.t });
+    s.waited = e.status === 'pending';
+    s.row.title = target;
+    s.verb.textContent = s.waited ? 'Waiting for you:' : doing;
+    s.box.classList.toggle('live', e.status === 'in_progress' || s.waited);
+    if (commandOf(e.input) && e.status === 'in_progress') { shell(s); s.toggle(true); }
+    if (e.status === 'completed' || e.status === 'failed') finish(s, e, t);
+  }
+
+  function shell(s) {
+    if (s.pre) return;
+    s.res = el('span.res'); s.pre = el('pre.out', { tabIndex: 0 }, el('span.cmd', null, commandOf(s.e.input)), s.res);
+    s.body.append(s.pre);
+  }
+
+  function finish(s, e, t) {
+    const failed = e.status === 'failed', ms = t - s.t, refused = failed && /^\[(Permission denied|Skipped)/.test(e.text || ''), command = commandOf(s.e.input);
+    s.box.classList.remove('live'); s.box.classList.toggle('bad', failed && !refused);
+    s.verb.textContent = refused ? (/cancelled|Skipped/.test(e.text) ? 'Stopped:' : 'Not allowed:') : failed ? (command ? 'Ran' : `${label(s.e)[1]} failed:`) : label(s.e)[0];
+    s.side.replaceChildren(...(e.diffs && e.diffs.length ? counts(e.diffs) : [refused ? '' : failed ? 'failed' : ms > 1500 ? L.duration(ms) : '']).filter(Boolean));
+    if (e.diffs && e.diffs.length) {
+      if (e.diffs.length && e.diffs.every((d) => d.old === null)) s.verb.textContent = 'Created';
+      s.body.replaceChildren(...e.diffs.map((d) => diffView(d)));
+      if (!s.touched) s.toggle(true);
+      return;
+    }
+    const text = L.plainOutput(e.text || '').trim();
+    if (command) { shell(s); s.res.textContent = text; s.pre.scrollTop = 0; } else if (text) {
+      s.fill = () => { s.fill = null; s.body.replaceChildren(s.e.tool === 'task' ? el('div.md', null, L.markdown(text).map(fromTree)) : el('pre.out', { tabIndex: 0 }, el('span.res', null, text))); };
+    } else s.row.disabled = true;
+    if (!s.touched) s.toggle(failed && !refused);
+  }
+
+  function ended(e) {
+    for (const s of steps.values()) {
+      if (!s.box.classList.contains('live')) continue;
+      s.box.classList.remove('live'); s.verb.textContent = 'Stopped:'; s.toggle(false);
+    }
+    const u = e.usage || {}, said = lastText;
+    const parts = [e.reason === 'cancelled' ? 'Stopped' : e.reason === 'max_turn_requests' ? 'Paused: it took many steps. Say "continue" to go on' : '', L.duration(e.ms)];
+    if (u.totalTokens) parts.push(`${L.short(u.inputTokens)} in`, `${L.short(u.outputTokens)} out`);
+    if (u.thoughtTokens) parts.push(`${L.short(u.thoughtTokens)} thinking`);
+    put(el('div.foot.num', null, said && copyButton(said), el('span', null, parts.filter(Boolean).join(' · '))));
+    lastText = '';
+  }
+
+  // ----------------------------------------------------------- permission ---
+
+  function showAsk() {
+    const [q] = asks.values();
+    if ((askBox.dataset.key || '') === (q ? q.key : '') && askBox.childElementCount === (q ? 1 : 0)) return;
+    askBox.dataset.key = q ? q.key : '';
+    askBox.replaceChildren();
+    if (!q) return;
+    const command = commandOf(q.input), d = q.diffs[0], name = d ? d.name : label(q)[2];
+    const question = command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`;
+    const answer = (o) => { send('answer', { key: q.key, option: o.id }); input.focus(); };
+    const names = { allow_once: 'Allow', allow_always: 'Allow for this chat', reject_once: 'Deny', reject_always: 'Always deny' };
+    const options = q.options.filter((o) => o.kind !== 'reject_always');
+    const rest = !command && !d && Object.keys(q.input).length ? JSON.stringify(q.input, null, 2) : '';
+    const card = el('div.ask', { tabIndex: -1, role: 'alertdialog', 'aria-label': question },
+      el('h3', null, el('span', null, question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
+      q.danger && el('div.warn', null, icon('warn'), el('span', null, `Careful: ${q.danger}`)),
+      q.outside && el('div.warn', null, icon('warn'), el('span', null, 'This is outside the open folder.')),
+      (command || d || rest) && el('div.show', null, command ? el('pre.out', { tabIndex: 0 }, el('span.cmd', null, command)) : d ? q.diffs.map((x) => diffView(x, { full: true })) : el('pre.out', { tabIndex: 0 }, rest)),
+      el('div.acts', null, options.map((o, i) => el('button.btn' + (i === 0 ? '.main' : ''), { onclick: () => answer(o) }, names[o.kind] || o.name, el('kbd', null, String(i + 1))))),
+      q.rule && el('div.rule', null, '“Allow for this chat” covers ', el('span.mono', null, q.rule)));
+    card.addEventListener('keydown', (ev) => {
+      const o = options[Number(ev.key) - 1];
+      if (o && !ev.ctrlKey && !ev.altKey && !ev.metaKey) { ev.preventDefault(); answer(o); }
+    });
+    askBox.append(card);
+    if (!hasDraft() && document.hasFocus()) card.focus();       // never take the keyboard from someone typing
+  }
+
+  // --------------------------------------------------------- plan, changes ---
+
+  function strip(name, iconName, title, side, items) {
+    const box = el('div.strip' + (openStrips.has(name) ? '.open' : ''));
+    box.append(el('div.head', null, el('button.toggle', { 'aria-expanded': openStrips.has(name), onclick: () => { openStrips.touched = true; if (!openStrips.delete(name)) openStrips.add(name); drawStrips(); } },
+      icon('chev'), icon(iconName), el('span.grow', null, title)), side), el('div.items', null, items));
+    return box;
+  }
+
+  let drawnStrips = '';
+  function drawStrips() {
+    const c = chat(), out = [];
+    // drawing again while nothing changed would take the button away from under the mouse
+    const now = JSON.stringify([plan, [...openStrips], c && [c.id, c.busy, c.changes, c.queue]]);
+    if (now === drawnStrips) return;
+    drawnStrips = now;
+    if (plan && plan.length) {
+      const done = plan.filter((p) => p.status === 'completed').length, now = plan.find((p) => p.status === 'in_progress');
+      const bar = el('i'); bar.style.width = `${(100 * done) / plan.length}%`;
+      if (done < plan.length || (c && c.busy)) {
+        out.push(strip('plan', 'list', openStrips.has('plan') ? 'Plan' : now ? now.text : 'Plan', [el('span.dim.num', null, `${done} of ${plan.length}`), el('span.meter', null, bar)],
+          plan.map((p) => el('div.todo.' + p.status, null, icon(p.status === 'completed' ? 'check' : p.status === 'in_progress' ? 'chev' : 'circle', 'i'), el('span', null, p.text)))));
+      }
+    }
+    if (c && c.changes.length) {
+      const sum = c.changes.reduce((a, x) => ({ added: a.added + x.added, removed: a.removed + x.removed }), { added: 0, removed: 0 }), n = c.changes.length;
+      const keep = el('button.linkish', { title: 'Keep all changes and clear this list', onclick: () => send('keep') }, 'Keep all');
+      out.push(strip('changes', 'files', `${n} file${n > 1 ? 's' : ''} changed`, [...countText(sum), keep].filter(Boolean), c.changes.map((x) => el('div.change', null,
+        el('button.name', { title: `${x.name}: show what changed`, onclick: () => send('review', { path: x.path }) }, el('bdi', null, x.name)), x.created && el('small.dim', null, 'new'), countText(x),
+        iconButton('undo', `Undo the changes to ${base(x.name)}`, () => send('undo', { path: x.path }))))));
+    }
+    if (c && c.queue.length) {
+      out.push(el('div.strip.queue', { role: 'list', 'aria-label': 'Messages waiting for swax' }, c.queue.map((q) => {
+        const act = (name, label, title, type) => el('button.act.' + name, { title, onclick: () => send(type, { id: q.id }) }, icon(name), label);
+        return el('div.queued', { role: 'listitem' }, icon('clock'), el('div.grow', null,
+          el('div.said', { title: q.text }, q.text || 'Image'), q.chips.length > 0 && el('div.with', null, `With ${q.chips.join(', ')}`),
+          el('div.actions', null, act('steer', 'Steer', 'Tell swax now: it reads this before its next step', 'steer'),
+            act('edit', 'Edit', 'Put it back in the message box', 'editQueued'), act('delete', 'Delete', "Don't send this message", 'unqueue'))));
+      })));
+    }
+    strips.replaceChildren(...out);
+  }
+
+  // ------------------------------------------------------- everything else ---
+
+  const HEX = 'M12 2.200l4.100 2.350v4.700L12 11.600 7.900 9.250v-4.700z', HEX2 = 'M7.400 11.100l4.100 2.350v4.700L7.400 20.500l-4.100-2.350v-4.700z', HEX3 = 'M16.600 11.100l4.100 2.350v4.700l-4.100 2.350-4.100-2.350v-4.700z';
+  const cells = () => svg({ viewBox: '2 1 20 20.500', class: 'cells' }, ['path', { d: HEX }], ['path', { d: HEX3 }], ['path', { d: HEX2 }]);
+
+  function drawState() {
+    const c = chat(), empty = !c || !feed.childElementCount;
+    // first screen or conversation
+    if (empty) { drawHello(); if (!hello.isConnected) scroll.replaceChildren(hello); } else if (!feed.isConnected) { scroll.replaceChildren(feed); toEnd(); }
+    composer.hidden = Boolean(state.problem && empty);
+    // banner
+    banner.replaceChildren();
+    if (state.old) banner.append(el('div.banner', null, icon('warn'), el('span', null, 'This swax is too old to show thinking and diffs. Update it: '), el('button.linkish', { onclick: () => send('copy', { text: 'npm install -g @ote22/swax' }) }, 'Copy command')));
+    for (const o of state.others || []) banner.append(el('div.banner', null, o.asks ? icon('warn') : cells(), el('span', null, o.asks ? `“${o.title}” needs your answer` : `“${o.title}” is still working`), el('button.linkish', { onclick: () => send('open', { id: o.id }) }, 'Open')));
+    if (state.problem && !empty) banner.append(el('div.banner', null, icon('warn'), el('span', null, 'swax is not running.'), el('button.linkish', { onclick: () => send('retry') }, 'Restart')));
+    // toolbar
+    if (c) {
+      const mode = c.modes.find((m) => m.id === c.mode), model = c.models.find((m) => m.modelId === c.model);
+      modeButton.className = `pick mode ${c.mode}`;
+      modeButton.replaceChildren(icon(MODE_ICONS[c.mode] || 'shield'), el('span', null, mode ? mode.name : 'Ask first'));
+      modeButton.title = `${mode ? `${mode.name}\n${mode.description}` : 'Permissions'}\nShift+Tab switches`;
+      modelButton.title = `Model\n${(model && model.name) || c.model}`;
+      modelButton.replaceChildren(el('span', null, shortModel((model && model.name) || c.model) || 'Model'), icon('down'));
+      const share = c.usage.size ? Math.min(1, c.usage.used / c.usage.size) : 0, round = 2 * Math.PI * 7;
+      usageButton.title = `Context ${Math.round(share * 100)}% full\n${L.short(c.usage.used)} of ${L.short(c.usage.size)} tokens`; usageButton.setAttribute('aria-label', usageButton.title);
+      usageButton.replaceChildren(svg({ viewBox: '0 0 18 18', class: 'ring' + (share > 0.8 ? ' hot' : '') }, ['circle', { cx: 9, cy: 9, r: 7 }], ['circle', { cx: 9, cy: 9, r: 7, 'stroke-dasharray': `${share * round} ${round}`, opacity: share ? 1 : 0 }]), el('span.num', null, `${Math.round(share * 100)}%`));
+    }
+    modeButton.hidden = modelButton.hidden = usageButton.hidden = !c || !c.modes.length;
+    drawGo(); drawChips(); drawStrips(); drawWorking();
+  }
+  const shortModel = (n) => String(n || '').split('/').pop().replace(/^[a-z]+:(?=.)/, '').replace(/:free$/, '');
+
+  function drawGo() {
+    const c = chat(), halt = Boolean(c && c.busy && !hasDraft()), text = halt ? 'Stop (Esc)' : c && c.busy ? 'Send when swax is done (Enter)' : 'Send (Enter)';
+    go.className = 'go' + (halt ? ' halt' : ''); go.title = text; go.setAttribute('aria-label', text); go.disabled = !halt && !hasDraft();
+    go.replaceChildren(icon(halt ? 'stop' : 'up'));
+    if (state.selection && state.selection.lines) input.placeholder = 'Ask about the selected code…'; else input.placeholder = c && c.busy ? 'Add something for swax to do next…' : 'Ask swax to build, fix or explain…';
+  }
+
+  function drawChips() {
+    const s = state.selection, out = [];
+    const where = s && s.lines && (s.lines[0] === s.lines[1] ? s.lines[0] : s.lines.join('-'));
+    if (s && s.lines && files.some((f) => f.file.uri === `${s.name}:${where}`)) { /* already there, from the message being edited */ } else if (s && s.lines) {
+      out.push(el('span.chip' + (useSelection ? '' : '.off'), { title: useSelection ? 'This code is sent with your message' : 'Not sent' }, icon('code'), el('span', null, `${base(s.name)}:${where}`),
+        el('button', { 'aria-label': useSelection ? 'Leave it out' : 'Send it along', onclick: () => { useSelection = !useSelection; drawChips(); } }, icon(useSelection ? 'x' : 'plus'))));
+    } else {
+      useSelection = true;
+      if (s && !input.value.includes('@' + s.name) && !(chat() && feed.childElementCount)) out.push(el('button.chip', { title: `Mention ${s.name}`, onclick: () => insertText(`@${quote(s.name)} `) }, icon('plus'), el('span', null, base(s.name))));
+    }
+    images.forEach((im, i) => out.push(el('span.chip', null, el('img', { src: im.data, alt: '' }), el('span', null, im.name), el('button', { 'aria-label': 'Remove', onclick: () => { images.splice(i, 1); drawChips(); drawGo(); } }, icon('x')))));
+    files.forEach((f, i) => out.push(el('span.chip', null, icon('code'), el('span', null, f.name), el('button', { 'aria-label': 'Remove', onclick: () => { files.splice(i, 1); drawChips(); } }, icon('x')))));
+    chips.replaceChildren(...out);
+  }
+
+  function drawWorking() {
+    const c = chat();
+    if (!c || !c.busy) { if (working) { clearInterval(working.timer); working.box.remove(); working = null; } return; }
+    if (!working) {
+      const time = el('span.num'), text = el('span'), box = el('div.working', { role: 'status' }, cells(), text, time);
+      working = { box, time, text }; feed.append(box);
+      working.tick = () => {
+        const now = chat(); if (!now || !working) return;
+        const shown = (cur && cur.kind === 'think') || [...steps.values()].some((s) => s.box.classList.contains('live'));     // the step above says it
+        working.text.textContent = shown ? '' : cur && cur.kind === 'text' ? 'Writing' : 'Thinking'; working.text.hidden = shown;
+        working.time.textContent = L.duration(Math.floor((Date.now() - now.since) / 1000) * 1000);
+      };
+      working.timer = setInterval(working.tick, 500);
+    } else if (feed.lastChild !== working.box) feed.append(working.box);
+    working.tick();
+  }
+
+  const IDEAS = [['search', 'Explain how this project works'], ['warn', 'Find a bug and fix it'], ['execute', 'Run the tests and fix what fails']];
+  function drawHello() {
+    const p = state.problem, mark = svg({ viewBox: '0 0 24 24', class: 'mark', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.1, 'stroke-linejoin': 'round' }, ['path', { d: HEX, fill: 'currentColor' }], ['path', { d: HEX2 }], ['path', { d: HEX3 }]);
+    const say = (h, text, ...acts) => hello.replaceChildren(mark, el('h1', null, h), el('p', null, text), el('div.acts', null, acts));
+    const b = (text, t, main) => el('button.btn' + (main ? '.main' : ''), { onclick: () => send(t, t === 'copy' ? { text: 'npm install -g @ote22/swax' } : {}) }, text);
+    if (p && p.kind === 'folder') return say('Open a folder to start', 'swax reads, edits and runs code in one folder at a time.', b('Open folder', 'folder', true));
+    if (p && p.kind === 'missing') return say('Install swax first', p.text ? `There is no swax program at ${p.text}. Correct the path in the settings, or install swax:\nnpm install -g @ote22/swax` : 'Run this in a terminal, then try again:\nnpm install -g @ote22/swax', b('Copy command', 'copy', true), b('Try again', 'retry'), b('Settings', 'settings'));
+    if (p && p.kind === 'key') return say('Add an API key', 'swax needs a key from a model provider. Some of them have free models. The setup opens in a terminal; the key stays on this computer.', b('Set up', 'setup', true), b('Try again', 'retry'));
+    if (p) return say('swax did not start', (p.text || '').split('\n').slice(-6).join('\n'), b('Try again', 'retry', true), b('Show log', 'log'), b('Settings', 'settings'));
+    if (!recent && state.ready) { recent = []; send('history'); }
+    hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : 'Starting swax…'),
+      ...IDEAS.map(([i, text]) => el('button.start', { onclick: () => { input.value = text; changed(); input.focus(); } }, icon(i), el('span', null, text))),
+      ...(recent && recent.length ? [el('h2', null, 'Recent chats'), ...recent.slice(0, 4).map((r) => el('button.start', { onclick: () => send('open', { id: r.id }) }, icon('clock'), el('span', null, r.title), el('small', null, ago(r.at))))] : []));
+    return undefined;
+  }
+  function ago(at) {
+    const m = (Date.now() - at) / 60000;
+    return m < 1 ? 'now' : m < 60 ? `${Math.floor(m)} min` : m < 1440 ? `${Math.floor(m / 60)} h` : m < 43200 ? `${Math.floor(m / 1440)} d` : new Date(at).toLocaleDateString();
+  }
+
+  // ----------------------------------------------------------------- menus ---
+
+  function closePop(focus) { if (pop) { pop.box.remove(); pop = null; if (focus) input.focus(); } }
+
+  /** A list above the message box. `items`: [{group, title, note, side, icon, current, run, remove}] */
+  function openPop({ items = [], find = '', tabs, empty = 'Nothing found', kind, head }) {
+    closePop();
+    const list = el('div.list', { role: 'listbox' }), me = { kind, items, index: 0, tab: 0, box: el('div.pop') };
+    const search = find && el('input', { type: 'text', placeholder: find, 'aria-label': find });
+    const tabBar = tabs && el('div.tabs', null, tabs.map(([name], i) => el('button', { 'aria-pressed': i === 0, onclick: () => { me.tab = i; me.index = 0; [...tabBar.children].forEach((x, j) => x.setAttribute('aria-pressed', i === j)); me.draw(); search.focus(); } }, name)));
+    me.draw = () => {
+      const q = search ? search.value.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+      me.shown = me.items.filter((x) => q.every((w) => `${x.title} ${x.note || ''} ${x.group || ''}`.toLowerCase().includes(w)) && (!tabs || !tabs[me.tab][1] || tabs[me.tab][1](x))).slice(0, 300);
+      me.index = Math.max(0, Math.min(me.index, me.shown.length - 1));
+      list.replaceChildren();
+      let group = null;
+      me.shown.forEach((x, i) => {
+        if (x.group && x.group !== group) { group = x.group; list.append(el('h4', null, group)); }
+        x.el = el('div.opt' + (i === me.index ? '.on' : ''), { role: 'option', 'aria-selected': i === me.index, onmousemove: () => me.move(i, true), onmousedown: (e) => e.preventDefault(), onclick: () => me.run(i) },
+          x.icon && icon(x.icon), el('div.t', null, el('div', null, x.title), x.note && el('small', null, x.note)), x.side, x.current && icon('check', 'i cur'), x.remove && iconButton('delete', 'Delete', (e) => { e.stopPropagation(); x.remove(); }, '.del'));
+        list.append(x.el);
+      });
+      if (!me.shown.length) list.append(el('div.none', null, typeof me.items.wait === 'string' ? me.items.wait : empty));
+    };
+    me.move = (i, mouse) => {
+      if (!me.shown.length || i === me.index) return;
+      me.shown[me.index].el.classList.remove('on'); me.index = (i + me.shown.length) % me.shown.length;
+      const on = me.shown[me.index].el; on.classList.add('on'); if (!mouse) on.scrollIntoView({ block: 'nearest' });
+    };
+    me.run = (i = me.index) => { const x = me.shown[i]; if (x) { closePop(true); x.run(); } };
+    me.key = (e) => {
+      if (e.key === 'ArrowDown') me.move(me.index + 1); else if (e.key === 'ArrowUp') me.move(me.index - 1);
+      else if ((e.key === 'Enter' || (e.key === 'Tab' && !search)) && !e.shiftKey) { if (!me.shown.length) return false; me.run(); } else if (e.key === 'Escape') closePop(true); else return false;
+      e.preventDefault(); e.stopPropagation(); return true;
+    };
+    if (search) { search.addEventListener('input', () => { me.index = 0; me.draw(); }); me.box.addEventListener('keydown', me.key); me.box.append(el('div.find', null, icon('search'), search, tabBar)); }
+    if (head) me.box.append(head);
+    if (!head) { me.box.append(list); me.draw(); }
+    dock.append(me.box); pop = me;
+    if (search) search.focus();
+    return me;
+  }
+  document.addEventListener('mousedown', (e) => { if (pop && !pop.box.contains(e.target) && !composer.contains(e.target)) closePop(); });
+
+  const MODE_ICONS = { default: 'shield', 'auto-edit': 'edit', plan: 'list', yolo: 'bolt' };
+  function modesMenu() {
+    const c = chat(); if (!c) return;
+    if (pop && pop.kind === 'modes') { closePop(true); return; }
+    const p = openPop({ kind: 'modes', items: c.modes.map((m) => ({ group: 'What may swax do by itself?', title: m.name, note: m.description, icon: MODE_ICONS[m.id] || 'shield', current: m.id === c.mode, run: () => send('mode', { id: m.id }) })) });
+    p.index = Math.max(0, c.modes.findIndex((m) => m.id === c.mode)); p.draw(); input.focus();
+  }
+  function modelsMenu() {
+    if (!chat()) return;
+    if (pop && pop.kind === 'models') { closePop(true); return; }
+    const p = openPop({ kind: 'models', find: 'Search models', tabs: [['Ready', (x) => x.ready], ['Free', (x) => x.free], ['All', null]], empty: 'No model like that here. Try the "All" tab.' });
+    p.items.wait = 'Loading models…'; p.draw(); send('models');
+  }
+  function gotModels(m) {
+    if (!pop || pop.kind !== 'models') return;
+    const c = chat(), item = (x, group) => ({ group, title: x.name, note: x.id, ready: x.ready, free: x.free, current: x.id === c.model, side: el('small' + (x.free ? '.free' : ''), null, x.ready ? (x.free ? 'Free' : '') : 'Needs a key'), run: () => send('model', { id: x.id }) });
+    const seen = m.recent.map((id) => m.models.find((x) => x.id === id) || { id, name: shortModel(id), ready: true, free: /:free$/.test(id) });
+    pop.items = [...seen.map((x) => item(x, 'Recent')), ...m.models.filter((x) => !m.recent.includes(x.id)).map((x) => item(x, x.provider))]; pop.draw();
+  }
+  function historyMenu() {
+    const p = openPop({ kind: 'history', find: 'Search chats', empty: 'No saved chats in this folder yet' });
+    p.items.wait = 'Loading…'; p.draw(); send('history');
+  }
+  function gotHistory(m) {
+    recent = m.items;
+    if (hello.isConnected) drawHello();
+    if (!pop || pop.kind !== 'history') return;
+    const day = new Date().setHours(0, 0, 0, 0), group = (at) => (at >= day ? 'Today' : at >= day - 864e5 ? 'Yesterday' : at >= day - 7 * 864e5 ? 'Last 7 days' : 'Older');
+    pop.items = m.items.map((r) => ({ group: group(r.at), title: r.title, current: r.id === m.active, side: el('small', null, r.busy ? 'Working' : ago(r.at)), run: () => send('open', { id: r.id }), remove: () => send('delete', { id: r.id }) })); pop.draw();
+  }
+  function usageMenu() {
+    const c = chat(); if (!c) return;
+    if (pop && pop.kind === 'usage') { closePop(true); return; }
+    const u = c.usage, bar = el('i'), line = (k, v) => [el('dt', null, k), el('dd.num', null, v)]; bar.style.width = `${u.size ? Math.min(100, (100 * u.used) / u.size) : 0}%`;
+    openPop({ kind: 'usage', head: el('div.stats', null, el('div', null, 'Context ', el('b.num', null, L.short(u.used)), el('span.dim.num', null, ` of ${L.short(u.size)} tokens`)), el('div.meter', null, bar),
+      el('dl', null, line('Read by the model', L.short(u.input)), u.cached > 0 && line('of which cached', L.short(u.cached)), line('Written', L.short(u.output)), u.thinking > 0 && line('of which thinking', L.short(u.thinking)), u.cost > 0 && line('Estimated cost', `$${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}`)),
+      feed.childElementCount > 0 && el('button.btn', { title: 'Replaces older messages by a summary', onclick: () => { closePop(true); send('compact'); } }, icon('fold'), 'Summarize older messages')) });
+  }
+
+  const COMMANDS = [
+    ['/new', 'Start a new chat', 'plus', () => send('new')], ['/history', 'Open an earlier chat', 'clock', () => historyMenu()], ['/model', 'Choose the model', 'chip', () => modelsMenu()],
+    ['/mode', 'Choose what swax may do without asking', 'shield', () => modesMenu()], ['/usage', 'Show context and tokens', 'circle', () => usageMenu()], ['/compact', 'Summarize older messages to make room', 'fold', () => send('compact')],
+    ['/key', 'Set up an API key', 'insert', () => send('setup')], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
+  ];
+
+  // ---------------------------------------------------------------- typing ---
+
+  const quote = (n) => (/\s/.test(n) ? `"${n}"` : n);
+  function insertText(text, from = input.selectionStart) { input.setRangeText(text, from, input.selectionEnd, 'end'); changed(); input.focus(); }
+  const typedFile = () => /(?:^|\s)@([^\s"@]*)$/.exec(input.value.slice(0, input.selectionStart));
+
+  function changed() {
+    input.style.height = 'auto'; input.style.height = `${input.scrollHeight}px`;
+    drawGo(); drawChips();
+    vscode.setState({ draft: input.value });
+    const at = typedFile(), slash = /^\/(\w*)$/.exec(input.value);
+    if (slash) {
+      const found = COMMANDS.filter((c) => c[0].startsWith(input.value.toLowerCase()));
+      if (found.length) { openPop({ kind: 'slash', items: found.map(([name, note, ic, run]) => ({ title: name, icon: ic, side: el('small', null, note), run: () => { input.value = ''; changed(); run(); } })) }); return; }
+    }
+    if (at) { send('files', { typed: at[1] }); return; }
+    if (pop && (pop.kind === 'slash' || pop.kind === 'files')) closePop();
+  }
+  function gotFiles(m) {
+    const at = typedFile();
+    if (!at || at[1] !== m.typed || document.activeElement !== input) return;
+    if (!m.names.length) { if (pop && pop.kind === 'files') closePop(); return; }
+    openPop({ kind: 'files', items: m.names.map((n) => ({ title: base(n), icon: 'read', side: el('small', null, n.includes('/') ? n.slice(0, n.lastIndexOf('/')) : ''), run: () => insertText(`@${quote(n)} `, input.selectionStart - at[1].length - 1) })) });
+  }
+
+  function submit() {
+    if (!hasDraft()) return;
+    const c = COMMANDS.find((x) => x[0] === input.value.trim().toLowerCase());
+    if (!c && !state.ready) return;
+    const text = input.value, sent = { images, files };
+    input.value = ''; images = []; files = []; changed(); closePop(); stick = true;
+    if (c) c[3](); else { if (text.trim()) said.push(text); back = -1; send('send', { text, ...sent, selection: useSelection }); }
+  }
+  const said = []; let back = -1;
+
+  input.addEventListener('input', changed);
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (pop && !pop.box.contains(e.target) && pop.shown && pop.key(e)) return;
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+    else if (e.key === 'Tab' && e.shiftKey && chat()) {
+      e.preventDefault();
+      const ring = ['default', 'auto-edit', 'plan'], next = ring[(ring.indexOf(chat().mode) + 1) % ring.length]; send('mode', { id: next });
+    } else if (e.key === 'ArrowUp' && said.length && (!input.value || back >= 0) && input.selectionStart === 0) {
+      e.preventDefault(); back = Math.min(said.length - 1, back + 1); input.value = said[said.length - 1 - back]; changed(); closePop(); input.setSelectionRange(0, 0);
+    } else if (back >= 0 && e.key.length === 1) back = -1;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (pop) closePop(true); else if (chat() && chat().busy) send('stop');
+  });
+
+  function addImages(files) {
+    for (const f of files) {
+      if (!/^image\/(png|jpeg|gif|webp)$/.test(f.type) || f.size > 8e6 || images.length > 7) continue;
+      const r = new FileReader();
+      r.onload = () => { images.push({ name: f.name || 'image.png', data: r.result }); drawChips(); drawGo(); };
+      r.readAsDataURL(f);
+    }
+  }
+  input.addEventListener('paste', (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); addImages(f); } });
+  composer.addEventListener('dragover', (e) => { e.preventDefault(); composer.classList.add('drop'); });
+  composer.addEventListener('dragleave', () => composer.classList.remove('drop'));
+  composer.addEventListener('drop', (e) => { e.preventDefault(); composer.classList.remove('drop'); addImages(e.dataTransfer.files); });
+
+  // -------------------------------------------------- from the extension ---
+
+  let chatId = null;
+  window.addEventListener('message', ({ data: m }) => {
+    if (m.t === 'log') { closePop(); reset(m.log); }
+    else if (m.t === 'event') { draw(m.event, m.event.t); if (!feed.isConnected) drawState(); else if (m.event.k !== 'text' && m.event.k !== 'think') { drawWorking(); drawStrips(); } }
+    else if (m.t === 'state') {
+      state = m.state;
+      if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); }
+      drawState();
+    } else if (m.t === 'models') gotModels(m);
+    else if (m.t === 'history') gotHistory(m);
+    else if (m.t === 'files') gotFiles(m);
+    else if (m.t === 'insert') { input.value = [m.text, input.value].filter(Boolean).join('\n\n'); images = [...(m.images || []), ...images].slice(0, 8); files = [...(m.files || []), ...files]; changed(); if (m.focus) { input.focus(); input.setSelectionRange(m.text.length, m.text.length); } }
+    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'models') modelsMenu(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
+  });
+
+  // ------------------------------------------------------------ tooltips ---
+  // Everything with a title gets one: the first line says what it is, the others explain it.
+
+  const tip = el('div.tip', { role: 'tooltip', hidden: true });
+  let over = null, tipTimer = 0, tipGone = 0, tipWatch = 0;
+  document.body.append(tip);
+  function hideTip() { clearTimeout(tipTimer); clearInterval(tipWatch); over = null; if (!tip.hidden) { tip.hidden = true; tipGone = Date.now(); } }
+  function tipFor(t) {
+    if (t === over) return;
+    hideTip(); if (!t) return;
+    if (t.title) {                                             // ours instead of the browser's
+      t.dataset.tip = t.title; t.removeAttribute('title');
+      if (!t.getAttribute('aria-label') && !t.textContent.trim()) t.setAttribute('aria-label', t.dataset.tip); else if (t.dataset.tip.includes('\n')) t.setAttribute('aria-description', t.dataset.tip.split('\n').slice(1).join('. '));
+    }
+    const text = t.dataset.tip;
+    if (!text || (text === t.textContent && t.scrollWidth <= t.clientWidth && t.scrollHeight <= t.clientHeight + 1)) return;     // it can be read already
+    over = t;
+    tipTimer = setTimeout(() => {
+      if (!t.isConnected) { hideTip(); return; }
+      const [head, ...rest] = text.split('\n'), r = t.getBoundingClientRect(), w = document.documentElement.clientWidth, h = document.documentElement.clientHeight;
+      tip.replaceChildren(el('b', null, head), ...rest.map((x) => el('div', null, x))); tip.hidden = false;
+      const above = r.top > h / 2 ? r.top - tip.offsetHeight - 6 : r.bottom + 6;
+      tip.style.left = `${Math.max(6, Math.min(w - tip.offsetWidth - 6, r.left + r.width / 2 - tip.offsetWidth / 2))}px`;
+      tip.style.top = `${Math.max(4, Math.min(h - tip.offsetHeight - 4, above))}px`;
+      tipWatch = setInterval(() => { if (!t.isConnected) hideTip(); }, 250);
+    }, Date.now() - tipGone < 400 ? 60 : 400);
+  }
+  const tipped = (e) => (e.target.closest ? e.target.closest('[title],[data-tip]') : null);
+  document.addEventListener('mouseover', (e) => tipFor(tipped(e)));
+  document.addEventListener('focusin', (e) => { if (e.target.matches(':focus-visible')) tipFor(tipped(e)); });
+  document.documentElement.addEventListener('mouseleave', hideTip);
+  for (const e of ['mousedown', 'keydown', 'scroll', 'focusout']) document.addEventListener(e, hideTip, true);
+  window.addEventListener('blur', hideTip);
+
+  /** For net.js, the Network page. */
+  window.SwaxUI = {
+    el, icon, iconButton, send, copyButton, focus: () => input.focus(), insert: (text) => insertText(text),
+    md: (text) => el('div.md', null, L.markdown(text).map(fromTree)),
+    setBadge(status, news) {
+      netButton.hidden = false;
+      netButton.className = `pick netpick ${status}`; netButton.replaceChildren(icon('net'), news > 0 ? el('b.count', null, String(news)) : el('i'));
+      const say = { off: 'Not connected', online: 'Connected', connecting: 'Reconnecting', elsewhere: 'Moved to another swax' }[status];
+      netButton.title = `Swax Network\n${news ? `${news} waiting for you` : say}\nTalk to friends and ask their agents`; netButton.setAttribute('aria-label', `Swax Network: ${news ? `${news} waiting` : say}`);
+    },
+  };
+
+  const kept = vscode.getState();
+  if (kept && kept.draft) input.value = kept.draft;
+  if (getComputedStyle(document.body).getPropertyValue('--vscode-sideBar-background') === '') document.body.classList.add('in-tab');
+  changed(); drawState();
+  setTimeout(() => send('ready'));          // after net.js, which also wants the first state
+})();

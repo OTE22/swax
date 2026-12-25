@@ -1,0 +1,124 @@
+// One chat: everything that happened in it as a list of events, which the panel draws.
+// The list can be replayed at any time, so the panel may be closed, moved or reloaded.
+'use strict';
+const { diffLines, countChanges } = require('../media/lib.js');
+const { readPrompt, relative, titleOf } = require('./text.js');
+
+const MAX_TEXT = 60000;
+
+class Session {
+  /** `emit(event)` is called with each new event. */
+  constructor(root, emit) {
+    this.root = root; this.emit = emit;
+    this.id = ''; this.title = ''; this.busy = false; this.loading = false; this.unread = false;
+    this.log = []; this.queue = []; this.questions = new Map();
+    this.changes = new Map();             // path -> {before, after}: what swax did to it in this chat
+    this.modes = []; this.mode = 'default'; this.models = []; this.model = '';
+    this.usage = { used: 0, size: 0, input: 0, output: 0, thinking: 0, cached: 0, cost: 0 };
+    this.nextKey = 1;
+  }
+
+  add(event) {
+    const now = Date.now(), last = this.log[this.log.length - 1];
+    const joins = last && last.k === event.k && (event.k === 'text' || event.k === 'think' || (event.k === 'out' && last.id === event.id));
+    if (joins && last.d.length < MAX_TEXT * 4) { last.d += event.d; last.end = now; } else this.log.push({ ...event, t: now, end: now });
+    this.emit({ ...event, t: now });
+  }
+
+  /** A message for later: swax gets it when it is done, unless the user steers, edits or deletes it first. */
+  enqueue(message) { this.queue.push({ ...message, id: this.nextKey++ }); }
+
+  /** Takes a waiting message out of the queue; undefined when it has already been sent. */
+  take(id) {
+    const i = this.queue.findIndex((q) => q.id === id);
+    return i < 0 ? undefined : this.queue.splice(i, 1)[0];
+  }
+
+  setup(result) {
+    if (result.modes) { this.modes = result.modes.availableModes; this.mode = result.modes.currentModeId; }
+    if (result.models) { this.models = result.models.availableModels; this.model = result.models.currentModelId; }
+  }
+
+  update(u) {
+    const text = (u.content && u.content.text) || '';
+    switch (u.sessionUpdate) {
+      case 'user_message_chunk': {
+        const said = readPrompt(text);
+        if (!this.title) this.title = titleOf(said.text);
+        return this.add({ k: 'user', ...said });
+      }
+      case 'agent_message_chunk': return this.add({ k: 'text', d: text });
+      case 'agent_thought_chunk': return this.add({ k: 'think', d: text });
+      case 'tool_call': return this.add({
+        k: 'tool', id: u.toolCallId, title: u.title || '', kind: u.kind || 'other', status: u.status || 'pending',
+        input: u.rawInput || {}, ...this._meta(u), ...this._content(u.content),
+      });
+      case 'tool_call_update': {
+        const got = this._content(u.content);
+        if (u.status === 'completed' && !this.loading) for (const d of got.diffs) this._changed(d);
+        return this.add({ k: 'toolup', id: u.toolCallId, status: u.status || 'in_progress', ...got });
+      }
+      case 'plan': return this.add({ k: 'plan', entries: (u.entries || []).map((e) => ({ text: e.content, status: e.status })) });
+      case 'current_mode_update': this.mode = u.currentModeId; return undefined;
+      case 'usage_update': {
+        if (u.size) { this.usage.used = u.used; this.usage.size = u.size; }
+        if (u.cost) this.usage.cost = u.cost.amount;
+        const all = this._swax(u).session_usage;
+        if (all) Object.assign(this.usage, { input: all.input_tokens, output: all.output_tokens, thinking: all.reasoning_tokens, cached: all.cached_tokens });
+        return undefined;
+      }
+      default: return undefined;
+    }
+  }
+
+  _swax(u) { return (u._meta && u._meta.swax) || {}; }
+  _meta(u) { const m = this._swax(u); return { tool: m.tool || '', sub: m.subagent || '' }; }
+
+  _content(content) {
+    const diffs = [], texts = [];
+    for (const c of content || []) {
+      if (c.type === 'diff') diffs.push({ path: c.path, name: relative(this.root, c.path), old: c.oldText ?? null, new: c.newText, ...(this.loading && c.oldText ? { part: true } : {}) });
+      else if (c.type === 'content' && c.content && c.content.type === 'text') texts.push(c.content.text);
+    }
+    let text = texts.join('\n');
+    if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… ${text.length - MAX_TEXT} more characters`;
+    return { diffs, text };
+  }
+
+  _changed(d) {
+    const known = this.changes.get(d.path);
+    const before = known ? known.before : d.old;
+    if ((before ?? '') === d.new && (before !== null || !d.new)) this.changes.delete(d.path);
+    else this.changes.set(d.path, { before, after: d.new });
+  }
+
+  /** For the "files changed" bar. */
+  changed() {
+    return [...this.changes].map(([p, c]) => {
+      if (!c.counts) c.counts = countChanges(diffLines(c.before, c.after));
+      return { path: p, name: relative(this.root, p), created: c.before === null, ...c.counts };
+    });
+  }
+
+  ask(params, answer) {
+    const key = `p${this.nextKey++}`, call = params.toolCall || {}, meta = this._swax(params);
+    this.questions.set(key, answer);
+    this.add({
+      k: 'ask', key, id: call.toolCallId, title: call.title || '', kind: call.kind || 'other', tool: meta.tool || '',
+      input: call.rawInput || {}, danger: meta.danger || '', outside: Boolean(meta.outside), rule: meta.rule || '',
+      options: (params.options || []).map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })), ...this._content(call.content),
+    });
+  }
+
+  answer(key, optionId) {
+    const reply = this.questions.get(key);
+    if (!reply) return;
+    this.questions.delete(key);
+    reply({ outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } });
+    this.add({ k: 'answered', key, option: optionId || '' });
+  }
+
+  dropQuestions() { for (const key of [...this.questions.keys()]) this.answer(key, ''); }
+}
+
+module.exports = { Session };

@@ -1,0 +1,346 @@
+// Pure helpers of the chat panel: Markdown, code colouring and diffs. No DOM here, so Node can test them.
+(function (root) {
+  'use strict';
+
+  // ------------------------------------------------------------------ diff ---
+
+  /** Line diff of two texts: [{type:' '|'-'|'+', text, a, b}] with 1-based line numbers. */
+  function diffLines(before, after) {
+    const split = (t) => {
+      if (!t) return [];
+      const lines = t.split('\n');
+      if (lines[lines.length - 1] === '') lines.pop();
+      return lines;
+    };
+    const A = split(before), B = split(after);
+    let start = 0, endA = A.length, endB = B.length;
+    while (start < endA && start < endB && A[start] === B[start]) start++;
+    while (endA > start && endB > start && A[endA - 1] === B[endB - 1]) { endA--; endB--; }
+    const rows = [];
+    const same = (i, j) => rows.push({ type: ' ', text: A[i], a: i + 1, b: j + 1 });
+    for (let i = 0; i < start; i++) same(i, i);
+    for (const [op, i, j] of myers(A, B, start, endA, start, endB)) {
+      if (op === ' ') same(i, j);
+      else if (op === '-') rows.push({ type: '-', text: A[i], a: i + 1 });
+      else rows.push({ type: '+', text: B[j], b: j + 1 });
+    }
+    for (let i = endA, j = endB; i < A.length; i++, j++) same(i, j);
+    return rows;
+  }
+
+  function myers(A, B, a0, a1, b0, b1) {
+    const n = a1 - a0, m = b1 - b0, out = [];
+    const replaceAll = () => {
+      for (let i = a0; i < a1; i++) out.push(['-', i]);
+      for (let j = b0; j < b1; j++) out.push(['+', 0, j]);
+      return out;
+    };
+    if (!n || !m) return replaceAll();
+    const max = Math.min(n + m, 1200);              // beyond this, a line by line diff helps nobody
+    const v = new Map([[1, 0]]), trace = [];
+    let found = false;
+    for (let d = 0; d <= max && !found; d++) {
+      trace.push(new Map(v));
+      for (let k = -d; k <= d; k += 2) {
+        const down = k === -d || (k !== d && (v.get(k - 1) ?? -1) < (v.get(k + 1) ?? -1));
+        let x = down ? v.get(k + 1) : v.get(k - 1) + 1, y = x - k;
+        while (x < n && y < m && A[a0 + x] === B[b0 + y]) { x++; y++; }
+        v.set(k, x);
+        if (x >= n && y >= m) { found = true; break; }
+      }
+    }
+    if (!found) return replaceAll();
+    let x = n, y = m;
+    for (let d = trace.length - 1; d >= 0; d--) {
+      const w = trace[d], k = x - y;
+      const down = k === -d || (k !== d && (w.get(k - 1) ?? -1) < (w.get(k + 1) ?? -1));
+      const pk = down ? k + 1 : k - 1, px = d ? w.get(pk) : 0, py = d ? px - pk : 0;
+      while (x > px && y > py) { x--; y--; out.push([' ', a0 + x, b0 + y]); }
+      if (d) { if (down) out.push(['+', 0, b0 + --y]); else out.push(['-', a0 + --x]); }
+    }
+    return out.reverse();
+  }
+
+  /** Changed lines with `context` lines around them; {type:'gap', count} stands for what is left out. */
+  function hunks(rows, context = 3) {
+    const keep = new Array(rows.length).fill(false);
+    rows.forEach((r, i) => {
+      if (r.type !== ' ') for (let j = Math.max(0, i - context); j <= Math.min(rows.length - 1, i + context); j++) keep[j] = true;
+    });
+    const out = [];
+    for (let i = 0; i < rows.length;) {
+      if (keep[i]) { out.push(rows[i++]); continue; }
+      let j = i;
+      while (j < rows.length && !keep[j]) j++;
+      if (j - i < 3 && rows.length > j - i) { while (i < j) out.push(rows[i++]); continue; }       // shorter than the note about it
+      out.push({ type: 'gap', count: j - i });
+      i = j;
+    }
+    return markPairs(out);
+  }
+
+  /** For a removed line followed by its new version: which part of each really changed (row.mark). */
+  function markPairs(rows) {
+    for (let i = 0; i < rows.length;) {
+      if (rows[i].type !== '-') { i++; continue; }
+      let d = i; while (d < rows.length && rows[d].type === '-') d++;
+      let p = d; while (p < rows.length && rows[p].type === '+') p++;
+      if (d - i === p - d) {
+        for (let k = 0; k < d - i; k++) {
+          const x = rows[i + k].text, y = rows[d + k].text, most = Math.min(x.length, y.length);
+          let s = 0; while (s < most && x[s] === y[s]) s++;
+          let e = 0; while (e < most - s && x[x.length - 1 - e] === y[y.length - 1 - e]) e++;
+          if ((s + e) * 2 >= most && s + e > 0) {      // mostly the same line
+            rows[i + k].mark = [s, x.length - e];
+            rows[d + k].mark = [s, y.length - e];
+          }
+        }
+      }
+      i = Math.max(p, i + 1);
+    }
+    return rows;
+  }
+
+  function countChanges(rows) {
+    let added = 0, removed = 0;
+    for (const r of rows) { if (r.type === '+') added++; else if (r.type === '-') removed++; }
+    return { added, removed };
+  }
+
+  // ---------------------------------------------------------------- colour ---
+
+  const WORDS = {
+    js: 'async await break case catch class const continue default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while yield interface type enum implements private public protected readonly namespace declare as',
+    py: 'and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield self',
+    sh: 'if then else elif fi for in do done while case esac function return export local echo cd exit set source sudo param foreach',
+    c: 'auto break case catch class const continue default defer delete do else enum extern final finally fn for foreach func go goto if impl implements import in include interface let loop match mod move mut namespace new override package private protected pub public range return select sizeof static struct super switch template this throw trait try type typedef typename union unsafe use using var virtual void volatile where while yield string int long bool boolean float double char byte',
+    sql: 'select from where insert into values update set delete create table index view drop alter add primary key foreign references join left right inner outer on group by order having limit offset union all distinct as and or not null is in like between case when then else end begin commit rollback',
+    css: 'important media supports keyframes import from to',
+  };
+  const LANG = {};
+  for (const [to, names] of Object.entries({
+    js: 'js jsx ts tsx mjs cjs javascript typescript json jsonc vue svelte', py: 'py python pyi toml ini cfg',
+    sh: 'sh bash zsh shell console powershell ps1 dockerfile docker yaml yml make makefile env', sql: 'sql',
+    c: 'c h cpp cc hpp cs java kt kotlin swift go rs rust php rb ruby scala dart zig lua', css: 'css scss less',
+    html: 'html xml svg htm',
+  })) for (const n of names.split(' ')) LANG[n] = to;
+  const LITERAL = new Set('true false null undefined None True False nil NaN'.split(' '));
+  const sets = Object.fromEntries(Object.entries(WORDS).map(([k, v]) => [k, new Set(v.split(' '))]));
+
+  const RULES = {
+    js: /(\/\/.*|\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\.)*`?)|(\b(?:0x[\da-f]+|\d[\d_]*(?:\.\d+)?(?:e[+-]?\d+)?)\b)|([A-Za-z_$][\w$]*)/gi,
+    py: /(#.*)|("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|(\b(?:0x[\da-f]+|\d[\d_]*(?:\.\d+)?(?:e[+-]?\d+)?)\b)|([A-Za-z_]\w*)/gi,
+    sql: /(--.*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^'\n]|'')*'?|"[^"\n]*"?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_]\w*)/gi,
+    css: /(\/\*[\s\S]*?(?:\*\/|$))|("[^"\n]*"?|'[^'\n]*'?)|(#[\da-f]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|fr|deg)?)|([A-Za-z_-][\w-]*)/gi,
+    html: /(<!--[\s\S]*?(?:-->|$))|("[^"\n]*"?|'[^'\n]*'?)|(&\w+;)|(<\/?[A-Za-z][\w-]*|\/?>)/gi,
+  };
+  RULES.c = RULES.js; RULES.sh = /((?<![\w$&{])#.*)|("(?:[^"\\]|\\.)*"?|'[^']*'?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][\w-]*)/gi;
+
+  function langOf(name) {
+    const n = String(name || '').toLowerCase();
+    return LANG[n] || LANG[n.split(/[\\/]/).pop().split('.').pop()] || '';
+  }
+
+  /** Coloured parts of `text`: [[class, string]], class '' for plain. */
+  function colour(text, lang) {
+    const rule = RULES[lang];
+    if (!rule || text.length > 60000) return [['', text]];
+    const out = [];
+    let at = 0;
+    const push = (cls, s) => {
+      if (!s) return;
+      const last = out[out.length - 1];
+      if (last && last[0] === cls) last[1] += s; else out.push([cls, s]);
+    };
+    for (const m of text.matchAll(rule)) {
+      push('', text.slice(at, m.index));
+      at = m.index + m[0].length;
+      let cls = '';
+      if (m[1]) cls = 'c'; else if (m[2]) cls = 's'; else if (m[3]) cls = 'n';
+      else if (lang === 'html') cls = 'k';
+      else if (LITERAL.has(m[4])) cls = 'n';
+      else if (sets[lang] && sets[lang].has(lang === 'sql' ? m[4].toLowerCase() : m[4])) cls = 'k';
+      else if (text[at] === '(') cls = 'f';
+      push(cls, m[0]);
+    }
+    push('', text.slice(at));
+    return out;
+  }
+
+  /** Splits coloured parts at a [start, end) range, adding `marked` to the parts inside it. */
+  function withMark(parts, mark) {
+    if (!mark || mark[0] >= mark[1]) return parts.map(([c, s]) => [c, s, false]);
+    const out = [];
+    let at = 0;
+    for (const [c, s] of parts) {
+      const cuts = [0, Math.max(0, Math.min(s.length, mark[0] - at)), Math.max(0, Math.min(s.length, mark[1] - at)), s.length];
+      for (let i = 0; i < 3; i++) if (cuts[i + 1] > cuts[i]) out.push([c, s.slice(cuts[i], cuts[i + 1]), i === 1]);
+      at += s.length;
+    }
+    return out;
+  }
+
+  // -------------------------------------------------------------- markdown ---
+  // Nodes are strings or [tag, attributes, ...children]. The panel makes elements of them with
+  // textContent, so nothing a model writes can become HTML.
+
+  function inline(text) {
+    const out = [];
+    let rest = text;
+    const rules = [
+      [/^(`+)([\s\S]*?[^`])\1(?!`)/, (m) => ['code', {}, m[2].replace(/^ (.*) $/, '$1')]],
+      [/^\*\*(?=\S)([\s\S]*?\S)\*\*(?!\*)/, (m) => ['strong', {}, ...inline(m[1])]],
+      [/^__(?=\S)([\s\S]*?\S)__(?!\w)/, (m) => ['strong', {}, ...inline(m[1])]],
+      [/^~~(?=\S)([\s\S]*?\S)~~/, (m) => ['s', {}, ...inline(m[1])]],
+      [/^\*(?=[^\s*])([^*]*[^\s*])\*(?!\*)/, (m) => ['em', {}, ...inline(m[1])]],
+      [/^_(?=[^\s_])([^_]*[^\s_])_(?!\w)/, (m) => ['em', {}, ...inline(m[1])]],
+      [/^!?\[([^\]\n]*)\]\(\s*<?([^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\s*\)/, (m) => link(m[2], inline(m[1] || m[2]))],
+      [/^<(https?:\/\/[^\s<>]+)>/, (m) => link(m[1], [m[1]])],
+      [/^https?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?]/, (m) => link(m[0], [m[0]])],
+      [/^\\([\\`*_{}\[\]()#+\-.!|~>])/, (m) => m[1]],
+      [/^ {2,}\n|^\\\n/, () => ['br', {}]],
+    ];
+    let plain = '', before = '';
+    const flush = () => { if (plain) out.push(plain); plain = ''; };
+    while (rest) {
+      let hit = null;
+      if (/[`*_~!\[<h\\ ]/.test(rest[0]) && !((rest[0] === '_' || rest[0] === 'h') && /\w/.test(before))) {
+        for (const [re, make] of rules) { const m = re.exec(rest); if (m) { hit = [m, make(m)]; break; } }
+      }
+      if (hit) {
+        flush(); out.push(hit[1]);
+        before = hit[0][0].slice(-1); rest = rest.slice(hit[0][0].length);
+      } else {
+        before = rest[0]; plain += rest[0]; rest = rest.slice(1);
+      }
+    }
+    flush();
+    return out;
+  }
+
+  function link(href, children) {
+    if (/^(https?:|mailto:)/i.test(href)) return ['a', { href }, ...children];
+    if (/^[a-z][\w+.-]+:/i.test(href) && !/^[a-z]:[\\/]/i.test(href)) return ['span', {}, ...children];     // javascript:, command: ...
+    return ['a', { file: safeDecode(href) }, ...children];
+  }
+  function safeDecode(s) { try { return decodeURIComponent(s); } catch { return s; } }
+
+  const BULLET = /^(\s*)([-*+]|\d{1,9}[.)])(\s+|$)/;
+  const cells = (row) => row.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+
+  function markdown(text) { return blocks(String(text).replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n')); }
+
+  function blocks(lines) {
+    const out = [];
+    let i = 0;
+    const isStart = (l, next) => /^\s{0,3}(#{1,6}\s|>|(`{3,}|~{3,}))/.test(l) || BULLET.test(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)
+      || (l.includes('|') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(next || '') && (next || '').includes('-') && (next || '').includes('|'));
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      let m;
+      if ((m = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)?.*$/.exec(line))) {
+        const body = [], close = new RegExp('^\\s*' + m[2][0] + '{' + m[2].length + ',}\\s*$');
+        i++;
+        while (i < lines.length && !close.test(lines[i])) body.push(lines[i++].replace(new RegExp('^\\s{0,' + m[1].length + '}'), ''));
+        const closed = i < lines.length;
+        i++;
+        out.push(['pre', { lang: m[3] || '', open: !closed }, body.join('\n')]);
+      } else if ((m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
+        out.push(['h' + m[1].length, {}, ...inline(m[2])]); i++;
+      } else if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+        out.push(['hr', {}]); i++;
+      } else if (/^\s{0,3}>/.test(line)) {
+        const body = [];
+        while (i < lines.length && lines[i].trim() && (/^\s{0,3}>/.test(lines[i]) || !isStart(lines[i], lines[i + 1]))) body.push(lines[i++].replace(/^\s{0,3}> ?/, ''));
+        out.push(['blockquote', {}, ...blocks(body)]);
+      } else if (BULLET.test(line)) {
+        const got = list(lines, i); out.push(got[0]); i = got[1];
+      } else if (isStart(line, lines[i + 1])) {
+        const head = cells(line), align = cells(lines[i + 1]).map((c) => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : ''));
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) rows.push(cells(lines[i++]));
+        const tr = (tag, r) => ['tr', {}, ...head.map((_, c) => [tag, align[c] ? { align: align[c] } : {}, ...inline(r[c] || '')])];
+        out.push(['table', {}, ['thead', {}, tr('th', head)], ['tbody', {}, ...rows.map((r) => tr('td', r))]]);
+      } else {
+        const body = [line.trim()];
+        i++;
+        while (i < lines.length && lines[i].trim() && !isStart(lines[i], lines[i + 1])) body.push(lines[i++].trimStart());
+        out.push(['p', {}, ...inline(body.join('\n'))]);
+      }
+    }
+    return out;
+  }
+
+  function list(lines, i) {
+    const first = BULLET.exec(lines[i]), indent = first[1].length, ordered = /\d/.test(first[2]);
+    const items = [];
+    let loose = false;
+    while (i < lines.length) {
+      const m = BULLET.exec(lines[i]);
+      if (!m || m[1].length < indent || m[1].length > indent + 1 || /\d/.test(m[2]) !== ordered) break;
+      const inner = m[1].length + m[2].length + Math.min(Math.max(m[3].length, 1), 4);
+      const body = [lines[i].slice(m[0].length)];
+      i++;
+      while (i < lines.length) {
+        const l = lines[i], lead = l.length - l.trimStart().length;
+        if (!l.trim()) {
+          const next = lines.slice(i + 1).find((x) => x.trim());
+          if (next === undefined || next.length - next.trimStart().length <= indent) break;
+          body.push(''); i++; loose = true; continue;
+        }
+        if (lead > indent + 1) body.push(l.slice(Math.min(lead, inner)));
+        else if (BULLET.test(l) || /^\s{0,3}(#{1,6}\s|>|`{3,}|~{3,})/.test(l)) break;
+        else body.push(l.trimStart());
+        i++;
+      }
+      const attrs = {}, task = /^\[([ xX])\]\s+/.exec(body[0]);
+      if (task) { attrs.task = task[1] === ' ' ? 'open' : 'done'; body[0] = body[0].slice(task[0].length); }
+      let inside = blocks(body);
+      if (!loose && inside[0] && inside[0][0] === 'p') inside = [...inside[0].slice(2), ...inside.slice(1)];
+      items.push(['li', attrs, ...inside]);
+      let j = i;                                   // blank lines between two items
+      while (j < lines.length && !lines[j].trim()) j++;
+      const nx = j < lines.length && BULLET.exec(lines[j]);
+      if (j > i && nx && nx[1].length >= indent && nx[1].length <= indent + 1 && /\d/.test(nx[2]) === ordered) i = j;
+    }
+    const start = ordered ? parseInt(first[2], 10) : 1;
+    return [[ordered ? 'ol' : 'ul', ordered && start !== 1 ? { start } : {}, ...items], i];
+  }
+
+  // ----------------------------------------------------------------- words ---
+
+  function short(n) {
+    n = Number(n) || 0;
+    if (n < 1000) return String(Math.round(n));
+    if (n < 999500) return (n / 1000).toFixed(n < 9950 ? 1 : 0).replace(/\.0$/, '') + 'k';
+    return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+  }
+  function duration(ms) {
+    const s = Math.max(0, ms) / 1000;
+    if (s < 10) return s.toFixed(1).replace(/\.0$/, '') + 's';
+    if (s < 59.5) return Math.round(s) + 's';
+    const t = Math.round(s);
+    return Math.floor(t / 60) + 'm ' + (t % 60) + 's';
+  }
+  /** Text without terminal colour codes, and with progress lines (\r) reduced to their last state. */
+  function plainOutput(t) {
+    return String(t).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '').replace(/\r\n/g, '\n').replace(/^.*\r(?!$)/gm, '');
+  }
+  /** Rank of `path` for what was typed after @ (lower is better), or -1. */
+  function rank(path, typed) {
+    const p = path.toLowerCase(), q = typed.toLowerCase().replace(/\\/g, '/'), name = p.split('/').pop();
+    if (!q) return p.split('/').length;
+    if (name === q) return 0;
+    if (name.startsWith(q)) return 1 + name.length / 1000;
+    if (name.includes(q)) return 2 + name.length / 1000;
+    if (p.includes(q)) return 3 + p.length / 1000;
+    let at = -1, spread = 0;
+    for (const ch of q) { const n = p.indexOf(ch, at + 1); if (n < 0) return -1; if (at >= 0) spread += n - at - 1; at = n; }
+    return 4 + spread;
+  }
+
+  const api = { diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
+})(typeof self !== 'undefined' ? self : this);

@@ -1,0 +1,587 @@
+'use strict';
+const vscode = require('vscode');
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { Client, findSwax } = require('./client.js');
+const { Network } = require('./network.js');
+const { Session } = require('./session.js');
+const { inEditorWords, draftOf, promptBlocks, relative, titleOf } = require('./text.js');
+const { rank } = require('../media/lib.js');
+
+const NO_KEY = -32000;
+const SKIP = '**/{node_modules,.git,.venv,venv,__pycache__,.pytest_cache,dist,build,.next,target}/**';
+const config = (name) => vscode.workspace.getConfiguration('swax').get(name);
+
+class Swax {
+  constructor(context) {
+    this.context = context;
+    this.views = new Set();                 // the side bar view and any editor tabs: all show the same chat
+    this.sessions = new Map(); this.active = null;
+    this.client = null; this.starting = null;
+    this.problem = null;                    // {kind: 'missing'|'folder'|'key'|'failed', text}
+    this.texts = new Map();                 // contents behind our read-only diff documents
+    this.selection = null; this.files = null; this.setupTerminal = null;
+    this.network = new Network(this);
+    this.log = vscode.window.createOutputChannel('swax');
+    this.status = vscode.window.createStatusBarItem('swax.status', vscode.StatusBarAlignment.Right, 90);
+    this.status.name = 'swax'; this.status.command = 'swax.open';
+    const w = vscode.window, on = (e, f) => context.subscriptions.push(e(f, this));
+    context.subscriptions.push(this.log, this.status,
+      w.registerWebviewViewProvider('swax.chat', this, { webviewOptions: { retainContextWhenHidden: true } }),
+      vscode.workspace.registerTextDocumentContentProvider('swax-diff', { provideTextDocumentContent: (uri) => this.texts.get(uri.query) ?? '' }),
+      vscode.languages.registerCodeActionsProvider({ scheme: 'file' }, { provideCodeActions: (doc, range, ctx) => this.fixes(doc, ctx) },
+        { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+      { dispose: () => { if (this.client) this.client.stop(); } });
+    on(w.onDidChangeActiveTextEditor, () => this.readSelection());
+    on(w.onDidChangeTextEditorSelection, () => this.readSelection());
+    on(vscode.workspace.onDidCreateFiles, () => { this.files = null; });
+    on(vscode.workspace.onDidDeleteFiles, () => { this.files = null; });
+    on(vscode.workspace.onDidChangeWorkspaceFolders, () => { if (this.problem && this.problem.kind === 'folder') this.start(); });
+    on(vscode.workspace.onDidChangeConfiguration, (e) => {
+      if (e.affectsConfiguration('swax.path') && this.problem) this.restart();
+      if (e.affectsConfiguration('swax.attachSelection')) this.readSelection();
+    });
+    on(w.onDidCloseTerminal, (t) => { if (t === this.setupTerminal) { this.setupTerminal = null; if (this.problem) this.restart(); } });
+    const command = (name, f) => context.subscriptions.push(vscode.commands.registerCommand(`swax.${name}`, f));
+    command('open', () => this.show());
+    command('newChat', async () => { await this.show(); await this.newChat(); });
+    command('history', async () => { await this.show(); this.post({ t: 'show', what: 'history' }); });
+    command('model', async () => { await this.show(); this.post({ t: 'show', what: 'models' }); });
+    command('network', () => this.network.open());
+    command('openInTab', () => this.openTab());
+    command('stop', () => this.stop());
+    command('setup', () => this.setup());
+    command('restart', () => this.restart());
+    command('fix', async (text) => { await this.show(); await this.send({ text }); });
+    this.readSelection();
+    this.drawStatus();
+  }
+
+  // ------------------------------------------------------------- the panel ---
+
+  resolveWebviewView(view) {
+    this.sideView = view;
+    this.attach(view, () => view.visible);
+    view.onDidChangeVisibility(() => this.seen());
+  }
+
+  openTab() {
+    const tab = vscode.window.createWebviewPanel('swax.tab', 'swax', vscode.ViewColumn.Beside, { retainContextWhenHidden: true });
+    tab.iconPath = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'icon.png');
+    this.attach(tab, () => tab.visible);
+    tab.onDidChangeViewState(() => this.seen());
+    this.tab = tab;
+    this.refresh();
+    tab.onDidDispose(() => { if (this.tab === tab) this.tab = null; });
+  }
+
+  attach(view, visible) {
+    const media = vscode.Uri.joinPath(this.context.extensionUri, 'media'), web = view.webview;
+    const entry = { view, web, visible, ready: false };
+    web.options = { enableScripts: true, localResourceRoots: [media] };
+    const nonce = crypto.randomBytes(16).toString('base64'), at = (f) => web.asWebviewUri(vscode.Uri.joinPath(media, f));
+    web.onDidReceiveMessage((m) => this.receive(entry, m).catch((e) => this.fail(e)));
+    web.html = `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src ${web.cspSource}; script-src 'nonce-${nonce}'">
+<link rel="stylesheet" href="${at('app.css')}"><title>swax</title></head>
+<body><div id="app"></div><script nonce="${nonce}" src="${at('lib.js')}"></script><script nonce="${nonce}" src="${at('app.js')}"></script><script nonce="${nonce}" src="${at('net.js')}"></script></body></html>`;
+    this.views.add(entry);
+    view.onDidDispose(() => this.views.delete(entry));
+  }
+
+  post(message) { for (const v of this.views) if (v.ready) v.web.postMessage(message); }
+  visible() { return [...this.views].some((v) => v.visible()); }
+
+  async show() {
+    if (this.tab) this.tab.reveal(); else await vscode.commands.executeCommand('swax.chat.focus');
+    this.post({ t: 'show', what: 'input' });
+  }
+
+  seen() { if (this.active && this.visible()) { this.active.unread = false; this.drawStatus(); } }
+
+  /** Everything around the conversation. Many changes at once are sent as one. */
+  refresh() {
+    if (this.pending) return;
+    this.pending = setImmediate(() => {
+      this.pending = null;
+      this.post({ t: 'state', state: this.state() });
+      if (this.sideView) this.sideView.description = this.active ? this.active.title : '';
+      if (this.tab) this.tab.title = (this.active && this.active.title) || 'swax';
+      this.drawStatus();
+    });
+  }
+
+  state() {
+    const s = this.active;
+    return {
+      problem: this.problem, ready: Boolean(s && s.id), old: this.old, selection: this.selection,
+      folder: this.root() ? path.basename(this.root()) : '',
+      others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
+      chat: s && {
+        id: s.id, title: s.title, busy: s.busy, since: s.since, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
+        model: s.model, models: s.models, usage: s.usage, changes: s.changed(),
+      },
+    };
+  }
+
+  drawStatus() {
+    const all = [...this.sessions.values()], asks = all.some((s) => s.questions.size), busy = all.some((s) => s.busy);
+    this.status.text = asks ? '$(question) swax' : busy ? '$(loading~spin) swax' : all.some((s) => s.unread) ? '$(check) swax' : '$(comment-discussion) swax';
+    this.status.tooltip = asks ? 'swax needs your answer' : busy ? 'swax is working' : 'Open the swax chat';
+    this.status.backgroundColor = asks ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+    this.status.show();
+  }
+
+  fail(e) {
+    this.log.appendLine(String((e && e.stack) || e));
+    if (this.active) this.active.add({ k: 'error', text: (e && e.message) || String(e), key: Boolean(e && e.code === NO_KEY) });
+    else vscode.window.showErrorMessage(`swax: ${(e && e.message) || e}`);
+    this.refresh();
+  }
+
+  // ----------------------------------------------------------- running swax ---
+
+  root() {
+    const editor = vscode.window.activeTextEditor;
+    const folder = (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri)) || (vscode.workspace.workspaceFolders || [])[0];
+    return this.folder || (folder && folder.uri.scheme === 'file' ? folder.uri.fsPath : '');
+  }
+
+  /** Starts swax and a first chat, once, however often it is called. */
+  start() {
+    if (!this.starting) this.starting = this._start().finally(() => { this.starting = null; this.refresh(); });
+    return this.starting;
+  }
+
+  async _start() {
+    if (this.active && this.client) return;
+    this.problem = null;
+    this.refresh();
+    this.folder = this.root();
+    if (!this.folder) { this.problem = { kind: 'folder' }; return; }
+    if (!this.client) {
+      const program = findSwax(config('path'));
+      if (!program) { this.problem = { kind: 'missing', text: config('path') }; return; }
+      this.program = program;
+      this.log.appendLine(`Starting ${program} in ${this.folder}`);
+      const client = this.client = new Client(program, ['--acp', '--permissions', config('permissionMode')], { cwd: this.folder });
+      client.on('notification', (m, p) => { if (this.client === client) this.heard(m, p); });
+      client.on('request', (m, p, answer) => this.asked(m, p, answer));
+      client.on('exit', (reason, said) => this.gone(client, reason, said));
+      try {
+        const hello = await client.request('initialize', {
+          protocolVersion: 1, clientInfo: { name: 'swax-vscode', version: this.context.extension.packageJSON.version },
+          clientCapabilities: { _meta: { swax: true } },
+        });
+        const caps = hello.agentCapabilities || {};
+        this.old = !(caps._meta && caps._meta.swax);
+        this.network.begin(Boolean(!this.old && caps._meta.swax.network)).catch((e) => this.log.appendLine(`Swax Network: ${e.message}`));
+        this.log.appendLine(`swax ${hello.agentInfo && hello.agentInfo.version} is running${this.old ? ' (too old for diffs and thinking)' : ''}`);
+      } catch (e) {
+        this.problem = { kind: 'failed', text: `${e.message}\n${client.complaints}`.trim() };
+        return;
+      }
+    }
+    await this.newChat();
+  }
+
+  gone(client, reason, said) {
+    this.log.appendLine(`${reason}\n${said}`);
+    if (this.client !== client) return;
+    this.client = null;
+    this.network.ended();
+    for (const s of this.sessions.values()) { s.questions.clear(); s.busy = false; }
+    this.problem = { kind: 'failed', text: `${reason}\n${said}`.trim() };
+    this.refresh();
+  }
+
+  async restart() {
+    const reopen = this.active && this.active.id && this.active.log.length && !this.old ? this.active.id : '';
+    if (this.client) this.client.stop();
+    this.client = null; this.active = null; this.sessions.clear(); this.folder = '';
+    this.post({ t: 'log', log: [] });
+    await this.start();
+    if (reopen && this.client && !this.problem) await this.open(reopen).catch(() => {});
+  }
+
+  setup() {
+    const program = this.program || findSwax(config('path'));
+    if (!program) { this.problem = { kind: 'missing', text: '' }; this.refresh(); return; }
+    const script = /\.(cmd|bat)$/i.test(program);
+    this.setupTerminal = vscode.window.createTerminal({
+      name: 'swax setup', cwd: this.root() || os.homedir(),
+      shellPath: script ? process.env.ComSpec || 'cmd.exe' : program, shellArgs: script ? ['/d', '/c', program, '--setup'] : ['--setup'],
+    });
+    this.setupTerminal.show();
+  }
+
+  heard(method, p) {
+    if (method === '_swax/net') { this.network.heard(p); return; }
+    const s = this.sessions.get(p.sessionId);
+    if (!s) return;
+    if (method === 'session/update') {
+      s.update(p.update || {});
+      if (['usage_update', 'current_mode_update', 'tool_call_update'].includes((p.update || {}).sessionUpdate)) this.refresh();
+    } else if (method === '_swax/event') {
+      if (p.kind === 'output') s.add({ k: 'out', id: p.toolCallId, d: p.line.replace(/\r?\n$/, '') + '\n' });
+      else if (p.kind === 'wait') s.add({ k: 'note', text: `The model gets too many requests this minute. Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
+      else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
+      else if (p.kind === 'compacted') s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
+      else if (p.kind === 'delivered' && p.how === 'steer') s.add({ k: 'note', text: 'swax has read your message.' });
+    }
+  }
+
+  asked(method, p, answer) {
+    const s = this.sessions.get(p.sessionId);
+    if (method !== 'session/request_permission' || !s) { answer({ outcome: { outcome: 'cancelled' } }); return; }
+    s.ask(p, answer);
+    this.refresh();
+    if (s !== this.active || !this.visible()) this.notify(s, `swax needs your permission: ${(p.toolCall || {}).title || s.title}`);
+  }
+
+  async notify(s, text) {
+    if (!config('notifications')) return;
+    if (await vscode.window.showInformationMessage(text, 'Open Chat') && this.sessions.has(s.id)) { this.activate(s); await this.show(); }
+  }
+
+  // ----------------------------------------------------------------- chats ---
+
+  makeSession() {
+    const s = new Session(this.folder, (event) => { if (s === this.active) this.post({ t: 'event', event }); });
+    return s;
+  }
+
+  activate(s) {
+    this.active = s;
+    s.unread = false;
+    this.post({ t: 'log', log: s.log });
+    this.refresh();
+  }
+
+  async newChat() {
+    if (!this.client) { await this.start(); return; }
+    if (this.active && this.active.id && !this.active.log.length) { this.post({ t: 'show', what: 'input' }); return; }
+    const s = this.makeSession();
+    try {
+      const made = await this.client.request('session/new', { cwd: this.folder, mcpServers: [] });
+      s.id = made.sessionId;
+      s.setup(made);
+      this.sessions.set(s.id, s);
+      this.problem = null;
+      this.activate(s);
+    } catch (e) {
+      this.problem = { kind: e.code === NO_KEY ? 'key' : 'failed', text: e.message };
+      this.refresh();
+    }
+  }
+
+  async open(id) {
+    const known = this.sessions.get(id);
+    if (known) { this.activate(known); return; }
+    const s = this.makeSession();
+    s.id = id; s.loading = true;
+    this.sessions.set(id, s);
+    try {
+      s.setup(await this.client.request('session/load', { sessionId: id, cwd: this.folder, mcpServers: [] }) || {});
+      s.loading = false;
+      this.activate(s);
+    } catch (e) { this.sessions.delete(id); throw e; }
+  }
+
+  async history() {
+    const saved = this.client && !this.old ? (await this.client.request('session/list', { cwd: this.folder })).sessions : [];
+    const live = [...this.sessions.values()].filter((s) => s.busy && !saved.some((r) => r.sessionId === s.id));
+    this.post({ t: 'history', active: this.active && this.active.id, items: [
+      ...live.map((s) => ({ id: s.id, title: s.title, at: Date.now(), busy: true })),
+      ...saved.map((r) => ({ id: r.sessionId, title: r.title || 'Untitled', at: Date.parse(r.updatedAt) || 0, turns: ((r._meta || {}).swax || {}).turns, busy: Boolean((this.sessions.get(r.sessionId) || {}).busy) })),
+    ] });
+  }
+
+  async remove(id) {
+    const s = this.sessions.get(id), title = s ? s.title : '';
+    const yes = await vscode.window.showWarningMessage(`Delete this chat${title ? ` (${title})` : ''}? It can't be brought back.`, { modal: true }, 'Delete');
+    if (yes) {
+      await this.client.request('_swax/delete_session', { sessionId: id });
+      this.sessions.delete(id);
+      if (this.active === s) { this.active = null; await this.newChat(); }
+    }
+    await this.history();
+  }
+
+  /** `m`: {text, images: [{name, data}], files: code from an edited message, selection: whether to send the selected code along}. */
+  async send(m) {
+    const text = (m.text || '').trim();
+    if (!text && !(m.images || []).length) return;
+    if (!this.active || !this.client) await this.start();
+    const s = this.active;
+    if (!s || !s.id || !this.client) return;
+    const files = [...(m.files || [])];
+    if (m.selection) {
+      const picked = this.readSelection(true);
+      if (picked && !files.some((f) => f.file.uri === picked.file.uri)) files.push(picked);
+    }
+    const chips = files.map((f) => ({ kind: 'code', name: f.name }));
+    const images = [];
+    for (const image of (m.images || []).slice(0, 8)) {
+      const saved = await this.saveImage(image);
+      images.push(saved); chips.push({ kind: 'image', name: path.basename(saved), data: image.data });
+    }
+    const message = { text, chips, blocks: promptBlocks(text || 'See the image.', files.map((f) => f.file), images), files, images: m.images || [] };
+    if (s.busy) { s.enqueue(message); this.refresh(); return; }
+    await this.run(s, message);
+  }
+
+  async run(s, message) {
+    s.busy = true; s.since = Date.now(); s.cancelled = false;
+    if (!s.title) s.title = titleOf(message.text || 'Image');
+    s.add({ k: 'user', text: message.text, chips: message.chips });
+    this.refresh();
+    const end = { k: 'end', reason: 'end_turn' };
+    try {
+      const r = await this.client.request('session/prompt', { sessionId: s.id, prompt: message.blocks });
+      end.reason = r.stopReason; end.usage = r.usage;
+    } catch (e) {
+      end.reason = 'error';
+      s.add({ k: 'error', text: inEditorWords(e.message), key: e.code === NO_KEY || /API key/i.test(e.message) });
+    }
+    s.dropQuestions();
+    s.busy = false; end.ms = Date.now() - s.since;
+    s.add(end);
+    this.files = null;
+    if (s !== this.active || !this.visible()) {
+      s.unread = true;
+      if (!s.queue.length && end.reason !== 'cancelled') this.notify(s, end.reason === 'error' ? `swax hit a problem: ${s.title}` : `swax has finished: ${s.title}`);
+    }
+    this.refresh();
+    if (!s.queue.length) return;
+    if (end.reason === 'end_turn' && this.client) { await this.run(s, s.queue.shift()); return; }
+    if (s === this.active) this.post({ t: 'insert', ...draftOf(s.queue) });     // stopped: hand it back
+    s.queue = [];
+    this.refresh();
+  }
+
+  /** Gives a waiting message to swax while it works. If swax has just finished, the message is sent as usual. */
+  async steer(s, id) {
+    const q = s.take(id);
+    if (!q) return;
+    this.refresh();
+    const text = q.blocks.map((b) => (b.type === 'text' ? b.text : `<file uri="${b.resource.uri}">\n${b.resource.text}\n</file>`)).join('\n\n');
+    try {
+      await this.client.request('_swax/steer', { sessionId: s.id, text });
+    } catch (e) {
+      if (!s.busy && this.client) { await this.run(s, q); return; }
+      s.queue.unshift(q);
+      this.refresh();
+      return;
+    }
+    s.add({ k: 'user', text: q.text, chips: q.chips, steer: true });
+  }
+
+  stop() {
+    const s = this.active;
+    if (!s || !s.busy || !this.client) return;
+    this.client.notify('session/cancel', { sessionId: s.id });
+    s.dropQuestions();
+    this.refresh();
+  }
+
+  async saveImage({ data, name }) {
+    const m = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)$/.exec(data || '');
+    if (!m) throw new Error('Only PNG, JPEG, GIF and WebP images can be attached.');
+    const dir = path.join(this.context.globalStorageUri.fsPath, 'swax-images');
+    await fs.mkdir(dir, { recursive: true });
+    const base = path.basename(name || 'image').replace(/\.[^.]*$/, '').replace(/[^\w-]+/g, '-').slice(0, 40) || 'image';
+    const file = path.join(dir, `${base}-${crypto.randomBytes(3).toString('hex')}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`);
+    await fs.writeFile(file, Buffer.from(m[2], 'base64'));
+    return file;
+  }
+
+  // -------------------------------------------------------- the user's code ---
+
+  readSelection(withText = false) {
+    const e = vscode.window.activeTextEditor;
+    if (!e) { if (!vscode.window.visibleTextEditors.length) this.setSelection(null); return null; }
+    if (e.document.uri.scheme !== 'file') return null;
+    const name = relative(this.root(), e.document.uri.fsPath), sel = e.selection;
+    const some = !sel.isEmpty && config('attachSelection');
+    const last = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line : sel.end.line + 1;
+    const lines = some ? [sel.start.line + 1, last] : null;
+    this.setSelection({ name, lines });
+    if (!withText || !some) return null;
+    const range = new vscode.Range(sel.start.line, 0, last - 1, e.document.lineAt(last - 1).text.length);
+    const where = lines[0] === last ? `${lines[0]}` : `${lines[0]}-${last}`;
+    return { name: `${path.basename(name)}:${where}`, file: { uri: `${name}:${where}`, text: e.document.getText(range).slice(0, 100000) } };
+  }
+
+  setSelection(v) {
+    if (JSON.stringify(v) === JSON.stringify(this.selection)) return;
+    this.selection = v;
+    this.refresh();
+  }
+
+  async findFiles(typed) {
+    if (!this.files || Date.now() - this.files.at > 30000) {
+      const found = await vscode.workspace.findFiles('**/*', SKIP, 20000);
+      this.files = { at: Date.now(), names: found.map((u) => relative(this.root(), u.fsPath)) };
+    }
+    return this.files.names.map((n) => [rank(n, typed), n]).filter((r) => r[0] >= 0)
+      .sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1])).slice(0, 12).map((r) => r[1]);
+  }
+
+  fixes(doc, ctx) {
+    if (ctx.diagnostics.length === 0) return [];
+    const d = ctx.diagnostics[0], where = `${relative(this.root(), doc.uri.fsPath)}:${d.range.start.line + 1}`;
+    const action = new vscode.CodeAction('Fix with swax', vscode.CodeActionKind.QuickFix);
+    action.diagnostics = [d];
+    action.command = { command: 'swax.fix', title: 'Fix with swax', arguments: [`Fix this problem in ${where}:\n\n${d.source ? `${d.source}: ` : ''}${d.message}`] };
+    return [action];
+  }
+
+  async openFile(name, line) {
+    let at = Number(line) || 0, file = String(name).replace(/^file:\/\/\/?(?=[A-Za-z]:|\/)/, '');
+    const m = /^(.*?)(?::(\d+)(?:[-:]\d+)*|#L(\d+)(?:-L?\d+)?)$/.exec(file);
+    if (m) { file = m[1]; at = at || Number(m[2] || m[3]); }
+    const full = path.isAbsolute(file) ? file : path.join(this.root(), file);
+    try {
+      const where = at ? { selection: new vscode.Range(at - 1, 0, at - 1, 0) } : {};
+      await vscode.window.showTextDocument(vscode.Uri.file(full), { preview: true, viewColumn: this.tab && this.tab.active ? vscode.ViewColumn.One : undefined, ...where });
+    } catch { vscode.window.showInformationMessage(`Can't open ${file}.`); }
+  }
+
+  virtual(file, text) {
+    const query = crypto.createHash('sha1').update(text).digest('hex');
+    this.texts.set(query, text);
+    return vscode.Uri.from({ scheme: 'swax-diff', path: vscode.Uri.file(file).path, query });
+  }
+
+  /** What is in the file now, line endings aside; null when it is gone. */
+  async now(file) {
+    const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'file' && d.uri.fsPath === vscode.Uri.file(file).fsPath);
+    try { return (doc ? doc.getText() : await fs.readFile(file, 'utf8')).replace(/\r\n/g, '\n'); } catch { return null; }
+  }
+
+  async showDiff(file, before, after) {
+    const live = (await this.now(file)) === after;        // the right side can be edited when it is the real file
+    await vscode.commands.executeCommand('vscode.diff', this.virtual(file, before ?? ''), live ? vscode.Uri.file(file) : this.virtual(file, after),
+      `${path.basename(file)} (${before === null ? 'new' : 'swax'})`, { preview: true, viewColumn: this.tab && this.tab.active ? vscode.ViewColumn.One : undefined });
+  }
+
+  /** Puts a file back as it was before swax changed it, unless someone else has changed it since. */
+  async undo(file) {
+    const s = this.active, c = s && s.changes.get(file);
+    if (!c) return;
+    if (s.busy) { vscode.window.showInformationMessage('swax is still working. Stop it first, then undo.'); return; }
+    const now = await this.now(file);
+    if ((now ?? '') !== c.after) {
+      if (await vscode.window.showWarningMessage(`${path.basename(file)} has changed since swax edited it, so it was left alone.`, 'Show Diff')) await this.showDiff(file, c.before, now ?? '');
+      return;
+    }
+    const uri = vscode.Uri.file(file);
+    if (c.before === null) await vscode.workspace.fs.delete(uri, { useTrash: true });
+    else {
+      let text = c.before;
+      const raw = now === null ? '' : await fs.readFile(file, 'utf8');
+      if (raw.includes('\r\n')) text = text.replace(/\n/g, '\r\n');
+      const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+      if (doc && doc.isDirty) await doc.save();
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(text));
+    }
+    s.changes.delete(file);
+    s.add({ k: 'note', text: `Undid the changes to ${relative(s.root, file)}.` });
+    this.refresh();
+  }
+
+  // ------------------------------------------------- messages from the panel ---
+
+  async receive(view, m) {
+    const s = this.active, reply = (x) => view.web.postMessage(x);
+    switch (m.t) {
+      case 'ready':
+        view.ready = true;
+        reply({ t: 'log', log: s ? s.log : [] });
+        reply({ t: 'state', state: this.state() });
+        this.network.push();
+        if (!s && !this.problem) await this.start();
+        return;
+      case 'send': await this.send(m); return;
+      case 'stop': this.stop(); return;
+      case 'new': await this.newChat(); return;
+      case 'open': await this.open(m.id); return;
+      case 'delete': await this.remove(m.id); return;
+      case 'history': await this.history(); return;
+      case 'models': reply({ t: 'models', ...(await this.client.request('_swax/models')) }); return;
+      case 'files': reply({ t: 'files', typed: m.typed, names: await this.findFiles(m.typed) }); return;
+      case 'answer': if (s) { s.answer(m.key, m.option); this.refresh(); } return;
+      case 'unqueue': if (s && s.take(m.id)) this.refresh(); return;
+      case 'editQueued': {
+        const q = s && s.take(m.id);
+        if (q) { this.refresh(); reply({ t: 'insert', ...draftOf([q]), focus: true }); }
+        return;
+      }
+      case 'steer': if (s) await this.steer(s, m.id); return;
+      case 'mode': await this.setMode(m.id); return;
+      case 'network': await this.network.act(m, reply); return;
+      case 'model': await this.setModel(m.id); return;
+      case 'compact': {
+        const r = await this.client.request('_swax/compact', { sessionId: s.id });
+        s.usage.used = r.used; s.usage.size = r.size;
+        if (r.note) s.add({ k: 'note', text: `Not summarized: ${r.note}.` });
+        this.refresh();
+        return;
+      }
+      case 'file': await this.openFile(m.name, m.line); return;
+      case 'diff': await this.showDiff(m.path, m.old, m.new); return;
+      case 'review': { const c = s && s.changes.get(m.path); if (c) await this.showDiff(m.path, c.before, c.after); return; }
+      case 'undo': await this.undo(m.path); return;
+      case 'keep': if (s) { s.changes.clear(); this.refresh(); } return;
+      case 'insert': {
+        const e = vscode.window.activeTextEditor || vscode.window.visibleTextEditors[0];
+        if (e) await e.edit((b) => b.replace(e.selection, m.text)); else await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ content: m.text }));
+        return;
+      }
+      case 'copy': await vscode.env.clipboard.writeText(m.text); return;
+      case 'link': if (/^(https?:|mailto:)/i.test(m.href)) await vscode.env.openExternal(vscode.Uri.parse(m.href)); return;
+      case 'setup': this.setup(); return;
+      case 'retry': await this.restart(); return;
+      case 'folder': await vscode.commands.executeCommand('workbench.action.files.openFolder'); return;
+      case 'settings': await vscode.commands.executeCommand('workbench.action.openSettings', 'swax.'); return;
+      case 'log': this.log.show(); return;
+      default:
+    }
+  }
+
+  async setMode(id) {
+    const s = this.active;
+    if (!s || id === s.mode) return;
+    if (id === 'yolo') {
+      const yes = await vscode.window.showWarningMessage('Give swax full access in this chat?', {
+        modal: true, detail: 'It will edit files and run any command without asking you first. Safer: "Auto-edit", which still asks before commands.',
+      }, 'Give Full Access');
+      if (!yes) { this.refresh(); return; }
+    }
+    await this.client.request('session/set_mode', { sessionId: s.id, modeId: id });
+    s.mode = id;
+    this.refresh();
+  }
+
+  async setModel(id) {
+    const s = this.active;
+    if (!s) return;
+    try {
+      const r = await this.client.request('session/set_model', { sessionId: s.id, modelId: id });
+      s.model = id;
+      s.models = [{ modelId: id, name: ((r._meta || {}).swax || {}).name || id }, ...s.models.filter((x) => x.modelId !== id)];
+      this.refresh();
+    } catch (e) {
+      if (e.code !== NO_KEY) throw e;
+      if (await vscode.window.showInformationMessage(e.message, 'Set Up API Key')) this.setup();
+    }
+  }
+}
+
+let swax;
+exports.activate = (context) => { swax = new Swax(context); return { swax }; };
+exports.deactivate = () => {};

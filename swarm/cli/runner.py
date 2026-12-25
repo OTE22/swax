@@ -635,6 +635,8 @@ class Runner:
             ui.show_agent_line("swax-net", "🔔", f"question from {d['from']} [{tags_s}]")
         elif e.kind == "net_drafting":
             ui.show_agent_line("swax-net", "◐", f"drafting sandboxed answer for {d['from']}…", dim=True)
+        elif e.kind == "net_draft_failed":
+            ui.warn(f"Your agent couldn't write an answer for {d['from']}: {d['reason']}")
         elif e.kind == "net_reply_sent":
             extra = " + saved as shared skill" if d.get("saved_skill") else ""
             ui.show_agent_line("swax-net", "✓", f"approved & sent E2EE reply to {d['to']}{extra}")

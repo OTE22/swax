@@ -1,0 +1,81 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const L = require('../media/lib.js');
+
+const side = (rows, drop) => rows.filter((r) => r.type !== drop).map((r) => r.text);
+
+test('a diff rebuilds both texts, with the right line numbers', () => {
+  let seed = 7;
+  const rnd = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  for (let t = 0; t < 400; t++) {
+    const a = Array.from({ length: rnd(25) }, () => 'l' + rnd(6)), b = Array.from({ length: rnd(25) }, () => 'l' + rnd(6));
+    const rows = L.diffLines(a.map((x) => x + '\n').join(''), b.map((x) => x + '\n').join(''));
+    assert.deepEqual(side(rows, '+'), a); assert.deepEqual(side(rows, '-'), b);
+    for (const r of rows) { if (r.a) assert.equal(a[r.a - 1], r.text); if (r.b) assert.equal(b[r.b - 1], r.text); }
+  }
+});
+test('a small change in a big file stays small and quick', () => {
+  const a = Array.from({ length: 8000 }, (_, i) => 'line ' + i), b = [...a];
+  b[10] = 'new'; b.splice(7000, 1);
+  const t = Date.now(), rows = L.diffLines(a.join('\n'), b.join('\n'));
+  assert.deepEqual(L.countChanges(rows), { added: 1, removed: 2 });
+  assert.ok(L.hunks(rows).length < 25 && Date.now() - t < 1000);
+});
+test('two unrelated big texts do not hang', () => {
+  const t = Date.now();
+  const rows = L.diffLines(Array.from({ length: 5000 }, (_, i) => 'a' + i).join('\n'), Array.from({ length: 5000 }, (_, i) => 'b' + i).join('\n'));
+  assert.equal(rows.length, 10000); assert.ok(Date.now() - t < 3000);
+});
+test('new, deleted and equal files', () => {
+  assert.deepEqual(L.countChanges(L.diffLines(null, 'a\nb\n')), { added: 2, removed: 0 });
+  assert.deepEqual(L.countChanges(L.diffLines('a\nb\n', '')), { added: 0, removed: 2 });
+  assert.deepEqual(L.hunks(L.diffLines('a', 'a')), [{ type: 'gap', count: 1 }]);
+});
+test('the changed part of a line is marked', () => {
+  const [x, y] = L.hunks(L.diffLines('const a = 1;', 'const a = 25;'));
+  assert.equal(x.text.slice(...x.mark), '1'); assert.equal(y.text.slice(...y.mark), '25');
+});
+test('colouring and marking never lose text', () => {
+  for (const [lang, code] of [['js', 'const a = "x\\"y"; // hi\n`a${b}`'], ['py', 'def f(x): return """doc'], ['sh', 'echo "$A" # x'], ['html', '<a href="x">&amp;</a>'], ['sql', "SELECT 'it''s'"], ['css', 'a{color:#fff}'], ['', 'plain']]) {
+    const parts = L.colour(code, lang);
+    assert.equal(parts.map((p) => p[1]).join(''), code);
+    assert.equal(L.withMark(parts, [3, 9]).map((p) => p[1]).join(''), code);
+    assert.equal(L.withMark(parts, [3, 9]).filter((p) => p[2]).map((p) => p[1]).join(''), code.slice(3, 9));
+  }
+  assert.equal(L.colour('def f', 'py')[0][0], 'k');
+  assert.equal(L.langOf('src/App.TSX'), 'js'); assert.equal(L.langOf('Dockerfile'), 'sh');
+});
+test('markdown blocks', () => {
+  const md = L.markdown('# Hi **you**\n\ntext `a*b*` and\nmore\n\n- one\n  - two\n- [x] three\n\n1. a\n2. b\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n\n> q\n\n---\n```js\nlet a\n```');
+  assert.deepEqual(md.map((n) => n[0]), ['h1', 'p', 'ul', 'ol', 'table', 'blockquote', 'hr', 'pre']);
+  assert.deepEqual(md[1], ['p', {}, 'text ', ['code', {}, 'a*b*'], ' and\nmore']);
+  assert.equal(md[2][2][3][0], 'ul'); assert.equal(md[2][3][1].task, 'done');
+  assert.equal(md[4][3][2][3][1].align, 'right');
+  assert.deepEqual(md[7], ['pre', { lang: 'js', open: false }, 'let a']);
+});
+test('half a message, as it streams in, never breaks', () => {
+  const all = '# T\n\nSome **bold** and `code` [x](http://a.b)\n\n- a\n  1. b\n\n| a | b |\n|---|---|\n| 1 | 2\n\n```py\nx = 1\n```\n> done';
+  for (let i = 0; i <= all.length; i++) L.markdown(all.slice(0, i));
+  assert.equal(L.markdown('```py\nx')[0][1].open, true);
+});
+test('only web links and file paths become links', () => {
+  assert.deepEqual(L.inline('[x](javascript:alert(1))')[0][0], 'span');
+  assert.deepEqual(L.inline('[x](command:foo)')[0][0], 'span');
+  assert.deepEqual(L.inline('[x](src/a.py)')[0][1], { file: 'src/a.py' });
+  assert.deepEqual(L.inline('[x](C:/a/b.py)')[0][1], { file: 'C:/a/b.py' });
+  assert.deepEqual(L.inline('see https://a.b/c.')[1][1], { href: 'https://a.b/c' });
+  assert.deepEqual(L.inline('snake_case_name and 2*3*4'), ['snake_case_name and 2', ['em', {}, '3'], '4']);
+  assert.deepEqual(L.inline('<img src=x onerror=alert(1)>'), ['<img src=x onerror=alert(1)>']);
+});
+test('long hard-to-match text stays quick', () => {
+  const t = Date.now();
+  L.markdown('*a '.repeat(4000)); L.markdown('['.repeat(4000)); L.markdown('`a'.repeat(4000)); L.markdown('**a'.repeat(3000));
+  assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
+});
+test('numbers, times and terminal output', () => {
+  assert.deepEqual([0, 950, 1000, 17640, 64000, 1250000].map(L.short), ['0', '950', '1k', '18k', '64k', '1.3M']);
+  assert.deepEqual([400, 12000, 59900, 125000].map(L.duration), ['0.4s', '12s', '1m 0s', '2m 5s']);
+  assert.equal(L.plainOutput('\x1b[31mred\x1b[0m\n10%\r50%\r100%\nend\r\n'), 'red\n100%\nend\n');
+  assert.ok(L.rank('src/app.py', 'app.py') < L.rank('src/my_app.py', 'app.py')); assert.equal(L.rank('a.py', 'zz'), -1);
+});

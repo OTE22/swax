@@ -1,0 +1,83 @@
+{
+  "name": "swax",
+  "displayName": "swax",
+  "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
+  "version": "0.1.0",
+  "publisher": "ote22",
+  "license": "MIT",
+  "private": true,
+  "icon": "media/icon.png",
+  "repository": { "type": "git", "url": "https://github.com/OTE22/swax.git", "directory": "vscode" },
+  "homepage": "https://github.com/OTE22/swax#readme",
+  "bugs": { "url": "https://github.com/OTE22/swax/issues" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["AI", "Chat"],
+  "keywords": ["ai", "agent", "coding agent", "swax", "acp"],
+  "main": "./src/extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "swax reads, edits and runs code in the open folder." },
+    "virtualWorkspaces": { "supported": false, "description": "swax needs a folder on disk." }
+  },
+  "contributes": {
+    "viewsContainers": { "activitybar": [{ "id": "swax", "title": "swax", "icon": "media/icon.svg" }] },
+    "views": { "swax": [{ "type": "webview", "id": "swax.chat", "name": "Chat", "icon": "media/icon.svg" }] },
+    "commands": [
+      { "command": "swax.open", "category": "swax", "title": "Open Chat" },
+      { "command": "swax.newChat", "category": "swax", "title": "New Chat", "icon": "$(add)" },
+      { "command": "swax.history", "category": "swax", "title": "Chat History", "icon": "$(history)" },
+      { "command": "swax.network", "category": "swax", "title": "Swax Network", "icon": "$(broadcast)" },
+      { "command": "swax.openInTab", "category": "swax", "title": "Open Chat in an Editor Tab", "icon": "$(link-external)" },
+      { "command": "swax.stop", "category": "swax", "title": "Stop" },
+      { "command": "swax.model", "category": "swax", "title": "Choose Model" },
+      { "command": "swax.setup", "category": "swax", "title": "Set Up API Key" },
+      { "command": "swax.restart", "category": "swax", "title": "Restart" }
+    ],
+    "keybindings": [{ "command": "swax.open", "key": "alt+shift+s" }],
+    "menus": {
+      "view/title": [
+        { "command": "swax.newChat", "when": "view == swax.chat", "group": "navigation@1" },
+        { "command": "swax.history", "when": "view == swax.chat", "group": "navigation@2" },
+        { "command": "swax.network", "when": "view == swax.chat", "group": "navigation@3" },
+        { "command": "swax.openInTab", "when": "view == swax.chat", "group": "navigation@4" },
+        { "command": "swax.setup", "when": "view == swax.chat", "group": "1_swax@1" },
+        { "command": "swax.restart", "when": "view == swax.chat", "group": "1_swax@2" }
+      ],
+      "editor/title": [
+        { "command": "swax.newChat", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@1" },
+        { "command": "swax.history", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@2" },
+        { "command": "swax.network", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@3" }
+      ],
+      "editor/context": [{ "command": "swax.open", "when": "editorHasSelection", "group": "1_chat@9" }]
+    },
+    "configuration": {
+      "title": "swax",
+      "properties": {
+        "swax.path": {
+          "type": "string", "default": "", "scope": "machine",
+          "markdownDescription": "Full path of the swax program. Empty: find it by itself. Install it with `npm install -g @ote22/swax`."
+        },
+        "swax.permissionMode": {
+          "type": "string", "default": "default", "scope": "application", "enum": ["default", "auto-edit", "plan"],
+          "enumItemLabels": ["Ask first", "Auto-edit", "Plan"],
+          "enumDescriptions": ["Asks before it edits files or runs commands", "Edits files by itself, asks before commands", "Reads and plans only"],
+          "description": "How new chats start. You can change it for one chat below the message box."
+        },
+        "swax.attachSelection": {
+          "type": "boolean", "default": true,
+          "description": "Send the code you have selected along with your message. It is shown above the message box first."
+        },
+        "swax.network.connectOnStart": {
+          "type": "boolean", "default": false, "scope": "application",
+          "description": "Connect to the Swax Network again when swax starts. Without it you connect on the Network page."
+        },
+        "swax.notifications": {
+          "type": "boolean", "default": true,
+          "description": "Tell you when swax needs an answer or has finished while the chat is hidden."
+        }
+      }
+    }
+  },
+  "scripts": { "test": "node --test test/", "package": "node build.js" }
+}

@@ -101,6 +101,7 @@ class PermissionRequest:
     args: dict[str, Any]
     assessment: ToolAssessment
     reason: str
+    call_id: str = ""                   # the model's id for this tool call, when there is one
 
 
 @dataclass
@@ -500,7 +501,8 @@ class PermissionPolicy:
 
         return "ask", a, f"{a.category} tool requires approval in '{self.mode}' mode"
 
-    async def authorize(self, tool: str, args: dict[str, Any], root: Path) -> tuple[bool, str, ToolAssessment]:
+    async def authorize(self, tool: str, args: dict[str, Any], root: Path, *,
+                        call_id: str = "") -> tuple[bool, str, ToolAssessment]:
         """Authorize a tool call, invoking `prompter` when the verdict is 'ask'."""
         verdict, assessment, reason = self.evaluate(tool, args, root)
         if verdict == "allow":
@@ -511,7 +513,7 @@ class PermissionPolicy:
             return False, f"no permission prompter configured ({reason})", assessment
 
         req = PermissionRequest(req_id=uuid.uuid4().hex[:10], tool=tool, args=args,
-                                assessment=assessment, reason=reason)
+                                assessment=assessment, reason=reason, call_id=call_id)
         decision = await self.prompter.ask_permission(req)
         rule = decision.rule or assessment.suggested_rule
         if decision.action == "allow_once":

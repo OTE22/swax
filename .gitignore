@@ -29,3 +29,6 @@ wheels/
 .pytest_cache/
 .agent/pytest-tmp/
 .agent/pytest-full.log
+
+# Built VS Code extension
+*.vsix

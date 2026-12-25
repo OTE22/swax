@@ -16,6 +16,7 @@ Every event goes to one listener(kind, data):
     from the turn loop     thinking, step, answer, done, stopped, step_limit, error
     from ContextEngineering usage, tool_start, tool_result, skipped, offloaded, delivered,
                            trimmed, compacted
+    from data masking      masked
 
 Try it:  uv run python -m swarm.harness "list the python files here"   (CONTEXT_BUDGET=6000 shows compaction)
 """
@@ -52,6 +53,7 @@ from swarm.hooks import HookManager
 from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
 from swarm.resilience import PatientModel
 from swarm.security.guardrails import GuardrailEngine
+from swarm.security.masking import Mask, MaskedModel
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -115,12 +117,13 @@ class Harness:
         self.model_spec = model if isinstance(model, str) else None
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
+        self.mask = Mask(self._emit)
         summary_model = None
         if isinstance(model, str):
             fspec = fast_model_spec(model)
             if fspec:
                 try:
-                    summary_model = make_model(fspec)
+                    summary_model = MaskedModel(make_model(fspec), self.mask)
                 except Exception:
                     summary_model = None
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
@@ -218,7 +221,7 @@ class Harness:
             max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
             model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
-            async with self.agent.iter(prompt_payload, message_history=self.history, model=model,
+            async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
                                        model_settings={"max_tokens": max_out},
                                        usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
                 run_ref = run
@@ -310,7 +313,8 @@ class Harness:
         if self.ce.compact(focus):
             return True
         with _workspace.use(self.workspace):
-            self.history = await self.ce.compact_idle(self.agent, self.history, focus)
+            self.history = await self.ce.compact_idle(self.agent, self.history, focus,
+                                                         model=MaskedModel(self.model, self.mask))
         return False
 
     def clear(self) -> None:

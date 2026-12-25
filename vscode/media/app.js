@@ -7,6 +7,7 @@
   // ---------------------------------------------------------------- pieces ---
 
   const ICONS = {
+    eye: 'M1.700 8C2.700 5.800 4.800 3.500 8 3.500S13.300 5.800 14.300 8c-1 2.200-3.100 4.500-6.300 4.500S2.700 10.200 1.700 8zM8 6a2 2 0 100 4 2 2 0 000-4z', masked: 'M2.500 2.500l11 11M6.300 3.700A6.500 6.500 0 018 3.500c3.200 0 5.300 2.300 6.300 4.500a9.500 9.500 0 01-1.900 2.700M4.200 5A9.300 9.300 0 001.700 8c1 2.200 3.100 4.500 6.300 4.500 1.100 0 2.100-.3 2.900-.7M6.600 6.600a2 2 0 002.800 2.800',
     net: 'M8 1.700a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM3.600 10.300a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM12.400 10.300a1.900 1.900 0 100 3.800 1.900 1.900 0 000-3.800zM7.100 5.300l-2.600 5.200M8.900 5.300l2.600 5.200M5.500 12.200h5', left: 'M10 3.500L5.500 8l4.500 4.500', off: 'M8 2v5.500M4.700 4.200a5.200 5.200 0 106.600 0',
     block: 'M8 2.200a5.800 5.800 0 100 11.600A5.800 5.800 0 008 2.200zM4 4l8 8', unfriend: 'M6.500 2.500a2.600 2.600 0 100 5.200 2.600 2.600 0 000-5.200zM1.800 13.500c0-2.600 2-4 4.700-4s4.700 1.400 4.700 4M10.500 6h4', bolt: 'M9 1.800L3.500 9H8l-1 5.200L12.500 7H8z',
     read: 'M9.5 1.8h-6v12.4h9V4.8zM9.5 1.8v3h3M5.7 8h4.6M5.7 10.8h4.6', edit: 'M10.9 2.4l2.7 2.7-8 8-3.3.6.6-3.3zM9.3 4l2.7 2.7', execute: 'M1.8 3h12.4v10H1.8zM4.3 6l2.2 2-2.2 2M8 10.2h3.3',
@@ -108,10 +109,11 @@
   const input = el('textarea', { rows: 1, placeholder: 'Ask swax to build, fix or explain…', 'aria-label': 'Message to swax' });
   const modeButton = el('button.pick.mode', { onclick: () => modesMenu() });
   const modelButton = el('button.pick', { onclick: () => modelsMenu() });
+  const maskButton = el('button.pick.maskpick', { hidden: true, onclick: () => send('mask') });
   const netButton = el('button.pick.netpick', { hidden: true, onclick: () => window.SwaxUI.network() });
   const usageButton = el('button.pick.usage', { onclick: () => usageMenu() });
   const go = el('button.go', { onclick: () => (chat() && chat().busy && !hasDraft() ? send('stop') : submit()) });
-  const composer = el('div.composer', null, chips, input, el('div.tools', null, modeButton, modelButton, el('div.gapper'), netButton, usageButton, go));
+  const composer = el('div.composer', null, chips, input, el('div.tools', null, modeButton, modelButton, el('div.gapper'), maskButton, netButton, usageButton, go));
   dock.append(jump, strips, askBox, composer);
   $app.append(banner, scroll, dock);
   scroll.append(hello);
@@ -286,7 +288,8 @@
       case 'answered': asks.delete(e.key); showAsk(); break;
       case 'note': put(el('div.note', null, e.text)); break;
       case 'error': put(el('div.error', { role: 'alert' }, el('b', null, 'swax hit a problem'), e.text,
-        el('div.acts', null, e.key && el('button.btn', { onclick: () => send('setup') }, 'Set up API key'), el('button.btn', { onclick: () => modelsMenu() }, 'Choose another model')))); break;
+        el('div.acts', null, e.key && el('button.btn', { onclick: () => send('setup') }, 'Set up API key'), e.mask
+          ? el('button.btn', { onclick: () => send('mask', { on: false }) }, 'Turn masking off') : el('button.btn', { onclick: () => modelsMenu() }, 'Choose another model')))); break;
       case 'end': ended(e); break;
       default:
     }
@@ -455,6 +458,12 @@
       usageButton.title = `Context ${Math.round(share * 100)}% full\n${L.short(c.usage.used)} of ${L.short(c.usage.size)} tokens`; usageButton.setAttribute('aria-label', usageButton.title);
       usageButton.replaceChildren(svg({ viewBox: '0 0 18 18', class: 'ring' + (share > 0.8 ? ' hot' : '') }, ['circle', { cx: 9, cy: 9, r: 7 }], ['circle', { cx: 9, cy: 9, r: 7, 'stroke-dasharray': `${share * round} ${round}`, opacity: share ? 1 : 0 }]), el('span.num', null, `${Math.round(share * 100)}%`));
     }
+    const k = state.mask || {};
+    maskButton.hidden = !k.able || !c; maskButton.className = 'pick maskpick' + (k.on ? ' on' : ''); maskButton.setAttribute('aria-pressed', String(Boolean(k.on)));
+    maskButton.replaceChildren(icon(k.on ? 'masked' : 'eye'), k.on && k.count ? el('span.num', null, String(k.count)) : '');
+    maskButton.setAttribute('aria-label', 'Data masking');
+    maskButton.title = k.on ? `Data masking is on\nThe model gets placeholders instead of e-mails, phones, cards, ID numbers, keys, and names in data\n${k.count ? `Hidden in this chat: ${k.count}` : 'Nothing to hide so far'}\nNot hidden: pictures, and names in sentences. Add names in /settings\nClick to turn it off`
+      : 'Data masking is off\nThe model sees your messages and files as they are\nClick to hide personal data from it';
     modeButton.hidden = modelButton.hidden = usageButton.hidden = !c || !c.modes.length;
     drawGo(); drawChips(); drawStrips(); drawWorking();
   }
@@ -605,7 +614,7 @@
   const COMMANDS = [
     ['/new', 'Start a new chat', 'plus', () => send('new')], ['/history', 'Open an earlier chat', 'clock', () => historyMenu()], ['/model', 'Choose the model', 'chip', () => modelsMenu()],
     ['/mode', 'Choose what swax may do without asking', 'shield', () => modesMenu()], ['/usage', 'Show context and tokens', 'circle', () => usageMenu()], ['/compact', 'Summarize older messages to make room', 'fold', () => send('compact')],
-    ['/key', 'Set up an API key', 'insert', () => send('setup')], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
+    ['/key', 'Set up an API key', 'insert', () => send('setup')], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/mask', 'Hide personal data from the model, or stop hiding it', 'masked', () => send('mask')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
   ];
 
   // ---------------------------------------------------------------- typing ---
@@ -721,7 +730,7 @@
       const above = r.top > h / 2 ? r.top - tip.offsetHeight - 6 : r.bottom + 6;
       tip.style.left = `${Math.max(6, Math.min(w - tip.offsetWidth - 6, r.left + r.width / 2 - tip.offsetWidth / 2))}px`;
       tip.style.top = `${Math.max(4, Math.min(h - tip.offsetHeight - 4, above))}px`;
-      tipWatch = setInterval(() => { if (!t.isConnected) hideTip(); }, 250);
+      tipWatch = setInterval(() => { if (!t.isConnected) hideTip(); else if (t.title && t.title !== text) { hideTip(); tipFor(t); } }, 250);     // gone, or it says something new
     }, Date.now() - tipGone < 400 ? 60 : 400);
   }
   const tipped = (e) => (e.target.closest ? e.target.closest('[title],[data-tip]') : null);

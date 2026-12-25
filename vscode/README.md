@@ -26,6 +26,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | Paste or drop | attach an image |
 | `Enter` while swax works | the message waits its turn. **Steer** tells swax now, **Edit** puts it back in the box, **Delete** drops it |
 | Network icon | talk to friends' swax, ask their agents, or ask a group |
+| Eye icon or `/mask` | hide personal data from the model, on or off |
 | `Shift+Tab` | switch between Ask first, Auto-edit and Plan |
 | `Esc` | stop |
 | `Alt+↑` `Alt+↓` | jump between your messages |
@@ -36,6 +37,15 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 ## Privacy
 
 The extension itself sends nothing anywhere and has no telemetry. The Swax Network is off until you connect on its page; you approve every answer that leaves, and messages between friends are encrypted. It talks only to the swax program on your computer, which sends your messages and the code it reads to the model provider you chose. API keys stay in swax and never pass through the extension.
+
+### Hide personal data from the model
+
+Press the eye next to the message box. While it is on, the model gets placeholders such as `[[email-k7q2-1]]` instead of the real values. You, your files and your commands keep the real values, and answers are shown with them. The number beside the eye says how many values were hidden in this chat. It is off until you turn it on, and the choice is kept for every chat and window.
+
+- **Hidden:** e-mail addresses, phone numbers, bank cards, IBANs, US social security numbers, API keys, and passwords in links or `NAME=value` lines; and names, addresses, birth dates and ID numbers where a column or label says what they are.
+- **Not hidden:** names in ordinary sentences, and anything inside a picture. Add names, customers or project names to the `swax.maskWords` setting to hide them everywhere.
+- What you sent before turning it on has already reached the model provider. Saved chats on your computer hold the real values.
+- If it can't be turned on, for example because swax is too old, swax stops instead of sending your data unmasked.
 
 ## Build
 

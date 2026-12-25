@@ -1078,9 +1078,10 @@ class ContextEngineering(AbstractCapability[Any]):
         run.request_compaction(reason="manual", focus=focus or None)
         return True
 
-    async def compact_idle(self, agent: Agent, messages: list[ModelMessage], focus: str = "") -> list[ModelMessage]:
+    async def compact_idle(self, agent: Agent, messages: list[ModelMessage], focus: str = "",
+                           model: Any = None) -> list[ModelMessage]:
         """/compact between turns. Returns the new history (the old one if nothing was compacted)."""
-        result = await agent.compact_history(messages, focus=focus or None, reason="manual")
+        result = await agent.compact_history(messages, focus=focus or None, reason="manual", model=model)
         return result.all_messages()
 
     # ========================================================= 6. INSPECT ===

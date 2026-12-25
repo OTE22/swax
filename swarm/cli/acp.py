@@ -17,7 +17,7 @@ drive `swax` over newline-delimited JSON-RPC 2.0 with bidirectional requests:
                     session/request_permission  ask the client to approve/deny a tool call (edits as a diff)
 
   swax's own (ACP leaves names starting with "_" to agents; the swax VS Code extension uses them):
-                    _swax/models, _swax/steer, _swax/compact, _swax/delete_session,
+                    _swax/models, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask,
                     _swax/net (see acp_net.py)
                     _swax/event     live command output, waiting for a model, compaction...; only sent to
                                     clients that say clientCapabilities._meta.swax
@@ -55,6 +55,7 @@ from swarm import paths as _paths
 from swarm.costs import estimate_cost
 from swarm.harness import base_prompt
 from swarm.hub import Hub, Session
+from swarm.security import masking as _masking
 from swarm.security.permissions import PermissionDecision, PermissionPolicy, PermissionRequest
 from swarm.security.sandbox import Sandbox
 from swarm.sessions import SessionStore, new_session_id
@@ -565,6 +566,8 @@ class ACPServer:
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
+        elif kind == "masked":
+            self._notify_swax(chat.id, "masked", count=int(d.get("count") or 0))
         elif kind == "delivered":
             self._notify_swax(chat.id, "delivered", how=str(d.get("kind")), text=str(d.get("text") or ""))
         elif kind == "skipped":
@@ -632,7 +635,7 @@ class ACPServer:
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 "sessionCapabilities": {"systemPrompt": {}, "list": {}},
-                "_meta": {"swax": {"extension": 1, "network": 1}},
+                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1}},
             },
             "agentInfo": {"name": "swax", "title": "swax", "version": package_version()},
             "authMethods": [],
@@ -779,6 +782,18 @@ class ACPServer:
             raise ProtocolError(INTERNAL_ERROR, "nothing is running")
         await asyncio.wrap_future(self.hub.send(chat.hub_name, "steer", str(params.get("text") or "")))
         return {}
+
+    async def mask(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Data masking on or off for every chat, from its next request to the model."""
+        words = params.get("words") or []
+        if not isinstance(params.get("on"), bool) or not isinstance(words, list):
+            raise ProtocolError(INVALID_PARAMS, "expected {on: true or false, words: [...]}")
+        try:
+            now = _masking.configure(params["on"], [str(w) for w in words])
+        except ImportError:
+            raise ProtocolError(INTERNAL_ERROR, "the dbcloak package is missing. Install swax again, or run "
+                                                "`pip install dbcloak` in its Python environment") from None
+        return {"on": now.on, "words": len(now.words)}
 
     async def network(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.net is None:
@@ -972,6 +987,7 @@ class ACPServer:
             "_swax/compact": self.compact,
             "_swax/delete_session": self.delete_session,
             "_swax/net": self.network,
+            "_swax/mask": self.mask,
         }
         handler = handlers.get(method)
 

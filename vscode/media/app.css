@@ -123,7 +123,7 @@ a:hover { text-decoration: underline; }
 .note, .foot { color: var(--dim); font-size: .92em; margin: 6px 0; display: flex; gap: 8px; align-items: center; }
 .foot { margin: 6px 0 2px; } .foot .ib { margin-inline-start: -5px; }
 .error { margin: 8px 0; padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent); background: color-mix(in srgb, var(--bad) 9%, transparent); border-radius: var(--r); white-space: pre-wrap; overflow-wrap: anywhere; }
-.error b { display: block; margin-bottom: 2px; } .error .acts { margin-top: 8px; display: flex; gap: 8px; }
+.error b { display: block; margin-bottom: 2px; } .error .acts { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
 .group > .body { border-inline-start: 1px solid var(--line); margin-inline-start: 8px; padding-inline-start: 16px; }
 .older { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; min-height: 28px; margin-bottom: 10px; border-radius: 5px; color: var(--dim); background: var(--soft); } .older:hover { background: var(--hover); color: var(--ink); }
 .goon { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0 8px; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--r); background: var(--soft); }
@@ -183,6 +183,7 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .pick { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 7px; border-radius: 5px; color: var(--dim); min-width: 0; white-space: nowrap; }
 .pick:hover { background: var(--hover); color: var(--ink); } .pick span { overflow: hidden; text-overflow: ellipsis; } .pick svg.i { width: 14px; height: 14px; }
 .pick.mode, .pick.usage { flex: none; } .pick.yolo { color: var(--bad); } .pick.plan { color: var(--t-k); } .pick.auto-edit { color: var(--honey); }
+.pick.maskpick { flex: none; } .pick.maskpick.on { color: var(--honey); }
 .tools .gapper { flex: 1; }
 .ring { width: 18px; height: 18px; transform: rotate(-90deg); flex: none; } .ring circle { fill: none; stroke-width: 2.6; stroke: var(--hover); } .ring circle + circle { stroke: var(--honey); stroke-linecap: round; } .ring.hot circle + circle { stroke: var(--bad); }
 .go { width: 28px; height: 28px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; background: var(--honey); color: var(--on-honey); flex: none; margin-inline-start: 4px; }
@@ -245,4 +246,4 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (max-width: 400px) { .pick.usage span { display: none; } }
 @media (max-width: 330px) { .btn kbd { display: none; } }
-@media (max-width: 235px) { .pick.mode span { display: none; } }
+@media (max-width: 400px) { .pick.mode span { display: none; } }

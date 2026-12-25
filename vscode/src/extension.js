@@ -23,6 +23,7 @@ class Swax {
     this.problem = null;                    // {kind: 'missing'|'folder'|'key'|'failed', text}
     this.texts = new Map();                 // contents behind our read-only diff documents
     this.selection = null; this.files = null; this.setupTerminal = null;
+    this.masks = false; this.masking = false;       // whether this swax can hide personal data, and does
     this.network = new Network(this);
     this.log = vscode.window.createOutputChannel('swax');
     this.status = vscode.window.createStatusBarItem('swax.status', vscode.StatusBarAlignment.Right, 90);
@@ -42,6 +43,9 @@ class Swax {
     on(vscode.workspace.onDidChangeConfiguration, (e) => {
       if (e.affectsConfiguration('swax.path') && this.problem) this.restart();
       if (e.affectsConfiguration('swax.attachSelection')) this.readSelection();
+      if (e.affectsConfiguration('swax.maskData') || e.affectsConfiguration('swax.maskWords')) {
+        if (this.problem && !this.client) this.restart(); else this.applyMask(true).catch((x) => this.fail(x));
+      }
     });
     on(w.onDidCloseTerminal, (t) => { if (t === this.setupTerminal) { this.setupTerminal = null; if (this.problem) this.restart(); } });
     const command = (name, f) => context.subscriptions.push(vscode.commands.registerCommand(`swax.${name}`, f));
@@ -52,6 +56,7 @@ class Swax {
     command('network', () => this.network.open());
     command('openInTab', () => this.openTab());
     command('stop', () => this.stop());
+    command('mask', () => this.toggleMask());
     command('setup', () => this.setup());
     command('restart', () => this.restart());
     command('fix', async (text) => { await this.show(); await this.send({ text }); });
@@ -119,6 +124,7 @@ class Swax {
     return {
       problem: this.problem, ready: Boolean(s && s.id), old: this.old, selection: this.selection,
       folder: this.root() ? path.basename(this.root()) : '',
+      mask: { able: this.masks, on: this.masking, count: s ? s.masked : 0 },
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
         id: s.id, title: s.title, busy: s.busy, since: s.since, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
@@ -178,6 +184,8 @@ class Swax {
         });
         const caps = hello.agentCapabilities || {};
         this.old = !(caps._meta && caps._meta.swax);
+        this.masks = Boolean(!this.old && caps._meta.swax.mask);
+        if (!await this.applyMask()) return;
         this.network.begin(Boolean(!this.old && caps._meta.swax.network)).catch((e) => this.log.appendLine(`Swax Network: ${e.message}`));
         this.log.appendLine(`swax ${hello.agentInfo && hello.agentInfo.version} is running${this.old ? ' (too old for diffs and thinking)' : ''}`);
       } catch (e) {
@@ -188,10 +196,37 @@ class Swax {
     await this.newChat();
   }
 
+  /** Tells swax whether to hide personal data. When it should but can't, swax is stopped: nothing may leave unmasked. */
+  async applyMask(say = false) {
+    const client = this.client, on = Boolean(config('maskData')), was = this.masking;
+    if (!client) return false;
+    try {
+      if (this.masks) await client.request('_swax/mask', { on, words: config('maskWords') || [] });
+      else if (on) throw new Error('This swax is too old for it. Update it: npm install -g @ote22/swax');
+    } catch (e) {
+      if (!on) throw e;
+      client.stop();
+      const why = 'Data masking is on, but it does not work here. swax was stopped so that nothing is sent without it. You can turn masking off in the settings (swax: Mask Data).';
+      this.gone(client, why, e.message);
+      if (this.active) this.active.add({ k: 'error', mask: true, text: `${why}\n${e.message}` });
+      return false;
+    }
+    this.masking = on;
+    if (say && on !== was && this.active && this.active.log.length) {
+      this.active.add({ k: 'note', text: on ? 'Data masking is on. From now on the model gets placeholders instead of personal data. It has already seen what was sent before.'
+        : 'Data masking is off. The model now gets the real values, also those from earlier in this chat.' });
+    }
+    this.refresh();
+    return true;
+  }
+
+  /** The setting is what counts; changing it calls applyMask in every window. */
+  async toggleMask(on = !config('maskData')) { await vscode.workspace.getConfiguration('swax').update('maskData', on, vscode.ConfigurationTarget.Global); }
+
   gone(client, reason, said) {
     this.log.appendLine(`${reason}\n${said}`);
     if (this.client !== client) return;
-    this.client = null;
+    this.client = null; this.masking = false;
     this.network.ended();
     for (const s of this.sessions.values()) { s.questions.clear(); s.busy = false; }
     this.problem = { kind: 'failed', text: `${reason}\n${said}`.trim() };
@@ -229,6 +264,7 @@ class Swax {
       if (p.kind === 'output') s.add({ k: 'out', id: p.toolCallId, d: p.line.replace(/\r?\n$/, '') + '\n' });
       else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
+      else if (p.kind === 'masked') { s.masked = p.count; this.refresh(); }
       else if (p.kind === 'compacted') s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
       else if (p.kind === 'delivered' && p.how === 'steer') s.add({ k: 'note', text: 'swax has read your message.' });
     }
@@ -329,6 +365,7 @@ class Swax {
       const saved = await this.saveImage(image);
       images.push(saved); chips.push({ kind: 'image', name: path.basename(saved), data: image.data });
     }
+    if (images.length && this.masking) s.add({ k: 'note', text: 'Pictures are sent as they are. Data masking can\'t hide what is in them.' });
     const message = { text, chips, blocks: promptBlocks(text || 'See the image.', files.map((f) => f.file), images), files, images: m.images || [] };
     if (s.busy) { s.enqueue(message); this.refresh(); return; }
     await this.run(s, message);
@@ -524,6 +561,7 @@ class Swax {
       case 'steer': if (s) await this.steer(s, m.id); return;
       case 'mode': await this.setMode(m.id); return;
       case 'network': await this.network.act(m, reply); return;
+      case 'mask': await this.toggleMask(m.on); return;
       case 'model': await this.setModel(m.id); return;
       case 'compact': {
         const r = await this.client.request('_swax/compact', { sessionId: s.id });

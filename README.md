@@ -137,6 +137,7 @@ swarm/
                                Docker, Bubblewrap, Seatbelt, Win32 Job
     permissions.py             4-mode permission engine (default, auto-edit, plan, yolo), dangerous-cmd & secret checks
     guardrails.py              6-layer AI Guardrails (injection quarantine, DLP/secrets, SSRF, exfil, loop/budget, audit log)
+    masking.py                 Personal data becomes placeholders on the way to the model, and real values again on the way back
   evals/
     replay.py                  Flight-recorder session traces (`~/.swax/replays/`), deterministic replay, fork & export-eval
     runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports
@@ -328,7 +329,7 @@ tests/                         25 offline test suites (198 tests)
   friend:  /net join ws://192.168.1.5:8765 @omar#… --as walid
   both:    /chat @walid         then just type; /chat off goes back to your agent
   ```
-  Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, go out by themselves after a short loss of connection if swax stays open, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first.
+  Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, go out by themselves after a short loss of connection if swax stays open, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first. That agent sees no files unless your friend allows it for that one question (`/net draft --files`): then it can list, search and read the project, but not `.env`, keys, ignored files or anything outside the folder, and your friend sees which files it read.
 - **Connecting two PCs:** both join the same relay (`swax --relay`), a small server that passes messages along.
   - *Same network:* run `swax --relay` on one PC. It prints the address to use: `/net on alice --relay ws://192.168.1.5:8765`.
   - *Different networks:* the relay needs an address both PCs can reach: a server with a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.
@@ -363,7 +364,7 @@ tests/                         25 offline test suites (198 tests)
     }
   }
   ```
-- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker and chat history. Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.0.vsix`.
+- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker, chat history and an on/off button that hides personal data from the model ([what it hides](vscode/README.md#hide-personal-data-from-the-model)). Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.2.vsix`.
 - **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout synchronized via `EventBus` (monotonic `seq` + write lock) and `MessageBus` (per-session mailboxes + futures).
 
 ---

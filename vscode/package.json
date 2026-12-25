@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -31,6 +31,7 @@
       { "command": "swax.openInTab", "category": "swax", "title": "Open Chat in an Editor Tab", "icon": "$(link-external)" },
       { "command": "swax.stop", "category": "swax", "title": "Stop" },
       { "command": "swax.model", "category": "swax", "title": "Choose Model" },
+      { "command": "swax.mask", "category": "swax", "title": "Turn Data Masking On or Off" },
       { "command": "swax.setup", "category": "swax", "title": "Set Up API Key" },
       { "command": "swax.restart", "category": "swax", "title": "Restart" }
     ],
@@ -63,6 +64,14 @@
           "enumItemLabels": ["Ask first", "Auto-edit", "Plan"],
           "enumDescriptions": ["Asks before it edits files or runs commands", "Edits files by itself, asks before commands", "Reads and plans only"],
           "description": "How new chats start. You can change it for one chat below the message box."
+        },
+        "swax.maskData": {
+          "type": "boolean", "default": false, "scope": "application",
+          "description": "Hide personal data from the model: it gets placeholders instead of e-mail addresses, phone numbers, bank cards, IBANs, ID numbers, API keys, and names, addresses and birth dates in data. You, your files and your commands keep the real values. Not hidden: names in ordinary sentences (add them below) and anything inside a picture."
+        },
+        "swax.maskWords": {
+          "type": "array", "items": { "type": "string" }, "default": [], "scope": "application",
+          "description": "Names and other words to hide from the model as well while data masking is on, such as people, customers or project names."
         },
         "swax.attachSelection": {
           "type": "boolean", "default": true,

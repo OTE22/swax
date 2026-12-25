@@ -481,6 +481,15 @@ wheels = [
 ]
 
 [[package]]
+name = "dbcloak"
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/21/ac/71fc639d8db7c720884e91ceaa3ba6b0e656438455700ebf5fba42ec9a2f/dbcloak-0.4.0.tar.gz", hash = "sha256:666fd11d601a057b32a3b7d2ebeb05f8964c884abb95efd01f62c98e04c32a59", size = 186400, upload-time = "2026-12-18T11:37:09.335Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0f/96/10dbd0c1536ba79b83d6f752141efcb3baa13da63ad8d4b5dca1948b6d7d/dbcloak-0.4.0-py3-none-any.whl", hash = "sha256:5004945d2af957c83b839f316d401f3988be5a55b5834e6a44402d460974a277", size = 91079, upload-time = "2026-12-18T11:37:08.072Z" },
+]
+
+[[package]]
 name = "dnspython"
 version = "2.9.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1656,6 +1665,7 @@ name = "swax"
 version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "dbcloak" },
     { name = "openai" },
     { name = "prompt-toolkit" },
     { name = "pydantic-ai-slim", extra = ["mcp", "openai"] },
@@ -1671,6 +1681,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "dbcloak", specifier = "==0.4.0" },
     { name = "openai", specifier = ">=3.71.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.53" },
     { name = "pydantic-ai-slim", extras = ["mcp", "openai"], specifier = ">=2.83.0" },

@@ -17,6 +17,7 @@ from collections import Counter, deque
 from typing import Any, Callable
 
 from swarm.net import prefs as _prefs
+from swarm.net.identity import whole_text
 from swarm.net.social import FriendStore
 
 MAX_CHARS = 10_000
@@ -33,6 +34,8 @@ DECISIONS: dict[str, dict[str, dict[str, Any]]] = {
     "greet": {"accept": {"accepted": True}, "decline": {"accepted": False}, "block": {"accepted": False, "block": True}},
     "loan": {"accept": {"approved": True}, "decline": {"approved": False}},
 }
+TEXTS = ("to", "id", "text", "relay", "handle", "invite", "presence", "visibility", "topic", "tag", "choice", "intro")
+ONE_AT_A_TIME = ("connect", "host", "join", "disconnect")      # they replace the connection
 
 
 def _why(exc: BaseException) -> str:
@@ -50,6 +53,8 @@ class NetDesk:
         self.drafting: dict[str, str] = {}                      # request id -> who asked
         self.online: dict[str, dict[str, Any]] = {}             # peers seen at the last look
         self._say_lock = asyncio.Lock()
+        self._line_lock = asyncio.Lock()
+        self._sent_logs: dict[str, list[dict[str, Any]]] = {}   # what the editor already has
         self._tasks: set[asyncio.Task] = set()
         self._stop = hub.events.subscribe(self._on_event, session="network")
 
@@ -69,17 +74,21 @@ class NetDesk:
         same = [a for a in self._friends.friend_addresses() if a.startswith(f"{name}#")]
         return name if same in ([], [address]) else address
 
-    def state(self) -> dict[str, Any]:
+    def state(self, whole: bool = True) -> dict[str, Any]:
+        """For the editor. Not `whole`: a friend's `log` is only there if it changed since the last time."""
         node, saved = self.node, _prefs.load()
         status = ("off" if node is None else "online" if node.connected
                   else "connecting" if node.reconnecting else "elsewhere" if node.replaced else "off")
         friends = []
         for rec in self._friends.describe():
             seen = self.online.get(rec["address"]) if status == "online" else None
+            log = [dict(m) for m in self.log.get(rec["address"], ())]
+            same = not whole and self._sent_logs.get(rec["address"]) == log
+            self._sent_logs[rec["address"]] = log
             friends.append({
                 "address": rec["address"], "name": self.short(rec["address"]), "role": rec.get("role", ""),
                 "tags": (seen or rec).get("tags") or [], "status": seen["status"] if seen else "offline",
-                "unread": self.unread[rec["address"]], "log": list(self.log.get(rec["address"], ())),
+                "unread": self.unread[rec["address"]], **({} if same else {"log": log}),
             })
         return {
             "status": status, "handle": node.identity.handle if node else saved.handle,
@@ -112,7 +121,7 @@ class NetDesk:
 
     def changed(self, **event: Any) -> None:
         """Tell the editor. `event` is something to point out: {kind: message | request | note, ...}."""
-        self.send({"state": self.state(), **({"event": event} if event else {})})
+        self.send({"state": self.state(whole=False), **({"event": event} if event else {})})
 
     def _note(self, text: str, bad: bool = False) -> None:
         self.changed(kind="note", text=text, bad=bad)
@@ -125,6 +134,8 @@ class NetDesk:
     # ---------------------------------------------------------------- events
 
     def _receive(self, sender: str, text: str, by: str = "friend", answer: bool = False) -> None:
+        if not self._friends.is_friend(sender):     # removed or blocked while this was on its way
+            return
         self.log.setdefault(sender, deque(maxlen=KEEP)).append(
             {"id": uuid.uuid4().hex[:8], "mine": False, "by": by, "answer": answer, "text": text, "at": time.time()})
         self.unread[sender] += 1
@@ -191,11 +202,23 @@ class NetDesk:
     # --------------------------------------------------------------- actions
 
     async def handle(self, params: dict[str, Any]) -> dict[str, Any]:
-        action = getattr(self, f"do_{params.get('action')}", None)
+        name = params.get("action")
+        action = getattr(self, f"do_{name}", None)
         if action is None:
-            raise ValueError(f"unknown network action {params.get('action')!r}")
-        result = await action(params) or {}
-        return {**result, "state": self.state()}
+            raise ValueError(f"unknown network action {name!r}")
+        for key in TEXTS:
+            if params.get(key) is not None and not isinstance(params[key], str):
+                raise ValueError(f"`{key}` must be text")
+        params = {k: whole_text(v) if isinstance(v, str) else v for k, v in params.items() if v is not None}
+        try:
+            if name in ONE_AT_A_TIME:
+                async with self._line_lock:
+                    result = await action(params)
+            else:
+                result = await action(params)
+        except KeyError as missing:
+            raise ValueError(f"`{missing.args[0]}` is missing") from None
+        return {**(result or {}), "state": self.state(whole=name == "state")}
 
     async def do_state(self, p) -> None:
         pass
@@ -233,7 +256,12 @@ class NetDesk:
     async def do_host(self, p) -> dict[str, Any] | None:
         from swarm.net.relay import Relay
         if self.relay is None:
-            port = int(p.get("port") or _prefs.load().host_port or 8765)
+            try:
+                port = int(p.get("port") or _prefs.load().host_port or 8765)
+            except (TypeError, ValueError):
+                port = 0
+            if not 0 < port < 65536:
+                raise ValueError("The port must be a number from 1 to 65535.")
             relay = Relay("0.0.0.0", port)
             try:
                 await relay.start()
@@ -412,7 +440,10 @@ class NetDesk:
         text = str(p.get("text") or "").strip()
         if waiting[0] in ("inbound", "reply") and p["choice"] == "accept" and not text:
             raise ValueError("Write an answer first.")
-        extra = {"tokens": int(p["tokens"])} if p.get("tokens") else {}
+        try:
+            extra = {"tokens": int(p["tokens"])} if p.get("tokens") else {}
+        except (TypeError, ValueError):
+            raise ValueError("Write the number of tokens in digits.") from None
         handler.decide(req_id, {**decision, "answer": text, "question": text, **extra})
         await asyncio.sleep(0)
 
@@ -444,6 +475,7 @@ class NetDesk:
         for task in list(self._tasks):
             task.cancel()
         try:
-            await self.do_disconnect({})
+            async with self._line_lock:
+                await self.do_disconnect({})
         except Exception:
             pass

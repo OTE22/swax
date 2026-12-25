@@ -86,6 +86,8 @@ MODES = [
 EDIT_TOOLS = ("write_file", "str_replace", "multi_edit", "delete_path")
 MAX_DIFF_CHARS = 400_000        # bigger edits are reported without their text
 PERMISSION_TIMEOUT = 3600.0     # a person may be away from the editor for a while
+MAX_RESULT_CHARS = 100_000      # of a tool result; the model's own copy is shortened separately
+MAX_LINE_CHARS = 2_000          # of one live output line
 MAX_OUTPUT_LINES = 500          # live output lines sent per tool call; the result has the rest
 
 PERMISSION_OPTIONS = [
@@ -146,6 +148,13 @@ class ProtocolError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
+
+
+def shorten(text: str) -> str:
+    """The start and the end of a long result."""
+    cut = len(text) - MAX_RESULT_CHARS
+    half = MAX_RESULT_CHARS // 2
+    return f"{text[:half]}\n\n… {cut:,} characters left out …\n\n{text[-half:]}" if cut > 0 else text
 
 
 def text_content(text: str) -> dict[str, Any]:
@@ -525,13 +534,13 @@ class ACPServer:
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": call_id,
                 "status": "failed" if tool_failed(result) else "completed",
-                "content": [*self._edited(chat, call_id, failed), text_content(result)],
-                "rawOutput": result,
+                "content": [*self._edited(chat, call_id, failed), text_content(shorten(result))],
+                **({} if self.swax_client else {"rawOutput": shorten(result)}),      # the same text again
             })
         elif kind == "tool_output":
             chat.output_lines += 1
             if chat.output_lines <= MAX_OUTPUT_LINES:
-                self._notify_swax(chat.id, "output", toolCallId=chat.current_call_id, line=str(d.get("line") or ""))
+                self._notify_swax(chat.id, "output", toolCallId=chat.current_call_id, line=str(d.get("line") or "")[:MAX_LINE_CHARS])
         elif kind == "tool_failed":
             chat.before.pop(str(d.get("id")), None)
             self._refused(chat, d, f"Error: {d.get('error')}")
@@ -550,7 +559,8 @@ class ACPServer:
                 "sessionUpdate": "usage_update", "used": int(d.get("tokens") or 0), "size": int(d.get("budget") or 0),
             })
         elif kind == "model_wait":
-            self._notify_swax(chat.id, "wait", model=str(d.get("model")), seconds=float(d.get("seconds") or 0))
+            self._notify_swax(chat.id, "wait", model=str(d.get("model")), seconds=float(d.get("seconds") or 0),
+                              why=str(d.get("why") or ""))
         elif kind == "model_switched":
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
         elif kind == "compacted" and not d.get("error"):
@@ -831,7 +841,7 @@ class ACPServer:
                             "status": "failed" if tool_failed(result) else "completed",
                             "rawInput": args,
                             "content": [*([] if tool_failed(result) else replayed_diffs(cwd, name, args)),
-                                        text_content(result)],
+                                        text_content(shorten(result))],
                             "_meta": {"swax": {"tool": name}},
                         })
             elif isinstance(msg, ModelResponse):
@@ -932,6 +942,10 @@ class ACPServer:
         method = message["method"]
         params = message.get("params") or {}
         request_id = message.get("id")
+        if not isinstance(params, dict):
+            if request_id is not None:
+                self.conn.fail(request_id, INVALID_PARAMS, "params must be an object")
+            return
 
         if method == "session/prompt":
             task = asyncio.create_task(self._run_prompt(request_id, params), name=f"acp-prompt-{request_id}")

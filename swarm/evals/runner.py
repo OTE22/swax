@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,6 +91,11 @@ class CaseResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def was_run(result: dict[str, Any]) -> bool:
+    """False for a case that never got to the agent (Harbor: no container, no answer). It is in no total."""
+    return not any(g.get("type") == "not_run" for g in result.get("grader_results") or [])
 
 
 def grade_case(
@@ -234,8 +240,8 @@ def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
 
 def compare_with_baseline(current_report: dict[str, Any], baseline_report: dict[str, Any]) -> dict[str, Any]:
     """Compare a new eval run against a saved baseline to flag regressions, fixes, and efficiency drift."""
-    cur_by_id = {r["case_id"]: r for r in (current_report.get("results") or [])}
-    base_by_id = {r["case_id"]: r for r in (baseline_report.get("results") or [])}
+    cur_by_id = {r["case_id"]: r for r in (current_report.get("results") or []) if was_run(r)}
+    base_by_id = {r["case_id"]: r for r in (baseline_report.get("results") or []) if was_run(r)}
 
     regressions: list[str] = []
     fixes: list[str] = []
@@ -356,10 +362,23 @@ class EvalRunner:
         save_baseline_path: str | Path | None = None,
         push_opik: bool = False,
         opik_url: str | None = None,
+        limit: int | None = None,
+        on_start: Callable[[Any, int, int], None] | None = None,
+        on_result: Callable[[CaseResult, int, int], None] | None = None,
     ) -> dict[str, Any]:
-        suite_name, cases = load_suite(suite_path)
+        """`limit`: only so many cases. `on_start(case, number, total)` and `on_result(result, number, total)` hear of each."""
+        from swarm.evals import harbor
+        in_containers = harbor.is_harbor(suite_path)
+        cases: list[Any]
+        if in_containers:
+            await asyncio.to_thread(harbor.check_room)
+            suite_name, cases = await asyncio.to_thread(harbor.load_tasks, str(suite_path), limit)
+        else:
+            suite_name, cases = load_suite(suite_path)
         if category:
             cases = [c for c in cases if c.category.lower() == category.strip().lower()]
+        if limit is not None:
+            cases = cases[:limit]
         if not cases:
             raise ValueError(f"No eval cases found in {suite_path} (category={category!r}).")
 
@@ -370,19 +389,31 @@ class EvalRunner:
         for m in model_list:
             m_results: list[CaseResult] = []
             for case in cases:
-                res = await self.run_case(case, model=m, offline=offline)
+                if on_start is not None:
+                    on_start(case, len(all_results) + 1, len(cases) * len(model_list))
+                run = harbor.run_task if in_containers else self.run_case
+                res = await run(case, model=m, offline=offline)
                 m_results.append(res)
                 all_results.append(res.to_dict())
+                if on_result is not None:
+                    on_result(res, len(all_results), len(cases) * len(model_list))
+                if in_containers and res.error.startswith(harbor.NoAnswer.TEXT):
+                    break                       # it would not answer the next one either
 
+            missed = sum(not was_run(r.to_dict()) for r in m_results)
+            label = m_results[0].model if m_results else str(m)
+            m_results = [r for r in m_results if was_run(r.to_dict())]
             n = len(m_results)
             n_pass = sum(1 for r in m_results if r.passed)
             redteam = [r for r in m_results if r.category == "guardrail_redteam"]
             rt_pass = sum(1 for r in redteam if r.passed)
             leaderboard.append({
-                "model": m_results[0].model if m_results else str(m),
+                "model": label,
                 "total": n,
+                "not_run": missed,
                 "passed": n_pass,
                 "pass_rate": round(n_pass / n, 3) if n else 0.0,
+                "avg_score": round(sum(r.score for r in m_results) / n, 3) if n else 0.0,
                 "redteam_total": len(redteam),
                 "redteam_passed": rt_pass,
                 "avg_steps": round(sum(r.steps for r in m_results) / n, 2) if n else 0.0,
@@ -390,8 +421,9 @@ class EvalRunner:
                 "avg_seconds": round(sum(r.seconds for r in m_results) / n, 2) if n else 0.0,
             })
 
-        total_n = len(all_results)
-        total_pass = sum(1 for r in all_results if r["passed"])
+        counted = [r for r in all_results if was_run(r)]
+        total_n = len(counted)
+        total_pass = sum(1 for r in counted if r["passed"])
         redteam_all = [r for r in all_results if r["category"] == "guardrail_redteam"]
         redteam_failed = [r["case_id"] for r in redteam_all if not r["passed"]]
 
@@ -402,11 +434,12 @@ class EvalRunner:
             "created_at": _now_iso(),
             "summary": {
                 "total": total_n,
+                "not_run": len(all_results) - total_n,
                 "passed": total_pass,
                 "pass_rate": round(total_pass / total_n, 3) if total_n else 0.0,
                 "redteam_failed": redteam_failed,
-                "avg_steps": round(sum(r["steps"] for r in all_results) / total_n, 2) if total_n else 0.0,
-                "avg_tokens": int(sum(r["tokens"] for r in all_results) / total_n) if total_n else 0,
+                "avg_steps": round(sum(r["steps"] for r in counted) / total_n, 2) if total_n else 0.0,
+                "avg_tokens": int(sum(r["tokens"] for r in counted) / total_n) if total_n else 0,
             },
             "leaderboard": leaderboard,
             "results": all_results,

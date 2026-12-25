@@ -92,12 +92,21 @@ def _kill_tree(proc: subprocess.Popen, job=None) -> None:
 def _remove_container(proc: subprocess.Popen) -> None:
     """Killing `docker run` leaves its container going: stop that too, without waiting for Docker."""
     args = proc.args
-    if isinstance(args, list) and args[:2] == ["docker", "run"] and "--name" in args:
-        try:
-            subprocess.Popen(["docker", "rm", "-f", args[args.index("--name") + 1]], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+    if not isinstance(args, list):
+        return
+    mark = next((a for a in args if str(a).startswith("SWAX_RUN=")), "")
+    if args[:2] == ["docker", "run"] and "--name" in args:
+        stop = ["docker", "rm", "-f", args[args.index("--name") + 1]]
+    elif args[:2] == ["docker", "exec"] and mark:       # the container goes on (evals): only what this command started
+        stop = ["docker", "exec", args[args.index("-w") + 2], "sh", "-c",
+                'for p in /proc/[0-9]*; do tr "\\0" "\\n" 2>/dev/null <$p/environ | grep -qx "$1" && kill -9 ${p#/proc/}; done',
+                "sh", mark]
+    else:
+        return
+    try:
+        subprocess.Popen(stop, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def _kill_processes(proc: subprocess.Popen, job=None) -> None:
@@ -389,7 +398,7 @@ def _add_note(output: str, note: str) -> str:
 
 def _container_hint(sandbox, output: str) -> str:
     """A missing program in a container looks like a missing program on the PC. Say which one it is."""
-    if "[exit code 127]" not in output or not sandbox.in_container:
+    if "[exit code 127]" not in output or not sandbox.in_container or getattr(sandbox, "fixed", False):
         return output
     image, _ = machine.suggest_image(workspace.current().root)
     better = image if image and image != sandbox.docker_image else "<an image that has them>"

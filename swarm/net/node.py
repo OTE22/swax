@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.toolsets import FunctionToolset
@@ -77,10 +78,17 @@ def normalize_relay_url(url: str) -> str:
     for web, ws in (("https://", "wss://"), ("http://", "ws://")):
         if text.lower().startswith(web):
             return ws + text[len(web):]
-    if "://" in text:
-        return text
-    host, _, port = text.rpartition(":")
-    return f"ws://{text}" if host and port.isdigit() else f"ws://{text}:8765"
+    if "://" not in text:
+        host, _, port = text.rpartition(":")
+        text = f"ws://{text}" if host and port.isdigit() else f"ws://{text}:8765"
+    try:
+        parts = urlsplit(text)
+        ok = parts.scheme.lower() in ("ws", "wss") and parts.hostname and parts.port != 0
+    except ValueError:                      # a bad port or a broken IPv6 address
+        ok = False
+    if not ok:
+        raise ValueError(f"{url.strip()!r} is not a relay address. It looks like: ws://192.168.1.5:8765")
+    return text
 
 INBOX_TTL_SECONDS = 86_400.0         # how long a relay keeps a queued request
 
@@ -1331,6 +1339,9 @@ class SwaxNode:
             self.hub.events.publish("network", "net_drafting", {"req_id": req_id, "from": sender})
             try:
                 draft_text = await self._draft_with_consultant(req_id, offer)
+            except asyncio.CancelledError:      # the asker gave up, or the connection is gone
+                self.hub.events.publish("network", "net_withdrawn", {"req_id": req_id, "reason": "no longer needed"})
+                raise
             except Exception as exc:
                 self.hub.events.publish("network", "net_draft_failed", {"req_id": req_id, "from": sender, "reason": str(exc)})
                 await self._send_decline(req_id, f"draft_failed: {exc}")
@@ -1615,6 +1626,9 @@ class SwaxNode:
             )
             answer = await self.hub.ask(session.name, prompt, sender="swax_network")
             return (answer or "").strip() or "(No draft generated.)"
+        except asyncio.CancelledError:
+            self.hub.send(session.name, "stop")         # don't spend tokens on an answer nobody waits for
+            raise
         finally:
             await self.hub.close(session.name)
 

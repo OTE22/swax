@@ -1,6 +1,7 @@
 """Keep a turn alive when the model provider says "wait" or "this model is down".
 
     too many requests a minute   wait until the provider's own reset time, then send the same request again
+    no answer, or no connection  send the same request again, once or twice
     a free model is down         carry on with another free model for this turn, and say so
     anything else                raise it, as before
 
@@ -19,12 +20,14 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelQuotaExceededError
+from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, ModelQuotaExceededError, ModelTimeoutError
 from pydantic_ai.models.wrapper import WrapperModel
 
 MAX_WAIT = 75.0                 # longer than a one-minute limit needs; a daily limit is not worth waiting for
 MAX_TOTAL_WAIT = 240.0          # per request
 BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
+SILENCE = 180.0                 # a free model that says nothing for this long won't; a paid one gets the client's 10 minutes
+RESEND_WAIT = 2.0
 FREE_MODELS = ("super-vl", "ultra", "free")
 DOWN_FOR = 600.0                # don't ask a model that was gone again for this long
 
@@ -75,6 +78,8 @@ def explain(exc: BaseException) -> str:
             at = time.strftime("%H:%M", time.localtime(time.time() + wait))
             return f"You have used up a limit of this provider. It opens again at {at}. Or choose another model with /model."
         return f"{name} is getting too many requests. Try again in a minute, or choose another model with /model."
+    if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
+        return f"{name} did not answer, also not when asked again. Check your internet connection, or choose another model with /model."
     if is_down(exc):
         return f"{name} is not available right now. Choose another model with /model, or try again later."
     return ""
@@ -85,6 +90,7 @@ class PatientModel(WrapperModel):
 
     def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None):
         super().__init__(wrapped)
+        self._resent = 0                        # for the request being sent now
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
             self._switch("did not answer a moment ago")
@@ -114,6 +120,15 @@ class PatientModel(WrapperModel):
 
     async def _recover(self, exc: Exception, waits: list[float]) -> bool:
         """True when the same request should be sent again."""
+        if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
+            free = is_free(self.wrapped.model_name)
+            if self._resent < (2 if free else 1):
+                self._resent += 1
+                self._emit("model_wait", {"seconds": RESEND_WAIT, "model": self.wrapped.model_name, "why": "no answer"})
+                await asyncio.sleep(RESEND_WAIT)
+                return True
+            self._resent = 0
+            return free and self._switch("does not answer")
         if isinstance(exc, ModelQuotaExceededError) or not isinstance(exc, ModelHTTPError):
             return False
         if exc.status_code == 429:
@@ -138,21 +153,36 @@ class PatientModel(WrapperModel):
 
     async def request(self, messages, model_settings, model_request_parameters):
         waits: list[float] = []
+        self._resent = 0
         while True:
             try:
                 return await self.wrapped.request(messages, model_settings, model_request_parameters)
-            except ModelHTTPError as exc:
+            except (ModelHTTPError, ModelConnectionError) as exc:
                 if not await self._recover(exc, waits):
                     raise
+
+    async def _open(self, opened):
+        """Wait for the answer to begin."""
+        if not is_free(self.wrapped.model_name):
+            return await opened.__aenter__()
+        limit = asyncio.timeout(SILENCE)
+        try:
+            async with limit:
+                return await opened.__aenter__()
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            raise ModelTimeoutError(self.wrapped.model_name, f"no answer for {SILENCE:.0f}s") from None
 
     @asynccontextmanager
     async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
         waits: list[float] = []
+        self._resent = 0
         while True:
             opened = self.wrapped.request_stream(messages, model_settings, model_request_parameters, run_context)
             try:
-                stream = await opened.__aenter__()
-            except ModelHTTPError as exc:
+                stream = await self._open(opened)
+            except (ModelHTTPError, ModelConnectionError) as exc:
                 if not await self._recover(exc, waits):
                     raise
                 continue

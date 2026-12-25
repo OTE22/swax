@@ -17,7 +17,7 @@ class Network {
     this.push();
     if (vscode.workspace.getConfiguration('swax').get('network.connectOnStart') && this.state.handle && this.state.relay) {
       const r = await this.host.client.request('_swax/net', { action: 'connect' });
-      this.state = r.state; this.push();
+      this._take(r.state); this.push();
     }
   }
 
@@ -28,9 +28,15 @@ class Network {
     this.host.post({ t: 'net', state: { ...this.state, able: this.able, running: Boolean(this.host.client), auto } });
   }
 
+  /** swax leaves out a chat that did not change since the last time. */
+  _take(state) {
+    const known = new Map((this.state.friends || []).map((f) => [f.address, f.log]));
+    this.state = { ...state, friends: state.friends.map((f) => (f.log ? f : { ...f, log: known.get(f.address) || [] })) };
+  }
+
   /** From swax: the new state, and maybe something to point out. */
   heard({ state, event }) {
-    this.state = state;
+    this._take(state);
     this.push();
     if (!event) return;
     if (event.kind === 'note') this.host.post({ t: 'netNote', text: event.text, bad: event.bad });
@@ -60,7 +66,7 @@ class Network {
     if (!this.host.client) { reply({ t: 'netDone', call, error: 'swax is not running.' }); return; }
     try {
       const { state, ...result } = await this.host.client.request('_swax/net', m);
-      this.state = state;
+      this._take(state);
       this.push();
       reply({ t: 'netDone', call, result });
     } catch (e) { reply({ t: 'netDone', call, error: e.message }); }

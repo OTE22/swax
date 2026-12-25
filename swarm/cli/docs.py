@@ -563,7 +563,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "tips": "Alias: `/perm`. Startup flag: `swax --permissions auto-edit` or `swax --yolo`.",
     },
     "/guardrails": {
-        "summary": "Inspect or configure the 6-layer AI Guardrails engine: DLP secret redaction/blocking, indirect prompt-injection quarantine & taint tracking, doom-loop & blast-radius circuit breakers, SSRF egress protection, static code-safety checks, and JSONL audit logging.",
+        "summary": "Inspect or configure the 6-layer AI Guardrails engine: DLP secret redaction/blocking, indirect prompt-injection quarantine & taint tracking, doom-loop & blast-radius circuit breakers, SSRF egress protection, static code-safety checks, and JSONL audit logging. After 15 edited files in one request, swax asks before it goes on (max_files_per_turn in ~/.swax/guardrails.json).",
         "usage": "/guardrails [status | relaxed|standard|strict|off | audit | test <text> | clear-taint]",
         "options": [
             ("(no args) / status", "Show active profile, violation/redaction counts, and status of all 6 guardrail layers."),
@@ -617,7 +617,9 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/eval run evals/core_regression.json --models super-vl,ultra", "Compare two live models on the coding suite."),
             ("/eval offline evals/ --baseline evals/baseline.json", "Check for regressions against a saved baseline."),
         ],
-        "tips": "You can also run headless in CI via `swax --eval --offline` (exits 1 if any red-team case or regression fails).",
+        "tips": "You can also run headless in CI via `swax --eval --offline` (exits 1 if any red-team case or regression fails). "
+                "Harbor tasks, such as NVIDIA's Skill2Env, run from a terminal, each in its own Docker container: "
+                "`swax --eval --suite skill2env-lite --limit 10` (add `--offline` to check the setup with the tasks' own solutions).",
     },
     "/replay": {
         "summary": "Flight Recorder & Session Replay: inspect failing sessions step-by-step, reproduce them deterministically offline (`run`), or export any failure into a DLP-scrubbed regression eval (`export-eval`).",

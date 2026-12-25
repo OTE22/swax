@@ -79,3 +79,17 @@ test('numbers, times and terminal output', () => {
   assert.equal(L.plainOutput('\x1b[31mred\x1b[0m\n10%\r50%\r100%\nend\r\n'), 'red\n100%\nend\n');
   assert.ok(L.rank('src/app.py', 'app.py') < L.rank('src/my_app.py', 'app.py')); assert.equal(L.rank('a.py', 'zz'), -1);
 });
+test('text made to be slow is drawn quickly', () => {
+  const nasty = ['*'.repeat(20000), '['.repeat(20000), '`'.repeat(9999), '> '.repeat(5000) + 'x', '<b>'.repeat(9000), '_a'.repeat(20000), '~~a'.repeat(9000), '- '.repeat(3000) + 'x', '![]('.repeat(8000),
+    '# ' + ' '.repeat(20000) + 'x', '# ' + '#'.repeat(20000) + 'x', '- a\n' + '\n'.repeat(20000) + 'x', 'a|b\n' + ' '.repeat(20000) + 'x', '|'.repeat(20000) + '\n|-|\n', '**a '.repeat(9000), '- - '.repeat(5000) + 'x'];
+  for (const text of nasty) {
+    const t = Date.now(); L.markdown(text);
+    assert.ok(Date.now() - t < 1500, `${text.slice(0, 8)}: ${Date.now() - t} ms`);
+  }
+  assert.deepEqual(L.markdown('# C# \n\n## T ##').map((n) => n[2]), ['C#', 'T']);
+});
+test('a big file with changes all over it is compared quickly', () => {
+  const a = Array.from({ length: 6000 }, (_, i) => `line ${i}`), b = a.map((x, i) => (i % 5 ? x : x + '!'));
+  const t = Date.now(), rows = L.diffLines(a.join('\n'), b.join('\n'));
+  assert.deepEqual([side(rows, '+').length, side(rows, '-').length], [6000, 6000]); assert.ok(Date.now() - t < 500, `${Date.now() - t} ms`);
+});

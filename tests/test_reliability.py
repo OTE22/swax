@@ -125,6 +125,53 @@ def test_an_eval_never_answers_with_another_model(lab, monkeypatch):
     assert asyncio.run(h.turn("hi")) is None and kinds(events) == ["error"]
 
 
+def test_a_dropped_connection_is_tried_again(lab, monkeypatch):
+    from pydantic_ai.exceptions import ModelConnectionError
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    lost = lambda name, n: Flaky(name, [ModelConnectionError(name, "Connection error.")] * n)      # noqa: E731
+    for name, n, seen, answer in (("a:free", 2, ["model_wait", "model_wait", "done"], "hello"),
+                                  ("b:free", 3, ["model_wait", "model_wait", "model_switched", "done"], "hello"),
+                                  ("vendor/paid", 1, ["model_wait", "done"], "hello"),
+                                  ("vendor/gone", 9, ["model_wait", "error"], None)):
+        h, events = lab.make(lost(name, n))
+        assert asyncio.run(h.turn("hi")) == answer and kinds(events) == seen, name
+    assert "did not answer" in lab.resilience.explain(dict(events)["error"]["exc"])
+
+
+def test_a_silent_free_model_is_not_waited_for_ten_minutes(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    monkeypatch.setattr(lab.resilience, "SILENCE", 0.2)
+
+    class Silent(Flaky):
+        quiet = 2
+
+        @asynccontextmanager
+        async def request_stream(self, *args, **kwargs):
+            if self.quiet:
+                self.quiet -= 1
+                await asyncio.sleep(30)
+            async with super().request_stream(*args, **kwargs) as stream:
+                yield stream
+
+    h, events = lab.make(Silent("a:free"), stand_ins=False)
+    started = time.time()
+    assert asyncio.run(h.turn("hi")) == "hello" and time.time() - started < 10
+    assert kinds(events) == ["model_wait", "model_wait", "done"]
+
+    model = Silent("a:free")                    # /stop still works while it is silent
+    h, events = lab.make(model)
+    monkeypatch.setattr(lab.resilience, "SILENCE", 20)
+
+    async def stop_it():
+        turn = asyncio.create_task(h.turn("hi"))
+        await asyncio.sleep(0.5)
+        h.stop()
+        await asyncio.wait_for(turn, 5)
+    asyncio.run(stop_it())
+    assert kinds(events) == ["stopped"]
+
+
 def test_an_overloaded_free_model_gets_two_more_tries_then_another_one_answers(lab, monkeypatch):
     busy = Flaky("busy:free", [ModelHTTPError(429, "busy:free", {"message": "temporarily rate-limited upstream"})] * 9)
     monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])

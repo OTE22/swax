@@ -204,13 +204,15 @@ class Identity:
     def load_or_create(cls, handle: str | None = None, path: str | Path | None = None) -> Identity:
         target = Path(path) if path is not None else default_identity_path()
         if target.is_file():
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            ident = cls(
-                handle=normalize_handle(handle or raw["handle"]),
-                ed25519_priv=ed25519.Ed25519PrivateKey.from_private_bytes(_b64d(raw["ed25519_priv"])),
-                x25519_priv=x25519.X25519PrivateKey.from_private_bytes(_b64d(raw["x25519_priv"])),
-                path=target,
-            )
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8"))
+                keys = (ed25519.Ed25519PrivateKey.from_private_bytes(_b64d(raw["ed25519_priv"])),
+                        x25519.X25519PrivateKey.from_private_bytes(_b64d(raw["x25519_priv"])))
+                saved = str(raw["handle"])
+            except (ValueError, LookupError, TypeError, AttributeError):    # never replaced: friends know this key
+                raise ValueError(f"Your network identity is damaged: {target}. Restore that file from a backup. Without "
+                                 "one, rename it: swax then makes a new identity, and friends must add you again.") from None
+            ident = cls(normalize_handle(handle or saved), *keys, path=target)
             if handle and ident.handle != raw.get("handle"):
                 ident.save(target)
             return ident
@@ -248,12 +250,17 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 
+def whole_text(text: str) -> str:
+    """Text that can be encoded: half of an emoji (a lone surrogate, from a cut string) becomes \ufffd."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def sanitize_outbound(text: str) -> tuple[str, list[str]]:
     """Redact accidental secrets and user paths before showing outbound confirmation.
 
     Returns (sanitized_text, list_of_redaction_labels).
     """
-    redacted = text
+    redacted = whole_text(text)
     hits: list[str] = []
     for label, pattern, repl in _SECRET_PATTERNS:
         new_text, count = pattern.subn(repl, redacted)
@@ -285,7 +292,7 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u206
 
 def clean_remote(text: Any) -> str:
     """Text from another person, made safe to print: no terminal escape codes or direction overrides."""
-    return _CONTROL_RE.sub("", str(text or "").replace("\r\n", "\n"))
+    return _CONTROL_RE.sub("", whole_text(str(text or "")).replace("\r\n", "\n"))
 
 
 # ---------------------------------------------------------- shared skills ---

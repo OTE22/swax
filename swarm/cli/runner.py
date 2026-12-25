@@ -675,7 +675,8 @@ class Runner:
             detail = d.get("exc") or d.get("reason") or ""
             ui.show_agent_line(name, "✗", f"{e.kind} {detail}".strip())
         elif e.kind == "model_wait":
-            ui.show_agent_line(name, "◌", f"too many requests, going on in {max(1, round(d['seconds']))}s", dim=True)
+            what = "no answer from the model" if d.get("why") else "too many requests"
+            ui.show_agent_line(name, "◌", f"{what}, going on in {max(1, round(d['seconds']))}s", dim=True)
         elif e.kind == "model_switched":
             ui.show_agent_line(name, "◌", f"{d['from']} is not answering, using {d['to']}", dim=True)
         elif e.kind == "closed":
@@ -821,7 +822,8 @@ class Runner:
 
     def _on_model_wait(self, d):
         ui.stream_end()
-        ui.info(f"Too many requests this minute for {ui.short_model(d['model'])}. Going on by itself in "
+        what = "No answer from" if d.get("why") else "Too many requests this minute for"
+        ui.info(f"{what} {ui.short_model(d['model'])}. Going on by itself in "
                 f"{max(1, round(d['seconds']))}s (/stop to cancel).")
         ui.set_status("Waiting for the model…")
 

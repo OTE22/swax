@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import sys
 import json
 
 import pytest
@@ -245,3 +246,47 @@ def test_the_preview_is_what_the_edit_does(home, tool, args):
         assert plan is None
     else:
         assert plan[2] == f.read_bytes().decode().replace("\r\n", "\n")
+
+
+# -------------------------------------------------------------- long tasks ---
+
+
+def many_files(count):
+    return [ModelResponse(parts=[p for i in range(count) for p in call("write_file", {"file_path": f"f{i}.txt", "content": str(i)}, f"c{i}").parts]), SAY_OK]
+
+
+@pytest.mark.parametrize("choice, files, asked", [("allow_once", 35, 2), ("allow_always", 35, 1), ("reject_once", 15, 1)])
+def test_a_task_with_many_files_asks_before_it_goes_on(home, choice, files, asked):
+    async def run():
+        async with Client(home, model_of(*many_files(35)), choice=choice) as c:
+            await c.new()
+            assert (await c.ask())["result"]["stopReason"] == "end_turn"
+            questions = [m["params"] for m in c.wire.messages if m.get("method") == "session/request_permission"]
+            assert (len(list(home.glob("*.txt"))), len(questions)) == (files, asked)
+            assert questions[0]["_meta"]["swax"]["tool"] == "more_files" and "f15.txt" in questions[0]["_meta"]["swax"]["reason"]
+    asyncio.run(run())
+
+
+def test_edits_that_the_person_approves_one_by_one_need_no_extra_question(home):
+    async def run():
+        async with Client(home, model_of(*many_files(20)), mode="default") as c:
+            await c.new()
+            await c.ask()
+            tools = [m["params"]["_meta"]["swax"]["tool"] for m in c.wire.messages if m.get("method") == "session/request_permission"]
+            assert len(list(home.glob("*.txt"))) == 20 and tools == ["write_file"] * 20
+    asyncio.run(run())
+
+
+def test_an_endless_line_is_shortened_for_the_editor(home):
+    (home / "p.py").write_text("print('z' * 900_000 + 'END')")
+
+    async def run(swax):
+        async with Client(home, model_of(call("bash", {"command": f'"{sys.executable}" p.py'.replace("\\", "/")}), SAY_OK), swax=swax) as c:
+            await c.new()
+            await c.ask()
+            done = c.updates("tool_call_update")[-1]
+            text = done["content"][-1]["content"]["text"]
+            assert "characters left out" in text and "END" in text[-200:] and ("rawOutput" in done) is not swax
+            assert max(len(str(m)) for m in c.wire.messages) < 250_000
+    asyncio.run(run(True))
+    asyncio.run(run(False))

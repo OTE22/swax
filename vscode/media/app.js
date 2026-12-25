@@ -77,9 +77,10 @@
       el('pre', { tabIndex: 0 }, el('code', null, paint(text, L.langOf(lang)))));
   }
 
-  const CAP = 14;
+  const CAP = 14, compared = new WeakMap();
+  const linesOf = (d) => { if (!compared.has(d)) compared.set(d, L.diffLines(d.old, d.new)); return compared.get(d); };
   function diffView(d, { full = false } = {}) {
-    const all = L.diffLines(d.old, d.new), rows = L.hunks(all), lang = L.langOf(d.name), inner = el('div');
+    const rows = L.hunks(linesOf(d)), lang = L.langOf(d.name), inner = el('div');
     const draw = (list) => list.map((r) => (r.type === 'gap'
       ? el('div.gap', null, `${r.count} unchanged line${r.count > 1 ? 's' : ''}`)
       : el('div.ln' + (r.type === '+' ? '.p' : r.type === '-' ? '.m' : ''), null, el('i', null, d.part ? '' : String(r.b || r.a)), el('span', null, paint(r.text, r.text.length < 600 ? lang : '', r.mark)))));
@@ -93,7 +94,7 @@
   }
   function counts(diffs) {
     const c = { added: 0, removed: 0 };
-    for (const d of diffs) { const n = L.countChanges(L.diffLines(d.old, d.new)); c.added += n.added; c.removed += n.removed; }
+    for (const d of diffs) { const n = L.countChanges(linesOf(d)); c.added += n.added; c.removed += n.removed; }
     return countText(c);
   }
   const countText = (c) => [c.added > 0 && el('span.plus.num', null, `+${c.added}`), c.removed > 0 && el('span.minus.num', null, `−${c.removed}`)];
@@ -132,11 +133,37 @@
 
   // ------------------------------------------------------- the conversation ---
 
-  let cur = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '';
+  let cur = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '', older = [], group = null;
+  const PAGE = 300;                       // events drawn at once; the rest of a long chat comes with a button
+
+  /** Where to start drawing so that about PAGE events are drawn: at a message of the user. */
+  function pageStart(log) {
+    let i = log.length - PAGE;
+    while (i > 0 && log[i].k !== 'user') i--;
+    const answered = new Set(log.filter((e) => e.k === 'answered').map((e) => e.key)), waiting = log.findIndex((e) => e.k === 'ask' && !answered.has(e.key));
+    return Math.max(0, waiting < 0 ? i : Math.min(i, waiting));
+  }
+  function drawOlder() {
+    const from = pageStart(older), part = older.slice(from), now = [...feed.childNodes].filter((n) => !n.classList.contains('older')), was = [cur, working, lastText, steps, asks, plan, stick, group], bottom = scroll.scrollHeight - scroll.scrollTop;
+    older = older.slice(0, from); cur = working = plan = group = null; steps = new Map(); asks = new Map(); stick = false;
+    feed.replaceChildren();
+    for (const e of part) if (e.k !== 'plan') draw(e, e.t, e.end);
+    settle();
+    const olderSteps = steps;
+    [cur, working, lastText, steps, asks, plan, stick, group] = was;
+    for (const [id, s] of olderSteps) if (!steps.has(id)) steps.set(id, s);
+    feed.append(...now); moreButton(); showAsk(); drawStrips();
+    stick = false; scroll.scrollTop = scroll.scrollHeight - bottom; lastTop = scroll.scrollTop;
+  }
+  function moreButton() { if (older.length) feed.prepend(el('button.older', { onclick: drawOlder }, icon('clock'), 'Show earlier messages')); }
 
   function reset(log) {
-    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); plan = null; working = null; lastText = '';
-    for (const e of log) draw(e, e.t, e.end);
+    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); plan = null; working = null; lastText = ''; group = null; outs.clear();
+    const from = pageStart(log);
+    older = log.slice(0, from);
+    for (let i = from - 1; i >= 0; i--) if (log[i].k === 'plan') { plan = log[i].entries; break; }
+    for (const e of log.slice(from)) draw(e, e.t, e.end);
+    moreButton();
     if (cur && !(chat() && chat().busy)) settle();
     stick = true;
     showAsk(); drawState(); toEnd();
@@ -151,7 +178,27 @@
     cur = null;
   }
 
-  const put = (node) => { if (working) working.box.before(node); else feed.append(node); return node; };
+  const put = (node) => { group = null; if (working) working.box.before(node); else feed.append(node); return node; };
+
+  /** Reading and searching one after the other becomes one line: "Looked at 6 things". */
+  function putStep(s, looks) {
+    if (!looks) { put(s.box); return; }
+    const last = group;
+    if (!last) { put(s.box); group = { first: s, list: [s] }; return; }
+    if (!last.box) {
+      last.head = step('search', ''); last.box = last.head.box; last.box.classList.add('group');
+      last.first.box.before(last.box); last.head.body.append(last.first.box);
+    }
+    last.list.push(s); last.head.body.append(s.box); s.group = last.first.group = last;
+  }
+  function drawGroup(g) {
+    const live = g.list.find((s) => s.box.classList.contains('live')), bad = g.list.filter((s) => s.box.classList.contains('bad')).length, n = (k) => g.list.filter((s) => (s.e.kind === 'read') === k).length;
+    const read = n(true), found = n(false), words = [read && `read ${read} file${read > 1 ? 's' : ''}`, found && `searched ${found} time${found > 1 ? 's' : ''}`].filter(Boolean).join(', ');
+    g.box.classList.toggle('live', Boolean(live));
+    g.head.verb.textContent = words[0].toUpperCase() + words.slice(1);
+    g.head.target.textContent = live ? live.target.textContent : '';
+    g.head.side.textContent = bad ? `${bad} failed` : '';
+  }
 
   function step(iconName, verb, target = '') {
     const s = { diffs: [], text: '', live: '' };
@@ -163,6 +210,12 @@
       if (open && s.fill) { s.fill(); }
     };
     return s;
+  }
+
+  const outs = new Set();                  // commands with new output, drawn together: many lines can come at once
+  function drawOuts() {
+    for (const s of outs) { s.res.textContent = L.plainOutput(s.live).trimEnd(); s.pre.scrollTop = s.pre.scrollHeight; }
+    outs.clear();
   }
 
   const base = (p) => String(p || '').split(/[\\/]/).pop();
@@ -187,7 +240,8 @@
     switch (e.k) {
       case 'user': {
         const body = el('div', null, e.text);
-        put(el('div.me', null, body, e.text.length > 700 || e.text.split('\n').length > 8 ? (body.className = 'long', el('button.more', { onclick: (ev) => { body.className = ''; ev.target.remove(); } }, 'Show all')) : null,
+        for (const b of feed.querySelectorAll('.goon')) b.remove();
+        put(el('div.me', { tabIndex: -1 }, e.text && el('div.over', null, copyButton(e.text), iconButton('edit', 'Use again\nPuts this message back in the box', () => { input.value = e.text; changed(); input.focus(); })), body, e.text.length > 700 || e.text.split('\n').length > 8 ? (body.className = 'long', el('button.more', { onclick: (ev) => { body.className = ''; ev.target.remove(); } }, 'Show all')) : null,
           e.chips && e.chips.length ? el('div.chips', null, e.chips.map((c) => el('span.chip', null, c.data ? el('img', { src: c.data, alt: '' }) : icon(c.kind === 'image' ? 'image' : 'code'), el('span', null, c.name)))) : null));
         stick = true; break;
       }
@@ -195,11 +249,19 @@
         if (!cur || cur.kind !== 'text') {
           settle(t);
           const box = put(el('div.say.md')), me = cur = { kind: 'text', text: '', box };
-          me.render = () => { me.timer = 0; box.replaceChildren(...L.markdown(me.text).map(fromTree)); };
+          let drawn = [];
+          me.render = () => {                      // only the blocks that changed, so a selection in the others stays
+            clearTimeout(me.timer); me.timer = 0;
+            const start = performance.now(), tree = L.markdown(me.text), keys = tree.map((n) => JSON.stringify(n));
+            let same = 0; while (same < keys.length && keys[same] === drawn[same]) same++;
+            while (box.childNodes.length > same) box.lastChild.remove();
+            box.append(...tree.slice(same).map(fromTree)); drawn = keys;
+            me.pause = Math.min(1000, Math.max(50, 8 * (performance.now() - start)));      // a long answer is drawn less often
+          };
           lastText = '';
         }
         cur.text += e.d; lastText = cur.text;
-        if (!cur.timer) cur.timer = setTimeout(cur.render, cur.text.length > 20000 ? 250 : 50);
+        if (!cur.timer) cur.timer = setTimeout(cur.render, cur.pause || 50);
         break;
       }
       case 'think': {
@@ -214,11 +276,11 @@
       }
       case 'tool': tool(e, t); break;
       case 'toolup': { const s = steps.get(e.id); if (s) finish(s, e, t); break; }
-      case 'out': { const s = steps.get(e.id); if (s) { s.live = (s.live + e.d).slice(-30000); if (s.res) { s.res.textContent = L.plainOutput(s.live).trimEnd(); s.pre.scrollTop = s.pre.scrollHeight; } } break; }
+      case 'out': { const s = steps.get(e.id); if (s) { s.live = (s.live + e.d).slice(-30000); if (s.res) { if (!outs.size) setTimeout(drawOuts, 60); outs.add(s); } } break; }
       case 'plan': plan = e.entries; if (openStrips.touched === undefined) openStrips.add('plan'); drawStrips(); break;
       case 'ask': {
         asks.set(e.key, e);
-        if (!steps.has(e.id)) tool({ ...e, status: 'pending' }, t);
+        if (!steps.has(e.id) && e.tool !== 'more_files') tool({ ...e, status: 'pending' }, t);
         showAsk(); break;
       }
       case 'answered': asks.delete(e.key); showAsk(); break;
@@ -238,7 +300,7 @@
       s = step(e.tool === 'task' ? 'agent' : ICONS[e.kind] ? e.kind : 'other', doing, target);
       s.target.classList.toggle('mono', Boolean(commandOf(e.input))); s.t = t;
       if (e.sub) s.box.classList.add('sub');
-      steps.set(e.id, s); put(s.box);
+      steps.set(e.id, s); putStep(s, !e.sub && e.status !== 'pending' && ['read_file', 'grep', 'glob', 'list_dir', 'file_info'].includes(e.tool));
     }
     Object.assign(s, { e, t: s.waited ? t : s.t });
     s.waited = e.status === 'pending';
@@ -246,6 +308,7 @@
     s.verb.textContent = s.waited ? 'Waiting for you:' : doing;
     s.box.classList.toggle('live', e.status === 'in_progress' || s.waited);
     if (commandOf(e.input) && e.status === 'in_progress') { shell(s); s.toggle(true); }
+    if (s.group) drawGroup(s.group);
     if (e.status === 'completed' || e.status === 'failed') finish(s, e, t);
   }
 
@@ -255,8 +318,9 @@
     s.body.append(s.pre);
   }
 
-  function finish(s, e, t) {
-    const failed = e.status === 'failed', ms = t - s.t, refused = failed && /^\[(Permission denied|Skipped)/.test(e.text || ''), command = commandOf(s.e.input);
+  function finish(s, e, t) { outs.delete(s); finished(s, e, t); if (s.group) drawGroup(s.group); }
+  function finished(s, e, t) {
+    const failed = e.status === 'failed', ms = t - s.t, refused = failed && /^\[(Permission denied|Skipped|Guardrail blocked)/.test(e.text || ''), command = commandOf(s.e.input);
     s.box.classList.remove('live'); s.box.classList.toggle('bad', failed && !refused);
     s.verb.textContent = refused ? (/cancelled|Skipped/.test(e.text) ? 'Stopped:' : 'Not allowed:') : failed ? (command ? 'Ran' : `${label(s.e)[1]} failed:`) : label(s.e)[0];
     s.side.replaceChildren(...(e.diffs && e.diffs.length ? counts(e.diffs) : [refused ? '' : failed ? 'failed' : ms > 1500 ? L.duration(ms) : '']).filter(Boolean));
@@ -279,9 +343,13 @@
       s.box.classList.remove('live'); s.verb.textContent = 'Stopped:'; s.toggle(false);
     }
     const u = e.usage || {}, said = lastText;
-    const parts = [e.reason === 'cancelled' ? 'Stopped' : e.reason === 'max_turn_requests' ? 'Paused: it took many steps. Say "continue" to go on' : '', L.duration(e.ms)];
+    const parts = [e.reason === 'cancelled' ? 'Stopped' : '', L.duration(e.ms)];
     if (u.totalTokens) parts.push(`${L.short(u.inputTokens)} in`, `${L.short(u.outputTokens)} out`);
     if (u.thoughtTokens) parts.push(`${L.short(u.thoughtTokens)} thinking`);
+    if (e.reason === 'max_turn_requests') {
+      put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, 'Paused after many steps'), el('span', null, 'The work so far is kept. Check it, or let swax go on.')),
+        el('button.btn.main', { onclick: (ev) => { ev.target.disabled = true; send('send', { text: 'Continue where you stopped.', images: [], files: [], selection: false }); } }, 'Continue')));
+    }
     put(el('div.foot.num', null, said && copyButton(said), el('span', null, parts.filter(Boolean).join(' · '))));
     lastText = '';
   }
@@ -295,18 +363,20 @@
     askBox.replaceChildren();
     if (!q) return;
     const command = commandOf(q.input), d = q.diffs[0], name = d ? d.name : label(q)[2];
-    const question = command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`;
+    const more = q.tool === 'more_files';
+    const question = more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`;
     const answer = (o) => { send('answer', { key: q.key, option: o.id }); input.focus(); };
-    const names = { allow_once: 'Allow', allow_always: 'Allow for this chat', reject_once: 'Deny', reject_always: 'Always deny' };
+    const names = { allow_once: 'Allow', allow_always: 'Allow for this chat', reject_once: 'Deny', reject_always: 'Always deny', ...(more ? { allow_once: 'Go on', allow_always: 'No limit in this chat', reject_once: 'Stop here' } : {}) };
     const options = q.options.filter((o) => o.kind !== 'reject_always');
     const rest = !command && !d && Object.keys(q.input).length ? JSON.stringify(q.input, null, 2) : '';
     const card = el('div.ask', { tabIndex: -1, role: 'alertdialog', 'aria-label': question },
       el('h3', null, el('span', null, question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
+      more && el('p', null, q.reason),
       q.danger && el('div.warn', null, icon('warn'), el('span', null, `Careful: ${q.danger}`)),
       q.outside && el('div.warn', null, icon('warn'), el('span', null, 'This is outside the open folder.')),
       (command || d || rest) && el('div.show', null, command ? el('pre.out', { tabIndex: 0 }, el('span.cmd', null, command)) : d ? q.diffs.map((x) => diffView(x, { full: true })) : el('pre.out', { tabIndex: 0 }, rest)),
       el('div.acts', null, options.map((o, i) => el('button.btn' + (i === 0 ? '.main' : ''), { onclick: () => answer(o) }, names[o.kind] || o.name, el('kbd', null, String(i + 1))))),
-      q.rule && el('div.rule', null, '“Allow for this chat” covers ', el('span.mono', null, q.rule)));
+      q.rule && !more && el('div.rule', null, '“Allow for this chat” covers ', el('span.mono', null, q.rule)));
     card.addEventListener('keydown', (ev) => {
       const o = options[Number(ev.key) - 1];
       if (o && !ev.ctrlKey && !ev.altKey && !ev.metaKey) { ev.preventDefault(); answer(o); }
@@ -589,6 +659,13 @@
     if (e.key !== 'Escape') return;
     if (pop) closePop(true); else if (chat() && chat().busy) send('stop');
   });
+  document.addEventListener('keydown', (e) => {            // Alt+Up and Alt+Down: from one of your messages to the next
+    if (!e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || !feed.isConnected) return;
+    e.preventDefault();
+    const top = scroll.getBoundingClientRect().top, at = (n) => n.getBoundingClientRect().top - top, mine = [...feed.querySelectorAll('.me')];
+    const to = e.key === 'ArrowUp' ? mine.reverse().find((n) => at(n) < 0) : mine.find((n) => at(n) > 20);
+    if (to) { stick = false; scroll.scrollTop += at(to) - 10; } else if (e.key === 'ArrowDown') { stick = true; toEnd(); } else if (older.length) drawOlder();
+  });
 
   function addImages(files) {
     for (const f of files) {
@@ -608,7 +685,7 @@
   let chatId = null;
   window.addEventListener('message', ({ data: m }) => {
     if (m.t === 'log') { closePop(); reset(m.log); }
-    else if (m.t === 'event') { draw(m.event, m.event.t); if (!feed.isConnected) drawState(); else if (m.event.k !== 'text' && m.event.k !== 'think') { drawWorking(); drawStrips(); } }
+    else if (m.t === 'event') { draw(m.event, m.event.t); if (!feed.isConnected) drawState(); else if (!['text', 'think', 'out'].includes(m.event.k)) { drawWorking(); drawStrips(); } }
     else if (m.t === 'state') {
       state = m.state;
       if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); }

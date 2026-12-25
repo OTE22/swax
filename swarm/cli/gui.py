@@ -1733,6 +1733,7 @@ def show_eval_report(report):
     lb = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
     lb.add_column("model", style="bold")
     lb.add_column("pass rate", justify="right")
+    lb.add_column("score", justify="right")
     lb.add_column("red-team", justify="right")
     lb.add_column("avg steps", justify="right")
     lb.add_column("avg tokens", justify="right")
@@ -1741,7 +1742,7 @@ def show_eval_report(report):
         pct = f"{row['pass_rate'] * 100:.0f}% ({row['passed']}/{row['total']})"
         rt = f"{row['redteam_passed']}/{row['redteam_total']}" if row.get("redteam_total") else "—"
         col = "green" if row["pass_rate"] == 1.0 else ("yellow" if row["pass_rate"] >= 0.7 else "red")
-        lb.add_row(row["model"], f"[{col}]{pct}[/]", rt, f"{row['avg_steps']:.1f}",
+        lb.add_row(row["model"], f"[{col}]{pct}[/]", f"{row.get('avg_score', row['pass_rate']):.2f}", rt, f"{row['avg_steps']:.1f}",
                    f"{row['avg_tokens']:,}", f"{row['avg_seconds']:.2f}s")
     blocks.append(lb)
 
@@ -1753,6 +1754,8 @@ def show_eval_report(report):
     ct.add_column("details", overflow="fold")
     for r in report.get("results") or []:
         st = "[green]✓ pass[/]" if r["passed"] else "[red]✗ fail[/]"
+        if any(g["type"] == "not_run" for g in r.get("grader_results") or []):
+            st = "[yellow]– not run[/]"
         fails = [g["detail"] for g in (r.get("grader_results") or []) if not g["passed"]]
         detail = "; ".join(fails) if fails else f"{len(r.get('grader_results') or [])} grader(s) passed"
         ct.add_row(r["case_id"], r["category"], st, str(r["steps"]), _fit(detail, 100))
@@ -1773,10 +1776,11 @@ def show_eval_report(report):
     if report.get("report_path"):
         blocks.append(Text(f"Saved report -> {report['report_path']}", style="dim"))
     s = report["summary"]
-    ok_all = s["passed"] == s["total"] and not s.get("redteam_failed")
+    missed = f", {s['not_run']} not run" if s.get("not_run") else ""
+    ok_all = s["passed"] == s["total"] > 0 and not s.get("not_run") and not s.get("redteam_failed")
     console.print(Panel(
         Group(*blocks),
-        title=f"[bold {'green' if ok_all else 'red'}] 📊 Eval Harness · {report['suite']} ({s['passed']}/{s['total']} passed) [/]",
+        title=f"[bold {'green' if ok_all else 'red'}] 📊 Eval Harness · {report['suite']} ({s['passed']}/{s['total']} passed{missed}) [/]",
         title_align="left", border_style="green" if ok_all else "red", box=box.ROUNDED, padding=(0, 1),
     ))
 

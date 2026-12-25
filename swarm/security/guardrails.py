@@ -27,6 +27,7 @@ import re
 import socket
 import threading
 import urllib.request
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -296,6 +297,13 @@ class GuardrailConfig:
         return cls(profile="standard")
 
 
+EDITS = ("write_file", "str_replace", "multi_edit", "delete_path", "move_path")
+
+
+def _edit_path(args: dict[str, Any]) -> str:
+    return str(args.get("file_path") or args.get("path") or args.get("dst") or "").replace("\\", "/")
+
+
 @dataclass
 class GuardrailDecision:
     allowed: bool
@@ -323,6 +331,9 @@ class GuardrailEngine:
         # Per-turn & per-session circuit-breaker state
         self._recent_calls: deque[str] = deque(maxlen=12)
         self._edited_files_turn: set[str] = set()
+        self._more_files = 0                    # what the person allowed on top of max_files_per_turn, this turn
+        self._any_files = False                 # ... or without a limit, for this session
+        self._files_refused = False             # they said no: don't ask again this turn
         self._tainted_reason: str = ""
         self._session_tokens: int = 0
         self.violation_count: int = 0
@@ -348,6 +359,41 @@ class GuardrailEngine:
     def reset_turn(self) -> None:
         self._recent_calls.clear()
         self._edited_files_turn.clear()
+        self._more_files, self._files_refused = 0, False
+
+    def over_file_cap(self, tool: str, args: dict[str, Any]) -> int:
+        """How many files were edited this turn, if this call would go over the limit. Otherwise 0."""
+        path = _edit_path(args) if tool in EDITS else ""
+        full = self.config.max_files_per_turn > 0 and not self._any_files and (
+            len(self._edited_files_turn) >= self.config.max_files_per_turn + self._more_files)
+        return len(self._edited_files_turn) if path and full and path not in self._edited_files_turn else 0
+
+    async def offer_more_files(self, tool: str, args: dict[str, Any], permissions: Any, seen: bool = False) -> None:
+        """A long task reached the limit: ask the person whether it may go on. Without a person, it is blocked.
+
+        Always a question, in every permission mode. `seen`: they have just approved this very edit.
+        """
+        edited = self.over_file_cap(tool, args)
+        if not edited or self._files_refused:
+            return
+        if seen:
+            self._more_files += 1
+            return
+        if permissions is None or permissions.prompter is None:
+            return
+        from swarm.security.permissions import PermissionRequest, ToolAssessment
+        cap = self.config.max_files_per_turn
+        answer = await permissions.prompter.ask_permission(PermissionRequest(
+            req_id=uuid.uuid4().hex[:10], tool="more_files", args={},
+            assessment=ToolAssessment("more_files", "write", f"Edit up to {cap} more files?", "more_files", "more_files"),
+            reason=f"swax has edited {edited} files for this request. The next one is {_edit_path(args)}."))
+        if answer.action in ("allow_session", "allow_always"):
+            self._any_files = True
+        elif answer.action in ("allow_once", "always_ask"):
+            self._more_files += cap
+        else:
+            self._files_refused = True
+        self._audit("blast_radius", "refused" if self._files_refused else "extended", {"tool": tool, "edited": edited})
 
     def record_tokens(self, tokens: int) -> None:
         self._session_tokens += max(0, int(tokens))
@@ -479,8 +525,8 @@ class GuardrailEngine:
                     return GuardrailDecision(allowed=False, reason=reason, layer="dlp")
 
         # File-editing checks (Layers 1, 3c, 5)
-        if tool in ("write_file", "str_replace", "multi_edit", "delete_path", "move_path"):
-            path = str(args.get("file_path") or args.get("path") or args.get("dst") or "").replace("\\", "/")
+        if tool in EDITS:
+            path = _edit_path(args)
             # Layer 3c: Protected path patterns
             for pat in cfg.protected_paths:
                 if path and (fnmatch(path, pat) or fnmatch(Path(path).name, pat)):
@@ -491,9 +537,12 @@ class GuardrailEngine:
 
             # Layer 3d: Max files modified per turn
             if cfg.max_files_per_turn > 0 and path:
-                if path not in self._edited_files_turn and len(self._edited_files_turn) >= cfg.max_files_per_turn:
+                if edited := self.over_file_cap(tool, args):
                     self.violation_count += 1
-                    reason = f"blast-radius cap: already edited {len(self._edited_files_turn)} files this turn (max {cfg.max_files_per_turn})"
+                    reason = (f"blast-radius cap: already edited {edited} files this turn "
+                              f"(max {cfg.max_files_per_turn + self._more_files}). "
+                              + ("The user said no to more. " if self._files_refused else "")
+                              + "Don't try other files: stop here, and tell the user what is done and what is left.")
                     self._audit("blast_radius", "block", {"tool": tool, "path": path})
                     return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
                 self._edited_files_turn.add(path)

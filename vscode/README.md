@@ -28,6 +28,9 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | Network icon | talk to friends' swax, ask their agents, or ask a group |
 | `Shift+Tab` | switch between Ask first, Auto-edit and Plan |
 | `Esc` | stop |
+| `Alt+↑` `Alt+↓` | jump between your messages |
+| Pause after many steps | press **Continue**; the work so far is kept |
+| Hover your message | copy it or use it again |
 | Light bulb on an error | Fix with swax |
 
 ## Privacy

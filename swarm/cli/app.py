@@ -1615,6 +1615,11 @@ def cmd_eval(arg):
             i += 1
         else:
             i += 1
+    from swarm.evals.harbor import is_harbor
+    if is_harbor(suite):
+        ui.warn("These tasks take minutes each. Run them in a terminal of their own: "
+                f"swax --eval --suite {suite} --limit 10{' --offline' if offline else ''}")
+        return
     if not models and not offline:
         models = [runner.harness.model]
     try:
@@ -2376,8 +2381,13 @@ def parse_args(argv):
                         help="run the Eval Harness benchmark/regression suite and exit with CI code")
     parser.add_argument("--bench", dest="run_bench", action="store_true",
                         help="run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads) and exit")
-    parser.add_argument("--suite", default="evals", help="eval suite JSON file or folder (default: evals)")
-    parser.add_argument("--offline", action="store_true", help="run eval suite deterministically offline (zero LLM calls)")
+    parser.add_argument("--suite", default="evals",
+                        help="eval suite JSON file or folder (default: evals), or Harbor tasks, run in Docker: "
+                             "skill2env-lite, harbor:org/dataset, harbor:org/dataset/task, harbor:<folder>")
+    parser.add_argument("--limit", type=int, default=None, metavar="N",
+                        help="run only N cases of the suite (default: all; 10 for a Harbor dataset)")
+    parser.add_argument("--offline", action="store_true",
+                        help="run eval suite deterministically offline (zero LLM calls); for Harbor tasks: their own solutions")
     parser.add_argument("--models", default="", help="comma-separated model specs to benchmark side-by-side")
     parser.add_argument("--baseline", default=None, help="baseline eval JSON to check for regressions")
     parser.add_argument("--save-baseline", default=None, help="save eval report as a baseline JSON")
@@ -2495,12 +2505,32 @@ def main(argv=None):
         import asyncio as _asyncio
         from swarm.evals.runner import EvalRunner
         models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else [chosen_model]
+        from swarm.evals.harbor import is_harbor
+        if args.limit is not None and args.limit < 1:
+            print("swax: --limit needs a number of 1 or more.", file=sys.stderr)
+            sys.exit(2)
+
+        def tell(res, number, total):               # these take minutes each
+            from swarm.evals.runner import was_run
+            how = "pass" if res.passed else "FAIL" if was_run(res.to_dict()) else "NOT RUN"
+            print(f"[{number}/{total}] {how}  {res.score:.2f}  {res.case_id}  "
+                  f"({res.steps} steps, {res.seconds:.0f}s){'  ' + res.error[:200] if res.error else ''}", flush=True)
+
+        def tell_start(case, number, total):
+            print(f"[{number}/{total}] {case.id} … (the first time, its image is downloaded)", flush=True)
+
         ev = EvalRunner()
-        report = _asyncio.run(ev.run_suite(
-            args.suite, models=models, offline=args.offline,
-            baseline_path=args.baseline, save_baseline_path=args.save_baseline,
-            push_opik=bool(args.use_opik), opik_url=args.opik_url,
-        ))
+        try:
+            report = _asyncio.run(ev.run_suite(
+                args.suite, models=models, offline=args.offline, limit=args.limit,
+                baseline_path=args.baseline, save_baseline_path=args.save_baseline,
+                push_opik=bool(args.use_opik), opik_url=args.opik_url,
+                on_start=tell_start if is_harbor(args.suite) else None,
+                on_result=tell if is_harbor(args.suite) else None,
+            ))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"swax: {exc}", file=sys.stderr)
+            sys.exit(2)
         ui.show_eval_report(report)
         if report.get("opik"):
             op = report["opik"]
@@ -2510,7 +2540,7 @@ def main(argv=None):
                 ui.warn(f"Opik sync skipped/failed: {op.get('error')}")
         has_reg = bool((report.get("baseline_diff") or {}).get("has_regressions"))
         rt_fail = bool(report["summary"].get("redteam_failed"))
-        all_ok = report["summary"]["passed"] == report["summary"]["total"]
+        all_ok = report["summary"]["passed"] == report["summary"]["total"] and not report["summary"]["not_run"]
         sys.exit(1 if (has_reg or rt_fail or not all_ok) else 0)
     if args.acp:
         from swarm.cli import acp

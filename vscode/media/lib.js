@@ -37,15 +37,16 @@
     };
     if (!n || !m) return replaceAll();
     const max = Math.min(n + m, 1200);              // beyond this, a line by line diff helps nobody
-    const v = new Map([[1, 0]]), trace = [];
+    const mid = max + 1, v = new Int32Array(2 * mid + 1).fill(-1), trace = [];       // v[mid + k]: how far diagonal k got
+    v[mid + 1] = 0;
     let found = false;
     for (let d = 0; d <= max && !found; d++) {
-      trace.push(new Map(v));
+      trace.push(v.slice(mid - d - 1, mid + d + 2));                                 // only what step d can look at
       for (let k = -d; k <= d; k += 2) {
-        const down = k === -d || (k !== d && (v.get(k - 1) ?? -1) < (v.get(k + 1) ?? -1));
-        let x = down ? v.get(k + 1) : v.get(k - 1) + 1, y = x - k;
+        const down = k === -d || (k !== d && v[mid + k - 1] < v[mid + k + 1]);
+        let x = down ? v[mid + k + 1] : v[mid + k - 1] + 1, y = x - k;
         while (x < n && y < m && A[a0 + x] === B[b0 + y]) { x++; y++; }
-        v.set(k, x);
+        v[mid + k] = x;
         if (x >= n && y >= m) { found = true; break; }
       }
     }
@@ -53,8 +54,8 @@
     let x = n, y = m;
     for (let d = trace.length - 1; d >= 0; d--) {
       const w = trace[d], k = x - y;
-      const down = k === -d || (k !== d && (w.get(k - 1) ?? -1) < (w.get(k + 1) ?? -1));
-      const pk = down ? k + 1 : k - 1, px = d ? w.get(pk) : 0, py = d ? px - pk : 0;
+      const down = k === -d || (k !== d && w[d + k] < w[d + k + 2]);
+      const pk = down ? k + 1 : k - 1, px = d ? w[d + 1 + pk] : 0, py = d ? px - pk : 0;
       while (x > px && y > py) { x--; y--; out.push([' ', a0 + x, b0 + y]); }
       if (d) { if (down) out.push(['+', 0, b0 + --y]); else out.push(['-', a0 + --x]); }
     }
@@ -184,17 +185,20 @@
   // Nodes are strings or [tag, attributes, ...children]. The panel makes elements of them with
   // textContent, so nothing a model writes can become HTML.
 
-  function inline(text) {
+  const DEEP = 12, WORK = 2e7;          // nesting, and characters looked at: more than any real text needs
+
+  function inline(text, depth = 0) {
     const out = [];
-    let rest = text;
+    if (depth > DEEP) return [text];
+    let rest = text, work = 0;
     const rules = [
-      [/^(`+)([\s\S]*?[^`])\1(?!`)/, (m) => ['code', {}, m[2].replace(/^ (.*) $/, '$1')]],
-      [/^\*\*(?=\S)([\s\S]*?\S)\*\*(?!\*)/, (m) => ['strong', {}, ...inline(m[1])]],
-      [/^__(?=\S)([\s\S]*?\S)__(?!\w)/, (m) => ['strong', {}, ...inline(m[1])]],
-      [/^~~(?=\S)([\s\S]*?\S)~~/, (m) => ['s', {}, ...inline(m[1])]],
-      [/^\*(?=[^\s*])([^*]*[^\s*])\*(?!\*)/, (m) => ['em', {}, ...inline(m[1])]],
-      [/^_(?=[^\s_])([^_]*[^\s_])_(?!\w)/, (m) => ['em', {}, ...inline(m[1])]],
-      [/^!?\[([^\]\n]*)\]\(\s*<?([^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\s*\)/, (m) => link(m[2], inline(m[1] || m[2]))],
+      [/^(`{1,20})([\s\S]*?[^`])\1(?!`)/, (m) => ['code', {}, m[2].replace(/^ (.*) $/, '$1')]],
+      [/^\*\*(?=\S)([\s\S]*?\S)\*\*(?!\*)/, (m) => ['strong', {}, ...inline(m[1], depth + 1)]],
+      [/^__(?=\S)([\s\S]*?\S)__(?!\w)/, (m) => ['strong', {}, ...inline(m[1], depth + 1)]],
+      [/^~~(?=\S)([\s\S]*?\S)~~/, (m) => ['s', {}, ...inline(m[1], depth + 1)]],
+      [/^\*(?=[^\s*])([^*]*[^\s*])\*(?!\*)/, (m) => ['em', {}, ...inline(m[1], depth + 1)]],
+      [/^_(?=[^\s_])([^_]*[^\s_])_(?!\w)/, (m) => ['em', {}, ...inline(m[1], depth + 1)]],
+      [/^!?\[([^\]\n]*)\]\(\s*<?([^\s()<>]*(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\s*\)/, (m) => link(m[2], inline(m[1] || m[2], depth + 1))],
       [/^<(https?:\/\/[^\s<>]+)>/, (m) => link(m[1], [m[1]])],
       [/^https?:\/\/[^\s<>()\[\]"'`]*[^\s<>()\[\]"'`.,;:!?]/, (m) => link(m[0], [m[0]])],
       [/^\\([\\`*_{}\[\]()#+\-.!|~>])/, (m) => m[1]],
@@ -204,6 +208,7 @@
     const flush = () => { if (plain) out.push(plain); plain = ''; };
     while (rest) {
       let hit = null;
+      if (/[`*_~\[]/.test(rest[0]) && (work += rest.length) > WORK) { plain += rest; break; }
       if (/[`*_~!\[<h\\ ]/.test(rest[0]) && !((rest[0] === '_' || rest[0] === 'h') && /\w/.test(before))) {
         for (const [re, make] of rules) { const m = re.exec(rest); if (m) { hit = [m, make(m)]; break; } }
       }
@@ -230,11 +235,12 @@
 
   function markdown(text) { return blocks(String(text).replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n')); }
 
-  function blocks(lines) {
+  function blocks(lines, depth = 0) {
     const out = [];
+    if (depth > DEEP) return [['p', {}, lines.join('\n')]];
     let i = 0;
     const isStart = (l, next) => /^\s{0,3}(#{1,6}\s|>|(`{3,}|~{3,}))/.test(l) || BULLET.test(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)
-      || (l.includes('|') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(next || '') && (next || '').includes('-') && (next || '').includes('|'));
+      || (l.includes('|') && (next || '').includes('-') && (next || '').includes('|') && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(next));
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
@@ -246,16 +252,17 @@
         const closed = i < lines.length;
         i++;
         out.push(['pre', { lang: m[3] || '', open: !closed }, body.join('\n')]);
-      } else if ((m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
-        out.push(['h' + m[1].length, {}, ...inline(m[2])]); i++;
+      } else if ((m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line))) {
+        const words = m[2].trimEnd(), bare = words.replace(/#+$/, '');
+        out.push(['h' + m[1].length, {}, ...inline(/\s$/.test(bare) || !bare ? bare.trimEnd() : words)]); i++;
       } else if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
         out.push(['hr', {}]); i++;
       } else if (/^\s{0,3}>/.test(line)) {
         const body = [];
         while (i < lines.length && lines[i].trim() && (/^\s{0,3}>/.test(lines[i]) || !isStart(lines[i], lines[i + 1]))) body.push(lines[i++].replace(/^\s{0,3}> ?/, ''));
-        out.push(['blockquote', {}, ...blocks(body)]);
+        out.push(['blockquote', {}, ...blocks(body, depth + 1)]);
       } else if (BULLET.test(line)) {
-        const got = list(lines, i); out.push(got[0]); i = got[1];
+        const got = list(lines, i, depth); out.push(got[0]); i = got[1];
       } else if (isStart(line, lines[i + 1])) {
         const head = cells(line), align = cells(lines[i + 1]).map((c) => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : ''));
         i += 2;
@@ -273,7 +280,7 @@
     return out;
   }
 
-  function list(lines, i) {
+  function list(lines, i, depth) {
     const first = BULLET.exec(lines[i]), indent = first[1].length, ordered = /\d/.test(first[2]);
     const items = [];
     let loose = false;
@@ -286,7 +293,8 @@
       while (i < lines.length) {
         const l = lines[i], lead = l.length - l.trimStart().length;
         if (!l.trim()) {
-          const next = lines.slice(i + 1).find((x) => x.trim());
+          let n = i + 1; while (n < lines.length && !lines[n].trim()) n++;
+          const next = lines[n];
           if (next === undefined || next.length - next.trimStart().length <= indent) break;
           body.push(''); i++; loose = true; continue;
         }
@@ -297,7 +305,7 @@
       }
       const attrs = {}, task = /^\[([ xX])\]\s+/.exec(body[0]);
       if (task) { attrs.task = task[1] === ' ' ? 'open' : 'done'; body[0] = body[0].slice(task[0].length); }
-      let inside = blocks(body);
+      let inside = blocks(body, depth + 1);
       if (!loose && inside[0] && inside[0][0] === 'p') inside = [...inside[0].slice(2), ...inside.slice(1)];
       items.push(['li', attrs, ...inside]);
       let j = i;                                   // blank lines between two items

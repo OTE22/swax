@@ -851,6 +851,7 @@ class ContextEngineering(AbstractCapability[Any]):
             if elsewhere:                       # before the user is asked about a command that can't work
                 self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
                 return f"Error: nothing was run. {elsewhere}"
+        reason = ""
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
                 call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "")
@@ -858,6 +859,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason, **who})
                 return f"[Permission denied: {reason}]"
         if self.guardrails is not None:
+            await self.guardrails.offer_more_files(call.tool_name, args, self.permissions, seen=reason == "approved once")
             dec = self.guardrails.check_pre_tool(call.tool_name, args)
             if not dec.allowed:
                 self._emit("guardrail_blocked", {"tool": call.tool_name, "layer": dec.layer, "reason": dec.reason, **who})

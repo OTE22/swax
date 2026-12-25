@@ -105,7 +105,7 @@ class Session {
     this.questions.set(key, answer);
     this.add({
       k: 'ask', key, id: call.toolCallId, title: call.title || '', kind: call.kind || 'other', tool: meta.tool || '',
-      input: call.rawInput || {}, danger: meta.danger || '', outside: Boolean(meta.outside), rule: meta.rule || '',
+      input: call.rawInput || {}, danger: meta.danger || '', outside: Boolean(meta.outside), rule: meta.rule || '', reason: meta.reason || '',
       options: (params.options || []).map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })), ...this._content(call.content),
     });
   }

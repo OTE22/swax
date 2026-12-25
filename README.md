@@ -140,6 +140,7 @@ swarm/
   evals/
     replay.py                  Flight-recorder session traces (`~/.swax/replays/`), deterministic replay, fork & export-eval
     runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports
+    harbor.py                  Harbor tasks (Skill2Env) as a suite: one Docker container per task, swax's tools act inside it
     suites/                    Built-in suites (core_regression, guardrail_redteam, hard_coding_benchmark), shipped in the
                                package. A project's own `evals/` folder is used instead when it exists.
   net/
@@ -294,6 +295,19 @@ tests/                         25 offline test suites (198 tests)
   swax --eval --suite evals --models super-vl,ultra --save-baseline base.json
   swax --eval --suite evals --baseline base.json                     # fail exit code 1 on any regression
   ```
+- **Harbor tasks, e.g. NVIDIA's [Skill2Env](https://github.com/NVlabs/Skill2Env) (needs Docker):**
+  ```powershell
+  swax --eval --suite skill2env-lite --limit 10                      # your model on 10 of the 1,508 tasks
+  swax --eval --suite skill2env-lite --limit 10 --offline            # the tasks' own solutions: is the setup right?
+  swax --eval --suite harbor:org/dataset/task_a,task_b               # tasks by name
+  swax --eval --suite harbor:./my-tasks                              # a folder of your own tasks
+  ```
+  Each task runs in its own container, without a network. swax and its API key stay on your PC; only its tools work in the
+  container. The task's tests then give the score, from 0 to 1, and a task passes with a full 1. `--limit` always picks the
+  same tasks, so runs can be compared (`--save-baseline`, `--baseline`). The containers and their images are removed after
+  each task; base images and Docker's build cache stay, to make the next run faster. swax stops starting tasks when the
+  drive has less than 2 GB free. Tasks that need the internet, a GPU, several containers or your keys are
+  reported as "not run", like tasks whose container can't be built, and don't count in the score.
 
 ### 8. Global PC Home (`~/.swax`), Persistent Sessions, Checkpoints, Memory, Hooks & Vision
 - **Global PC home (`~/.swax` / `SWAX_HOME`):** Works from **any folder on your PC** — discovers skills in `<project>/.agent/skills`, `<project>/.skills`, `~/.swax/skills`, `~/.agent/skills`, `~/.skills`, and `~/.agents/skills`; merges global + project `mcp.json`, `permissions.json`, and `hooks.json`; stores prompt history globally.

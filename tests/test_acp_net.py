@@ -40,8 +40,12 @@ class Desk:
 
     @property
     def state(self):
-        both = (m.get("params") or m.get("result") or {} for m in reversed(self.c.wire.messages))
-        return next(x["state"] for x in both if "state" in x)
+        """The last state, with the chats that were left out because they did not change."""
+        states = [x["state"] for x in (m.get("params") or m.get("result") or {} for m in self.c.wire.messages) if "state" in x]
+        logs: dict = {}
+        for state in states:
+            logs = {f["address"]: f.get("log", logs.get(f["address"], [])) for f in state["friends"]}
+        return {**states[-1], "friends": [{**f, "log": logs[f["address"]]} for f in states[-1]["friends"]]}
 
     def notes(self):
         return [m["event"]["text"] for m in self.sent if m.get("event", {}).get("kind") == "note"]
@@ -240,3 +244,90 @@ def test_another_swax_on_the_network_is_not_pushed_out_without_asking(net):
         await desk("refresh")
         assert not other.acquire()                                  # it is ours now
     net(scenario, connect=False)
+
+
+# ------------------------------------------------------------- hard cases ---
+
+
+def test_half_an_emoji_and_odd_text_arrive(net):
+    async def scenario(desk, walid):
+        address = await befriend(desk, walid)
+        await desk("say", to=address, text="cut \ud83d here, whole \U0001f41d")
+        await until(lambda: walid.notes)
+        assert walid.notes == ["cut \ufffd here, whole \U0001f41d"]
+    net(scenario)
+
+
+def test_an_asker_who_gives_up_stops_the_draft(net):
+    gate = asyncio.Event()
+
+    async def scenario(desk, walid):
+        await befriend(desk, walid)
+        await desk.c.new()
+        asking = asyncio.create_task(walid.ask(from_session="x", to="@omar", question="q", confirmed=True, timeout=1))
+        req = await desk.request("inbound")
+        await desk("decide", id=req["id"], choice="draft")
+        await until(lambda: desk.state["drafting"])
+        await asking
+        await until(lambda: not desk.state["drafting"], 5)
+        assert not desk.state["requests"]
+        await until(lambda: not [n for n in desk.c.srv.hub.sessions if n.startswith("consultant")], 5)
+    net(scenario, model=model_of(ModelResponse(parts=[TextPart("late")]), gate=gate))
+
+
+def test_connecting_twice_at_once_leaves_one_connection(net):
+    async def scenario(desk, walid):
+        both = [desk("connect", handle="omar", relay=walid.relay_url) for _ in range(3)]
+        await asyncio.gather(*both)
+        assert desk.state["status"] == "online"
+        await desk("disconnect")
+        await asyncio.sleep(0.1)
+        assert not [t for t in asyncio.all_tasks() if t.get_name() == "swax-net-omar"]
+    net(scenario, connect=False)
+
+
+def test_nonsense_gets_a_clear_answer(net):
+    async def scenario(desk, walid):
+        for params, says in [
+            ({"action": "say"}, "`to` is missing"), ({"action": "say", "to": [1], "text": {}}, "`to` must be text"),
+            ({"action": "status", "presence": 7}, "`presence` must be text"), ({"action": "nope"}, "unknown network action"),
+            ({"action": "host", "port": 70000}, "from 1 to 65535"), ({"action": "connect", "relay": "ws://"}, "not a relay address"),
+            ({"action": "connect", "relay": "ws://[::1"}, "not a relay address"), ({"action": "connect", "relay": "ws://a:99999"}, "not a relay address"),
+        ]:
+            assert says in await desk(ok=False, **params)
+        await desk.c.srv.handle_message({"id": 777, "method": "_swax/net", "params": ["x"]})
+        assert "object" in next(m for m in desk.c.wire.messages if m.get("id") == 777)["error"]["message"]
+    net(scenario)
+
+
+def test_a_removed_friend_no_longer_gets_through(net):
+    async def scenario(desk, walid):
+        address = await befriend(desk, walid)
+        await desk("ask", to=address, text="q")
+        req = await until(lambda: next(iter(walid.confirm.pending), None))
+        await desk("unfriend", to=address)
+        walid.confirm.decide(req, {"action": "manual", "answer": "too late"})
+        await asyncio.sleep(0.4)
+        desk_ = desk.c.srv.net
+        assert not desk_.unread and not desk_.log.get(address)
+    net(scenario)
+
+
+def test_a_chat_is_sent_again_only_when_it_changed(net):
+    async def scenario(desk, walid):
+        address = await befriend(desk, walid)
+        await walid.send_offline_note("@omar", "x" * 5000)
+        await until(lambda: desk.state["friends"][0]["unread"])
+        assert "log" not in (await desk("read", to=address))["state"]["friends"][0]
+        assert desk.state["friends"][0]["log"][0]["text"] == "x" * 5000
+        assert (await desk("state"))["state"]["friends"][0]["log"]
+    net(scenario)
+
+
+def test_a_damaged_identity_is_named_and_kept(tmp_path):
+    path = tmp_path / "identity.json"
+    for text in ("{}", "{bad", "[]", '{"handle": "omar", "ed25519_priv": "x", "x25519_priv": 3}'):
+        path.write_text(text)
+        with pytest.raises(ValueError, match="identity is damaged") as err:
+            Identity.load_or_create("omar", path)
+        assert str(path) in str(err.value) and path.read_text() == text

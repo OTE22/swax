@@ -99,6 +99,7 @@ def test_sandbox_falls_back_to_os_native_default_when_docker_unavailable(tmp_pat
     assert lin_bwrap.active_backend == "bwrap"
     prep_bw = lin_bwrap.prepare("pytest", tmp_path)
     assert prep_bw.args[0] == "bwrap" and "--unshare-net" in prep_bw.args and "--ro-bind" in prep_bw.args
+    assert prep_bw.args.index("--tmpfs") < prep_bw.args.index("--bind")     # a project in /tmp must stay visible
 
     lin_fj = Sandbox(mode="auto", platform_name="linux", _probe=detect_backends(
         platform_name="linux", which_fn=lambda n: "/usr/bin/firejail" if n == "firejail" else None, run_fn=no_docker_run))

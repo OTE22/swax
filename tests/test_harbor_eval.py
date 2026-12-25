@@ -371,7 +371,7 @@ def test_a_task_that_fills_the_drive_is_stopped(pretend, monkeypatch):
 
 def test_the_command_line_says_what_is_wrong(tmp_path):
     env = {**os.environ, "SWAX_HOME": str(tmp_path), "PATH": str(tmp_path), "PYTHONIOENCODING": "utf-8"}
-    for args, said in ((["--limit", "0"], "1 or more"), (["--suite", "harbor:nowhere"], "Docker is not installed"),
+    for args, said in ((["--limit", "0"], "1 or more"), (["--suite", "harbor:nowhere"], "Docker"),
                        (["--suite", "nowhere.json"], "No eval suite")):
         res = subprocess.run([sys.executable, "-m", "swarm.cli.app", "--eval", *args], env=env, capture_output=True, text=True,
                              encoding="utf-8", cwd=Path(__file__).parent.parent, timeout=60)

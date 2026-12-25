@@ -645,10 +645,10 @@ class Sandbox:
             bwrap_args = [
                 exe,
                 "--ro-bind", "/", "/",
-                "--bind", str(resolved_root), str(resolved_root),
                 "--tmpfs", "/tmp",
                 "--dev", "/dev",
                 "--proc", "/proc",
+                "--bind", str(resolved_root), str(resolved_root),       # after /tmp: the project may be in there
                 "--chdir", str(resolved_root),
                 "--die-with-parent",
                 "--new-session",

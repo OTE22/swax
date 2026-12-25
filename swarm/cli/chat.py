@@ -38,6 +38,7 @@ class Chat:
         self._offered = ""                                  # the draft that was put in the input line
         self.on_draft = lambda: None                        # set by the prompt: a draft is ready to be shown
         self._told_away: set[str] = set()
+        self._kept: deque[tuple[str, str]] = deque()        # (address, text): typed while reconnecting
 
     def _friends(self):
         node = self.runner.network
@@ -190,14 +191,33 @@ class Chat:
         if len(text) > MAX_CHARS:
             ui.warn(f"Not sent: that is {len(text):,} characters, and the limit is {MAX_CHARS:,}.")
             return None
+        node = self.runner.network
+        if node is not None and not node.connected and node.reconnecting and len(self._kept) < KEEP:
+            self._remember(peer, True, "you", text)
+            self._kept.append((peer, text))
+            if len(self._kept) == 1:
+                ui.info(f"The connection is down. This goes to {who} as soon as it's back, if you keep swax open.")
+            return None
+        return self._send(peer, who, text)
+
+    def _send(self, peer: str, who: str, text: str, *, again: bool = False):
         try:
             future = self.runner.net_say(peer, text)
         except Exception as exc:
             ui.warn(f"Not sent to {who}: {exc}")
             return None
-        self._remember(peer, True, "you", text)
+        if not again:
+            self._remember(peer, True, "you", text)
         future.add_done_callback(lambda f: self._sent(f, peer, who, text))
         return future
+
+    def send_kept(self) -> None:
+        """We are connected again: send what was typed meanwhile, in order. Not to someone unfriended since."""
+        kept, self._kept = self._kept, deque()
+        for peer, text in kept:
+            self._send(peer, self.short(peer), text, again=True)
+        if kept:
+            ui.info(f"Connected again. Sending {len(kept)} waiting message{'s' if len(kept) > 1 else ''}.")
 
     def _sent(self, future, peer: str, who: str, text: str) -> None:
         start = text[:60] + ("…" if len(text) > 60 else "")

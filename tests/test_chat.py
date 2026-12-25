@@ -400,3 +400,62 @@ def test_prompt_lets_you_chat_while_the_agent_works_and_keeps_it_out_of_the_hist
         assert read() == "just between us"
     saved = (tmp_path / "history").read_text(encoding="utf-8")
     assert "for the agent" in saved and "between us" not in saved
+
+
+def test_the_answer_says_who_really_wrote_it(me, walid, screen):
+    """Own words sent instead of the draft are the person's; a draft with a small change is still the agent's."""
+    from swarm.net.node import still_the_draft
+    draft = "The API listens on port 8000 and orders are paged with OFFSET, which reads every earlier row."
+    assert still_the_draft(draft, draft) and still_the_draft(draft, draft.replace("8000", "7443"))
+    assert still_the_draft(draft, "Hi! " + draft[:60]) and still_the_draft("Yes.", "yes.")
+    assert not still_the_draft(draft, "It is 7443. The rest I will explain on the phone.")
+    assert not still_the_draft(draft, "")
+
+    async def fixed(req_id, offer):
+        return draft
+    walid._draft_with_consultant = fixed
+
+    async def own(d):
+        return ReplyDecision(True, "It is 7443. Call me about the rest.")
+    walid.confirm.confirm_reply = own
+    assert me.net_ask_agent(walid.identity.address, "which port?").result(15)["drafted"] is False
+
+
+def test_what_is_typed_while_reconnecting_is_sent_once_in_order(me, walid, screen, monkeypatch):
+    cli_app.route("/chat @walid")
+    node = me.network
+    down = {"on": True}
+    monkeypatch.setattr(type(node), "connected", property(lambda self: not (self is node and down["on"])))
+    monkeypatch.setattr(type(node), "reconnecting", property(lambda self: self is node and down["on"]))
+    cli_app.route("first")
+    cli_app.route("second")
+    assert walid.notes == [] and screen.getvalue().count("The connection is down") == 1
+    down["on"] = False
+    me.chat.send_kept()
+    me.chat.send_kept()
+    assert until(lambda: walid.notes == ["first", "second"])
+    assert [t for _, _, t in me.chat._log[walid.identity.address]] == ["first", "second"]
+
+
+def test_the_id_can_be_left_out_when_one_request_waits(me, walid, screen):
+    from swarm.net.node import GreetOffer
+    handler = me.network.confirm.fallback
+    me.network.confirm._allow_gui = False
+
+    def greet(name):
+        offer = GreetOffer(req_id=f"id-{name}", sender=f"@{name}#ab12", sender_handle=name, sender_role="dev",
+                           sender_bio="", sender_tags=[], sender_model_family="", intro="hi")
+        return asyncio.run_coroutine_threadsafe(handler.confirm_greet(offer), me.loop)
+    cli_app.route("/net accept-friend")
+    assert "Nothing is waiting" in screen.getvalue()
+    one = greet("sara")
+    assert until(lambda: "id-sara" in handler.pending)
+    cli_app.route("/net accept-friend")
+    assert one.result(5).accepted and "You and @sara#ab12 are now friends" in screen.getvalue()
+    two, three = greet("ali"), greet("mona")
+    assert until(lambda: len(handler.pending) == 2)
+    cli_app.route("/net decline")
+    assert "2 requests are waiting" in screen.getvalue() and len(handler.pending) == 2
+    cli_app.route("/net decline id-ali")
+    cli_app.route("/net decline")
+    assert not two.result(5).accepted and not three.result(5).accepted

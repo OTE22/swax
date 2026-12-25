@@ -328,7 +328,7 @@ tests/                         25 offline test suites (198 tests)
   friend:  /net join ws://192.168.1.5:8765 @omar#… --as walid
   both:    /chat @walid         then just type; /chat off goes back to your agent
   ```
-  Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first.
+  Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, go out by themselves after a short loss of connection if swax stays open, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first.
 - **Connecting two PCs:** both join the same relay (`swax --relay`), a small server that passes messages along.
   - *Same network:* run `swax --relay` on one PC. It prints the address to use: `/net on alice --relay ws://192.168.1.5:8765`.
   - *Different networks:* the relay needs an address both PCs can reach: a server with a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.

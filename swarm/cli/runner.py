@@ -574,6 +574,7 @@ class Runner:
         d = e.data
         if e.kind == "net_connected":
             ui.show_agent_line("swax-net", "●", f"connected as {d['address']} ({d['role']}) -> {d['relay']}")
+            self.chat.send_kept()
             if d.get("inbox_count"):
                 task = self.loop.create_task(self._collect_waiting(self.hub.network))
                 self._tasks.add(task)
@@ -624,42 +625,46 @@ class Runner:
         elif e.kind == "net_withdrawn":
             ui.show_agent_line("swax-net", "×", f"request {d['req_id']} is closed ({d['reason']})", dim=True)
         elif e.kind == "net_ask_sent":
-            lock = " [E2EE]" if d.get("encrypted") else ""
-            ui.show_agent_line("swax-net", "↗", f"asked {d['to']}{lock} (waiting for senior confirmation…)")
+            if self.chat.peer != d["to"]:           # in a chat, the chat has said so already
+                ui.show_agent_line("swax-net", "↗", f"asked {d['to']}, waiting for them to approve an answer")
         elif e.kind == "net_ask_cancelled":
             ui.show_agent_line("swax-net", "×", f"cancelled outbound ask to {d['to']}", dim=True)
         elif e.kind == "net_ask_failed":
             ui.show_agent_line("swax-net", "✗", f"network ask failed: {d['reason']}")
         elif e.kind == "net_request_received":
-            tags_s = ", ".join(d.get("tags") or []) or "general"
-            ui.show_agent_line("swax-net", "🔔", f"question from {d['from']} [{tags_s}]")
+            if getattr(self.hub.network.confirm, "uses_popup", False):      # else the question itself is shown here
+                ui.show_agent_line("swax-net", "🔔", f"question from {d['from']}: see the window that opened")
         elif e.kind == "net_drafting":
-            ui.show_agent_line("swax-net", "◐", f"drafting sandboxed answer for {d['from']}…", dim=True)
+            ui.show_agent_line("swax-net", "◐", f"your agent is writing an answer for {d['from']}. You check it before it is sent")
         elif e.kind == "net_draft_failed":
             ui.warn(f"Your agent couldn't write an answer for {d['from']}: {d['reason']}")
         elif e.kind == "net_reply_sent":
             extra = " + saved as shared skill" if d.get("saved_skill") else ""
-            ui.show_agent_line("swax-net", "✓", f"approved & sent E2EE reply to {d['to']}{extra}")
+            ui.show_agent_line("swax-net", "✓", f"your answer was sent to {d['to']}{extra}")
         elif e.kind == "net_reply_received":
-            ui.show_agent_line("swax-net", "↙", f"confirmed reply from {d['from']}")
+            if self.chat.peer != d["from"]:
+                ui.show_agent_line("swax-net", "↙", f"{d['from']} answered")
         elif e.kind == "net_confirm_outbound":
             removed = f"Removed before sending: {', '.join(d['redactions'])}\n  " if d.get("redactions") else ""
             ui.show_remote(f"[yellow]Swax Net confirm send [{d['req_id']}] to {d['to']}:[/]", d["question"],
                            f"{removed}Use: /net send {d['req_id']}  |  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_inbound":
-            ui.show_remote(f"[cyan]Swax Net question [{d['req_id']}] from {d['from']}:[/]", d["question"],
-                           f"Use: /net draft {d['req_id']}  |  /net reply {d['req_id']} <text>  |  /net decline {d['req_id']}")
+            ui.show_remote(f"[cyan]{d['from']} asks:[/]", d["question"],
+                           f"/net draft {d['req_id']}   your agent writes an answer without seeing your files, and you check it\n"
+                           f"  /net reply {d['req_id']} <text>   answer yourself\n  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_reply":
-            ui.show_remote(f"[green]Swax Net Total Confirm [{d['req_id']}] for {d['from']}:[/]", d["draft"],
-                           f"Use: /net approve {d['req_id']}  |  /net reply {d['req_id']} <your own text>  |  "
-                           f"/net decline {d['req_id']}")
+            ui.show_remote(f"[green]Send this answer to {d['from']}?[/]", d["draft"],
+                           f"/net approve {d['req_id']}   send it\n  /net reply {d['req_id']} <text>   send your own words instead\n"
+                           f"  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_greet":
-            ui.show_remote(f"[cyan]Swax Net Friend Request [{d['req_id']}] from {d['from']} ({d.get('role', 'dev')}):[/]",
-                           d.get("intro", ""), f"Use: /net accept-friend {d['req_id']}  |  /net decline {d['req_id']}")
+            ui.show_remote(f"[cyan]{d['from']} ({d.get('role', 'dev')}) wants to be your friend:[/]",
+                           d.get("intro", ""), f"/net accept-friend {d['req_id']}  |  /net decline {d['req_id']}")
 
     def _on_helper(self, e):
         """One line per notable helper event, so the main panels stay readable."""
         d, name = e.data, e.session
+        if name.startswith(("consultant_", "verifier_")) and e.kind in ("spawned", "turn_start", "answer", "closed"):
+            return                                  # it writes for a friend; the network lines tell that story
         if e.kind == "spawned":
             where = "own worktree" if d.get("worktree") else "shared folder"
             ui.show_agent_line(name, "✚", f"started · {d['model']} · {where} {d['root']}")

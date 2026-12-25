@@ -231,7 +231,7 @@ def _toolbar(pending, hud_info=None):
     steers, notes, followups = pending()
     hud = hud_info() if hud_info else {}
     helpers = int(hud.get("helpers", 0))
-    net_addr = hud.get("net_addr")
+    net_addr = (hud.get("net_addr") or "").partition("#")[0]       # /net status shows the full address
     net_status = hud.get("net_status", "")
 
     def _pills():
@@ -294,7 +294,7 @@ def _mini_node_map(model, swarm=False, net_info=None, helpers=0):
     """Compact 54-col visual node graph: CLI -> main -> Swax Network + local tools & swarm."""
     m = _fit(short_model(model), 12)
     net_connected = bool(net_info and net_info.get("address"))
-    net_label = _fit(net_info["address"], 13) if net_connected else "offline (/net)"
+    net_label = _fit(net_info["address"], 13) if net_connected else "offline, /net"
     net_col = "bright_cyan" if net_connected else "dim"
     net_dot = "●" if net_connected else "○"
     swarm_label = f"{helpers} active" if helpers else ("coordinator" if swarm else "/spawn · /to")
@@ -421,29 +421,15 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
     howto = Table.grid(padding=(0, 2), expand=True)
     howto.add_column(style="bold bright_cyan", no_wrap=True)
     howto.add_column()
-    howto.add_row("1. Connect", Text.assemble(
-        ("/net on <handle> [tags] [--senior]", "bold white"),
-        ("   or host a relay: ", "dim"), ("swax --relay", "cyan")))
-    howto.add_row("2. Discover", Text.assemble(
-        ("/net peers", "bold white"),
-        ("  ·  ", "dim"), ("/agents", "bold white"),
-        ("   see online senior devs, expertise tags & local helpers", "dim")))
-    howto.add_row("3. Ask a Swax", Text.assemble(
-        ("/net ask ?system-design,python <question>", "bold white"),
-        ("   or ask ", "dim"), ("@handle#fp", "bold green"),
-        ("  ·  or just tell your agent!", "dim")))
-    shield = Text.assemble(
-        ("🔒 Total Confirm: ", "bold green"),
-        ("Gate 1 ", "bold cyan"), ("Redact+Confirm", "dim"),
-        (" ━▶ ", "dim"),
-        ("Gate 2 ", "bold yellow"), ("Senior Popup", "dim"),
-        (" ━▶ ", "dim"),
-        ("0-Tool Sandbox", "bold magenta"),
-        (" ━▶ ", "dim"),
-        ("Gate 3 ", "bold green"), ("Edit & Send (E2EE)", "dim"),
-    )
-    howto_card = Panel(Group(howto, Text(), shield),
-                       title="[bold bright_cyan] ⬡ Ask Another Swax (Swax Network) [/]",
+    howto.add_row("Start", Text.assemble(
+        ("/net host", "bold white"), (", then ", "dim"), ("/net on <your name>", "bold white"),
+        (", then ", "dim"), ("/net invite", "bold white"), (" gives a line for your friend", "dim")))
+    howto.add_row("Join", Text("Paste the line your friend sent you", style="dim"))
+    howto.add_row("Talk", Text.assemble(
+        ("/chat @friend", "bold white"), (", then just type. ", "dim"), ("@agent <question>", "bold green"),
+        (" asks their agent, and they approve the answer", "dim")))
+    howto_card = Panel(howto,
+                       title="[bold bright_cyan] ⬡ Work with a friend (Swax Network) [/]",
                        title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
 
     tip = Text.assemble(
@@ -1548,6 +1534,8 @@ def show_net_peers(my_address, relay_url, status, peers):
         tags_s = ", ".join(p.get("tags") or []) or "[dim]general[/]"
         table.add_row(addr, role, st_cell, tags_s, str(p.get("approved_count", 0)))
     console.print(table)
+    if all(p["address"] == my_address for p in peers):
+        info("Nobody to show. People are only listed if they chose to be found, or are your friends.")
 
 
 def show_sandbox(info):

@@ -74,7 +74,7 @@
     if (shown !== where) { shown = where; build[online ? screen : 'join'](); }
     update();
   }
-  const statusOf = (f) => ({ online: 'Online', 'idle-only': 'Online', dnd: 'Do not disturb' }[f.status] || 'Offline');
+  const statusOf = (f) => state.status === 'connecting' ? 'Reconnecting' : ({ online: 'Online', 'idle-only': 'Online', dnd: 'Do not disturb' }[f.status] || 'Offline');
 
   function drawMenu() {
     const pick = (list, now, key) => Object.entries(list).map(([id, [name, tip]]) => el('button.row', { role: 'menuitemradio', 'aria-checked': id === now, onclick: () => { more.hidden = true; act('status', { [key]: id }); } }, el('div.t', null, el('div', null, name), el('small', null, tip)), id === now && icon('check')));
@@ -238,7 +238,7 @@
 
   function bubble(m, f) {
     const agent = m.by === 'agent' || m.by === 'you to agent', name = m.mine ? (agent ? `You, to ${f.name}'s agent` : 'You') : agent ? `${f.name}'s agent` : f.name;
-    const sent = { sending: agent ? `Waiting for ${f.name} to approve an answer` : 'Sending…', waiting: `Waits until ${f.name} is online`, no: `Not sent: ${m.why}` }[m.sent];
+    const sent = { sending: agent ? `Waiting for ${f.name} to approve an answer` : 'Sending…', waiting: `Waits until ${f.name} is online`, held: 'Sends when the connection is back', no: `Not sent: ${m.why}` }[m.sent];
     return el('div.msg' + (m.mine ? '.mine' : ''), null, el('small', null, name, el('time', null, new Date(m.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
       m.answer ? md(m.text) : el('div.words', null, m.text), m.answer && take(m.text),
       m.removed && m.removed.length > 0 && el('small', null, `Removed before sending: ${m.removed.join(', ')}`), sent && el('small' + (m.sent === 'no' ? '.minus' : ''), null, sent));

@@ -630,12 +630,18 @@ _NET_DECISIONS = {
 
 
 def _net_decide(verb: str, rest: list[str], text: str) -> None:
-    if not rest:
-        ui.warn(f"Usage: /net {verb} <req_id>" + (" <answer text>" if verb == "reply" else ""))
-        return
     node = runner.network
     handler = getattr(node.confirm, "fallback", node.confirm) if node is not None else None
     waiting = {it["req_id"]: it["stage"] for it in handler.list_pending()} if hasattr(handler, "list_pending") else {}
+    if not rest and verb != "reply":            # the id can be left out when only one request fits
+        rest = [rid for rid, stage in waiting.items() if stage != "loan" and verb in _NET_DECISIONS[stage]]
+        if len(rest) != 1:
+            ui.warn(f"{len(rest)} requests are waiting. Say which: /net {verb} <id>. See /net inbox." if rest
+                    else "Nothing is waiting for that. See /net inbox.")
+            return
+    if not rest:
+        ui.warn("Usage: /net reply <id> <answer text>")
+        return
     hits = [rid for rid in waiting if rid.startswith(rest[0].strip("[]"))]
     if len(hits) != 1:
         ui.warn(f"No pending Swax Net request {rest[0]!r}. See /net inbox." if not hits
@@ -650,8 +656,12 @@ def _net_decide(verb: str, rest: list[str], text: str) -> None:
     if verb == "reply" and not text:
         ui.warn(f"Usage: /net reply {req_id} <answer text>")
         return
+    who = next((it.get("from") or it.get("to") for it in handler.list_pending() if it["req_id"] == req_id), "")
     if runner.net_decide(req_id, {**decision, "answer": text, "question": text}):
-        ui.ok(f"Recorded '{verb}' for {req_id}.")
+        if "decline" == verb:
+            ui.ok(f"Declined. Nothing was sent to {who}." if stage == "outbound" else f"Declined the request from {who}.")
+        elif stage == "greet":
+            ui.ok(f"You and {who} are now friends. Type /chat {who.partition('#')[0]}")
     else:
         ui.warn(f"Request {req_id} has already expired.")
 

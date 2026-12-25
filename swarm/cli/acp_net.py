@@ -178,6 +178,10 @@ class NetDesk:
 
     async def _arrived(self, waiting: bool) -> None:
         """After (re)connecting: who is here, and what came while we were away."""
+        for address, log in self.log.items():
+            for entry in [m for m in log if m.get("sent") == "held"]:
+                if self._friends.is_friend(address) and self.node is not None and self.node.connected:
+                    self._say(address, entry)
         try:
             await self._look()
             for item in await self.node.fetch_inbox() if waiting else []:
@@ -351,8 +355,17 @@ class NetDesk:
         return address, entry
 
     async def do_say(self, p) -> None:
-        node = self._on()
+        if self.node is None or not self.node.reconnecting:
+            self._on()
         address, entry = self._mine(p, str(p.get("text") or "").strip(), "you")
+        if not self.node.connected:                 # goes out by itself once we are back
+            entry["sent"] = "held"
+            return
+        self._say(address, entry)
+
+    def _say(self, address: str, entry: dict[str, Any]) -> None:
+        node = self._on()
+        entry["sent"] = "sending"
 
         async def go():
             try:

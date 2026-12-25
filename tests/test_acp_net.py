@@ -331,3 +331,59 @@ def test_a_damaged_identity_is_named_and_kept(tmp_path):
         with pytest.raises(ValueError, match="identity is damaged") as err:
             Identity.load_or_create("omar", path)
         assert str(path) in str(err.value) and path.read_text() == text
+
+
+def test_a_lost_connection_reads_as_reconnecting_and_comes_back(net):
+    """It must not look signed out: the page would drop the open chat and ask to connect again."""
+    async def scenario(desk, walid):
+        relay = await Relay("127.0.0.1", 0).start()
+        port = relay.port
+        await desk("connect", handle="omar", relay=relay.url)
+        await until(lambda: desk.state["status"] == "online")
+        before = len(desk.sent)
+        await relay.close()
+        await until(lambda: len(desk.sent) > before)
+        assert {m["state"]["status"] for m in desk.sent[before:]} == {"connecting"}
+        again = await Relay("127.0.0.1", port).start()
+        try:
+            await until(lambda: desk.state["status"] == "online", 20)
+        finally:
+            await desk("disconnect")
+            await again.close()
+    net(scenario, connect=False)
+
+
+def test_a_message_written_while_reconnecting_goes_out_by_itself(net):
+    async def scenario(desk, walid):
+        relay = await Relay("127.0.0.1", 0).start()
+        port, hub = relay.port, Hub()
+        sara = SwaxNode(hub, Identity.generate("sara"), relay_url=relay.url, confirm=QueueConfirmHandler(hub, timeout=20),
+                        friends_path=walid.friends.path.with_name("sf.json"), audit_path=walid.friends.path.with_name("sa.jsonl"),
+                        loans_path=walid.friends.path.with_name("sl.json"))
+        got = []
+        hub.events.subscribe(lambda e: got.append(e.data["text"]) if e.kind == "net_note" else None)
+        hub.events.subscribe(lambda e: asyncio.get_running_loop().call_later(
+            0.1, sara.confirm.decide, e.data["req_id"], {"accepted": True}) if e.kind == "net_confirm_greet" else None)
+        await sara.connect()
+        await desk("connect", handle="omar", relay=relay.url)
+        await desk("greet", to=sara.identity.address)
+        await until(lambda: desk.state["friends"])
+        await relay.close()
+        await until(lambda: desk.state["status"] == "connecting")
+        for text in ("one", "two"):
+            await desk("say", to=sara.identity.address, text=text)
+        assert [m["sent"] for m in desk.state["friends"][0]["log"]] == ["held", "held"] and got == []
+        again = await Relay("127.0.0.1", port).start()
+        try:
+            async with asyncio.timeout(25):         # if omar is back before sara, the relay keeps them for her
+                while sorted(got) != ["one", "two"]:
+                    await asyncio.sleep(0.1)
+                    if sara.connected:
+                        got += [i["body"]["text"] for i in await sara.fetch_inbox() if i["kind"] == "note"]
+            await until(lambda: {m["sent"] for m in desk.state["friends"][0]["log"]} <= {"yes", "waiting"})
+        finally:
+            await desk("disconnect")
+            await sara.disconnect()
+            await hub.close()
+            await again.close()
+    net(scenario, connect=False)

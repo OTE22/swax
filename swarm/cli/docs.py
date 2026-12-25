@@ -491,7 +491,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("greet @handle [intro]", "Send a signed friend request (human-confirmed popup on receiver)."),
             ("friends / unfriend / block / unblock @handle", "List friends, remove one, or block a peer (blocked people can't ask, greet or send notes)."),
             ("note @friend <text>", "Send a friend an E2EE note. It waits on the relay for up to 24h if they are offline."),
-            ("send | draft | reply | approve | decline | accept-friend <id>", "Answer a waiting request. The first characters of the id are enough."),
+            ("send | draft | reply | approve | decline | accept-friend <id>", "Answer a waiting request. The first characters of the id are enough, and you can leave it out if only one is waiting (not for reply)."),
             ("ask @handle|?tags <question>", "Ask a peer (E2EE) or topic with 3-Gate Total Confirm."),
             ("council [--friends] [--no-verify] [--save] <question>", "Fan out to N peers (model-diverse) + PoPV cross-verification receipt."),
             ("verify-receipt <receipt.json>", "Cryptographically verify a PoPV receipt offline using Ed25519 keys."),

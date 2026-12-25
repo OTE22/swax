@@ -64,14 +64,14 @@ FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace"
 LOCAL_TOOLS = {
     "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
     "list_dir", "repo_map", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-    "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "web_search", "web_fetch", "run_tests",
+    "grep", "glob", "search_meaning", "git_status", "git_diff", "git_log", "http_request", "web_search", "web_fetch", "run_tests",
     "read_skill", "search_skills", "write_todos", "send_message", "list_peers", "task",
     "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent", "swarm_run", "merge_agent",
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 }
 EXPLORE_STREAK_TOOLS = {"grep", "glob", "list_dir", "repo_map", "file_info", "read_file"}
 PARALLEL_SAFE_TOOLS = frozenset({
-    "read_file", "grep", "glob", "list_dir", "file_info",
+    "read_file", "grep", "glob", "search_meaning", "list_dir", "file_info",
     "git_status", "git_diff", "git_log", "repo_map",
     "web_search", "web_fetch", "env_check",
     "read_skill", "search_skills", "list_peers",
@@ -771,7 +771,7 @@ class ContextEngineering(AbstractCapability[Any]):
         bash                                   in wrap_tool_execute: its own edits aren't stale, and
                                                files named in the command are tracked if new
         """
-        if isinstance(result, str) and result.startswith("Error"):
+        if name.startswith("computer_") or isinstance(result, str) and result.startswith("Error"):
             return
         if name in FILE_TOOLS:
             self.freshness.note(str(args.get(FILE_TOOLS[name], "")))

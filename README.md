@@ -65,10 +65,12 @@ uv tool install --editable .
 
 Both run as searchable inline pickers: type to filter, `↑/↓` to move, `Enter` to choose, `Esc` to cancel.
 
-- **`/model`** (alias `/models`): every curated model, every OpenRouter model (fetched live, cached 24h in `~/.swax/cache/`) and your installed Ollama models. Each row shows a **FREE/PAID** badge and whether its provider has a key. `Tab` switches between **All · Free · Paid · Connected**, and your recent models come first. You can also type any model id that isn't listed and press Enter. `/model free`, `/model paid` and `/model connected` open on that tab, `/model ultra` (any spec) switches directly, and `/model list` prints a table.
-- **`/connect`** (aliases `/login`, `/setup`, `/auth`, and `swax --setup` from the shell): pick a provider (**OpenRouter**, **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, **Ollama**, or **Custom OpenAI-compatible**). Paste its API key (the input is masked), then choose one of its models. For a provider that is already connected you can choose a model, replace the key, or remove the saved key.
-- If a model you choose has no key yet, swax asks for one first. On a fresh install, `swax` opens `/connect` automatically.
-- Keys are saved to `~/.swax/auth.json` (`0600`) and are never shown on screen. Your chosen model becomes the default in `~/.swax/config.json`, so `swax` works from every folder without a `.env` file.
+- **`/list`** (alias `/models`): the models of your providers as they list them themselves, every OpenRouter model, and those on this computer, with class (free, paid, plan, local), price, context and abilities as far as the provider says so. `Tab` switches between **All · Free · Paid · Plan · Local · Connected**. `/list free` or `/list groq` opens a part of it. You can also type a model id that isn't listed and press Enter.
+- **`/model`** shows the full name of the model in use and its provider. `/model openrouter/openai/gpt-4.1`, `/model local/qwen`, `/model ultra` or `/model default` switches.
+- **`/provider`** shows every provider and its status. `/provider connect` (also `/connect`, `/login`, `/setup`, `/auth`, and `swax --setup` from the shell) asks for the key, tests it, and lets you choose a model. `test`, `refresh`, `usage`, `disable`, `enable` and `disconnect` do what they say. A provider is shown as connected only after a real test.
+- Providers: OpenRouter, OpenAI, Anthropic, Google Gemini, Groq, Mistral, DeepSeek, Z.ai, OpenCode Zen and Go, NVIDIA NIM, Cerebras, Together, Fireworks, SiliconFlow, Ollama, LM Studio, vLLM, and any other server that talks like OpenAI.
+- If a model you choose has no key yet, swax asks for one first. On a fresh install, it asks at the start.
+- Keys are kept in the computer's own key store (Windows Credential Manager, Mac Keychain, Linux Secret Service), not in a file, and are never shown. Keys that an older swax wrote into `~/.swax/auth.json` are moved there. Your chosen model becomes the default in `~/.swax/config.json`, so `swax` works from every folder without a `.env` file.
 
 You can also use environment variables or `.env` files. Real environment variables win over both files, and keys from any of them override saved keys:
 1. the project's `.env`, the nearest one from the folder you run `swax` in, searching upward;
@@ -81,12 +83,15 @@ You can also use environment variables or `.env` files. Real environment variabl
 | `openai:<model>` | OpenAI | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
 | `ollama:<model>` | Local Ollama | `OLLAMA_BASE_URL` (default `http://localhost:11434`) |
 | `compat:<model>` | OpenAI-compatible | `BASE_URL` and `API_KEY` |
-| `anthropic:<model>`, `groq:<model>`, ... | Any Pydantic AI provider | Provider key + `uv add "pydantic-ai-slim[<provider>]"` |
+| `anthropic:`, `google:`, `groq:`, `mistral:`, `deepseek:`, `zai:`, `cerebras:`, `together:`, `fireworks:`, `siliconflow:`, `nvidia:` | The provider itself | Its key, for example `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY` |
+| `opencode:<model>`, `opencode-go:<model>` | OpenCode Zen, OpenCode Go | `OPENCODE_API_KEY` |
+| `lmstudio:<model>`, `vllm:<model>` | On this computer | `LMSTUDIO_BASE_URL`, `VLLM_BASE_URL` |
 | `test`, `test:<answer>` | Offline fake model | None |
 
 **Optional speed & search env vars:**
 - `FAST_MODEL=<spec>` (or `SWAX_AUTO_FAST=1`): automatically routes `explore` subagents and `/compact` summarization to a fast/mini model tier (e.g., `gpt-4.1` → `gpt-4.1-mini`, `claude-sonnet` → `claude-haiku-4-5`, `ultra` → `super-vl`).
 - `SWAX_SUBAGENT_MODEL=<spec>`: override model specifically for ephemeral subagents.
+- `SWAX_PROMPT_CACHE=5m` or `1h`: asks the provider to keep the prompt that long, where it offers a choice (Claude, some OpenAI and OpenRouter models). Unset, swax asks for nothing. Costs count the higher price of writing to a cache.
 - `INCLUDE_HOME_SKILLS=0`: load only project-local skills for an ultra-lean prompt.
 - `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`: auto-upgrades `web_search` from the built-in zero-key DuckDuckGo backend.
 
@@ -131,7 +136,18 @@ swarm/
     mcp_client.py              Resilient MCPManager (fault isolation, timeouts, reconnect, live add/remove/reload)
     subagent.py                Ephemeral `task(description, mode="explore"|"verify")` subagents (MAX_TURNS=12, 6x parallel reads)
     agents.py                  Coordinator tools (swarm_run, merge_agent, spawn_agent, message_agent, wait_for_agents) + send_message
+    computer.py                The Computer button of the VS Code extension: look, click, type, press, scroll and open in the user's
+                               apps, with a question for every new app and every risky step
+    computer_apps.py           The programs it never touches, and those it asks about at every step
+    screens.py                 How a step goes on every system: check the target again, type letter by letter, read back,
+                               give way to a user who types
+    windows_ui.py, mac_ui.py, linux_ui.py    What only that system can do (UI Automation, AXUIElement, AT-SPI)
     swarm_board.py             Shared thread-safe Swarm Blackboard & atomic task queue
+  meaning/                     Search by meaning (`/find`): text, code, chats, pictures, sound and video in one space
+    setup.py                   The optional download: Google's EmbeddingGemma 2 (Apache 2.0) and its own small Python environment
+    engine.py                  A program of its own on ONNX Runtime: prepares every kind of file, keeps an index per project
+    client.py                  Which files belong to a project, what the user added, and the tool `search_meaning`
+  voice/                       Speaking a message in the VS Code extension: a recorder and a speech model, both on this computer
   security/
     sandbox.py                 Zero-probe lazy startup + gVisor, microVM (Kata/Firecracker/Lima/Multipass/WSL2),
                                Docker, Bubblewrap, Seatbelt, Win32 Job
@@ -225,6 +241,13 @@ tests/                         25 offline test suites (198 tests)
 ### 3. Built-in Web Search & Fetch (`web_search`, `web_fetch`)
 - Zero-config `web_search` uses DuckDuckGo HTML out of the box and automatically upgrades to **Tavily**, **Brave**, or **Exa** when their API key is set in `.env`.
 - `web_fetch` strips HTML/scripts/styles to clean text, enforces `SSRFGuard` (blocks loopback, RFC-1918 private networks, and cloud metadata IPs), and routes output through indirect prompt-injection quarantine.
+
+### Search by Meaning (`/find`, `search_meaning`)
+- Optional: `/find setup` downloads Google's EmbeddingGemma 2 (about 600 MB; `/find setup E:\models` puts it on another drive). swax asks once at the first start. A download that was cut off goes on where it stopped.
+- `/find where is a lost connection opened again` searches code, texts, earlier chats, pictures, sound and video by what they are about, in any language; `/find @voice.m4a` looks for what a recording is about. Words and meaning are searched together, and the kind with the nearest result comes first.
+- The agent gets the tool `search_meaning` while the search is on. For exact names it keeps using `grep`.
+- Everything runs on this computer. Files that git ignores, keys and passwords are never read.
+- The first reading takes time and goes on in the background: on a laptop without a graphics card about half an hour for 160 code files, 6 seconds for a picture. After that a search takes a fraction of a second, and only changes are read.
 
 ### 4. Ephemeral Subagents (`task` & `/subagent`)
 - **Automatic delegation:** The lead LLM automatically delegates multi-file searches (`mode="explore"`, strictly read-only, 6× parallel reads) or noisy test suites (`mode="verify"`, adds sandboxed shell) to a throwaway subagent (`MAX_TURNS=12`, wall-clock timeout, report cap, inherited sandbox, permissions & guardrails) — aided by automatic `<live_context>` nudges at ≥ 45% context usage or ≥ 3 consecutive read/search steps.
@@ -364,7 +387,7 @@ tests/                         25 offline test suites (198 tests)
     }
   }
   ```
-- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker, chat history and an on/off button that hides personal data from the model ([what it hides](vscode/README.md#hide-personal-data-from-the-model)). Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.2.vsix`.
+- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker, chat history and an on/off button that hides personal data from the model ([what it hides](vscode/README.md#hide-personal-data-from-the-model)). Every command of the terminal works there too, run by the same code. Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.8.vsix`.
 - **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout synchronized via `EventBus` (monotonic `seq` + write lock) and `MessageBus` (per-session mailboxes + futures).
 
 ---

@@ -39,6 +39,14 @@ test('a question is answered once, and dropped ones are cancelled', () => {
   s.answer('p1', 'yes'); s.answer('p1', 'yes'); s.dropQuestions();
   assert.deepEqual(got, [{ outcome: { outcome: 'selected', optionId: 'yes' } }, { outcome: { outcome: 'cancelled' } }]);
 });
+test('a question about an app keeps the words swax chose for it', () => {
+  const s = new Session(root, () => {}), said = { tool: 'computer_click', question: 'Click “Send” in Mail?', note: 'swax asks before every step like this.', step: 'Click “Send” in Mail', danger: 'it can send something' };
+  s.ask({ toolCall: { toolCallId: 'c', title: 'Click “Send” in Mail' }, options: [], _meta: { swax: said } }, () => {});
+  const { tool, question, note, step, danger } = s.log[0];
+  assert.deepEqual({ tool, question, note, step, danger }, said);
+  s.ask({ toolCall: { toolCallId: 'd', title: 'bash: ls' }, options: [] }, () => {});
+  assert.deepEqual([s.log[1].question, s.log[1].note, s.log[1].step], ['', '', '']);
+});
 test('what was attached is recognised in a saved chat', () => {
   const blocks = promptBlocks('Why?', [{ uri: 'src/a.py:3-4', text: 'x\ny' }], ['C:\\s\\swax-images\\shot-1a2b3c.png']);
   const saved = blocks.map((b) => (b.type === 'text' ? b.text : `<file uri="${b.resource.uri}">\n${b.resource.text}\n</file>`)).join('\n\n');
@@ -48,7 +56,7 @@ test('what was attached is recognised in a saved chat', () => {
 test('small words', () => {
   assert.equal(titleOf('\n  Fix it \nnow'), 'Fix it'); assert.equal(titleOf('x'.repeat(90)).length, 60);
   assert.equal(relative(root, file), 'src/a.py'); assert.ok(relative(root, path.resolve('/other/b')).endsWith('/other/b'));
-  assert.equal(inEditorWords('Bad key. Set a new one with /connect.'), 'Bad key. Set up a new one.');
+  assert.equal(inEditorWords('Bad key. Set a new one with /provider connect.'), 'Bad key. Set up a new one.');
 });
 
 test('a waiting message is taken by its own id, once, wherever it is in the queue', () => {
@@ -64,4 +72,12 @@ test('a waiting message is taken by its own id, once, wherever it is in the queu
 test('messages handed back to the message box keep what was attached', () => {
   const file = { name: 'a.py:1', file: { uri: 'a.py:1', text: 'x' } }, image = { name: 'p.png', data: 'data:' };
   assert.deepEqual(draftOf([{ text: 'one', files: [file], images: [] }, { text: '', files: [], images: [image] }, { text: 'two' }]), { text: 'one\n\ntwo', files: [file], images: [image] });
+});
+
+test('the cache time counts from when the request left', () => {
+  const s = new Session(process.cwd(), () => {});
+  s.cached({ read: 10, write: 5, asked: '5m', began: 1000.5, seconds: 300 });
+  assert.equal(s.cache.until, 1300500);
+  s.cached({ read: 10, write: 0, asked: '', began: 1000.5, seconds: null });
+  assert.equal(s.cache.until, 0);
 });

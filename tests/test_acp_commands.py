@@ -1,0 +1,288 @@
+"""The terminal's /commands in an editor: `_swax/commands` and `_swax/command` over `swax --acp`."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import subprocess
+import time
+
+import pytest
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
+from rich.panel import Panel
+from rich.table import Table
+from test_acp_editor import SAY_OK, Client, model_of
+from test_acp_net import befriend, net, until  # noqa: F401  (net is a fixture)
+
+from swarm import checkpoints
+from swarm.cli import app
+from swarm.cli.acp_commands import MAX_OUTPUT, Screen
+from swarm.cli.docs import COMMAND_DOCS
+
+COLOURS = re.compile(r"\x1b\[[0-9;]*m|\x1b\]8;[^\x1b]*\x1b\\")
+
+
+@pytest.fixture(autouse=True)
+def here(tmp_path, monkeypatch):
+    home, work = tmp_path / "home", tmp_path / "work"
+    monkeypatch.setenv("SWAX_HOME", str(home))
+    monkeypatch.setattr(app, "runner", None, raising=False)
+    monkeypatch.setattr("swarm.context.skills.SKILL_ROOTS", [], raising=False)
+    work.mkdir()
+    (work / "app.py").write_text("x = 1\n")
+    git = lambda *a: subprocess.run(["git", "-C", str(work), "-c", "user.name=t", "-c", "user.email=t@example.com", *a], check=True, capture_output=True)
+    git("init", "-q", "-b", "main"), git("add", "."), git("commit", "-qm", "first")
+    return work
+
+
+class Editor(Client):
+    """Types commands and reads what they print."""
+
+    count = 0
+
+    async def type(self, line, columns=100, **more):
+        self.count += 1
+        self.last = f"c{self.count}"
+        r = await self.call("_swax/command", {"sessionId": self.sid, "id": self.last, "text": line, "columns": columns, **more})
+        assert "result" in r, r
+        self.said = r["result"]
+        return self.out(self.last)
+
+    def out(self, id):
+        return COLOURS.sub("", "".join(e.get("text") or "" for e in self.swax_events("command") if e["id"] == id))
+
+
+def editor(scenario, work, model=None, mode="default"):
+    async def main():
+        async with Editor(work, model or model_of(), mode=mode) as c:
+            await c.new()
+            await scenario(c)
+    asyncio.run(asyncio.wait_for(main(), 60))
+
+
+def test_the_editor_gets_every_command_of_the_terminal(here):
+    async def go(c):
+        listed = {x["name"]: x for x in (await c.call("_swax/commands"))["result"]["commands"]}
+        assert set(listed) == set(COMMAND_DOCS)
+        assert all(x["about"] and x["usage"].startswith(name) for name, x in listed.items())
+        assert listed["/to"]["needs"] and not listed["/status"]["needs"]
+    editor(go, here)
+
+
+def test_commands_print_what_the_terminal_prints_with_its_colours(here):
+    async def go(c):
+        assert "Session Status" in await c.type("/status")
+        assert "\x1b[" in "".join(e.get("text") or "" for e in c.swax_events("command"))
+        assert "Did you mean /status" in await c.type("/statsu")
+        assert "Usage" in await c.type("/tools --describe")
+        (here / "app.py").write_text("x = 2\n")
+        assert "+x = 2" in await c.type("/diff")
+        await c.type("/permissions plan")
+        assert c.said["modes"]["currentModeId"] == "plan"
+    editor(go, here)
+
+
+def test_a_narrow_chat_gets_no_line_that_is_too_long(here):
+    async def go(c):
+        for line in ("/status", "/tools", "/doctor", "/cost", "/context", "/permissions", "/guardrails", "/agents", "/sessions", "/mcp"):
+            out = await c.type(line, columns=36)
+            assert out.strip(), line
+            assert max(map(len, out.splitlines())) <= 36, (line, out)
+            assert "…" not in out or line in ("/sessions",), (line, out)
+    editor(go, here)
+
+
+def test_frames_are_left_out_and_wide_tables_are_stacked_only_when_narrow():
+    def table():
+        t = Table("name", "state", "note")
+        t.add_row("[b]one[/]", "", "a [literal \\[x]] note")
+        return Panel(t, title="[b]Title[/]")
+
+    class Server:
+        def _notify_swax(self, chat, kind, **data):
+            self.got = data.get("text")
+    server = Server()
+    for width, expect in ((36, "Title\none\n  note: a note"), (100, None)):
+        screen = Screen(server, "s", "c", width)  # type: ignore[arg-type]
+        screen.console.print(table())
+        screen.flush()
+        lines = [x.rstrip() for x in COLOURS.sub("", server.got).splitlines()]
+        assert "Title" in lines[0] and "╭" not in server.got
+        if expect:
+            assert lines[1] == "one" and lines[2].startswith("  note: a") and "state" not in server.got
+        else:
+            assert "state" in server.got
+
+
+def test_too_much_output_is_cut_once():
+    sent = []
+    server = type("S", (), {"_notify_swax": lambda self, chat, kind, **d: sent.append(d["text"])})()
+    screen = Screen(server, "s", "c", 80)  # type: ignore[arg-type]
+    for _ in range(3):
+        screen.write("x" * MAX_OUTPUT), screen.flush()
+    assert len(sent) == 2 and "not shown" in sent[1]
+
+
+def test_a_command_that_needs_the_model_comes_back_as_the_next_turn(here):
+    async def go(c):
+        await c.type("/plan add a test")
+        assert "add a test" in c.said["prompt"] and c.said["modes"]["currentModeId"] == "plan"
+        await c.type("/plan")
+        assert "prompt" not in c.said and c.said["modes"]["currentModeId"] == "default"
+        await c.type("/followup go on")
+        assert c.said["prompt"] == "go on"
+    editor(go, here)
+
+
+def test_while_swax_works_notes_reach_it_and_the_rest_waits(here):
+    gate = None
+
+    async def go(c):
+        nonlocal gate
+        turn = asyncio.create_task(c.srv.handle_message(
+            {"id": 900, "method": "session/prompt", "params": {"sessionId": c.sid, "prompt": [{"type": "text", "text": "go"}]}}))
+        await until(lambda: c.srv.chats[c.sid].desk.busy)
+        assert "queued" in await c.type("/btw use tabs")
+        assert "queued" in await c.type("/followup then test")
+        pending = await c.type("/pending")
+        assert "use tabs" in pending and "then test" in pending
+        for line in ("/resume latest", "/rewind latest"):
+            assert "while the agent works" in (await c.type(line)).replace("\n", " "), line
+        gate.set()
+        await turn
+
+    async def main():
+        nonlocal gate
+        gate = asyncio.Event()
+        async with Editor(here, model_of(SAY_OK, SAY_OK, SAY_OK, gate=gate), mode="default") as c:
+            await c.new()
+            await go(c)
+    asyncio.run(asyncio.wait_for(main(), 60))
+
+
+def test_rewind_puts_files_and_chat_back_and_shows_the_chat_again(here):
+    async def go(c):
+        await c.ask("first question")
+        await c.type("/rewind save before")
+        (here / "app.py").write_text("x = 'broken'\n")
+        await c.ask("second question")
+        before = len(c.wire.messages)
+        assert "Rewound" in await c.type("/rewind before")
+        assert (here / "app.py").read_text() == "x = 1\n"
+        again = [m["params"]["update"]["content"]["text"] for m in c.wire.messages[before:]
+                 if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "user_message_chunk"]
+        assert again == ["first question"]
+        kinds = [m["params"]["kind"] for m in c.wire.messages[before:] if m.get("method") == "_swax/event"]
+        assert kinds.index("replay") < kinds.index("replayed")
+    editor(go, here, model_of(SAY_OK, SAY_OK))
+
+
+def test_resume_tells_the_editor_which_chat_to_open(here):
+    async def go(c):
+        await c.ask("hello")
+        await c.type("/sessions save mine")
+        await c.type("/resume latest")
+        assert c.said["open"] == c.sid
+        await c.type("/resume nope")
+        assert not c.said.get("open")
+        assert "open" in (await c.type(f"/sessions delete {c.sid}")).lower()
+    editor(go, here, model_of(SAY_OK))
+
+
+def test_two_chats_do_not_see_each_others_output(here):
+    async def go(c):
+        first = c.sid
+        await c.new()
+        second = c.sid
+        assert first != second
+        both = [c.srv.chats[i].desk.do(i, "/status", 100, []) for i in (first, second)]
+        await asyncio.gather(*both)
+        for mine, other in ((first, second), (second, first)):
+            assert mine in c.out(mine) and other not in c.out(mine)
+    editor(go, here)
+
+
+def test_two_commands_at_once_keep_their_own_answers(here, monkeypatch):
+    def slow(arg):
+        time.sleep(0.5)
+        app.ui.info("done")
+
+    async def go(c):
+        monkeypatch.setitem(app.COMMANDS, "/docker", (slow, *app.COMMANDS["/docker"][1:]))
+        desk = c.srv.chats[c.sid].desk
+        first = asyncio.create_task(desk.do("a", "/docker", 80, []))
+        await asyncio.sleep(0.1)
+        assert await desk.do("b", "/followup go on", 80, []) == {"prompt": "go on"}
+        assert await first == {} and "done" in c.out("a") and "done" not in c.out("b")
+    editor(go, here)
+
+
+def test_a_helper_works_in_its_own_block(here):
+    async def stream(messages, info):
+        yield "All good."
+
+    async def go(c):
+        assert "ready" in await c.type("/spawn bob")
+        await c.type("/to bob say hi")
+        helper = await until(lambda: next((e["id"] for e in c.swax_events("helper") if e["name"] == "bob"), None))
+        await until(lambda: "All good." in c.out(helper))
+        assert c.sid not in c.out(helper)
+        assert "bob" in await c.type("/agents")
+        await c.type("/close bob")
+        assert "bob" not in c.srv.hub.sessions
+    editor(go, here, FunctionModel(stream_function=stream))
+
+
+def test_a_merge_that_cannot_happen_leaves_the_helper_alone(here):
+    async def go(c):
+        await c.type("/spawn ann --worktree")
+        (here / "app.py").write_text("x = 3\n")
+        assert "uncommitted" in await c.type("/merge ann")
+        assert "ann" in c.srv.hub.sessions
+        (here / "app.py").write_text("x = 1\n")
+        (here / ".agent" / "worktrees" / "ann" / "new.py").write_text("y = 1\n")
+        assert "Merged 1 commit" in await c.type("/merge ann")
+        assert (here / "new.py").exists()
+    editor(go, here)
+
+
+def test_a_command_can_be_stopped(here, monkeypatch):
+    async def go(c):
+        slow = asyncio.create_task(c.type("/subagent look"))
+        await until(lambda: c.srv.chats[c.sid].desk._running)
+        await c.srv.handle_message({"id": 901, "method": "_swax/command", "params": {"sessionId": c.sid, "stop": "c1"}})
+        await asyncio.wait_for(slow, 10)
+        assert not c.srv.chats[c.sid].desk._running
+
+    async def main():
+        async with Editor(here, model_of(SAY_OK, gate=asyncio.Event()), mode="default") as c:
+            await c.new()
+            await go(c)
+    asyncio.run(asyncio.wait_for(main(), 60))
+
+
+def test_the_network_commands_use_the_editors_own_connection(net, tmp_path):  # noqa: F811
+    async def go(desk, walid):
+        c = desk.c
+        c.folder = tmp_path / "work"
+        await c.new()
+        run = Editor.type.__get__(c), Editor.out.__get__(c)
+        c.count, c.out = 0, run[1]
+        assert "omar" in await run[0]("/net status")
+        address = await befriend(desk, walid)
+        await run[0]("/chat @walid")
+        assert c.said["page"] == address
+        await run[0]("/chat @walid hello there")
+        await until(lambda: any(m["text"] == "hello there" for m in desk.state["friends"][0]["log"]))
+        assert "not your friend" in (await run[0]("/chat @nobody")).replace("\n", " ") or not c.said.get("page")
+        await run[0]("/net off")
+        await until(lambda: desk.state["status"] == "off")
+    net(go)
+
+
+def test_checkpoints_of_one_second_stay_in_order_and_have_names_of_one_line(here, monkeypatch):
+    cp = checkpoints.CheckpointManager(here)
+    made = [cp.create(label=f"number {n}\nsecond line") for n in range(3)]
+    assert [r.cp_id for r in cp.list()] == [r.cp_id for r in reversed(made)]
+    assert made[0].label == "number 0 second line"

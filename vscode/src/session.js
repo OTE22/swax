@@ -16,15 +16,24 @@ class Session {
     this.modes = []; this.mode = 'default'; this.models = []; this.model = '';
     this.usage = { used: 0, size: 0, input: 0, output: 0, thinking: 0, cached: 0, cost: 0 };
     this.masked = 0;                      // how many values data masking has hidden from the model
+    this.cache = null;                    // what the provider said about its prompt cache, with the last answer
     this.nextKey = 1;
   }
 
   add(event) {
     const now = Date.now(), last = this.log[this.log.length - 1];
-    const joins = last && last.k === event.k && (event.k === 'text' || event.k === 'think' || (event.k === 'out' && last.id === event.id));
+    const joins = last && last.k === event.k && (event.k === 'text' || event.k === 'think' || ((event.k === 'out' || event.k === 'cmdout') && last.id === event.id));
     if (joins && last.d.length < MAX_TEXT * 4) { last.d += event.d; last.end = now; } else this.log.push({ ...event, t: now, end: now });
     this.emit({ ...event, t: now });
   }
+
+  /** The conversation is another one now (/rewind): swax sends it again. The command that did it stays below it. */
+  replay() {
+    const at = this.log.map((e) => e.k).lastIndexOf('cmd');
+    this.kept = at < 0 ? [] : this.log.slice(at).filter((e) => e.k.startsWith('cmd'));
+    this.log = []; this.changes.clear(); this.loading = true;
+  }
+  replayed() { this.loading = false; this.log.push(...this.kept.splice(0)); }
 
   /** A message for later: swax gets it when it is done, unless the user steers, edits or deletes it first. */
   enqueue(message) { this.queue.push({ ...message, id: this.nextKey++ }); }
@@ -39,6 +48,9 @@ class Session {
     if (result.modes) { this.modes = result.modes.availableModes; this.mode = result.modes.currentModeId; }
     if (result.models) { this.models = result.models.availableModels; this.model = result.models.currentModelId; }
   }
+
+  /** After each answer of the model. The time counts from when the request left. */
+  cached(c) { this.cache = { read: c.read, write: c.write, asked: c.asked, until: c.seconds ? Math.round((c.began + c.seconds) * 1000) : 0 }; }
 
   update(u) {
     const text = (u.content && u.content.text) || '';
@@ -64,6 +76,7 @@ class Session {
       case 'usage_update': {
         if (u.size) { this.usage.used = u.used; this.usage.size = u.size; }
         if (u.cost) this.usage.cost = u.cost.amount;
+        if (this._swax(u).price_unknown) this.usage.unpriced = true;
         const all = this._swax(u).session_usage;
         if (all) Object.assign(this.usage, { input: all.input_tokens, output: all.output_tokens, thinking: all.reasoning_tokens, cached: all.cached_tokens });
         return undefined;
@@ -107,6 +120,7 @@ class Session {
     this.add({
       k: 'ask', key, id: call.toolCallId, title: call.title || '', kind: call.kind || 'other', tool: meta.tool || '',
       input: call.rawInput || {}, danger: meta.danger || '', outside: Boolean(meta.outside), rule: meta.rule || '', reason: meta.reason || '',
+      question: meta.question || '', note: meta.note || '', step: meta.step || '',
       options: (params.options || []).map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })), ...this._content(call.content),
     });
   }

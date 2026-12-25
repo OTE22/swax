@@ -27,6 +27,10 @@ SESSION = "main"
 
 
 class Runner:
+    name = SESSION                                        # the session the person talks to
+    screen = True                                         # a terminal; an editor's chat draws for itself
+    waiting: tuple[str, ...] = ()                         # messages an editor keeps back until the turn is over
+
     def __init__(self, model: str, swarm: bool = False, *, sandbox_mode: str = "auto",
                  permission_mode: str = "default", guardrail_profile: str = "standard"):
         from swarm import paths as _paths
@@ -43,7 +47,7 @@ class Runner:
         self.verbose = False
         self.totals = {
             "prompt": 0, "completion": 0, "reasoning": 0, "cached": 0, "calls": 0,
-            "cost_usd": 0.0, "cache_saved_usd": 0.0,
+            "cost_usd": 0.0, "cache_saved_usd": 0.0, "unpriced": 0,
         }
         self._calls: dict[str, tuple[int, int]] = {}      # tool_call_id -> (index, total) of this step
         self._tool: tuple[str, int, int, float] | None = None
@@ -69,10 +73,10 @@ class Runner:
             prompter=DesktopPermissionPrompter(self.hub, allow_gui=ui.INTERACTIVE),
         )
         self.guardrails = GuardrailEngine(profile=guardrail_profile, root=Path.cwd())  # type: ignore[arg-type]
-        self.recorder = ReplayRecorder(self.hub, session_name=SESSION)
+        self.recorder = ReplayRecorder(self.hub, session_name=self.name)
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
         self.session = self.call(self.hub.spawn(
-            SESSION, model, coordinator=swarm, sandbox=self.sandbox,
+            self.name, model, coordinator=swarm, sandbox=self.sandbox,
             permissions=self.permissions, guardrails=self.guardrails))
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
@@ -87,13 +91,17 @@ class Runner:
         """Run a coroutine on the agent loop and wait for its result."""
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
+    def team(self) -> list:
+        """This session and its helpers, itself first."""
+        return list(self.hub.sessions.values())
+
     @property
     def busy(self) -> bool:
         return self._future is not None and not self._future.done()
 
     def send(self, kind: str, text: str = "", timeout: float | None = 30):
         """A command to the session through the message bus; waits for its result."""
-        return self.hub.send(SESSION, kind, text).result(timeout)
+        return self.hub.send(self.name, kind, text).result(timeout)
 
     def start(self, prompt: str) -> None:
         """Run a turn in the background; the input line stays open."""
@@ -101,7 +109,7 @@ class Runner:
             self.checkpoints.create(self.harness, label=prompt[:60])
         except Exception:
             pass
-        self._future = self.hub.send(SESSION, "prompt", prompt)
+        self._future = self.hub.send(self.name, "prompt", prompt)
 
     def run(self, prompt: str) -> None:
         """Run a turn and wait for it (piped input)."""
@@ -149,7 +157,7 @@ class Runner:
         from swarm.cli.web import WebCockpit
         if self.web_cockpit is not None:
             return self.web_cockpit.url
-        wc = WebCockpit(self.hub, host=host, port=port, sandbox=self.sandbox, permissions=self.permissions)
+        wc = WebCockpit(self.hub, host=host, port=port, sandbox=self.sandbox, permissions=self.permissions, main=self.name)
         self.call(wc.start(), timeout=10)
         self.web_cockpit = wc
         return wc.url
@@ -169,7 +177,7 @@ class Runner:
         client, ping = OpikClient.auto_detect(url)
         if not ping.get("ok"):
             return ping
-        tracer = OpikTracer(self.hub, client, session_name=SESSION)
+        tracer = OpikTracer(self.hub, client, session_name=self.name)
         tracer.start()
         self.opik_tracer = tracer
         return {**ping, "tracing": True}
@@ -186,7 +194,7 @@ class Runner:
     def spawn(self, name: str, model: str | None = None, worktree: bool = False):
         root = self.session.workspace.root
         return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
-                                        parent=SESSION, sandbox=self.sandbox,
+                                        parent=self.name, sandbox=self.sandbox,
                                         permissions=self.permissions), timeout=120)
 
     def send_to(self, name: str, kind: str, text: str = ""):
@@ -198,7 +206,7 @@ class Runner:
                   auto_close: bool = True, timeout_seconds: int = 600) -> list[dict]:
         return self.call(
             self.hub.run_swarm(
-                tasks, parent=SESSION, default_model=model or self.harness.model,
+                tasks, parent=self.name, default_model=model or self.harness.model,
                 worktree=worktree, auto_close=auto_close, timeout_seconds=timeout_seconds,
             ),
             timeout=timeout_seconds + 30,
@@ -211,11 +219,14 @@ class Runner:
     def merge_agent(self, name: str, *, squash: bool = False, cleanup: bool = True,
                     commit_message: str = "") -> dict:
         from swarm.hub import merge_worktree
-        if name in self.hub.sessions and name != SESSION:
-            self.send_to(name, "close")
+
+        def close() -> None:
+            if name in self.hub.sessions and name != self.name:
+                self.send_to(name, "close")
+
         return merge_worktree(
             self.session.workspace.root, name,
-            squash=squash, cleanup=cleanup, commit_message=commit_message,
+            squash=squash, cleanup=cleanup, commit_message=commit_message, ready=close,
         )
 
     # --------------------------------------------------------- Swax Network
@@ -321,7 +332,7 @@ class Runner:
 
         async def go():
             details: dict = {}
-            said = await self.hub.network.ask(from_session=SESSION, to=to, question=question, timeout=900.0,
+            said = await self.hub.network.ask(from_session=self.name, to=to, question=question, timeout=900.0,
                                               confirmed=True, details=details)
             return details if "answer" in details else {**details, "error": said}
         return asyncio.run_coroutine_threadsafe(go(), self.loop)
@@ -404,7 +415,7 @@ class Runner:
             raise ConnectionError(self._net_offline())
         return asyncio.run_coroutine_threadsafe(
             # People read, draft and review before they answer, so wait longer than an agent would.
-            self.hub.network.ask(from_session=SESSION, to=to, question=question, tags=tags, timeout=900.0), self.loop)
+            self.hub.network.ask(from_session=self.name, to=to, question=question, tags=tags, timeout=900.0), self.loop)
 
     # ------------------------------------------------------------- /borrow
 
@@ -557,7 +568,7 @@ class Runner:
             except Exception as exc:
                 ui.warn(f"(display error in {event.kind}: {exc})")
             return
-        if event.session != SESSION:
+        if event.session != self.name:
             try:
                 self._on_helper(event)
             except Exception as exc:
@@ -780,42 +791,37 @@ class Runner:
     def _on_subagent_tool(self, d):
         ui.show_agent_line(d["id"], "·", ui.tool_summary(d["tool"], d["args"]), dim=True)
 
-    def _on_subagent_done(self, d):
-        from swarm.costs import estimate_cost
+    def count(self, u, model: str) -> None:
+        """Add what a turn or a subagent used to the totals of this session."""
+        from swarm.costs import estimate_cost, pricing_for
 
-        u = d.get("usage")
-        if u is not None:
-            inp = getattr(u, "input_tokens", 0) or 0
-            out = getattr(u, "output_tokens", 0) or 0
-            cached = getattr(u, "cache_read_tokens", 0) or 0
-            self.totals["prompt"] += inp
-            self.totals["completion"] += out
-            self.totals["reasoning"] += getattr(u, "output_reasoning_tokens", 0) or 0
-            self.totals["cached"] += cached
-            self.totals["calls"] += getattr(u, "requests", 0) or 0
-            cost, saved = estimate_cost(d.get("model", ""), input_tokens=inp, output_tokens=out, cached_tokens=cached)
-            self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
-            self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
+        def of(name: str) -> int:
+            return getattr(u, name, 0) or 0
+        self.totals["prompt"] += of("input_tokens")
+        self.totals["completion"] += of("output_tokens")
+        self.totals["reasoning"] += of("output_reasoning_tokens")
+        self.totals["cached"] += of("cache_read_tokens")
+        self.totals["calls"] += of("requests")
+        cost, saved = estimate_cost(model, input_tokens=of("input_tokens"), output_tokens=of("output_tokens"),
+                                    cached_tokens=of("cache_read_tokens"), cache_write_tokens=of("cache_write_tokens"),
+                                    cache_write_1h_tokens=of("cache_write_1h_tokens"))
+        self.totals["unpriced"] += of("requests") if pricing_for(model) is None else 0
+        self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
+        self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
+
+    def _on_subagent_done(self, d):
+        if d.get("usage") is not None:
+            self.count(d["usage"], d.get("model", ""))
         state = "partial" if d.get("partial") else ("stopped" if d.get("cancelled") else "done")
         ui.show_agent_line(d["id"], "✓" if state == "done" else "!",
                            f"{state} · {d['steps']} step{'s' if d['steps'] != 1 else ''} · {d['seconds']:.1f}s",
                            dim=True)
 
     def _on_done(self, d):
-        from swarm.costs import estimate_cost
-
         u = d["usage"]
         turn = {"prompt": u.input_tokens, "completion": u.output_tokens,
                 "reasoning": u.output_reasoning_tokens or 0}
-        self.totals["prompt"] += u.input_tokens
-        self.totals["completion"] += u.output_tokens
-        self.totals["reasoning"] += u.output_reasoning_tokens or 0
-        self.totals["cached"] += u.cache_read_tokens or 0
-        self.totals["calls"] += u.requests
-        cost, saved = estimate_cost(d.get("model", ""), input_tokens=u.input_tokens,
-                                    output_tokens=u.output_tokens, cached_tokens=u.cache_read_tokens or 0)
-        self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
-        self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
+        self.count(u, d.get("model", ""))
         if self.harness.history:
             try:
                 self.save_session()

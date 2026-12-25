@@ -26,8 +26,8 @@ DATA_ENDINGS = {"", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", 
 
 
 class ProjectView:
-    def __init__(self, root: str | Path):
-        self.root = Path(root).resolve()
+    def __init__(self, root: str | Path, max_bytes: int = MAX_BYTES):
+        self.root, self.max_bytes = Path(root).resolve(), max_bytes
         home = Path.home().resolve()
         if self.root == home or self.root in home.parents:
             raise ValueError(f"{self.root} is not a project folder, so it can't be opened for a friend's question.")
@@ -44,7 +44,7 @@ class ProjectView:
         path = self.root / name
         try:                                    # a link may lead out of the project, or to a file that is hidden here
             real = path.resolve(strict=True)
-            if not real.is_relative_to(self.root) or not real.is_file() or real.stat().st_size > MAX_BYTES:
+            if not real.is_relative_to(self.root) or not real.is_file() or real.stat().st_size > self.max_bytes:
                 return False
             inside = real.relative_to(self.root).as_posix()
             return inside == Path(name).as_posix() or (not path.is_symlink() and inside.lower() == name.lower())

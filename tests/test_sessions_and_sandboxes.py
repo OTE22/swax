@@ -377,3 +377,17 @@ def test_headless_session_ops(tmp_path):
     assert rep["rs"]["ok"] and rep["rs"]["result"]["turns"] == 1
     assert rep["rm"]["ok"]
     assert rep["ls2"]["ok"] and rep["ls2"]["result"] == []
+
+
+def test_the_title_of_a_chat_that_starts_with_attachments():
+    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
+
+    from swarm.sessions import _first_user_title, user_text
+    image, file, shot = BinaryContent(b"\x89PNG", media_type="image/png"), '<file uri="c:\\a\\letter.txt">\nDear team\n</file>', '@"C:\\s\\swax-images\\shot-1a.png"'
+
+    def title(*content):
+        return _first_user_title([ModelRequest(parts=[UserPromptPart(content[0] if len(content) == 1 else list(content))])])
+    assert title(f"{file}\n\nWhat do they want?\n\n{shot}", image) == "What do they want?"
+    assert title(f"{file}\n\n{shot}", image) == "letter.txt, shot-1a.png"
+    assert title('Explain @"my notes.md"') == 'Explain @"my notes.md"'
+    assert user_text(["a", image, "b"]) == "a\nb" and "PNG" not in user_text(["a", image])

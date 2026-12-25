@@ -261,7 +261,7 @@
     if (m.t === 'net') { const was = state && state.status; state = m.state; if (was !== state.status) { shown = ''; if (state.status !== 'online') invite = null; } draw(); }
     else if (m.t === 'netDone') { const done = waiting.get(m.call); waiting.delete(m.call); if (done) done(m); }
     else if (m.t === 'netNote') { if (open) say(m.text, m.bad); }
-    else if (m.t === 'show' && m.what === 'network') show();
+    else if (m.t === 'show' && m.what === 'network') { show(); if (m.friend) go('talk', m.friend); }
     else if (m.t === 'show' && open) close();
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { drawn = ''; draw(); } });

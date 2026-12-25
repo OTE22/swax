@@ -96,3 +96,16 @@ test('a big file with changes all over it is compared quickly', () => {
   const t = used(), rows = L.diffLines(a.join('\n'), b.join('\n'));
   assert.deepEqual([side(rows, '+').length, side(rows, '-').length], [6000, 6000]); assert.ok(used() - t < 500, `${used() - t} ms`);
 });
+
+test('the cache clock shows only a time the provider confirmed', () => {
+  const now = 1e12, at = (s, more) => L.cacheView({ read: 0, write: 2000, asked: '5m', until: now + s * 1000, ...more }, '5m', now);
+  assert.equal(at(300).clock, '5:00');
+  assert.equal(at(3600).clock, '60:00');
+  assert.deepEqual([at(9.2).clock, at(9.2).low, at(61).low], ['0:10', true, false]);
+  assert.equal(at(-1).clock, ''); assert.match(at(-1).say, /time is over/);
+  const own = L.cacheView({ read: 900, write: 0, asked: '', until: 0 }, '', now);
+  assert.equal(own.clock, ''); assert.match(own.say, /does not say how long/);
+  assert.match(L.cacheView({ read: 0, write: 0, asked: '1h', until: 0 }, '1h', now).say, /did not keep/);
+  assert.match(L.cacheView(null, '1h', now).say, /starts with the next answer/);
+  assert.equal(L.cacheView(null, '', now).say, '');
+});

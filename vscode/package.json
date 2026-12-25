@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.2",
+  "version": "0.1.9",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -32,7 +32,11 @@
       { "command": "swax.stop", "category": "swax", "title": "Stop" },
       { "command": "swax.model", "category": "swax", "title": "Choose Model" },
       { "command": "swax.mask", "category": "swax", "title": "Turn Data Masking On or Off" },
-      { "command": "swax.setup", "category": "swax", "title": "Set Up API Key" },
+      { "command": "swax.computer", "category": "swax", "title": "Turn Computer Use On or Off" },
+      { "command": "swax.add", "category": "swax", "title": "Add Files, Pictures, Voice or Video to the Chat" },
+      { "command": "swax.find", "category": "swax", "title": "Search by Meaning" },
+      { "command": "swax.voice", "category": "swax", "title": "Speak a Message, or Stop Speaking" },
+      { "command": "swax.setup", "category": "swax", "title": "Model Providers and API Keys" },
       { "command": "swax.restart", "category": "swax", "title": "Restart" }
     ],
     "keybindings": [{ "command": "swax.open", "key": "alt+shift+s" }],
@@ -72,6 +76,16 @@
         "swax.maskWords": {
           "type": "array", "items": { "type": "string" }, "default": [], "scope": "application",
           "description": "Names and other words to hide from the model as well while data masking is on, such as people, customers or project names."
+        },
+        "swax.promptCache": {
+          "type": "string", "enum": ["automatic", "5m", "1h"], "default": "automatic", "scope": "application",
+          "enumItemLabels": ["Automatic", "5 minutes", "1 hour"],
+          "enumDescriptions": ["swax asks for nothing. Some providers keep a cache by themselves", "Putting text in costs a bit more, reading it again much less. Good while you work", "Putting text in costs about twice as much. Good when you take breaks between messages"],
+          "description": "How long the model's provider is asked to keep what the model has read, so that the next message costs less. Works with providers that offer it, such as Anthropic. The clock below the message box counts down."
+        },
+        "swax.voiceLanguage": {
+          "type": "string", "default": "", "pattern": "^([a-z]{2,3})?$", "scope": "application",
+          "markdownDescription": "The language you speak to the microphone button, such as `ar` or `en`. Empty: it is recognized by itself, which works less well for very short messages."
         },
         "swax.attachSelection": {
           "type": "boolean", "default": true,

@@ -51,7 +51,8 @@ class Network {
     if (await vscode.window.showInformationMessage(text, 'Open Network')) await this.open();
   }
 
-  async open() { await this.host.show(); this.host.post({ t: 'show', what: 'network' }); }
+  /** `friend`: the address of the one to talk to. */
+  async open(friend = '') { await this.host.show(); this.host.post({ t: 'show', what: 'network', friend }); }
 
   /** What the user did. `reply` answers only the panel they did it in. */
   async act({ t, call, ...m }, reply) {

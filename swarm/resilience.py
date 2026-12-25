@@ -69,9 +69,9 @@ def explain(exc: BaseException) -> str:
     code = getattr(exc, "status_code", None)
     name = getattr(exc, "model_name", "") or "The model"
     if code == 401:
-        return "The provider refused your API key. Set a new one with /connect."
+        return "The provider refused your API key. Set a new one with /provider connect."
     if isinstance(exc, ModelQuotaExceededError) or code == 402:
-        return "Your account has no credit left for this model. Choose a free one with /model free."
+        return "Your account has no credit left for this model. Choose a free one with /list free."
     if code == 429:
         wait = seconds_until_reset(exc)
         if wait and wait > MAX_WAIT:

@@ -508,7 +508,7 @@ class GuardrailEngine:
             sig = hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:16]
             repeats = sum(1 for prev in self._recent_calls if prev == sig)
             self._recent_calls.append(sig)
-            if repeats >= cfg.doom_loop_threshold:
+            if repeats >= (max(8, cfg.doom_loop_threshold) if tool.startswith("computer_") else cfg.doom_loop_threshold):   # the same scroll, again and again, is normal
                 self.violation_count += 1
                 reason = (f"doom-loop breaker: `{tool}` called identically {repeats + 1} times in a row. "
                           "Stop repeating the same call and try a different approach or ask the user.")

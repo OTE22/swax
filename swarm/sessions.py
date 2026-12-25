@@ -71,11 +71,25 @@ def new_session_id(label: str = "") -> str:
     return f"{stamp}-{uuid.uuid4().hex[:6]}"
 
 
+def user_text(content: object) -> str:
+    """The words of a user's message. One with pictures is a list of words and picture data."""
+    if isinstance(content, str):
+        return content
+    return "\n".join(c for c in content if isinstance(c, str)) if isinstance(content, (list, tuple)) else str(content)
+
+
+def _without_attachments(text: str) -> str:
+    """For a title: what the user wrote, or else the names of what they attached."""
+    names = [re.split(r"[\\/]", n)[-1] for n in re.findall(r'<file uri="([^"]*)">|@"[^"\n]*?([^"\\/\n]+)"', text) for n in n if n]
+    words = re.sub(r'<file uri="[^"]*">\n.*?\n</file>|@"[^"\n]*[\\/]swax-images[\\/][^"\n]+"', "", text, flags=re.S).strip()
+    return words or ", ".join(names)
+
+
 def _first_user_title(messages: list[ModelMessage]) -> str:
     for msg in messages:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
-                text = part.content if isinstance(part.content, str) else str(part.content)
+                text = _without_attachments(user_text(part.content))
                 first = " ".join(text.strip().splitlines()[:1]).strip()
                 if first:
                     return first[:80]

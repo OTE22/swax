@@ -174,7 +174,9 @@ class WebCockpit:
         port: int = DEFAULT_WEB_PORT,
         sandbox: Any = None,
         permissions: Any = None,
+        main: str = "main",
     ):
+        self.main = main                        # the session this page calls "main"
         self.hub = hub
         self.host = host
         self.port = port
@@ -192,6 +194,8 @@ class WebCockpit:
 
     def _on_event(self, event) -> None:
         payload = _plain(event.to_dict())
+        if payload.get("session") == self.main:
+            payload["session"] = "main"
         self._recent.append(payload)
         data = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         loop = self._loop
@@ -206,7 +210,7 @@ class WebCockpit:
     def state_snapshot(self) -> dict[str, Any]:
         sessions = [
             {
-                "name": s.name,
+                "name": "main" if s.name == self.main else s.name,
                 "model": s.harness.model_name,
                 "root": str(s.workspace.root),
                 "busy": s.busy,
@@ -367,12 +371,14 @@ class WebCockpit:
             to = str(body.get("to") or "main")
             kind = str(body.get("kind") or "prompt")
             text = str(body.get("text") or "")
-            self.hub.send(to, kind, text, sender="web")
+            self.hub.send(self.main if to == "main" else to, kind, text, sender="web")
             return {"ok": True}
         if path == "/api/perm":
             if self.permissions is None or self.permissions.prompter is None:
                 return {"ok": False, "error": "no permission prompter"}
             handler = getattr(self.permissions.prompter, "fallback", self.permissions.prompter)
+            if not hasattr(handler, "decide"):
+                return {"ok": False, "error": "answer this in the editor"}
             ok = handler.decide(str(body["req_id"]), str(body.get("action", "deny")),
                                 rule=str(body.get("rule", "")))
             return {"ok": ok}

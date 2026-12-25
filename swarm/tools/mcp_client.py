@@ -26,6 +26,8 @@ from typing import Any, Literal
 from pydantic_ai import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 
+from swarm.security.sandbox import scrub_env
+
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
@@ -130,6 +132,19 @@ class MCPServerSpec:
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     call_timeout: float = DEFAULT_CALL_TIMEOUT
 
+    def kept_back(self) -> str:
+        """For a server that did not start: the secrets in the environment that it was not given. Names only."""
+        if self.kind != "stdio":
+            return ""
+        from swarm.auth import PROVIDERS
+        ours = {v for p in PROVIDERS for v in (p.env_var, *p.alt_env_vars)}
+        names = sorted(set(os.environ) - set(scrub_env()) - set(self.env or {}) - ours)
+        if not names:
+            return ""
+        more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+        return (f' (secrets are not passed to MCP servers by themselves. Not passed: {", ".join(names[:5])}{more}. '
+                f'If it needs one, add "env": {{"{names[0]}": "${{{names[0]}}}"}} to its settings)')
+
     def build_toolset(self) -> AbstractToolset:
         from pydantic_ai.mcp import MCPToolset
 
@@ -140,7 +155,7 @@ class MCPServerSpec:
 
             transport = StdioTransport(
                 self.command, list(self.args),
-                env={**os.environ, **(self.env or {})},
+                env={**scrub_env(), **(self.env or {})},     # swax's own keys are none of its business
                 cwd=self.cwd,
             )
             return MCPToolset(transport, id=f"mcp_{self.name}", init_timeout=wait)
@@ -186,7 +201,7 @@ class ManagedMCPClient:
                     pass
                 self._toolset = None
                 self.status = "offline"
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = f"{type(exc).__name__}: {exc}{self.spec.kept_back()}"
                 self.timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
                 return False
             self.timed_out = False

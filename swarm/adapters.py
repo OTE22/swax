@@ -1,0 +1,423 @@
+"""What Pydantic AI does not do for a provider: test its key, list its models with prices, show its usage.
+
+    ADAPTERS["groq"].models()     -> list[Model], from the provider itself
+    ADAPTERS["groq"].test()       -> Status, only "connected" if a request that needs the key worked
+    ADAPTERS["openrouter"].usage()
+
+Answering and streaming is swarm/providers.py. A provider is one entry in ADAPTERS; most only need an address.
+Names, prices and limits are what the provider says. What it does not say stays None and is shown as unknown.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from swarm import auth
+from swarm import paths as _paths
+
+FREE, PAID, PLAN, LOCAL, UNKNOWN = "free", "paid", "plan", "local", "unknown"
+CONNECTED, UNTESTED, REFUSED, FAILED, LIMITED, EXHAUSTED, DISABLED, MISSING = (
+    "connected", "not tested", "authentication failed", "connection failed", "rate limited", "credits or subscription exhausted",
+    "disabled", "not configured")
+MAX_ANSWER = 30_000_000
+
+
+@dataclass
+class Model:
+    id: str
+    provider: str
+    name: str = ""                      # the official name; "" if the provider gives only an id
+    tier: str = UNKNOWN
+    input: float | None = None          # USD per 1M tokens
+    output: float | None = None
+    context: int | None = None
+    max_output: int | None = None
+    tools: bool | None = None
+    vision: bool | None = None
+    reasoning: bool | None = None
+    api: str = ""                       # the protocol and its address, where one provider has several
+    base: str = ""
+    note: str = ""
+
+
+@dataclass
+class Status:
+    state: str
+    detail: str = ""
+    at: float = 0.0
+
+
+class Refusal(Exception):
+    """An answer that is not a result, as a Status. Never holds the key or the provider's own text."""
+
+    def __init__(self, state: str, detail: str = ""):
+        super().__init__(f"{state}: {detail}" if detail else state)
+        self.status = Status(state, detail, time.time())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):                 # another address must not get the key
+        return None
+
+
+def _number(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _count(value: Any) -> int | None:
+    n = _number(value)
+    return int(n) if n and n > 0 else None
+
+
+def fetch(url: str, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 12.0) -> Any:
+    from swarm.security.guardrails import _refuse_unsafe
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    try:
+        _refuse_unsafe(url)
+        request = urllib.request.Request(url, data, {"User-Agent": "swax", "Accept": "application/json",
+                                                     **({"Content-Type": "application/json"} if data else {}), **(headers or {})})
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as answer:
+            raw = answer.read(MAX_ANSWER + 1)
+        if len(raw) > MAX_ANSWER:
+            raise Refusal(FAILED, "the answer is too long")
+        return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        try:
+            text = exc.read(4000).decode("utf-8", "replace").lower()
+        except OSError:
+            text = ""
+        wait = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+        if exc.code == 402 or exc.code in (403, 429) and any(w in text for w in ("insufficient_quota", "insufficient balance", "insufficient credit", "out of credit", "billing")):
+            raise Refusal(EXHAUSTED) from None
+        if exc.code == 429:
+            raise Refusal(LIMITED, f"try again in {wait} s" if wait.isdigit() else "") from None
+        if exc.code in (401, 403) or exc.code == 400 and "api key" in text:
+            raise Refusal(REFUSED, f"HTTP {exc.code}") from None
+        raise Refusal(FAILED, f"HTTP {exc.code}") from None
+    except Refusal:
+        raise
+    except PermissionError as exc:
+        raise Refusal(FAILED, str(exc)) from None
+    except ValueError:
+        raise Refusal(FAILED, "the answer is not JSON, so this may be a wrong address") from None
+    except Exception as exc:                        # no connection, time out, certificate
+        reason = getattr(exc, "reason", exc)
+        raise Refusal(FAILED, "no answer in time" if isinstance(reason, TimeoutError) else type(reason).__name__) from None
+
+
+class Adapter:
+    """A service that talks like OpenAI: GET {address}/models with a bearer key."""
+
+    local = False
+    open_list = False                   # it shows its models to anybody, so a list proves nothing about the key
+    tier = UNKNOWN                      # of a model whose price is not in the list
+
+    def __init__(self, id: str, address: str = "", **settings: Any):
+        self.id, self.default = id, address
+        for name, value in settings.items():
+            setattr(self, name, value)
+
+    @property
+    def entry(self) -> auth.ProviderEntry:
+        return auth.PROVIDER_BY_ID[self.id]
+
+    def key(self) -> str:
+        e = self.entry
+        return auth.key_for(self.id, e.env_var, *e.alt_env_vars) if e.env_var else ""
+
+    def address(self) -> str:
+        return (auth.address_of(self.id) or self.default).rstrip("/")
+
+    def is_set_up(self) -> bool:
+        if self.entry.env_var and not self.key():
+            return False
+        return bool(self.address()) if self.id == "compat" else not self.local or self.id == "ollama" or bool(auth.address_of(self.id))
+
+    def headers(self) -> dict[str, str]:
+        key = self.key()
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def raw(self) -> list[dict[str, Any]]:
+        data = fetch(self.address() + "/models", self.headers())
+        data = data.get("data", data.get("models")) if isinstance(data, dict) else data
+        if not isinstance(data, list):
+            raise Refusal(FAILED, "the answer is not a list of models")
+        return [m for m in data if isinstance(m, dict)]
+
+    def model(self, m: dict[str, Any]) -> Model | None:
+        id = str(m.get("id") or "").strip()
+        if not id or m.get("type") in ("embedding", "image", "audio", "moderation", "rerank", "transcribe", "video"):
+            return None
+        name = str(m.get("display_name") or m.get("name") or "").strip()
+        return Model(id, self.id, "" if name == id else name, LOCAL if self.local else self.tier,
+                     context=next(filter(None, (_count(m.get(k)) for k in ("context_length", "context_window", "max_context_length", "max_model_len", "max_input_tokens"))), None),
+                     max_output=next(filter(None, (_count(m.get(k)) for k in ("max_completion_tokens", "max_tokens"))), None), note=self.note)
+
+    note = ""
+
+    def models(self) -> list[Model]:
+        return [x for x in map(self.model, self.raw()) if x is not None]
+
+    def check(self, model: str = "") -> str:
+        """A request that needs the key. Raises Refusal."""
+        if self.open_list:
+            return self.say_hello(model)
+        self.raw()
+        return ""
+
+    def say_hello(self, model: str) -> str:
+        if not model:
+            raise Refusal(UNTESTED, "choose one of its models first")
+        body = {"model": model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1}
+        fetch(self.address() + "/chat/completions", self.headers(), body, timeout=40)
+        return f"with {model}"
+
+    def test(self, model: str = "") -> Status:
+        if disabled(self.id):
+            return Status(DISABLED)
+        if not self.is_set_up():
+            return Status(MISSING)
+        try:
+            status = Status(CONNECTED, self.check(model), time.time())
+        except Refusal as exc:
+            status = exc.status
+        remember(self.id, status)
+        return status
+
+    def usage(self) -> list[tuple[str, str]] | None:
+        """[(what, how much)], or None if this provider does not tell."""
+        return None
+
+
+class OpenRouter(Adapter):
+    open_list = True
+
+    def model(self, m):
+        id = str(m.get("id") or "").strip()
+        if not id:
+            return None
+        p, what = m.get("pricing") or {}, m.get("architecture") or {}
+        cost = [_number(p.get(k)) for k in ("prompt", "completion")]
+        free = id.endswith(":free") or cost == [0, 0]
+        known = None not in cost and min(cost) >= 0
+        can = m.get("supported_parameters")
+        name = str(m.get("name") or "").strip()
+        maker, colon, rest = name.partition(": ")                       # "Anthropic: Claude Sonnet 5.6"
+        return Model(id, self.id, (rest if colon else name).removesuffix(" (free)"), FREE if free else PAID if known or -1 in cost else UNKNOWN,
+                     cost[0] * 1e6 if known else None, cost[1] * 1e6 if known else None, _count(m.get("context_length")),
+                     _count((m.get("top_provider") or {}).get("max_completion_tokens")),
+                     "tools" in can if isinstance(can, list) else None, "image" in (what.get("input_modalities") or []) if what else None,
+                     "reasoning" in can if isinstance(can, list) else None, note="price varies" if -1 in cost else "")
+
+    def check(self, model=""):
+        fetch(self.address() + "/key", self.headers())
+        return ""
+
+    def usage(self):
+        d = fetch(self.address() + "/key", self.headers()).get("data") or {}
+        money = lambda v: "no limit" if v is None else f"${float(v):.4f}"
+        return [("Used", money(d.get("usage") or 0)), ("Limit of this key", money(d.get("limit"))), ("Left", money(d.get("limit_remaining")))]
+
+
+class OpenCode(Adapter):
+    """Zen (pay per use) and Go (subscription). Each model says which protocol it speaks."""
+
+    open_list = True
+    SPOKEN = ("chat-completions", "responses", "messages")
+
+    def model(self, m):
+        api = m.get("recommended_api")
+        base = str(((m.get("api") or {}).get(api) or {}).get("base_url") or "")
+        if not m.get("id") or m.get("type") != "chat" or api not in self.SPOKEN or not base.startswith("https://opencode.ai/"):   # it gets the key
+            return None
+        text = (m.get("cost") or {}).get("text") or {}
+        cost = [_number((text.get(k) or {}).get("price")) for k in ("input", "output")]
+        can, limit = m.get("capabilities") or {}, m.get("limit") or {}
+        tier = self.tier if self.tier == PLAN else UNKNOWN if None in cost else FREE if cost == [0, 0] else PAID
+        says = lambda k: (can.get(k) or {}).get("supported") if isinstance(can.get(k), dict) else None
+        return Model(str(m["id"]), self.id, str(m.get("name") or ""), tier, *cost, _count(limit.get("context")), _count(limit.get("output")),
+                     says("tools"), any(str(x).startswith("image") for x in (m.get("modalities") or {}).get("input") or []), says("reasoning"), api, base,
+                     "part of the plan" if tier == PLAN else "price depends on the time" if (m.get("cost") or {}).get("multipliers") else "")
+
+    def say_hello(self, model):
+        api, base = next(((m.api, m.base) for m in self.models() if m.id == model), ("", ""))
+        if not api:
+            raise Refusal(UNTESTED, "choose one of its models first")
+        if api == "chat-completions":
+            fetch(base + "/chat/completions", self.headers(), {"model": model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1}, timeout=40)
+        elif api == "responses":
+            fetch(base + "/responses", self.headers(), {"model": model, "input": "Hi", "max_output_tokens": 16}, timeout=40)
+        else:
+            fetch(base + "/messages", {**self.headers(), "x-api-key": self.key(), "anthropic-version": "2023-06-01"},
+                  {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}, timeout=40)
+        return f"with {model}"
+
+
+class Anthropic(Adapter):
+    def headers(self):
+        return {"x-api-key": self.key(), "anthropic-version": "2023-06-01"}
+
+    def raw(self):
+        data = fetch(self.address() + "/models?limit=1000", self.headers()).get("data")
+        return [m for m in data or [] if isinstance(m, dict)]
+
+
+class Google(Adapter):
+    def headers(self):
+        return {"x-goog-api-key": self.key()}               # not in the address: addresses end up in logs
+
+    def raw(self):
+        data = fetch(self.address() + "/models?pageSize=1000", self.headers()).get("models")
+        return [m for m in data or [] if isinstance(m, dict)]
+
+    def model(self, m):
+        id = str(m.get("name") or "").removeprefix("models/")
+        if not id or "generateContent" not in (m.get("supportedGenerationMethods") or []):
+            return None
+        return Model(id, self.id, str(m.get("displayName") or ""), context=_count(m.get("inputTokenLimit")), max_output=_count(m.get("outputTokenLimit")),
+                     reasoning=m.get("thinking") if isinstance(m.get("thinking"), bool) else None, note=self.note)
+
+
+class DeepSeek(Adapter):
+    def usage(self):
+        d = fetch(self.address() + "/user/balance", self.headers())
+        return [("Balance", f"{b.get('total_balance')} {b.get('currency')}") for b in d.get("balance_infos") or [] if isinstance(b, dict)] or None
+
+
+class Ollama(Adapter):
+    local = True
+
+    def raw(self):
+        data = fetch(self.address().removesuffix("/v1") + "/api/tags", timeout=2).get("models")
+        return [{"id": m.get("name") or m.get("model"), "name": m.get("name") or m.get("model")} for m in data or [] if isinstance(m, dict)]
+
+    def model(self, m):
+        found = super().model(m)
+        if found:
+            found.name = found.id                           # its tag is the name it has
+        return found
+
+
+class Local(Adapter):
+    local = True
+
+    def model(self, m):
+        found = super().model(m)
+        if found:
+            found.name = found.name or found.id             # whoever runs the server gave it this name
+        return found
+
+
+MAYBE_FREE = "may have a free tier"
+ADAPTERS: dict[str, Adapter] = {}
+
+
+def register(adapter: Adapter) -> None:
+    if adapter.id in ADAPTERS:
+        raise ValueError(f"provider {adapter.id!r} is registered twice")
+    ADAPTERS[adapter.id] = adapter
+
+
+for _a in (
+    OpenRouter("openrouter", "https://openrouter.ai/api/v1"),
+    Adapter("openai", "https://api.openai.com/v1"),
+    Anthropic("anthropic", "https://api.anthropic.com/v1"),
+    Google("google", "https://generativelanguage.googleapis.com/v1beta", note=MAYBE_FREE),
+    Adapter("groq", "https://api.groq.com/openai/v1", note=MAYBE_FREE),
+    Adapter("mistral", "https://api.mistral.ai/v1", note=MAYBE_FREE),
+    DeepSeek("deepseek", "https://api.deepseek.com"),
+    Adapter("zai", "https://api.z.ai/api/paas/v4"),
+    OpenCode("opencode", "https://opencode.ai/zen/v1"),
+    OpenCode("opencode-go", "https://opencode.ai/zen/go/v1", tier=PLAN),
+    Adapter("nvidia", "https://integrate.api.nvidia.com/v1", open_list=True),
+    Adapter("cerebras", "https://api.cerebras.ai/v1", note=MAYBE_FREE),
+    Adapter("together", "https://api.together.xyz/v1"),
+    Adapter("fireworks", "https://api.fireworks.ai/inference/v1"),
+    Adapter("siliconflow", "https://api.siliconflow.com/v1"),
+    Ollama("ollama", "http://localhost:11434/v1"),
+    Local("lmstudio", "http://localhost:1234/v1"),
+    Local("vllm", "http://localhost:8000/v1"),
+    Adapter("compat"),
+):
+    register(_a)
+
+
+# ---------------------------------------------------- what was found out ---
+
+def _status_file():
+    return _paths.swax_home() / "cache" / "providers.json"
+
+
+def _known() -> dict[str, Any]:
+    try:
+        data = json.loads(_status_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(id: str, status: Status | None) -> None:
+    known = _known()
+    known.pop(id, None)
+    if status is not None:
+        known[id] = asdict(status)
+    _status_file().parent.mkdir(parents=True, exist_ok=True)
+    auth._write_json_secure(_status_file(), known)
+
+
+def disabled(id: str) -> bool:
+    return id in (auth.load_config().get("disabled_providers") or [])
+
+
+def set_enabled(id: str, on: bool) -> None:
+    cfg = auth.load_config()
+    cfg["disabled_providers"] = sorted({*(cfg.get("disabled_providers") or [])} - {id} | (set() if on else {id}))
+    auth._write_json_secure(auth.config_path(), cfg)
+
+
+def status(id: str) -> Status:
+    """The last thing we know, without asking anybody."""
+    adapter = ADAPTERS[id]
+    if disabled(id):
+        return Status(DISABLED)
+    if not adapter.is_set_up():
+        return Status(MISSING)
+    last = _known().get(id)
+    if isinstance(last, dict) and last.get("state"):
+        return Status(str(last["state"]), str(last.get("detail") or ""), float(last.get("at") or 0))
+    return Status(UNTESTED)
+
+
+def ready(id: str) -> bool:
+    """May its models be offered: set up, and not known to be refused."""
+    return id in ADAPTERS and status(id).state in (CONNECTED, UNTESTED, LIMITED, FAILED)
+
+
+def connect(id: str, *, api_key: str | None = None, base_url: str | None = None) -> None:
+    """Save the settings of a provider. Raises vault.VaultError or ValueError; says nothing about whether they work: test() does."""
+    if base_url:
+        from swarm.security.guardrails import SSRFGuard
+        ok, why = SSRFGuard.check_url(base_url)
+        if not ok:
+            raise ValueError(why)
+    auth.save_provider_credentials(id, api_key=api_key, base_url=base_url)
+    remember(id, None)                              # what we knew was about the old key
+    if disabled(id):
+        set_enabled(id, True)
+
+
+def disconnect(id: str) -> bool:
+    gone = auth.remove_provider_credentials(id)
+    remember(id, None)
+    return gone
+
+
+__all__ = ["ADAPTERS", "Adapter", "Model", "Refusal", "Status", "connect", "disconnect", "ready", "register", "status"]

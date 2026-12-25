@@ -6,10 +6,10 @@
     make_model("openai:gpt-4.1-mini")                     OPENAI_API_KEY
     make_model("ollama:qwen3:8b")                         a local Ollama, OLLAMA_BASE_URL
     make_model("compat:my-model")                         any OpenAI-compatible server: BASE_URL + API_KEY
-    make_model("anthropic:claude-sonnet-5-5")             anything else Pydantic AI knows (needs its extra)
+    make_model("anthropic:claude-sonnet-4-6")             also google:, groq:, mistral:, opencode:, nvidia:, ... (auth.PROVIDERS)
     make_model("test") / make_model("test:some answer")   offline fake: answers at once, calls no tools
 
-Keys come from the environment or .env. They are only read, never printed.
+Keys come from the environment, .env or the computer's key store (swarm/vault.py). They are only read, never printed.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import asyncio
 import os
 import re
 import weakref
+from importlib import import_module
 
 from swarm.paths import load_env as load_dotenv   # project .env from the cwd, then ~/.swax/.env
 
@@ -34,8 +35,23 @@ FAST_TIER_MAP = {
     "anthropic:claude-opus-4-6": "anthropic:claude-haiku-4-5",
     "anthropic:claude-sonnet-4-6": "anthropic:claude-haiku-4-5",
     "anthropic:claude-sonnet-4-5": "anthropic:claude-haiku-4-5",
-    "google-gla:gemini-2.5-pro": "google-gla:gemini-2.5-flash",
+    "google:gemini-2.5-pro": "google:gemini-2.5-flash",
 }
+RENAMED = {"google-gla": "google"}              # what older versions of Pydantic AI, and so saved settings, call it
+# provider -> its key's name, then (module, model class) and (module, provider class) in Pydantic AI
+_NATIVE = {
+    "anthropic": (("ANTHROPIC_API_KEY",), ("anthropic", "AnthropicModel"), ("anthropic", "AnthropicProvider")),
+    "google": (("GEMINI_API_KEY", "GOOGLE_API_KEY"), ("google", "GoogleModel"), ("google", "GoogleProvider")),
+    "groq": (("GROQ_API_KEY",), ("groq", "GroqModel"), ("groq", "GroqProvider")),
+    "mistral": (("MISTRAL_API_KEY",), ("mistral", "MistralModel"), ("mistral", "MistralProvider")),
+    "zai": (("ZAI_API_KEY",), ("zai", "ZaiModel"), ("zai", "ZaiProvider")),
+    "cerebras": (("CEREBRAS_API_KEY",), ("cerebras", "CerebrasModel"), ("cerebras", "CerebrasProvider")),
+    "deepseek": (("DEEPSEEK_API_KEY",), ("openai", "OpenAIChatModel"), ("deepseek", "DeepSeekProvider")),
+    "together": (("TOGETHER_API_KEY",), ("openai", "OpenAIChatModel"), ("together", "TogetherProvider")),
+    "fireworks": (("FIREWORKS_API_KEY",), ("openai", "OpenAIChatModel"), ("fireworks", "FireworksProvider")),
+}
+_BY_ADDRESS = ("nvidia", "siliconflow", "lmstudio", "vllm")     # they talk like OpenAI, at the address in swarm/adapters.py
+_OWN_CLIENT = ("groq", "mistral")               # their libraries only take a client of their own kind
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
 OLLAMA_URL = "http://localhost:11434/v1"
 try:
@@ -99,7 +115,7 @@ def resolve(spec: str) -> tuple[str, str]:
         return "test", "ok"
     match = _PREFIX.match(spec)
     if match and "/" not in match.group(1):
-        return match.group(1), match.group(2)
+        return RENAMED.get(match.group(1), match.group(1)), match.group(2)
     return "openrouter", spec                     # nvidia/nemotron...:free and other OpenRouter ids
 
 
@@ -109,10 +125,14 @@ def display_name(spec: str) -> str:
 
 
 def _key(provider: str, *names: str) -> str:
-    for name in names:
-        if value := os.environ.get(name):
-            return value
-    raise ValueError(f"{provider} needs {' or '.join(names)} in the environment or .env")
+    from swarm.auth import key_for
+    if value := key_for(provider, *names):
+        return value
+    raise ValueError(f"{provider} needs {' or '.join(names)} in the environment or .env, or a key given to /provider connect {provider}")
+
+
+def _no_address():
+    raise ValueError("compat needs BASE_URL in the environment or .env")
 
 
 def make_model(spec: str):
@@ -125,14 +145,31 @@ def make_model(spec: str):
     if provider == "test":
         from pydantic_ai.models.test import TestModel
         return TestModel(call_tools=[], custom_output_text=model)
+    from swarm import adapters
+    if adapters.disabled(provider):
+        raise ValueError(f"{provider} is switched off. /provider enable {provider} turns it on again.")
+    api = ""
     if provider == "openrouter":
         options = {"api_key": _key(provider, "OPENROUTER_API_KEY", "API_KEY"), "app_title": "swax"}
     elif provider == "openai":
         options = {"api_key": _key(provider, "OPENAI_API_KEY"), "base_url": os.environ.get("OPENAI_BASE_URL")}
     elif provider == "ollama":
         options = {"base_url": os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL)}
+    elif provider in _BY_ADDRESS:
+        a = adapters.ADAPTERS[provider]
+        options = {"base_url": a.address(), "api_key": _key(provider, a.entry.env_var) if a.entry.env_var else "none"}
+    elif provider in ("opencode", "opencode-go"):
+        from swarm import catalog
+        e = adapters.ADAPTERS[provider].entry
+        options = {"api_key": _key(provider, e.env_var, *e.alt_env_vars)}
+        found = catalog.find(provider, model)
+        if found is None:
+            raise ValueError(f"{e.name} has no model {model!r} that swax can use, or its list could not be loaded. /list {provider} shows them.")
+        api, options["base_url"] = found.api, found.base.removesuffix("/v1") if found.api == "messages" else found.base
     elif provider == "compat":
-        options = {"base_url": _key(provider, "BASE_URL"), "api_key": _key(provider, "API_KEY")}
+        options = {"base_url": os.environ.get("BASE_URL") or _no_address(), "api_key": _key(provider, "API_KEY")}
+    elif provider in _NATIVE:
+        options = {"api_key": _key(provider, *_NATIVE[provider][0])}
     else:
         from pydantic_ai.models import infer_model
         try:
@@ -140,18 +177,26 @@ def make_model(spec: str):
         except ImportError as exc:
             raise ValueError(f"provider {provider!r} needs its extra: uv add 'pydantic-ai-slim[{provider}]'") from exc
     client = pooled_http_client()               # now, as it belongs to the running event loop
-    if client is not None:
+    if client is not None and provider not in _OWN_CLIENT:
         options["http_client"] = client
 
     def build():
-        from pydantic_ai.models.openai import OpenAIChatModel
+        if provider in _NATIVE:
+            _, (models, model_class), (providers, provider_class) = _NATIVE[provider]
+            made = getattr(import_module(f"pydantic_ai.providers.{providers}"), provider_class)(**options)
+            return getattr(import_module(f"pydantic_ai.models.{models}"), model_class)(model, provider=made)
+        if api == "messages":
+            from pydantic_ai.models.anthropic import AnthropicModel
+            from pydantic_ai.providers.anthropic import AnthropicProvider
+            return AnthropicModel(model, provider=AnthropicProvider(**options))
+        from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
         if provider == "openrouter":
             from pydantic_ai.providers.openrouter import OpenRouterProvider as Provider
         elif provider == "ollama":
             from pydantic_ai.providers.ollama import OllamaProvider as Provider
         else:
             from pydantic_ai.providers.openai import OpenAIProvider as Provider
-        return OpenAIChatModel(model, provider=Provider(**options))
+        return (OpenAIResponsesModel if api == "responses" else OpenAIChatModel)(model, provider=Provider(**options))
 
     from swarm.late_model import LateModel, openai_loaded
-    return build() if client is None or openai_loaded() else LateModel(model, build)
+    return build() if client is None or openai_loaded() and provider not in _NATIVE else LateModel(model, build)

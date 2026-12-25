@@ -26,7 +26,8 @@ def test_wizard_openrouter_free_saves_key_and_default_model(tmp_path, monkeypatc
     assert picked == "ultra"
     assert auth.load_default_model() == "ultra"
     assert auth.load_auth()["openrouter"]["api_key"] == "sk-or-v1-demo-secret-key"
-    assert os.environ.get("OPENROUTER_API_KEY") == "sk-or-v1-demo-secret-key"
+    assert "OPENROUTER_API_KEY" not in os.environ                       # other programs would get it
+    assert auth.key_for("openrouter", "OPENROUTER_API_KEY") == "sk-or-v1-demo-secret-key"
     assert auth.has_credentials_for("ultra") is True
 
 
@@ -69,7 +70,7 @@ def test_catalog_free_paid_filters_and_connect_command_registered():
     paid = auth.all_catalog_models("paid")
     assert len(free) >= 5 and all(m.tier == "free" for _, m in free)
     assert len(paid) >= 5 and all(m.tier == "paid" for _, m in paid)
-    assert "/connect" in cli_app.COMMANDS
-    assert cli_docs.get_command_doc("/connect", aliases=cli_app.ALIASES) is not None
+    assert "/provider" in cli_app.COMMANDS and cli_app.ARG_ALIASES["/connect"] == ("/provider", "connect")
+    assert cli_docs.get_command_doc("/provider", aliases=cli_app.ALIASES) is not None
     args = cli_app.parse_args(["--setup"])
     assert args.run_setup is True

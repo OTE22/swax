@@ -210,7 +210,7 @@ def test_merged_commands_are_aliases(monkeypatch):
     for gone in ("/usage", "/nodes", "/remember"):
         assert gone not in cli_app.COMMANDS
     calls = []
-    for name in ("/cost", "/agents", "/memory", "/model"):
+    for name in ("/cost", "/agents", "/memory", "/list", "/provider"):
         func, summary, when = cli_app.COMMANDS[name]
         monkeypatch.setitem(cli_app.COMMANDS, name, (lambda arg, n=name: calls.append((n, arg)), summary, cli_app.ANY))
     cli_app.handle_command("/usage")
@@ -218,8 +218,9 @@ def test_merged_commands_are_aliases(monkeypatch):
     cli_app.handle_command("/graph")
     cli_app.handle_command("/remember --global use pathlib")
     cli_app.handle_command("/models free")
+    cli_app.handle_command("/login groq")
     assert calls == [("/cost", ""), ("/agents", ""), ("/agents", ""),
-                     ("/memory", "add --global use pathlib"), ("/model", "free")]
+                     ("/memory", "add --global use pathlib"), ("/list", "free"), ("/provider", "connect groq")]
 
 
 def test_remember_describe_shows_memory_doc(monkeypatch):

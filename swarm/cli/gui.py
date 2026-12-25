@@ -7,13 +7,17 @@ While the agent works (in a background thread) the input line stays open, and
 the current status is shown in a bottom toolbar instead of a spinner.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import shutil
 import sys
 import time
 from collections import deque
+from contextvars import ContextVar
 from pathlib import Path
+from typing import Any
 
 from rich import box
 from rich.console import Console, Group
@@ -67,7 +71,25 @@ def plain(text: str) -> str:
     return text.translate(_PLAIN) if OLD_CONSOLE else text
 
 
+# Who reads what a command prints, when it isn't this terminal: an editor's chat (cli/acp_commands.py). It has a
+# `console`, and `status(text)` for what set_status says. Each command has its own, also on another thread.
+ELSEWHERE: ContextVar[Any] = ContextVar("swax_elsewhere", default=None)
+
+
 class _Console(Console):
+    def print(self, *objects, **options):
+        away = ELSEWHERE.get()
+        (away.console.print if away else super().print)(*objects, **options)
+
+    @property
+    def width(self) -> int:
+        away = ELSEWHERE.get()
+        return away.console.width if away else Console.width.fget(self)  # type: ignore[attr-defined]
+
+    @width.setter
+    def width(self, value: int) -> None:
+        Console.width.fset(self, value)  # type: ignore[attr-defined]
+
     def _render_buffer(self, buffer):
         if OLD_CONSOLE:
             buffer = [seg if seg.control else seg._replace(text=plain(seg.text)) for seg in buffer]
@@ -163,6 +185,9 @@ _SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 def set_status(text):
     """Set what the agent is doing right now (shown in the bottom toolbar)."""
     global _status, _status_since
+    if away := ELSEWHERE.get():
+        away.status(text)
+        return
     _status = text
     _status_since = time.time()
     if text and not INTERACTIVE:
@@ -661,6 +686,8 @@ def _tool_label(name, args):
         where = _short_path(args.get("path"))
         filt = f"  {args['glob']}" if args.get("glob") else ""
         return f"/{args.get('pattern', '')}/  in {where}{filt}"
+    if name == "search_meaning":
+        return f"\"{args.get('query') or args.get('file', '')}\""
     if name == "glob":
         where = _short_path(args.get("path"))
         return args.get("pattern", "") + (f"  in {where}" if where != "." else "")
@@ -732,6 +759,7 @@ TOOL_STYLES = {
     "search_skills":   {"icon": "⌕", "colour": "green"},
     "grep":            {"icon": "⌕", "colour": "bright_blue"},
     "glob":            {"icon": "⁂", "colour": "bright_blue"},
+    "search_meaning":  {"icon": "≈", "colour": "bright_blue"},
     "git_status":      {"icon": "⎇", "colour": "green"},
     "git_diff":        {"icon": "±", "colour": "yellow"},
     "git_log":         {"icon": "◎", "colour": "green"},
@@ -1329,7 +1357,7 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 def show_help(commands):
     """commands: list of (name, description, when) tuples, rendered in categorized sections."""
     groups = [
-        ("◆ Model & keys",                 ["/model", "/connect", "/borrow"]),
+        ("◆ Model & keys",                 ["/model", "/list", "/provider", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
         ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
         ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),
@@ -1444,7 +1472,8 @@ def show_usage(totals, message_count):
     table.add_row("cached tokens", f"{totals['cached']:,}")
     table.add_row("messages in history", f"{message_count:,}")
     if "cost_usd" in totals:
-        table.add_row("estimated cost", f"${totals['cost_usd']:.4f}")
+        from swarm.costs import spend
+        table.add_row("estimated cost", spend(totals["cost_usd"], totals.get("unpriced", 0)))
     if totals.get("cache_saved_usd"):
         table.add_row("cache savings", f"[green]${totals['cache_saved_usd']:.4f}[/]")
     console.print(Panel(table, title="[bold]Session usage[/]", title_align="left", border_style="cyan"))
@@ -1481,12 +1510,13 @@ def _skill_hits(result):
 def _skill_lines(hits, width, wrap=False):
     """One line per skill: ★ marks this project's own skills."""
     name_w = max(len(h[0]) for h in hits) + 2
+    narrow = width - name_w < 30           # an editor's side bar: the description goes under the name
     out = Text()
     for i, (skill, src, desc) in enumerate(hits):
         mark = "★ " if src == "project" else "  "
         out.append(mark, style="yellow")
-        out.append(skill.ljust(name_w), style="bold green")
-        out.append(desc if wrap else _fit(desc, max(10, width - name_w - 2)), style="dim")
+        out.append(skill + "\n    " if narrow else skill.ljust(name_w), style="bold green")
+        out.append(desc if wrap else _fit(desc, max(10, width - (6 if narrow else name_w + 2))), style="dim")
         if i < len(hits) - 1:
             out.append("\n")
     return out
@@ -1865,6 +1895,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
                 take_draft=lambda: ""):
     """Build the input line.
 
+    command_names:    {command: what it does}, offered while typing
     is_busy():        True while the agent works
     is_command(text): True when the text is a /command
     pending_counts(): (queued steers, queued btw notes, queued follow-ups) for the toolbar
@@ -1884,7 +1915,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
-    from prompt_toolkit.completion import WordCompleter
+    from swarm.cli.completion import CommandCompleter
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.styles import Style
     from prompt_toolkit.document import Document
@@ -1913,7 +1944,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
     session = PromptSession(
         history=History(str(hist_file)),
         auto_suggest=AutoSuggestFromHistory(),
-        completer=WordCompleter(list(command_names), sentence=True),
+        completer=CommandCompleter(command_names),
         complete_while_typing=True,
         validator=Check(),
         validate_while_typing=False,

@@ -258,10 +258,21 @@ class NetDesk:
         return None
 
     async def do_host(self, p) -> dict[str, Any] | None:
+        await self.open_relay(p.get("port") or _prefs.load().host_port or 8765)
+        try:
+            res = await self.do_connect({**p, "relay": self.relay.url})
+        except BaseException:
+            await self._unhost()
+            raise
+        if res:                                     # another window is connected: don't leave a relay behind
+            await self._unhost()
+        return res
+
+    async def open_relay(self, port: Any) -> None:
         from swarm.net.relay import Relay
         if self.relay is None:
             try:
-                port = int(p.get("port") or _prefs.load().host_port or 8765)
+                port = int(port)
             except (TypeError, ValueError):
                 port = 0
             if not 0 < port < 65536:
@@ -273,14 +284,6 @@ class NetDesk:
                 raise OSError(f"Port {port} can't be used ({exc.strerror or exc}). A network may already be running on "
                               "this PC: connect to 127.0.0.1 instead, or choose another port.") from None
             self.relay = relay
-        try:
-            res = await self.do_connect({**p, "relay": self.relay.url})
-        except BaseException:
-            await self._unhost()
-            raise
-        if res:                                     # another window is connected: don't leave a relay behind
-            await self._unhost()
-        return res
 
     async def _unhost(self) -> None:
         relay, self.relay = self.relay, None
@@ -288,12 +291,15 @@ class NetDesk:
             await asyncio.wait_for(relay.close(), 5)
 
     async def do_disconnect(self, p) -> None:
+        await self.leave()
+        await self._unhost()
+
+    async def leave(self) -> None:
         if self.node is not None:
             await self.node.disconnect()
         self.lock.release()
         self.online = {}
         self.drafting.clear()
-        await self._unhost()
 
     async def do_invite(self, p) -> dict[str, Any]:
         from urllib.parse import urlsplit

@@ -679,7 +679,7 @@ async def test_harness_turn_emits_the_events_the_cli_draws():
     harness.listener = queue_followup
     async with harness:
         out = await harness.turn("find the toml")
-    kinds = [k for k, _ in events if k != "usage"]
+    kinds = [k for k, _ in events if k not in ("usage", "cache")]
     assert kinds[:4] == ["thinking", "step", "tool_start", "tool_result"]
     assert "answer" in kinds and kinds[-1] == "done" and out == "readme done"
     assert ("delivered", {"kind": "followup", "text": "now the readme"}) in events

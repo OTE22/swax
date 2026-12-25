@@ -120,7 +120,7 @@ def pick(title: str, choices: Sequence[Choice], *, tabs: Sequence[tuple[str, Cal
                 out.append(("class:detail" if not selected else style, f"  {c.detail}"))
             if c.badge:
                 out.append(("", "  "))
-                out.append(("class:free" if c.badge == "FREE" else "class:paid", c.badge))
+                out.append(("class:free" if c.badge in ("FREE", "LOCAL") else "class:paid", c.badge))
             if c.status:
                 out.append(("", "  "))
                 out.append(("class:ok" if c.status.startswith("✓") else "class:need", c.status))

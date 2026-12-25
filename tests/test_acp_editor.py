@@ -290,3 +290,33 @@ def test_an_endless_line_is_shortened_for_the_editor(home):
             assert max(len(str(m)) for m in c.wire.messages) < 250_000
     asyncio.run(run(True))
     asyncio.run(run(False))
+
+
+def test_providers_and_the_model_in_use(home, monkeypatch):
+    from swarm import adapters
+    for var in ("GROQ_API_KEY", "NVIDIA_API_KEY"):
+        monkeypatch.setenv(var, "")
+    key = "sk-invented-9876543210"
+
+    async def run():
+        async with Client(home, "test") as c:
+            await c.new()
+            assert (await c.call("_swax/model", {"sessionId": c.sid}))["result"] == {"name": "Test model", "provider": "swax (offline)"}
+
+            async def provider(**what):
+                answer = await c.call("_swax/provider", what)
+                assert key not in str(answer)                                   # a key only goes in
+                return answer
+            of = lambda answer, pid: next(p for p in answer["result"]["providers"] if p["id"] == pid)
+            assert of(await provider(do="list"), "groq")["state"] == adapters.MISSING
+            monkeypatch.setattr(adapters, "fetch", lambda *a, **k: {"data": [{"id": "llama-x"}]})
+            now = of(await provider(do="connect", id="groq", key=key), "groq")
+            assert now["state"] == adapters.CONNECTED and now["hasKey"] and now["saved"]
+            assert "ask" in (await provider(do="connect", id="nvidia", key=key))["result"]          # not tested without a yes
+            done = await provider(do="test", id="nvidia", agreed=True, model="meta/x")
+            assert of(done, "nvidia")["state"] == adapters.CONNECTED
+            assert (await provider(do="refresh", id="groq"))["result"]["count"] == 1
+            assert of(await provider(do="disable", id="groq"), "groq")["state"] == adapters.DISABLED
+            assert not of(await provider(do="disconnect", id="groq"), "groq")["hasKey"]
+            assert "error" in await provider(do="test", id="nobody") and "error" in await provider(do="dance", id="groq")
+    asyncio.run(run())

@@ -17,8 +17,8 @@ drive `swax` over newline-delimited JSON-RPC 2.0 with bidirectional requests:
                     session/request_permission  ask the client to approve/deny a tool call (edits as a diff)
 
   swax's own (ACP leaves names starting with "_" to agents; the swax VS Code extension uses them):
-                    _swax/models, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask,
-                    _swax/net (see acp_net.py)
+                    _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/cache, _swax/computer,
+                    _swax/net (see acp_net.py), _swax/find (search by meaning), _swax/voice (speech to text)
                     _swax/event     live command output, waiting for a model, compaction...; only sent to
                                     clients that say clientCapabilities._meta.swax
 
@@ -32,6 +32,7 @@ import asyncio
 import itertools
 import json
 import os
+import re
 import sys
 import threading
 from collections import Counter
@@ -52,15 +53,17 @@ from pydantic_ai.messages import (
 from swarm import auth as _auth
 from swarm import catalog as _catalog
 from swarm import paths as _paths
-from swarm.costs import estimate_cost
+from swarm import prompt_cache as _prompt_cache
+from swarm.costs import estimate_cost, pricing_for
 from swarm.harness import base_prompt
 from swarm.hub import Hub, Session
 from swarm.security import masking as _masking
 from swarm.security.permissions import PermissionDecision, PermissionPolicy, PermissionRequest
 from swarm.security.sandbox import Sandbox
-from swarm.sessions import SessionStore, new_session_id
+from swarm.sessions import SessionStore, new_session_id, user_text
 from swarm.resilience import explain
 from swarm.tools import agents as _agents
+from swarm.tools import computer as _computer
 from swarm.tools.local import planned_edit
 from swarm.tools.mcp_client import MCPServerSpec
 from swarm.tools.toolbox import Toolbox
@@ -115,6 +118,7 @@ TOOL_KINDS: dict[str, str] = {
     "search_skills": "search",
     "grep": "search",
     "glob": "search",
+    "search_meaning": "search",
     "git_status": "read",
     "git_diff": "read",
     "git_log": "read",
@@ -140,9 +144,10 @@ TOOL_KINDS: dict[str, str] = {
     "board_post_finding": "think",
     "send_message": "fetch",
     "list_peers": "read",
+    **dict.fromkeys(_computer.TOOLS, "other"),
 }
 
-USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "llm_calls")
+USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "llm_calls")
 
 
 class ProtocolError(Exception):
@@ -189,7 +194,10 @@ def replayed_diffs(cwd: Path, name: str, args: dict[str, Any]) -> list[dict[str,
         if isinstance(edits, list) else []
 
 
-def title_for(name: str, args: dict[str, Any]) -> str:
+def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
+    if name in _computer.TOOLS:                 # a ref such as e12 says nothing to a person
+        verb = {"look": "Look at", "type": "Type into"}.get(name[9:], name[9:].capitalize())
+        return _computer.shown(call_id) or f"{verb} {args.get('window') or args.get('target') or args.get('name') or 'the open windows'}"
     if name == "bash":
         return str(args.get("command") or "bash")[:120]
     if name == "powershell":
@@ -202,6 +210,8 @@ def title_for(name: str, args: dict[str, Any]) -> str:
         return f"move {args.get('src', '')} -> {args.get('dst', '')}"
     if name == "grep":
         return f"grep /{args.get('pattern', '')}/"
+    if name == "search_meaning":
+        return f"search_meaning {args.get('query') or args.get('file', '')}"
     if name == "glob":
         return f"glob {args.get('pattern', '')}"
     if name == "task":
@@ -327,7 +337,8 @@ class ACPPermissionPrompter:
         if self.chat.cancelled:
             return PermissionDecision(action="deny", reason="cancelled")
         call_id = req.call_id or req.req_id
-        title = f"{req.tool}: {req.assessment.target}" if req.assessment.target else req.tool
+        a = req.assessment
+        title = a.question or (f"{req.tool}: {a.target}" if a.target else req.tool)
         edit = planned_edit(self.chat.session.workspace, req.tool, req.args)
         try:
             answer = await self.conn.request("session/request_permission", {
@@ -340,10 +351,11 @@ class ACPPermissionPrompter:
                     "rawInput": req.args,
                     **({"content": diff_content(*edit)} if edit else {}),
                 },
-                "options": PERMISSION_OPTIONS,
+                "options": [o for o in PERMISSION_OPTIONS if not a.once or o["optionId"] in ("allow_once", "reject_once")],
                 "_meta": {"swax": {"tool": req.tool, "reason": req.reason, "rule": req.assessment.suggested_rule,
                                    "danger": req.assessment.dangerous_reason,
-                                   "outside": req.assessment.outside_workspace}},
+                                   "outside": req.assessment.outside_workspace,
+                                   "question": a.question, "note": a.note, "step": a.step.text if a.step else ""}},
             }, timeout=PERMISSION_TIMEOUT)
         except (ProtocolError, asyncio.CancelledError):
             return PermissionDecision(action="deny", reason="client cancelled or disconnected")
@@ -383,6 +395,9 @@ class ACPChat:
     cost: float = 0.0
     usage: Counter = field(default_factory=Counter)
     turn_usage: Counter = field(default_factory=Counter)
+    desk: Any = None                        # runs the /commands (cli/acp_commands.py); our own extension only
+    starting: bool = False                  # a turn is about to begin
+    outside: bool = False                   # this turn was not started by the editor
     sub_seq: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     def record_usage(self, u: Any) -> dict[str, int]:
@@ -396,6 +411,8 @@ class ACPChat:
             "output_tokens": out,
             "reasoning_tokens": reas,
             "cached_tokens": cached,
+            "cache_write_tokens": int(getattr(u, "cache_write_tokens", 0) or 0),
+            "cache_write_1h_tokens": int(getattr(u, "cache_write_1h_tokens", 0) or 0),
             "llm_calls": calls,
         }
         for k, v in delta.items():
@@ -434,9 +451,12 @@ class ACPServer:
         self.store = SessionStore()
         self.chats: dict[str, ACPChat] = {}
         self._by_hub_name: dict[str, ACPChat] = {}
+        self._helpers: dict[str, ACPChat] = {}  # helper -> the chat it works for
         self._bg_tasks: set[asyncio.Task] = set()
         self.hub.events.subscribe(self._on_hub_event)
         self.net: NetDesk | None = None         # the Swax Network, once the editor asks for it
+        self.cockpit: Any = None                # /web
+        self.borrower: Any = None               # the chat that asked a friend for tokens
 
     # ---------------------------------------------- EventBus -> session/update
 
@@ -453,7 +473,7 @@ class ACPServer:
         self._notify_update(chat.id, {
             "sessionUpdate": "tool_call",
             "toolCallId": str(d.get("id") or chat.current_call_id or "unknown"),
-            "title": title_for(name, args),
+            "title": title_for(name, args, str(d.get("id") or "")),
             "kind": TOOL_KINDS.get(name, "other"),
             "status": "failed",
             "rawInput": args,
@@ -475,8 +495,11 @@ class ACPServer:
     def _on_hub_event(self, event) -> None:
         chat = self._by_hub_name.get(event.session)
         if chat is None:
+            self._on_other_event(event)
             return
         kind, d = event.kind, event.data
+        if kind in ("done", "subagent_done") and chat.desk is not None and d.get("usage") is not None:
+            chat.desk.count(d["usage"], str(d.get("model") or ""))
 
         if kind == "thinking":
             chat.streamed_text_this_step = False
@@ -512,13 +535,16 @@ class ACPServer:
             args = d.get("args") or {}
             chat.current_call_id = call_id
             chat.output_lines = 0
+            if name in _computer.TOOLS:
+                loop = asyncio.get_running_loop()
+                _computer.watch.begin(chat.id, lambda: loop.call_soon_threadsafe(self._escaped, chat))
             edit = planned_edit(chat.session.workspace, name, args) if name in EDIT_TOOLS else None
             if edit:
                 chat.before[call_id] = edit[:2]
             self._notify_update(chat.id, {
                 "sessionUpdate": "tool_call",
                 "toolCallId": call_id,
-                "title": title_for(name, args),
+                "title": title_for(name, args, call_id),
                 "kind": TOOL_KINDS.get(name, "other"),
                 "status": "in_progress",
                 "rawInput": args,
@@ -566,9 +592,13 @@ class ACPServer:
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
+        elif kind == "cache":
+            self._notify_swax(chat.id, "cache", **d)
         elif kind == "masked":
             self._notify_swax(chat.id, "masked", count=int(d.get("count") or 0))
         elif kind == "delivered":
+            if d.get("kind") == "followup":
+                chat.streamed_text_this_step = False
             self._notify_swax(chat.id, "delivered", how=str(d.get("kind")), text=str(d.get("text") or ""))
         elif kind == "skipped":
             call_id = str(d.get("id") or chat.current_call_id or "unknown")
@@ -613,14 +643,56 @@ class ACPServer:
                 "size": int(d.get("budget") or chat.session.harness.ce.budget),
                 **self._cost(chat, d.get("model")),
                 "_meta": {"swax": {"last_call": delta, "session_usage": dict(chat.usage),
+                                   "price_unknown": pricing_for(str(d.get("model") or "")) is None,
                                    "seconds": d.get("seconds"), "steps": d.get("steps"), "model": d.get("model")}},
             })
+
+        if kind == "turn_start" and d.get("sender") != "acp":           # /web started it, or another agent
+            chat.outside = True
+            self._notify_swax(chat.id, "turn", text=str(d.get("prompt") or ""))
+        elif kind == "idle" and chat.outside:
+            chat.outside = False
+            self._save(chat)
+            self._notify_swax(chat.id, "turn_end", error=chat.error, cancelled=bool(chat.session.harness.last_cancelled))
+            chat.error = ""
+
+    def _on_other_event(self, event) -> None:
+        """Helpers show in the chat they belong to; answers about a loan, in the chat that asked for it."""
+        if event.session == "network":
+            if self.borrower is not None and event.kind in ("net_loan_answer", "net_loan_over") and event.data.get("side") != "lent":
+                self.borrower.on_loan(event)
+            return
+        session, name = self.hub.sessions.get(event.session), event.session
+        if event.kind == "spawned" and event.data.get("parent") and not event.data.get("sandboxed"):
+            owner = self._helpers.get(event.data["parent"]) or self._by_hub_name.get(event.data["parent"])
+            if owner is not None:
+                self._helpers[name] = owner
+        owner = self._helpers.get(name)
+        if owner is None or owner.desk is None or not self.swax_client:
+            return
+        if event.kind in ("spawned", "turn_start", "tool_start", "todos", "answer", "stopped", "step_limit", "error", "rejected",
+                          "model_wait", "model_switched", "idle", "closed"):
+            owner.desk.on_helper(event)
+        elif event.kind == "done" and event.data.get("usage") is not None:
+            owner.desk.count(event.data["usage"], str(event.data.get("model") or ""))
+        if event.kind == "closed" and session is None:
+            self._helpers.pop(name, None)
+
+    def _save(self, chat: ACPChat) -> None:
+        h = chat.session.harness
+        if h.history:
+            try:
+                self.store.save(h, session_id=chat.id)
+            except Exception:
+                pass
 
     def _cost(self, chat: ACPChat, model: Any) -> dict[str, Any]:
         """The session's estimated cost so far; left out for free models and prices we don't know."""
         turn, _ = estimate_cost(str(model or ""), input_tokens=chat.turn_usage["input_tokens"],
                                 output_tokens=chat.turn_usage["output_tokens"],
-                                cached_tokens=chat.turn_usage["cached_tokens"])
+                                cached_tokens=chat.turn_usage["cached_tokens"],
+                                cache_write_tokens=chat.turn_usage["cache_write_tokens"],
+                                cache_write_1h_tokens=chat.turn_usage["cache_write_1h_tokens"])
         chat.cost += turn
         return {"cost": {"amount": round(chat.cost, 6), "currency": "USD"}} if chat.cost else {}
 
@@ -635,7 +707,7 @@ class ACPServer:
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 "sessionCapabilities": {"systemPrompt": {}, "list": {}},
-                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1}},
+                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "cache": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
             },
             "agentInfo": {"name": "swax", "title": "swax", "version": package_version()},
             "authMethods": [],
@@ -664,6 +736,8 @@ class ACPServer:
         tb = Toolbox(mcp_config=cwd / ".agent" / "mcp.json", enable_mcp=True)
         for spec in parse_acp_mcp_servers(mcp_entries):
             tb.mcp.register(spec, replace=True)
+        if _computer.supported():               # there, but not shown to the model while the Computer button is off
+            tb.add_toolset("computer", _computer.toolset(perms.may_use), list(_computer.TOOLS))
 
         prompt_parts = [base_prompt(cwd)]
         if self.swarm:
@@ -686,6 +760,9 @@ class ACPServer:
         perms.prompter = ACPPermissionPrompter(self.conn, chat)
         self.chats[chat.id] = chat
         self._by_hub_name[session.name] = chat
+        if self.swax_client:
+            from swarm.cli.acp_commands import Desk
+            chat.desk = Desk(self, chat)
         return chat
 
     async def session_new(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -712,7 +789,8 @@ class ACPServer:
     def _choices(self, chat: ACPChat) -> dict[str, Any]:
         """The current permission mode and model, and what they can be changed to."""
         h = chat.session.harness
-        current = self.model if isinstance(self.model, str) else h.model_name
+        lent = getattr(h.model, "loan", None) is not None               # /borrow: a friend's model, for this chat only
+        current = self.model if isinstance(self.model, str) and not lent else h.model_name
         listed = {current: h.model_name}
         for spec in _catalog.recent_models():
             if not any(_catalog.same_model(spec, seen) for seen in listed):
@@ -753,31 +831,90 @@ class ACPServer:
 
     async def set_model(self, params: dict[str, Any]) -> dict[str, Any]:
         """Like /model in the terminal: also the default for new sessions."""
-        chat, spec = self._chat(params), str(params["modelId"]).strip()
+        chat, spec = self._chat(params), await asyncio.to_thread(_catalog.parse_choice, str(params["modelId"]))
+        gone, why = _catalog.not_listed(spec)
+        if gone:
+            raise ProtocolError(INVALID_PARAMS, why)
         if not _auth.has_credentials_for(spec):
             raise ProtocolError(AUTH_REQUIRED, f"No API key for {spec}. Run `swax --setup` in a terminal to add one.")
         name = await asyncio.wrap_future(self.hub.send(chat.hub_name, "model", spec))
         self.model = spec
         _auth.save_default_model(spec)
         _catalog.add_recent(spec)
-        return {"_meta": {"swax": {"name": name}}}
+        full, provider = await asyncio.to_thread(_catalog.full_name, spec, fetch=True)
+        return {"_meta": {"swax": {"name": name, "id": spec, "fullName": full, "provider": provider}}}
+
+    async def used_model(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What /model says: the full name and the provider, nothing else."""
+        name, provider = await asyncio.to_thread(_catalog.describe, self._chat(params).session.harness.model_name)
+        return {"name": name, "provider": provider}
+
+    async def provider(self, params: dict[str, Any]) -> dict[str, Any]:
+        """/provider for the editor: list, connect, test, refresh, usage, enable, disable, disconnect. A key only comes in,
+        with `connect`; none is ever sent back. Every answer has the list of providers as it is now."""
+        from swarm import adapters, vault
+        from swarm.cli import models_ui
+        what, pid = str(params.get("do") or "list"), str(params.get("id") or "")
+        if what != "list" and pid not in adapters.ADAPTERS:
+            raise ProtocolError(INVALID_PARAMS, f"unknown provider {pid!r}")
+        answer: dict[str, Any] = {}
+
+        def run() -> None:
+            if what == "connect":
+                models_ui.save(pid, str(params.get("key") or "") or None, str(params.get("address") or "") or None)
+            if what in ("connect", "test"):
+                ask = models_ui.needs_an_answer(pid)
+                found = models_ui.test_model(pid, self.model if isinstance(self.model, str) else None) if ask else None
+                if ask and not params.get("agreed"):                # the editor asks the person, then comes back
+                    answer["ask"] = {"model": found.id if found else "", "free": bool(found and found.tier == adapters.FREE)}
+                else:
+                    adapters.ADAPTERS[pid].test(str(params.get("model") or "") or (found.id if found else ""))
+            elif what == "refresh":
+                models, problem = _catalog.provider_models(pid, refresh=True)
+                answer.update(count=len(models), problem=problem)
+            elif what == "usage":
+                answer["usage"] = adapters.ADAPTERS[pid].usage()
+            elif what in ("enable", "disable"):
+                adapters.set_enabled(pid, what == "enable")
+            elif what == "disconnect":
+                adapters.disconnect(pid)
+                _catalog.forget_list(pid)
+            elif what != "list":
+                raise ValueError(f"do can't be {what!r}")
+
+        try:
+            await asyncio.to_thread(run)
+        except (vault.VaultError, adapters.Refusal) as exc:
+            raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+        answer["providers"] = []
+        for p, a in adapters.ADAPTERS.items():
+            st, e = adapters.status(p), a.entry
+            answer["providers"].append({
+                "id": p, "name": e.name, "about": e.summary, "state": st.state, "detail": st.detail, "ready": adapters.ready(p),
+                "needsKey": bool(e.env_var), "hasKey": bool(e.env_var and a.key()), "keyUrl": e.key_url, "variable": e.env_var,
+                "address": (a.address() or e.default_base_url) if e.base_url_env else None, "saved": p in _auth.load_auth()})
+        return answer
 
     async def models(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Everything /models shows in the terminal."""
+        """Everything /list shows in the terminal."""
         entries, status = await asyncio.to_thread(_catalog.all_models)
         names = {p.id: p.name for p in _auth.PROVIDERS}
-        ready = {pid: bool(_auth.key_source(pid)) for pid in names}
+        from swarm import adapters
+        from swarm.cli.models_ui import abilities, price
+        ready = {pid: adapters.ready(pid) for pid in names}
         return {
             "status": status,
             "recent": _catalog.recent_models(),
             "models": [{"id": e.spec, "name": e.label, "provider": names.get(e.provider, e.provider),
-                        "free": e.tier == "free", "note": e.note, "ready": ready.get(e.provider, False)}
+                        "free": e.tier == "free", "tier": e.tier, "price": price(e.info), "can": abilities(e.info), "note": e.note, "ready": ready.get(e.provider, False)}
                        for e in entries],
         }
 
     async def steer(self, params: dict[str, Any]) -> dict[str, Any]:
         """Say something to a working agent: it reads it before its next step."""
         chat = self._chat(params)
+        while chat.starting:
+            await asyncio.sleep(0.01)
         if not chat.session.busy:
             raise ProtocolError(INTERNAL_ERROR, "nothing is running")
         await asyncio.wrap_future(self.hub.send(chat.hub_name, "steer", str(params.get("text") or "")))
@@ -795,12 +932,139 @@ class ACPServer:
                                                 "`pip install dbcloak` in its Python environment") from None
         return {"on": now.on, "words": len(now.words)}
 
-    async def network(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def cache(self, params: dict[str, Any]) -> dict[str, Any]:
+        """How long providers are asked to keep the prompt: "", "5m" or "1h", for every chat from its next message on."""
+        try:
+            return {"keep": _prompt_cache.configure(params.get("keep"))}
+        except ValueError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
+    async def computer(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The Computer button: whether the chats may see and use the user's apps, from their next step on."""
+        if not isinstance(params.get("on"), bool):
+            raise ProtocolError(INVALID_PARAMS, "expected {on: true or false}")
+        try:
+            return {"on": await asyncio.to_thread(_computer.configure, params["on"])}
+        except _computer.ComputerError as exc:
+            raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+
+    async def voice(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Speaking a message. {do: state | setup | stop | record | finish | cancel, model, folder, language}. Everything stays on this
+        computer, and what was recorded is dropped once it is text. `_swax/voice` notifications say how far a download is."""
+        from swarm.meaning.setup import SetupError
+        from swarm.voice import client, setup
+        do, loop, language = params.get("do"), asyncio.get_running_loop(), str(params.get("language") or "")
+        if language and not re.fullmatch(r"[a-z]{2,3}", language):
+            raise ProtocolError(INVALID_PARAMS, "expected a language code such as ar or en")
+
+        def about() -> dict[str, Any]:
+            d = setup.download
+            return {"chosen": setup.chosen(), "home": str(setup.home()), "free": setup.free(), "downloading": d.running, "text": d.text,
+                    "part": round(d.part, 4), "problem": d.problem, "model": d.model,
+                    "models": [{"name": m.name, "title": m.title, "about": m.about, "needed": setup.still_needed(m), "ready": setup.ready(m.name)}
+                               for m in setup.MODELS.values()]}
+        try:
+            if do == "setup":
+                name, folder = str(params.get("model") or ""), str(params.get("folder") or "")
+                if name not in setup.MODELS or (folder and not Path(folder).is_absolute()):
+                    raise ProtocolError(INVALID_PARAMS, "expected a speech model and the full path of a folder")
+                if setup.ready(name):
+                    setup.remember(voice_model=name)
+                    client.program.close()                  # the next recording starts with the other model
+                else:
+                    setup.download.start(name, folder, lambda: loop.call_soon_threadsafe(lambda: self.conn.notify("_swax/voice", about())))
+            elif do == "stop":
+                setup.download.stop()
+            elif do == "record":
+                return await asyncio.to_thread(client.record, language)
+            elif do == "finish":
+                return await asyncio.to_thread(client.finish, language)
+            elif do == "cancel":
+                await asyncio.to_thread(client.cancel)
+                return {}
+            elif do != "state":
+                raise ProtocolError(INVALID_PARAMS, f"unknown request {do!r}")
+        except (client.VoiceError, SetupError) as exc:
+            raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+        return await asyncio.to_thread(about)
+
+    async def find(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Search by meaning. {do: state | setup | stop | on | off | search | add | forget, cwd, …}. While the model is
+        downloaded, `_swax/find` notifications say how far it is."""
+        from swarm.meaning import client, setup
+        do, loop = params.get("do"), asyncio.get_running_loop()
+        root = Path(str(params.get("cwd") or ".")).resolve()
+
+        def about() -> dict[str, Any]:
+            d = setup.download
+            return {"installed": setup.installed(), "on": setup.on(), "home": str(setup.home()), "downloading": d.running,
+                    "text": d.text, "part": round(d.part, 4), "problem": d.problem, "free": setup.free(),
+                    "needed": setup.still_needed(), "wanted": setup.wanted(), "offered": bool(_auth.load_config().get("search_offered"))}
+        try:
+            if do == "setup":
+                folder = str(params.get("folder") or "")
+                if folder and not Path(folder).is_absolute():
+                    raise ProtocolError(INVALID_PARAMS, "expected the full path of a folder")
+
+                def tell() -> None:
+                    client.look_again()
+                    loop.call_soon_threadsafe(lambda: self.conn.notify("_swax/find", about()))
+                setup.download.start(folder, tell)
+            elif do == "stop":
+                setup.download.stop()
+            elif do == "offered":                       # the user was asked, here or in the terminal: once is enough
+                setup.remember(search_offered=True)
+            elif do in ("on", "off"):
+                setup.remember(search_on=do == "on")
+                client.look_again()
+                if do == "off":
+                    client.program.close()
+            elif do == "search":
+                return await asyncio.to_thread(client.search, root, str(params.get("text") or ""), str(params.get("file") or ""),
+                                               [str(k) for k in params.get("kinds") or []], max(1, min(30, int(params.get("limit") or 8))),
+                                               max(0.0, min(25.0, float(params.get("wait") or client.FIRST_WAIT))))
+            elif do == "add":
+                return await asyncio.to_thread(client.add, root, str(params["path"]), str(params.get("name") or ""))
+            elif do == "forget":
+                await asyncio.to_thread(client.forget, root)
+            elif do != "state":
+                raise ProtocolError(INVALID_PARAMS, f"unknown request: {do}")
+            return about()
+        except (client.SearchError, setup.SetupError, OSError) as exc:
+            raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+
+    def net_desk(self) -> NetDesk:
         if self.net is None:
             from swarm.cli.acp_net import NetDesk
             self.net = NetDesk(self.hub, lambda data: self.conn.notify("_swax/net", data))
+        return self.net
+
+    def settings_changed(self, chat: ACPChat) -> None:
+        self._notify_swax(chat.id, "settings", **self._choices(chat))
+
+    async def commands(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Every /command of the terminal, for the editor's list."""
+        from swarm.cli.acp_commands import listed
+        return {"commands": await asyncio.to_thread(listed)}
+
+    async def command(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Run a /command as the terminal does. {sessionId, id, text, columns, waiting}, or {sessionId, stop: id}."""
+        chat = self._chat(params)
+        if chat.desk is None:
+            raise ProtocolError(INVALID_PARAMS, "only swax's own extension runs /commands")
+        if params.get("stop"):
+            return {"stopped": chat.desk.stop(str(params["stop"]))}
+        text, waiting = str(params.get("text") or "").strip(), params.get("waiting") or []
+        if not text.startswith("/") or not params.get("id") or not isinstance(waiting, list):
+            raise ProtocolError(INVALID_PARAMS, "expected {sessionId, id, text: \"/command …\"}")
+        todo = await chat.desk.do(str(params["id"]), text, max(30, min(200, int(params.get("columns") or 80))), [str(w) for w in waiting])
+        if text.split(None, 1)[0].lower() == "/find":                   # the editor's own search page shows the same
+            self.conn.notify("_swax/find", await self.find({"do": "state"}))
+        return {**todo, **self._choices(chat), "used": chat.desk.ce.tokens(chat.desk.harness.history), "size": chat.desk.ce.budget}
+
+    async def network(self, params: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await self.net.handle(params)
+            return await self.net_desk().handle(params)
         except (OSError, LookupError, ValueError, asyncio.TimeoutError) as exc:
             raise ProtocolError(INTERNAL_ERROR, str(exc.args[0]) if exc.args else "No answer in time.") from None
 
@@ -833,14 +1097,20 @@ class ACPServer:
 
         chat.session.harness.history = list(messages)
         chat.session.harness.ce.todos.items = list(todos)
+        self.replay(chat)
+        return self._choices(chat)
 
-        # Replay history to the client in chronological order
+    def replay(self, chat: ACPChat, again: bool = False) -> None:
+        """Sends the whole conversation, oldest first. `again`: the editor has shown it, but it is another one now (/rewind)."""
+        cwd, messages, todos = chat.session.workspace.root, chat.session.harness.history, chat.session.harness.ce.todos.items
+        if again:
+            self._notify_swax(chat.id, "replay")
         calls: dict[str, tuple[str, dict[str, Any]]] = {}
         for msg in messages:
             if isinstance(msg, ModelRequest):
                 for part in msg.parts:
                     if isinstance(part, UserPromptPart):
-                        text = part.content if isinstance(part.content, str) else str(part.content)
+                        text = user_text(part.content)
                         self._notify_update(chat.id, {
                             "sessionUpdate": "user_message_chunk",
                             "content": {"type": "text", "text": text},
@@ -887,14 +1157,27 @@ class ACPServer:
         self._notify_update(chat.id, {
             "sessionUpdate": "usage_update", "used": h.ce.tokens(h.history), "size": h.ce.budget,
         })
-        return self._choices(chat)
+        if again:
+            self._notify_swax(chat.id, "replayed")
 
     async def session_cancel(self, params: dict[str, Any]) -> None:
         chat = self.chats.get(str(params.get("sessionId") or ""))
         if chat is None:
             return
+        self._stop(chat)
+
+    @staticmethod
+    def _stop(chat: ACPChat) -> None:
         chat.cancelled = True
+        _computer.stop()
         chat.session.harness.stop()
+
+    def _escaped(self, chat: ACPChat) -> None:
+        """Esc twice, in whatever window, while this chat uses the computer."""
+        _computer.watch.end(chat.id)
+        if chat.session.busy and not chat.cancelled:
+            self._stop(chat)
+            self._notify_swax(chat.id, "note", text="Stopped, because you pressed Esc twice.")
 
     async def _run_prompt(self, request_id: Any, params: dict[str, Any]) -> None:
         try:
@@ -902,7 +1185,7 @@ class ACPServer:
             chat = self.chats.get(sid)
             if chat is None:
                 raise ProtocolError(INVALID_PARAMS, f"unknown session {sid!r}")
-            if chat.session.busy:
+            if chat.session.busy or chat.starting:
                 raise ProtocolError(INTERNAL_ERROR, "a turn is already running; cancel it first")
 
             text = prompt_text(params.get("prompt") or [])
@@ -911,8 +1194,22 @@ class ACPServer:
             chat.current_call_id = None
             chat.error = ""
             chat.before.clear()
-
-            await self.hub.ask(chat.hub_name, text, sender="acp")
+            chat.starting = True                        # until it is busy, so that a note sent now is not refused
+            try:
+                if chat.desk is not None:               # what /rewind goes back to
+                    try:
+                        await asyncio.to_thread(chat.desk.checkpoints.create, chat.session.harness, label=text[:60])
+                    except Exception:
+                        pass
+                    if chat.cancelled:                  # stopped before it began
+                        self.conn.reply(request_id, {"stopReason": "cancelled"})
+                        return
+                turn = asyncio.ensure_future(self.hub.ask(chat.hub_name, text, sender="acp"))
+                while not (chat.session.busy or turn.done()):
+                    await asyncio.sleep(0.005)
+            finally:
+                chat.starting = False
+            await turn
 
             h = chat.session.harness
             if chat.cancelled or h.last_cancelled:
@@ -922,11 +1219,7 @@ class ACPServer:
             else:
                 stop_reason = "end_turn"
 
-            if h.history:
-                try:
-                    self.store.save(h, session_id=chat.id)
-                except Exception:
-                    pass
+            self._save(chat)
             if chat.error and stop_reason == "end_turn":
                 raise ProtocolError(INTERNAL_ERROR, chat.error)
 
@@ -945,6 +1238,8 @@ class ACPServer:
             self.conn.fail(request_id, err.code, str(err))
         except Exception as exc:
             self.conn.fail(request_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
+        finally:
+            _computer.watch.end(str(params.get("sessionId") or ""))
 
     # ------------------------------------------------------ dispatch & loop ---
 
@@ -983,11 +1278,19 @@ class ACPServer:
             "session/set_mode": self.set_mode,
             "session/set_model": self.set_model,
             "_swax/models": self.models,
+            "_swax/model": self.used_model,
+            "_swax/provider": self.provider,
             "_swax/steer": self.steer,
             "_swax/compact": self.compact,
             "_swax/delete_session": self.delete_session,
             "_swax/net": self.network,
             "_swax/mask": self.mask,
+            "_swax/cache": self.cache,
+            "_swax/computer": self.computer,
+            "_swax/find": self.find,
+            "_swax/voice": self.voice,
+            "_swax/commands": self.commands,
+            "_swax/command": self.command,
         }
         handler = handlers.get(method)
 
@@ -996,8 +1299,8 @@ class ACPServer:
         if handler is None:
             self.conn.fail(request_id, METHOD_NOT_FOUND, f"method not found: {method}")
             return
-        if method == "_swax/net":               # may wait for another PC: the chats must go on meanwhile
-            task = asyncio.create_task(self._answer(handler, request_id, params), name=f"acp-net-{request_id}")
+        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
+            task = asyncio.create_task(self._answer(handler, request_id, params), name=f"acp-side-{request_id}")
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
             return
@@ -1044,6 +1347,11 @@ class ACPServer:
                 chat.cancelled = True
                 chat.session.harness.stop()
             self.conn.hang_up()
+            for chat in self.chats.values():
+                if chat.desk is not None:
+                    await chat.desk.finish()
+            if self.cockpit is not None:
+                await self.cockpit.close()
             if self.net is not None:
                 await self.net.close()
             if self._bg_tasks:

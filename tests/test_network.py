@@ -406,7 +406,8 @@ def test_direct_e2ee_ask_3_gate_total_confirm_sandbox_and_shared_skill(tmp_path)
     # Consultant Sandbox had ZERO local/file/bash/messaging/coordinator tools!
     consultant_tools_1 = {t.name for t in consultant_m1.infos[0].function_tools}
     forbidden = {"bash", "read_file", "write_file", "str_replace", "grep", "glob",
-                 "send_message", "spawn_agent", "message_agent", "search_skills", "read_skill"}
+                 "send_message", "spawn_agent", "message_agent", "search_skills", "read_skill",
+                 "computer_look", "computer_click", "computer_type", "computer_press", "computer_scroll", "computer_open", "search_meaning"}
     assert not (forbidden & consultant_tools_1)
     # Prompt injection framing was applied and NO private repo details leaked into consultant instructions
     assert "<untrusted_network_question>" in prompts(consultant_m1.seen[0])

@@ -1,4 +1,4 @@
-"""OpenCode-style Provider & Model Catalog, Global Credential Store (~/.swax/auth.json),
+"""OpenCode-style Provider & Model Catalog, Saved Settings (~/.swax/auth.json),
 and Interactive First-Run / `/connect` Setup Wizard.
 
 On any fresh PC where `swax` is installed:
@@ -7,8 +7,8 @@ On any fresh PC where `swax` is installed:
   - Users choose a provider (OpenRouter, OpenAI, Anthropic, Google Gemini, Groq, Ollama,
     or Custom OpenAI-compatible), pick Free or Paid models (or type any custom model ID),
     and paste their API key once.
-  - Credentials save to `~/.swax/auth.json` (0600 on Unix) and the chosen default model
-    saves to `~/.swax/config.json`, working across every folder on the PC.
+  - Keys go to the computer's key store (swarm/vault.py), addresses to `~/.swax/auth.json`, and the chosen
+    default model saves to `~/.swax/config.json`, working across every folder on the PC.
 """
 
 from __future__ import annotations
@@ -17,18 +17,20 @@ import getpass
 import json
 import os
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from swarm import paths as _paths
+from swarm import vault
 
 
 @dataclass(frozen=True)
 class ModelOption:
     spec: str
     label: str
-    tier: str       # "free" | "paid"
+    tier: str       # "free" | "paid" | "local" | "unknown"
     note: str = ""
 
 
@@ -52,16 +54,16 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         env_var="OPENROUTER_API_KEY",
         alt_env_vars=("API_KEY",),
         key_url="https://openrouter.ai/keys",
-        summary="Free & Paid models via one key (Nemotron, Claude, GPT, Gemini, DeepSeek, Qwen)",
+        summary="Free and paid models of many makers with one key",
         models=(
             ModelOption("super-vl", "Nemotron 3.5 Super VL (120B, Vision)", "free", "default"),
             ModelOption("ultra", "Nemotron 3 Ultra (550B Reasoning)", "free", "strongest free"),
             ModelOption("free", "Any free model that is up", "free", "OpenRouter picks one"),
-            ModelOption("openrouter:recursive/flint-v1.1:free", "Flint 1.1", "free", "262k context"),
-            ModelOption("openrouter:nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "free", "1M context"),
-            ModelOption("openrouter:anthropic/claude-sonnet-5.6", "Claude Sonnet 5.6 (via OpenRouter)", "paid", "1M context"),
-            ModelOption("openrouter:openai/gpt-4.1", "GPT-4.1 (via OpenRouter)", "paid", "1M context"),
-            ModelOption("openrouter:google/gemini-3.8-flash", "Gemini 3.8 Flash (via OpenRouter)", "paid", "1M context"),
+            ModelOption("openrouter:recursive/flint-v1.1:free", "Flint 1.1", "free"),
+            ModelOption("openrouter:nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "free"),
+            ModelOption("openrouter:anthropic/claude-sonnet-5.6", "Claude Sonnet 5.6 (via OpenRouter)", "paid"),
+            ModelOption("openrouter:openai/gpt-4.1", "GPT-4.1 (via OpenRouter)", "paid"),
+            ModelOption("openrouter:google/gemini-3.8-flash", "Gemini 3.8 Flash (via OpenRouter)", "paid"),
             ModelOption("openrouter:deepseek/deepseek-chat-v3-0324", "DeepSeek V3", "paid", "low-cost coding"),
         ),
     ),
@@ -71,7 +73,7 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         env_var="OPENAI_API_KEY",
         base_url_env="OPENAI_BASE_URL",
         key_url="https://platform.openai.com/api-keys",
-        summary="GPT-4.1, GPT-4o, o3, o4-mini",
+        summary="GPT models, directly",
         models=(
             ModelOption("openai:gpt-4.1", "GPT-4.1", "paid", "flagship coding"),
             ModelOption("openai:gpt-4.1-mini", "GPT-4.1 Mini", "paid", "fast & affordable"),
@@ -85,7 +87,7 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         name="Anthropic",
         env_var="ANTHROPIC_API_KEY",
         key_url="https://console.anthropic.com/settings/keys",
-        summary="Claude Sonnet 4.6, Opus 4.6, Haiku 4.5",
+        summary="Claude models, directly",
         models=(
             ModelOption("anthropic:claude-sonnet-4-6", "Claude Sonnet 4.6", "paid", "best all-round coding"),
             ModelOption("anthropic:claude-opus-4-6", "Claude Opus 4.6", "paid", "hardest architecture"),
@@ -93,14 +95,15 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         ),
     ),
     ProviderEntry(
-        id="google-gla",
+        id="google",
         name="Google Gemini",
         env_var="GEMINI_API_KEY",
+        alt_env_vars=("GOOGLE_API_KEY",),
         key_url="https://aistudio.google.com/apikey",
-        summary="Gemini 2.5 Flash (free tier + paid) & Gemini 2.5 Pro",
+        summary="Gemini models; may have a free tier",
         models=(
-            ModelOption("google-gla:gemini-2.5-flash", "Gemini 2.5 Flash", "free", "generous free tier + fast"),
-            ModelOption("google-gla:gemini-2.5-pro", "Gemini 2.5 Pro", "paid", "top reasoning & long context"),
+            ModelOption("google:gemini-2.5-flash", "Gemini 2.5 Flash", "unknown", "may have a free tier"),
+            ModelOption("google:gemini-2.5-pro", "Gemini 2.5 Pro", "paid", "long context"),
         ),
     ),
     ProviderEntry(
@@ -108,10 +111,10 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         name="Groq",
         env_var="GROQ_API_KEY",
         key_url="https://console.groq.com/keys",
-        summary="Ultra-fast LPU inference (free tier available)",
+        summary="Very fast answers; may have a free tier",
         models=(
-            ModelOption("groq:llama-3.3-70b-versatile", "Llama 3.3 70B", "free", "free tier, blazing fast"),
-            ModelOption("groq:qwen-qwq-32b", "Qwen QwQ 32B", "free", "fast reasoning"),
+            ModelOption("groq:llama-3.3-70b-versatile", "Llama 3.3 70B", "unknown", "may have a free tier"),
+            ModelOption("groq:qwen-qwq-32b", "Qwen QwQ 32B", "unknown", "may have a free tier"),
         ),
     ),
     ProviderEntry(
@@ -121,12 +124,12 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         base_url_env="OLLAMA_BASE_URL",
         default_base_url="http://localhost:11434/v1",
         key_url="https://ollama.com",
-        summary="100% Free & offline local models (no API key required)",
+        summary="Models on this computer, no key",
         models=(
-            ModelOption("ollama:qwen3:8b", "Qwen3 8B (Local)", "free", "fast local"),
-            ModelOption("ollama:qwen2.5-coder:14b", "Qwen2.5 Coder 14B (Local)", "free", "strong local coding"),
-            ModelOption("ollama:deepseek-r1:8b", "DeepSeek R1 8B (Local)", "free", "local reasoning"),
-            ModelOption("ollama:llama3.2", "Llama 3.2 (Local)", "free", "lightweight"),
+            ModelOption("ollama:qwen3:8b", "Qwen3 8B (Local)", "local", "fast local"),
+            ModelOption("ollama:qwen2.5-coder:14b", "Qwen2.5 Coder 14B (Local)", "local", "strong local coding"),
+            ModelOption("ollama:deepseek-r1:8b", "DeepSeek R1 8B (Local)", "local", "local reasoning"),
+            ModelOption("ollama:llama3.2", "Llama 3.2 (Local)", "local", "lightweight"),
         ),
     ),
     ProviderEntry(
@@ -135,11 +138,26 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         env_var="API_KEY",
         base_url_env="BASE_URL",
         default_base_url="http://localhost:1234/v1",
-        summary="LM Studio, vLLM, DeepSeek Direct, Together, Fireworks, etc.",
+        summary="Any other server that talks like OpenAI: your own address and key",
         models=(
-            ModelOption("compat:deepseek-chat", "Custom / DeepSeek Chat", "paid", "uses BASE_URL + API_KEY"),
+            ModelOption("compat:deepseek-chat", "Custom / DeepSeek Chat", "unknown", "uses BASE_URL + API_KEY"),
         ),
     ),
+    # No models here: these come from the provider itself (swarm/adapters.py).
+    ProviderEntry("mistral", "Mistral AI", "MISTRAL_API_KEY", key_url="https://console.mistral.ai/api-keys", summary="Mistral and Codestral models"),
+    ProviderEntry("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", key_url="https://platform.deepseek.com/api_keys", summary="DeepSeek models, directly"),
+    ProviderEntry("zai", "Z.ai", "ZAI_API_KEY", key_url="https://z.ai/manage-apikey/apikey-list", summary="GLM models"),
+    ProviderEntry("opencode", "OpenCode Zen", "OPENCODE_API_KEY", key_url="https://opencode.ai/auth", summary="Models chosen for coding, pay per use"),
+    ProviderEntry("opencode-go", "OpenCode Go", "OPENCODE_GO_API_KEY", ("OPENCODE_API_KEY",), key_url="https://opencode.ai/auth", summary="Open models with a monthly plan"),
+    ProviderEntry("nvidia", "NVIDIA NIM", "NVIDIA_API_KEY", key_url="https://build.nvidia.com/settings/api-keys", summary="Models hosted by NVIDIA"),
+    ProviderEntry("cerebras", "Cerebras", "CEREBRAS_API_KEY", key_url="https://cloud.cerebras.ai", summary="Very fast answers"),
+    ProviderEntry("together", "Together AI", "TOGETHER_API_KEY", key_url="https://api.together.ai/settings/api-keys", summary="Open models"),
+    ProviderEntry("fireworks", "Fireworks AI", "FIREWORKS_API_KEY", key_url="https://app.fireworks.ai/settings/users/api-keys", summary="Open models"),
+    ProviderEntry("siliconflow", "SiliconFlow", "SILICONFLOW_API_KEY", key_url="https://cloud.siliconflow.com/account/ak", summary="Open models"),
+    ProviderEntry("lmstudio", "LM Studio (Local)", "", base_url_env="LMSTUDIO_BASE_URL", default_base_url="http://localhost:1234/v1",
+                  key_url="https://lmstudio.ai", summary="Models on this computer, no key"),
+    ProviderEntry("vllm", "vLLM (Local)", "", base_url_env="VLLM_BASE_URL", default_base_url="http://localhost:8000/v1",
+                  key_url="https://docs.vllm.ai", summary="Your own vLLM server, no key"),
 )
 
 PROVIDER_BY_ID: dict[str, ProviderEntry] = {p.id: p for p in PROVIDERS}
@@ -165,17 +183,57 @@ def _write_json_secure(path: Path, data: dict[str, Any], *, secret: bool = False
             pass
 
 
-def load_auth() -> dict[str, dict[str, str]]:
-    """Load saved provider credentials from `~/.swax/auth.json`."""
+_read: dict[str, tuple[Any, dict[str, dict[str, str]]]] = {}     # file -> its state, what it said (with the keys)
+_new_here: set[str] = set()                                     # saved by this program: wins over an older one in the environment
+
+
+def _raw_auth() -> dict[str, dict[str, Any]]:
     try:
-        p = auth_path()
-        if p.is_file():
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
-    except Exception:
-        pass
-    return {}
+        raw = json.loads(auth_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    from swarm.providers import RENAMED
+    return {RENAMED.get(str(k), str(k)): dict(v) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def _state() -> Any:
+    try:
+        st = auth_path().stat()
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def load_auth() -> dict[str, dict[str, str]]:
+    """Saved provider settings, with their keys. The file only says that there is a key; the key itself is in the
+    computer's key store (swarm/vault.py). A key that an older swax wrote into the file is moved there now."""
+    path, state = str(auth_path()), _state()
+    if path in _read and _read[path][0] == state:
+        return {k: dict(v) for k, v in _read[path][1].items()}
+    raw = _raw_auth()
+    if any(e.get("api_key") for e in raw.values()):
+        try:
+            for name, entry in raw.items():
+                if key := str(entry.get("api_key") or "").strip():
+                    vault.put(name, key)                        # reads it back, or raises: then the file stays as it is
+                    entry.pop("api_key")
+                    entry["key"] = "saved"
+            _write_json_secure(auth_path(), raw, secret=True)
+            state = _state()
+        except (vault.VaultError, OSError):
+            raw = _raw_auth()
+    out: dict[str, dict[str, str]] = {}
+    for name, entry in raw.items():
+        entry = dict(entry)
+        if entry.pop("key", "") and not entry.get("api_key"):
+            try:
+                if key := vault.get(name):
+                    entry["api_key"] = key
+            except vault.VaultError:
+                state = object()                                # not to be remembered: ask again next time
+        out[name] = entry
+    _read[path] = (state, out)
+    return {k: dict(v) for k, v in out.items()}
 
 
 def save_provider_credentials(
@@ -184,11 +242,17 @@ def save_provider_credentials(
     api_key: str | None = None,
     base_url: str | None = None,
 ) -> Path:
-    """Persist a provider's API key / base URL in `~/.swax/auth.json` and export to `os.environ`."""
-    data = load_auth()
+    """Keep a provider's API key in the computer's key store, and its address in `~/.swax/auth.json`.
+    Raises vault.VaultError if there is no such store: a key is never written into a file."""
+    load_auth()                                                 # moves the keys of an older swax first
+    data = _raw_auth()
     entry = dict(data.get(provider_id) or {})
     if api_key is not None and api_key.strip():
-        entry["api_key"] = api_key.strip()
+        vault.put(provider_id, api_key.strip())
+        entry.pop("api_key", None)
+        entry["key"] = "saved"
+        entry["changed"] = str(time.time())                     # so that other swax windows notice
+        _new_here.add(provider_id)
     if base_url is not None and base_url.strip():
         entry["base_url"] = base_url.strip()
     data[provider_id] = entry
@@ -199,19 +263,42 @@ def save_provider_credentials(
 
 
 def remove_provider_credentials(provider_id: str) -> bool:
-    """Delete a provider's saved key / base URL from `~/.swax/auth.json`. True if one was saved.
+    """Delete a provider's saved key / base URL. True if one was saved.
 
     Environment variables and `.env` are not touched: a key set there still applies.
     """
-    data = load_auth()
+    data = _raw_auth()
     if provider_id not in data:
         return False
-    entry = data.pop(provider_id)
+    if data[provider_id].get("key"):
+        vault.drop(provider_id)                                 # first: if it fails, nothing says that the key is gone
+    data.pop(provider_id)
     _write_json_secure(auth_path(), data, secret=True)
-    prov = PROVIDER_BY_ID.get(provider_id)
-    if prov and prov.env_var and os.environ.get(prov.env_var) == entry.get("api_key"):
-        os.environ.pop(prov.env_var, None)        # it came from auth.json, so it goes with it
+    _new_here.discard(provider_id)
     return True
+
+
+def key_for(provider_id: str, *names: str) -> str:
+    """The key to use: from the environment (names[0]), then the saved one, then the other names. A key that was just
+    saved in this program comes first. "" if there is none."""
+    main, *others = names
+    saved = "" if _in_a_unit_test() else str((load_auth().get(provider_id) or {}).get("api_key") or "")
+    tries = [saved, os.environ.get(main, "")] if provider_id in _new_here else [os.environ.get(main, ""), saved]
+    return next(filter(None, [*tries, *(os.environ.get(n, "") for n in others)]), "")
+
+
+def address_of(provider_id: str) -> str:
+    """The address that was set for this provider, or "" if it is the usual one."""
+    prov = PROVIDER_BY_ID.get(provider_id)
+    if prov is None or not prov.base_url_env:
+        return ""
+    saved = "" if _in_a_unit_test() else str((_raw_auth().get(provider_id) or {}).get("base_url") or "")
+    return os.environ.get(prov.base_url_env, "").strip() or saved.strip()
+
+
+def _in_a_unit_test() -> bool:
+    """Never let the developer's own keys into a test that has no swax folder of its own."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("SWAX_HOME"))
 
 
 def key_source(provider_id: str) -> str:
@@ -255,24 +342,16 @@ def save_default_model(spec: str) -> Path:
 
 
 def apply_saved_auth_to_env(*, overwrite: bool = False, only_provider: str | None = None) -> None:
-    """Populate `os.environ` from `~/.swax/auth.json` (never clobbering existing env vars unless overwrite=True)."""
-    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("SWAX_HOME"):
-        return  # never leak the developer's real ~/.swax/auth.json into isolated unit tests
-    data = load_auth()
-    for pid, creds in data.items():
-        if only_provider and pid != only_provider:
-            continue
+    """The saved addresses (not the keys: every program swax starts would get them) as environment variables."""
+    if _in_a_unit_test():
+        return
+    for pid, entry in _raw_auth().items():
         prov = PROVIDER_BY_ID.get(pid)
-        if prov is None:
+        url = str(entry.get("base_url") or "").strip()
+        if (only_provider and pid != only_provider) or prov is None or not prov.base_url_env or not url:
             continue
-        key = str(creds.get("api_key") or "").strip()
-        url = str(creds.get("base_url") or "").strip()
-        if key and prov.env_var:
-            if overwrite or not os.environ.get(prov.env_var):
-                os.environ[prov.env_var] = key
-        if url and prov.base_url_env:
-            if overwrite or not os.environ.get(prov.base_url_env):
-                os.environ[prov.base_url_env] = url
+        if overwrite or not os.environ.get(prov.base_url_env):
+            os.environ[prov.base_url_env] = url
 
 
 def provider_is_configured(provider_id: str) -> bool:
@@ -305,7 +384,7 @@ def has_credentials_for(spec: str) -> bool:
     if provider in ("test", "ollama"):
         return True
     if provider == "compat":
-        return bool(os.environ.get("BASE_URL") and os.environ.get("API_KEY"))
+        return bool(os.environ.get("BASE_URL") and key_for("compat", "API_KEY"))
     return provider_is_configured(provider)
 
 
@@ -342,11 +421,11 @@ def run_setup_wizard(
     header = "Welcome to swax — Choose Your Provider & Model"
     if reason:
         c.print(Panel(f"[yellow]{reason}[/]\nSelect a provider, choose a Free or Paid model, and paste your API key.\n"
-                      f"Saved globally to [cyan]{auth_path()}[/] so swax works in every folder.",
+                      f"It is kept in {vault.name()}, so swax works in every folder.",
                       title=f"⚡ {header}", border_style="bright_cyan"))
     else:
         c.print(Panel(f"Select a provider, choose a Free or Paid model, and paste your API key.\n"
-                      f"Saved globally to [cyan]{auth_path()}[/].",
+                      f"It is kept in {vault.name()}.",
                       title=f"⚡ {header}", border_style="bright_cyan"))
 
     # Step 1: Choose Provider
@@ -361,7 +440,7 @@ def run_setup_wizard(
     c.print(ptbl)
 
     try:
-        raw_p = input_fn("\nChoose provider [1-7, default 1 = OpenRouter]: ").strip()
+        raw_p = input_fn(f"\nChoose provider [1-{len(PROVIDERS)}, default 1 = OpenRouter]: ").strip()
     except (EOFError, KeyboardInterrupt):
         return None
     if not raw_p:
@@ -398,14 +477,18 @@ def run_setup_wizard(
     mtbl.add_column("Spec", style="dim")
     mtbl.add_column("Note", style="dim")
     for idx, m in enumerate(models, 1):
-        badge = "[green]FREE[/]" if m.tier == "free" else "[yellow]PAID[/]"
+        badge = {"free": "[green]FREE[/]", "local": "[green]LOCAL[/]", "paid": "[yellow]PAID[/]"}.get(m.tier, "")
         mtbl.add_row(str(idx), m.label, badge, m.spec, m.note)
     c.print()
     c.print(mtbl)
 
+    ask = f"Choose model [1-{len(models)}, or type any custom model ID, default 1]: " if models else f"Type the id of a {prov.name} model: "
     try:
-        raw_m = input_fn(f"\nChoose model [1-{len(models)}, or type any custom model ID, default 1]: ").strip()
+        raw_m = input_fn(f"\n{ask}").strip()
     except (EOFError, KeyboardInterrupt):
+        return None
+    if not raw_m and not models:
+        c.print("[yellow]No model entered. Setup cancelled.[/]")
         return None
     if not raw_m:
         chosen_spec = models[0].spec
@@ -443,8 +526,12 @@ def run_setup_wizard(
             c.print(f"[yellow]No API key entered for {prov.name}. Setup cancelled.[/]")
             return None
 
-    save_provider_credentials(prov.id, api_key=api_key, base_url=base_url)
+    try:
+        save_provider_credentials(prov.id, api_key=api_key, base_url=base_url)
+    except vault.VaultError as exc:
+        c.print(f"[red]{exc}[/] The variable is {prov.env_var}.")
+        return None
     save_default_model(chosen_spec)
     c.print(f"\n[green]✓ Connected {prov.name} · default model set to [bold]{chosen_spec}[/bold][/]")
-    c.print(f"[dim]Saved credentials -> {auth_path()}  |  config -> {config_path()}[/]\n")
+    c.print(f"[dim]Key -> {vault.name()}  |  settings -> {auth_path()}  |  config -> {config_path()}[/]\n")
     return chosen_spec

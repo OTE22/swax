@@ -28,7 +28,8 @@ PLAN_LINES = 20             # top of plan.md shown in every request
 KEEP_SESSIONS = 5           # older session folders are deleted at startup
 
 # The model asked for these on purpose and needs them whole: never offload.
-NEVER_OFFLOAD = {"read_file", "read_skill", "write_file", "str_replace", "multi_edit"}
+NEVER_OFFLOAD = {"read_file", "read_skill", "write_file", "str_replace", "multi_edit",
+                 "computer_look", "computer_click", "computer_type", "computer_press", "computer_scroll", "computer_open"}
 
 _SESSION_NAME = re.compile(r"^\d{8}-\d{6}(-[a-z0-9_]+)?$")
 

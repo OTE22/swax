@@ -43,12 +43,16 @@ def load_env() -> None:
         dotenv.load_dotenv(global_env, override=False)
 
 
+def default_home() -> Path:
+    return (Path.home() / ".swax").resolve()
+
+
 def swax_home() -> Path:
     """Global swax home directory on this PC (override with SWAX_HOME for tests/CI)."""
     override = os.environ.get("SWAX_HOME", "").strip()
     if override:
         return Path(override).expanduser().resolve()
-    return (Path.home() / ".swax").resolve()
+    return default_home()
 
 
 def user_home() -> Path:

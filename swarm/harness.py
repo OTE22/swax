@@ -45,7 +45,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import UsageLimits
 
-from swarm import late_model
+from swarm import late_model, prompt_cache
 from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
@@ -150,6 +150,7 @@ class Harness:
         self.last_cancelled: bool = False
         self._child_subagents: set[Harness] = set()
         self._stand_ins = stand_ins
+        self.is_helper = False                          # a subagent: it is done in minutes
 
     def _emit(self, kind: str, data: dict) -> None:
         if self.listener:
@@ -221,8 +222,9 @@ class Harness:
             max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
             model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
+            cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
-                                       model_settings={"max_tokens": max_out},
+                                       model_settings={"max_tokens": max_out, **cache},
                                        usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
                 run_ref = run
                 self.ce.attach(run)
@@ -231,6 +233,7 @@ class Harness:
                         step += 1
                         self.last_steps = step
                         self._emit("thinking", {"step": step})
+                        began = time.time()
                         # Stream live token deltas as they arrive (for responsive CLI & ACP clients)
                         async with node.stream(run.ctx) as req_stream:
                             async for ev in req_stream:
@@ -243,6 +246,7 @@ class Harness:
                                 elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
                                     self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
                     elif Agent.is_call_tools_node(node):
+                        self._emit("cache", prompt_cache.report(model, cache, node.model_response.usage, began))
                         txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
                         if txt:
                             self.last_partial_text = txt

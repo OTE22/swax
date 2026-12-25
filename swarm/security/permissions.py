@@ -6,6 +6,9 @@ Modes:
     plan        Read-only analysis mode; automatically denies all writes, deletes, and shell execution.
     yolo        Auto-allow everything except explicit `deny` rules in .agent/permissions.json.
 
+The computer_* tools (tools/computer.py) have rules of their own, in every mode: each app is asked for once per chat,
+and steps that can send, delete or pay are asked for every time. Saved allow rules don't count for them.
+
 Rule evaluation order:
     1. Explicit DENY rules (.agent/permissions.json + session) -> always denied.
     2. Dangerous command / sensitive-file / outside-workspace escalation -> always asks (unless yolo).
@@ -31,6 +34,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from swarm.tools import computer as _computer
 from swarm.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -42,7 +46,7 @@ SessionPolicy = Literal["default", "approved", "always-ask", "deny"]
 VALID_SESSION_POLICIES = ("default", "approved", "always-ask", "deny")
 
 READ_TOOLS = {
-    "read_file", "list_dir", "repo_map", "file_info", "grep", "glob",
+    "read_file", "list_dir", "repo_map", "file_info", "grep", "glob", "search_meaning",
     "git_status", "git_diff", "git_log", "env_check", "web_search", "web_fetch",
     "bash_list", "bash_status",
     "search_skills", "read_skill", "write_todos", "task",
@@ -85,13 +89,17 @@ _DANGEROUS_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 @dataclass
 class ToolAssessment:
     tool: str
-    category: Literal["read", "write", "exec", "swarm", "mcp"]
+    category: Literal["read", "write", "exec", "swarm", "mcp", "computer"]
     target: str                         # primary arg: command, path, url, or ""
     rule_key: str                       # e.g. "bash:pytest -q" or "write_file:app.py"
     suggested_rule: str                 # e.g. "bash:pytest*" or "write_file"
     outside_workspace: bool = False
     sensitive_file: bool = False
     dangerous_reason: str = ""
+    question: str = ""                  # how to ask for it, when the tool and its target don't say enough
+    note: str = ""
+    once: bool = False                  # a yes is for this very call: it can't be given for the whole chat
+    step: _computer.Step | None = None
 
 
 @dataclass
@@ -145,6 +153,8 @@ def _command_prefix_rule(tool: str, command: str) -> str:
 
 def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     """Classify a tool call's risk category, target, workspace boundary, and suggested allow-rule."""
+    if tool in _computer.TOOLS:
+        return _assess_computer(tool, args)
     if tool in READ_TOOLS:
         category: Literal["read", "write", "exec", "swarm", "mcp"] = "read"
     elif tool in WRITE_TOOLS:
@@ -205,6 +215,22 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         suggested_rule=suggested, outside_workspace=outside,
         sensitive_file=sensitive, dangerous_reason=dangerous,
     )
+
+
+def _assess_computer(tool: str, args: dict[str, Any]) -> ToolAssessment:
+    step = _computer.step_of(tool, args)
+    link = _computer.is_link(step.app)
+    rule = f"computer_open:{'/'.join(step.app.split('/')[:3])}/*" if link else f"computer_*:{step.app}"
+    a = ToolAssessment(tool, "computer", step.app, f"{tool}:{step.app}", rule, dangerous_reason=step.risk, once=bool(step.risk), step=step)
+    if step.risk or link:
+        a.question = f"{step.text}?"
+        typed = str(args.get("text") or "")
+        a.note = " ".join(filter(None, [f"The text: “{typed[:2000]}”" if len(typed) > 60 else "", "swax asks before every step like this." if step.risk else ""]))
+    elif step.app:
+        a.question = f"Let swax use {step.app_name}?"
+        a.note = (f"First step: {step.text}. In this chat swax can then read this app's windows and click and type in them. What it reads goes to "
+                  "the model. It still asks before it sends, deletes or pays.")
+    return a
 
 
 def matches_rule(rule: str, assessment: ToolAssessment) -> bool:
@@ -442,6 +468,8 @@ class PermissionPolicy:
     def evaluate(self, tool: str, args: dict[str, Any], root: Path) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
         """Pure synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
         a = assess_tool(tool, args, root)
+        if a.step is not None:
+            return self._evaluate_computer(a, a.step)
 
         # 1. Explicit DENY rules always win (even in yolo or session-approved mode)
         for rule in (*self.deny_rules, *self.session_deny):
@@ -501,10 +529,46 @@ class PermissionPolicy:
 
         return "ask", a, f"{a.category} tool requires approval in '{self.mode}' mode"
 
+    def may_use(self, app: str) -> bool:
+        """Whether the user has allowed this program in this chat. A rule in a file never does: the project may have brought it."""
+        a = ToolAssessment("computer_look", "computer", app, "", "")
+        return any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow)
+
+    def _evaluate_computer(self, a: ToolAssessment, step: _computer.Step) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
+        """The same in every mode, full access included."""
+        for rule in (*self.deny_rules, *self.session_deny):
+            if matches_rule(rule, a):
+                return "deny", a, f"blocked by deny rule {rule!r}"
+        if step.never:
+            return "deny", a, step.never
+        if self.mode == "plan" and step.acts:
+            return "deny", a, "in 'plan' mode swax may look at apps, not use them"
+        if self.session_policy == "deny" and step.app:
+            return "deny", a, "blocked by session execution policy 'deny' (change with /permissions session ...)"
+        if step.risk:
+            return "ask", a, step.risk
+        if not step.app:
+            return "allow", a, "only the list of windows, or nothing"
+        if self.session_policy == "always-ask" or any(matches_rule(rule, a) for rule in (*self.ask_rules, *self.session_ask)):
+            return "ask", a, "an always-ask rule requires confirmation"
+        if any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow):
+            return "allow", a, f"{step.app_name} is allowed in this chat"
+        return "ask", a, f"swax has not used {step.app_name} in this chat yet"
+
     async def authorize(self, tool: str, args: dict[str, Any], root: Path, *,
                         call_id: str = "") -> tuple[bool, str, ToolAssessment]:
         """Authorize a tool call, invoking `prompter` when the verdict is 'ask'."""
-        verdict, assessment, reason = self.evaluate(tool, args, root)
+        if tool not in _computer.TOOLS:
+            return await self._authorize(tool, args, root, self.evaluate(tool, args, root), call_id)
+        judged = await asyncio.to_thread(self.evaluate, tool, args, root)       # it looks at the screen
+        _computer.remember(call_id, judged[1].step, granted=False)              # its words, for the chat
+        allowed, reason, assessment = await self._authorize(tool, args, root, judged, call_id)
+        if allowed:
+            _computer.remember(call_id, judged[1].step, granted=True)
+        return allowed, reason, assessment
+
+    async def _authorize(self, tool: str, args: dict[str, Any], root: Path, judged: tuple, call_id: str) -> tuple[bool, str, ToolAssessment]:
+        verdict, assessment, reason = judged
         if verdict == "allow":
             return True, reason, assessment
         if verdict == "deny":
@@ -516,8 +580,10 @@ class PermissionPolicy:
                                 assessment=assessment, reason=reason, call_id=call_id)
         decision = await self.prompter.ask_permission(req)
         rule = decision.rule or assessment.suggested_rule
-        if decision.action == "allow_once":
+        if decision.action == "allow_once" or (assessment.once and decision.action in ("allow_session", "allow_always", "always_ask")):
             return True, "approved once", assessment
+        if assessment.step is not None and decision.action == "allow_always":
+            decision.action = "allow_session"           # nothing is allowed for longer than this chat
         if decision.action == "allow_session":
             self.add_allow(rule, persist=False)
             return True, f"approved for session ({rule})", assessment

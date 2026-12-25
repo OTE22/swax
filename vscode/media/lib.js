@@ -338,6 +338,30 @@
   function plainOutput(t) {
     return String(t).replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, '').replace(/\r\n/g, '\n').replace(/^.*\r(?!$)/gm, '');
   }
+  /** Text with a terminal's colour codes, in pieces: [{t, c: class names, href}]. `style` goes on from one call to the next. */
+  function ansi(text, style = {}) {
+    const out = [], add = (t) => {
+      const c = [style.r ? 'rev' : '', style.fg !== undefined ? `fg${style.fg}` : '', style.b && 'b', style.d && 'd', style.i && 'i', style.u && 'u'].filter(Boolean).join(' ');
+      for (const part of t.split(/(https?:\/\/[^\s<>"'`│]*[^\s<>"'`│.,;:!?)\]])/)) if (part) out.push(/^https?:\/\//.test(part) ? { t: part, c, href: part } : { t: part, c });
+    };
+    let from = 0;
+    for (const m of text.matchAll(/\x1b\[([\d;]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r(?!\n)/g)) {
+      add(text.slice(from, m.index)); from = m.index + m[0].length;
+      if (m[2] !== 'm') continue;
+      const codes = (m[1] || '0').split(';').map(Number);
+      for (let i = 0; i < codes.length; i++) {
+        const n = codes[i];
+        if (n === 0) for (const k of Object.keys(style)) delete style[k];
+        else if (n === 1) style.b = true; else if (n === 2) style.d = true; else if (n === 3) style.i = true; else if (n === 4) style.u = true; else if (n === 7) style.r = true;
+        else if (n === 22) { delete style.b; delete style.d; } else if (n === 23) delete style.i; else if (n === 24) delete style.u; else if (n === 27) delete style.r; else if (n === 39) delete style.fg;
+        else if (n >= 30 && n <= 37) style.fg = n - 30; else if (n >= 90 && n <= 97) style.fg = n - 82;
+        else if (n === 38 || n === 48) i += codes[i + 1] === 5 ? 2 : 4;
+      }
+    }
+    add(text.slice(from));
+    return out;
+  }
+
   /** Rank of `path` for what was typed after @ (lower is better), or -1. */
   function rank(path, typed) {
     const p = path.toLowerCase(), q = typed.toLowerCase().replace(/\\/g, '/'), name = p.split('/').pop();
@@ -351,6 +375,19 @@
     return 4 + spread;
   }
 
-  const api = { diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
+  /** The prompt cache: what the button shows, from what the provider said about the last answer. No confirmed time, no countdown. */
+  const KEEP = { '': 'swax asks for nothing', '5m': '5 minutes', '1h': '1 hour' };
+  function cacheView(cache, keep, now = Date.now()) {
+    const c = cache || {}, left = c.until ? Math.ceil((c.until - now) / 1000) : 0, used = c.read > 0 || c.write > 0;
+    const clock = left > 0 ? (left >= 3600 ? '60:00' : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`) : '';
+    const say = clock ? `Kept for another ${clock}. A message sent before that costs less`
+      : c.until ? 'The time is over. The next message is read at the full price and starts it again'
+      : used ? 'The provider used a cache by itself, and does not say how long it keeps it'
+      : !cache ? (keep ? 'The time starts with the next answer' : '')
+      : c.asked ? 'The provider did not keep the last message. It may be too short, or this model has no such cache' : 'The provider reported no cache for the last answer';
+    return { clock, low: left > 0 && left <= 60, say, chosen: KEEP[keep] || KEEP[''] };
+  }
+
+  const api = { ansi, cacheView, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

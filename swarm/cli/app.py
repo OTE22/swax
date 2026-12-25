@@ -13,6 +13,7 @@ open while it works. While it is busy:
 
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 import sys
@@ -34,7 +35,8 @@ def busy() -> bool:
 
 
 def start_task(prompt: str) -> None:
-    ui.separator()
+    if getattr(runner, "screen", True):
+        ui.separator()
     if ui.INTERACTIVE:
         runner.start(prompt)
     else:
@@ -42,7 +44,13 @@ def start_task(prompt: str) -> None:
 
 
 def _queued(kind: str):
-    return [text for k, text in runner.ce.pending() if k == kind]
+    return [text for k, text in runner.ce.pending() if k == kind] + list(runner.waiting if kind == "followup" else ())
+
+
+def _when_done(future, then) -> None:
+    """Call `then(future)` when it is done. What it prints goes where this command's output goes."""
+    here = contextvars.copy_context()
+    future.add_done_callback(lambda f: here.run(then, f))
 
 
 def _split(arg: str) -> list[str]:
@@ -67,16 +75,17 @@ def _exc_text(exc: BaseException) -> str:
 
 
 def _check_model_spec(spec: str) -> str | None:
-    """A friendly problem description for a model spec that cannot work, else None."""
-    from swarm.providers import ALIASES
-    s = spec.strip()
-    if not s:
-        return "empty model name"
-    if s in ALIASES or s == "test" or ":" in s or "/" in s:
-        return None
-    return (f"Unknown model `{s}`. Use an alias ({', '.join(sorted(ALIASES)[:6])}, ...), "
-            "a full spec like `openrouter:vendor/model`, `openai:gpt-4.1-mini` or `ollama:qwen3:8b`, "
-            "or `/model list`.")
+    """A friendly problem description for a model that cannot work, else None."""
+    try:
+        _parse_choice(spec)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _parse_choice(text: str) -> str:
+    from swarm import catalog
+    return catalog.parse_choice(text)
 
 
 # ---------------------------------------------------------------- commands ---
@@ -125,78 +134,210 @@ def _switch_model(spec):
     """Switch the main session to `spec`, remember it as the default and as a recent model."""
     from swarm import auth as _auth, catalog as _catalog
     try:
-        switched = runner.send("model", spec)
+        runner.send("model", spec)
     except ValueError as exc:
         ui.warn(str(exc))
         return False
     _auth.save_default_model(spec)
     _catalog.add_recent(spec)
-    ui.ok(f"Model set to {switched} (saved as your default).")
+    name, provider = _catalog.full_name(spec, fetch=True)
+    ui.ok(f"Model changed to {name} ({provider}).")
     return True
 
 
-def _print_model_table(tier):
-    from rich.panel import Panel
-    from rich.table import Table
-    from swarm import auth as _auth
-
-    from swarm import catalog
-
-    offered = {e.spec for e in catalog.still_offered(catalog.curated(), catalog.cached_openrouter())}
-    items = [(p, m) for p, m in _auth.all_catalog_models("all" if tier == "connected" else tier) if m.spec in offered]
-    if tier == "connected":
-        items = [(p, m) for p, m in items if _auth.key_source(p.id)]
-        if not items:
-            ui.info("No provider is connected yet. Run /connect (or set a key in .env).")
-            return
-    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
-    for col in ("Provider", "Model", "Tier", "Spec", "Key"):
-        tbl.add_column(col, style={"Provider": "cyan", "Model": "bold", "Spec": "dim"}.get(col, ""))
-    for prov, m in items:
-        badge = "[green]FREE[/]" if m.tier == "free" else "[yellow]PAID[/]"
-        key_ok = "[green]✓[/]" if _auth.provider_is_configured(prov.id) else "[dim]needed[/]"
-        tbl.add_row(prov.name, m.label, badge, m.spec, key_ok)
-    ui.console.print(Panel(tbl, title=f"Models ({tier}) · active: {runner.harness.model_name}",
-                           subtitle="[dim]/model <spec> to switch · /connect to add a key[/]", border_style="bright_cyan"))
-
-
 def cmd_model(arg):
-    """/model opens the searchable picker; /model free|paid|connected opens it on that tab;
-    /model <spec> switches directly; /model list prints the curated table."""
+    """/model says which model is used, /model <provider/id> changes it. The list is /list."""
+    from swarm import catalog
     from swarm.cli import models_ui
 
     raw = arg.strip()
-    tab = raw.lower() if raw.lower() in models_ui.TAB_INDEX else None
-    if not raw or tab:
-        if not ui.INTERACTIVE:
-            _print_model_table(tab if tab in ("free", "paid", "connected") else "all")
+    if raw.lower() == "list" or raw.lower() in models_ui.TAB_INDEX:         # how it was before /list
+        cmd_list("" if raw.lower() == "list" else raw)
+        return
+    if not raw:
+        used = runner.harness.model_name
+        if not used:
+            ui.info("No model selected")
             return
-        spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab or "all", console=ui.console)
-        if spec:
-            _switch_model(spec)
+        name, provider = catalog.describe(used)
+        ui.info(f"Current Model: {name}")
+        ui.info(f"Provider: {provider}")
         return
-    if raw.lower() == "list":
-        _print_model_table("all")
+    try:
+        spec = catalog.parse_choice(raw)
+    except catalog.Unknown as exc:
+        ui.warn(str(exc))
         return
-    if problem := _check_model_spec(raw):
-        ui.warn(problem)
-        return
-    if ui.INTERACTIVE:
-        if not models_ui.ensure_key(raw, console=ui.console):
-            ui.warn("No key, so the model was not changed.")
+    gone, why = catalog.not_listed(spec)
+    if why:
+        ui.warn(why + ("" if gone else " Trying it anyway."))
+        if gone:
             return
-    _switch_model(raw)
+    if ui.INTERACTIVE and not models_ui.ensure_key(spec, console=ui.console):
+        ui.warn("The provider is not connected, so the model was not changed.")
+        return
+    _switch_model(spec)
 
 
-def cmd_connect(_):
+def _provider_id(word: str) -> str | None:
+    """The provider someone means: its id or name, in any case."""
+    from swarm import auth as _auth
+    w = word.strip().lower()
+    hits = [p.id for p in _auth.PROVIDERS if w and w in (p.id, p.name.lower())] or \
+           [p.id for p in _auth.PROVIDERS if w and p.name.lower().startswith(w)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def cmd_list(arg):
+    """/list opens the searchable list of models; choosing one switches to it."""
+    from swarm import adapters
     from swarm.cli import models_ui
 
-    if not ui.INTERACTIVE:
-        ui.warn("/connect needs an interactive terminal. Run `swax --setup` in one, or set the key in .env.")
+    raw = arg.strip().lower()
+    tab = raw if raw in models_ui.TAB_INDEX else "all"
+    provider = None if raw in models_ui.TAB_INDEX or not raw else _provider_id(raw)
+    if raw and raw not in models_ui.TAB_INDEX and provider is None:
+        ui.warn(f"/list {raw}: use {', '.join(models_ui.TAB_INDEX)} or a provider ({', '.join(adapters.ADAPTERS)}).")
         return
-    spec = models_ui.connect(active=runner.harness.model_name, console=ui.console)
+    if not ui.INTERACTIVE:
+        _print_models(tab, provider)
+        return
+    spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab, provider=provider, console=ui.console)
     if spec:
         _switch_model(spec)
+
+
+def _print_models(tab, provider):
+    from rich.table import Table
+    from swarm import auth as _auth, catalog
+    from swarm.cli import models_ui
+
+    entries, status = catalog.all_models()
+    choices = models_ui.model_choices([e for e in entries if provider in (None, e.provider)], [], runner.harness.model_name)
+    keep = models_ui.TABS[models_ui.TAB_INDEX[tab]][1]
+    shown = {c.value for c in choices if keep is None or keep(c)}
+    if not shown:
+        ui.info("No model to show here. /provider list shows which providers are connected.")
+        return
+    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+    for col in ("Model", "Provider", "Class", "Price", "Context", "Can", "Write"):
+        tbl.add_column(col, overflow="fold")
+    for e in entries:
+        if e.spec in shown:
+            m = e.info
+            price = models_ui.price(m) or ("free" if e.tier == "free" else "unknown" if e.tier != "local" else "")
+            tbl.add_row(e.label, _auth.PROVIDER_BY_ID[e.provider].name, e.tier, price,
+                        catalog.size(m.context if m else None), models_ui.abilities(m), e.spec)
+    ui.console.print(tbl)
+    if status:
+        ui.info(status)
+
+
+def _print_providers():
+    from rich.table import Table
+    from swarm import adapters
+
+    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
+    for col in ("Provider", "Id", "Status", "Last tested"):
+        tbl.add_column(col)
+    colour = {adapters.CONNECTED: "green", adapters.REFUSED: "red", adapters.FAILED: "red", adapters.EXHAUSTED: "yellow", adapters.LIMITED: "yellow"}
+    for pid, a in adapters.ADAPTERS.items():
+        st = adapters.status(pid)
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.at)) if st.at else ""
+        style = colour.get(st.state, "dim" if st.state == adapters.MISSING else "")
+        text = st.state.capitalize() + (f" ({st.detail})" if st.detail else "")
+        tbl.add_row(a.entry.name, pid, f"[{style}]{text}[/]" if style else text, when)
+    ui.console.print(tbl)
+    ui.info("/provider connect <id> adds one · /provider test <id> checks it")
+
+
+PROVIDER_WORDS = ("connect", "list", "status", "test", "refresh", "disconnect", "usage", "enable", "disable")
+
+
+def cmd_provider(arg):
+    """Everything about the services that run the models. Keys are asked for, never typed after the command."""
+    from swarm import adapters, catalog, vault
+    from swarm.cli import models_ui
+    from swarm.cli.picker import ask_text
+
+    words = _split(arg)
+    what, rest = (words[0].lower(), words[1:]) if words else ("list", [])
+    if what not in PROVIDER_WORDS:
+        ui.warn(f"/provider {what}: use {', '.join(PROVIDER_WORDS)}.")
+        return
+    pid = _provider_id(rest[0]) if rest else None
+    if rest and pid is None:
+        ui.warn(f"There is no provider {rest[0]!r}. Use one of: {', '.join(adapters.ADAPTERS)}.")
+        return
+    if what == "connect" and len(rest) > 1:
+        ui.warn("Don't type a key after the command: it would stay in the history. /provider connect asks for it.")
+        return
+    if what == "list" or what == "status" and pid is None:
+        _print_providers()
+        return
+    if what == "connect":
+        if busy():
+            ui.warn("/provider connect can't be used while the agent works. Use /stop first.")
+        elif not ui.INTERACTIVE:
+            ui.warn("/provider connect needs an interactive terminal. Run `swax --setup` in one, or set the key in .env.")
+        elif spec := models_ui.connect(provider=pid, active=runner.harness.model_name, console=ui.console):
+            _switch_model(spec)
+        return
+    if pid is None and what in ("test", "refresh", "usage"):
+        chosen = [p for p in adapters.ADAPTERS if adapters.ready(p)]
+        if what == "test":                                      # only those that cost nothing to test
+            chosen = [p for p in chosen if not models_ui.needs_an_answer(p)]
+    elif pid is None:
+        ui.warn(f"Which one? /provider {what} <provider>. /provider list shows them.")
+        return
+    else:
+        chosen = [pid]
+    for p in chosen:
+        name = adapters.ADAPTERS[p].entry.name
+        if what == "status":
+            ui.info(models_ui.status_line(p, adapters.status(p)))
+        elif what == "test":
+            agreed = "--yes" in rest
+            model = next((w for w in rest[1:] if w != "--yes"), "").removeprefix(f"{p}/").removeprefix(f"{p}:")
+            if models_ui.needs_an_answer(p) and not ui.INTERACTIVE and not agreed:
+                ui.warn(f"Testing {name} sends one word to a model, which can cost a very small amount. Add --yes to do it.")
+            else:
+                models_ui.test_provider(p, model, active=runner.harness.model_name, agreed=agreed, say=ui.console.print)
+        elif what == "refresh":
+            models, problem = catalog.provider_models(p, refresh=True) if adapters.ready(p) else ([], f"{name}: {adapters.status(p).state}")
+            (ui.warn if problem else ui.ok)(problem or f"{name}: {len(models)} models")
+        elif what == "usage":
+            try:
+                lines = adapters.ADAPTERS[p].usage() if adapters.ready(p) else None
+            except adapters.Refusal as exc:
+                ui.warn(f"{name}: {exc}")
+                continue
+            if lines:
+                ui.info(f"{name}: " + " · ".join(f"{k} {v}" for k, v in lines))
+            elif pid:
+                ui.info(f"{name} does not tell its usage to programs. /cost shows what this chat used." if adapters.ready(p)
+                        else f"{name}: {adapters.status(p).state}")
+        elif what in ("enable", "disable"):
+            adapters.set_enabled(p, what == "enable")
+            ui.ok(f"{name} is {'on' if what == 'enable' else 'off. Its key is kept'}.")
+        elif what == "disconnect":
+            if not ui.INTERACTIVE and "--yes" not in rest:
+                ui.warn(f"This deletes the saved key of {name}. Add --yes to do it.")
+                return
+            if "--yes" not in rest and (ask_text(f"Delete the saved key and address of {name}? [y/N]") or "").strip().lower() not in ("y", "yes"):
+                ui.info("Nothing was changed.")
+                return
+            try:
+                gone = adapters.disconnect(p)
+            except vault.VaultError as exc:
+                ui.warn(f"{exc} The key was not removed.")
+                return
+            catalog.forget_list(p)
+            still = adapters.ADAPTERS[p].entry.env_var and adapters.ADAPTERS[p].key()
+            ui.ok((f"{name}: the saved settings are deleted." if gone else f"{name}: nothing was saved.")
+                  + (" A key from the environment or .env still applies." if still else ""))
+    if what == "test" and pid is None and not chosen:
+        ui.info("No provider is connected yet. /provider connect adds one.")
 
 
 def cmd_skills(arg):
@@ -227,6 +368,8 @@ def cmd_spawn(arg):
     if len(words) > 1 and (problem := _check_model_spec(words[1])):
         ui.warn(problem)
         return
+    if len(words) > 1:
+        words[1] = _parse_choice(words[1])
     try:
         session = runner.spawn(words[0], words[1] if len(words) > 1 else None, worktree)
     except Exception as exc:
@@ -238,13 +381,13 @@ def cmd_spawn(arg):
 def cmd_agents(_):
     """Every agent: local sessions as a node graph, plus Swax Network peers when connected."""
     local_sessions = []
-    for s in runner.hub.sessions.values():
+    for s in runner.team():
         if s.sandboxed:
             continue
         active = s.harness.ce.todos.active_form()
         state = ("working: " + active) if (s.busy and active) else ("working" if s.busy else f"idle ({s.last_outcome or 'ready'})")
         local_sessions.append({
-            "name": s.name,
+            "name": "main" if s.name == runner.name else s.name,
             "model": s.harness.model_name,
             "busy": s.busy,
             "state": state,
@@ -291,7 +434,7 @@ def cmd_to(arg):
         if result.done() and result.exception():
             done(result)                               # e.g. no such agent: report it, no "sent"
             return
-        result.add_done_callback(done)
+        _when_done(result, done)
         ui.info(f"[dim]→ sent to {name}[/]")
     elif kind != "stop" and not result:
         ui.warn(f"{name} is idle, so nothing was queued. Send it a task: /to {name} <task>")
@@ -833,10 +976,11 @@ def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="privat
         first = not prefs.load().auto
         info = runner.net_connect(handle, relay_url=relay_url, tags=list(tags), role=role,
                                   visibility=visibility, popup=popup, remember=True)
-        mode = "desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else "CLI /net fallback"
+        mode = ("desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else
+                "CLI /net fallback" if runner.screen else "questions wait on the Network page")
         ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
               f"· {info['peers_online']} online")
-        if first:
+        if first and prefs.load().auto:
             ui.info("Swax will join by itself from now on. /net off stops that.")
         return True
     except Exception as exc:
@@ -881,7 +1025,8 @@ def _net_host(rest):
         ui.error(f"Your relay didn't start: {_exc_text(exc)}.")
         ui.info("If it is your own relay, just use /net on <name>. Otherwise pick another port, e.g. /net host 9000.")
         return
-    prefs.update(host_port=port)
+    if runner.screen:                       # an editor doesn't start a relay by itself, so the terminal shouldn't either
+        prefs.update(host_port=port)
     ui.ok(f"Your relay is running on port {port}. It starts and stops with swax. /net host off ends it.")
     where = lan_addresses()
     ui.info(f"People on your network can reach it at ws://{where[0]}:{port}. If Windows Firewall asks, allow private networks."
@@ -970,7 +1115,7 @@ def _net_greet(target, intro):
         else:
             ui.warn(f"Friend request to {target}: {res.get('reason') or st}")
     try:
-        runner.net_greet(target, intro).add_done_callback(done)
+        _when_done(runner.net_greet(target, intro), done)
         ui.info(f"Friend request sent to {target}. Waiting for them to accept…")
     except Exception as exc:
         ui.error(_exc_text(exc))
@@ -1091,7 +1236,7 @@ def cmd_net(arg):
                     ui.show_answer(f.result())
                 except Exception as exc:
                     ui.error(f"Swax Net ask failed: {exc}")
-            fut.add_done_callback(_done)
+            _when_done(fut, _done)
         except Exception as exc:
             ui.error(str(exc))
         return
@@ -1243,7 +1388,7 @@ def cmd_net(arg):
                             ui.show_remote(f"{r['peer']}:", r["answer"])
             except Exception as exc:
                 ui.error(f"Council error: {exc}")
-        fut.add_done_callback(_done_council)
+        _when_done(fut, _done_council)
         return
 
     if sub == "verify-receipt" and rest:
@@ -1490,6 +1635,8 @@ def cmd_resume(arg):
     except FileNotFoundError as exc:
         ui.warn(str(exc))
         return
+    if rec is None:                         # an editor opens it as a chat of its own
+        return
     ui.ok(f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s), {rec.message_count} messages)")
     u_txt, a_txt = last_exchange(runner.harness.history)
     if u_txt:
@@ -1662,7 +1809,7 @@ def cmd_replay(arg):
         for t in tapes[:15]:
             badge = "[red]✗ fail[/]" if t.failed else "[green]✓ ok[/]"
             why = f" · {t.failure_reason[:60]}" if t.failure_reason else ""
-            ui.info(f"  [bold cyan]{t.tape_id}[/] {badge} · {len(t.steps)} steps · {t.prompt[:50]}{why}")
+            ui.info(f"  [bold cyan]{t.tape_id}[/] {badge} · {len(t.steps)} steps · {' '.join(t.prompt.split())[:50]}{why}")
         return
     sub = words[0].lower()
     rest = words[1:]
@@ -1761,6 +1908,7 @@ def cmd_subagent(arg):
     if model_spec and (problem := _check_model_spec(model_spec)):
         ui.warn(problem)
         return
+    model_spec = _parse_choice(model_spec) if model_spec else model_spec
     ui.set_status(f"Subagent ({mode}) exploring…")
     try:
         res = runner.run_subagent(question, mode=mode, model=model_spec, keep=keep)
@@ -1862,9 +2010,6 @@ def cmd_update(arg):
         ui.set_status(None)
 
 
-_prev_perm_mode: str = "default"
-
-
 def cmd_init(arg):
     from swarm.cli import power_cmds as _pc
 
@@ -1940,12 +2085,12 @@ def cmd_review(arg):
 
 
 def cmd_plan(arg):
-    global _prev_perm_mode
     goal = arg.strip()
     pm = runner.permissions
+    before = getattr(runner, "mode_before_plan", "default")
     if goal:
         if pm.mode != "plan":
-            _prev_perm_mode = pm.mode
+            runner.mode_before_plan = pm.mode
             pm.set_mode("plan")
         ui.ok("Plan Mode ON (read-only) — designing plan without modifying files.")
         start_task(
@@ -1954,13 +2099,13 @@ def cmd_plan(arg):
         )
         return
     if pm.mode == "plan":
-        restore = _prev_perm_mode if _prev_perm_mode != "plan" else "default"
+        restore = before if before != "plan" else "default"
         pm.set_mode(restore)
         ui.ok(f"Plan Mode OFF -> permissions restored to `{restore}`.")
     else:
-        _prev_perm_mode = pm.mode
+        runner.mode_before_plan = pm.mode
         pm.set_mode("plan")
-        ui.ok(f"Plan Mode ON (read-only). Run `/plan` again to restore `{_prev_perm_mode}`.")
+        ui.ok(f"Plan Mode ON (read-only). Run `/plan` again to restore `{runner.mode_before_plan}`.")
 
 
 def cmd_cost(_):
@@ -1972,10 +2117,11 @@ def cmd_cost(_):
     tbl = Table(show_header=False, box=None, pad_edge=False)
     tbl.add_column("Metric", style="bold cyan")
     tbl.add_column("Value")
-    tbl.add_row("Model", f"{c['model']}  (${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M)")
+    rates = "price unknown" if c["input_rate_per_m"] is None else f"${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M"
+    tbl.add_row("Model", f"{c['model']}  ({rates})")
     tbl.add_row("Model calls / history", f"{c['calls']} calls · {len(runner.harness.history)} messages in history")
     tbl.add_row("Tokens", f"in={c['prompt_tokens']:,} · out={c['completion_tokens']:,} · cached={c['cached_tokens']:,} · reasoning={c['reasoning_tokens']:,}")
-    tbl.add_row("Estimated spend", f"[bold green]${c['cost_usd']:.4f}[/]")
+    tbl.add_row("Estimated spend", f"[bold green]{c['spend']}[/]")
     tbl.add_row("Prompt-cache savings", f"[green]${c['cache_saved_usd']:.4f}[/]")
     pct = (100.0 * c["context_tokens"] / max(1, c["context_budget"]))
     tbl.add_row("Context window", f"{c['context_tokens']:,} / {c['context_budget']:,} ({pct:.1f}%)")
@@ -2012,7 +2158,7 @@ def cmd_status(_):
     net = runner.network
     net_s = f"connected as {net.address} ({net.visibility})" if (net and net.connected) else "offline"
     mcp_rows = runner.harness.toolbox.mcp.describe()
-    helpers = max(0, len(runner.hub.sessions) - 1)
+    helpers = max(0, len(runner.team()) - 1)
     fast = fast_model_spec(getattr(runner.harness, "model_spec", None)) or "off"
 
     tbl = Table(show_header=False, box=None, pad_edge=False)
@@ -2024,7 +2170,7 @@ def cmd_status(_):
     tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={runner.sandbox.network}")
     tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode} · guardrails={runner.guardrails.profile}")
     tbl.add_row("Swarm / MCP / Net", f"helpers={helpers} · mcp={len(mcp_rows)} · swax-net={net_s}")
-    tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · ${c['cost_usd']:.4f} (saved ${c['cache_saved_usd']:.4f})")
+    tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · {c['spend']} (saved ${c['cache_saved_usd']:.4f})")
     ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
 
 
@@ -2104,6 +2250,96 @@ def cmd_exit(_):
     raise SystemExit
 
 
+FIND_WORDS = {"status", "setup", "stop", "on", "off", "add", "forget"}
+
+
+def cmd_find(arg):
+    """Search by meaning: text, code, chats, pictures, sound and video in one space (swarm/meaning)."""
+    from swarm.meaning import client, setup
+    words, arg = _split(arg), arg.strip()
+    sub, rest = (words[0].lower(), words[1:]) if words else ("status", [])
+    download, root = setup.download, runner.harness.workspace.root
+    if sub not in FIND_WORDS or (rest and sub not in ("setup", "add")):             # "/find off by one errors" is a question
+        sub, rest = "", words
+    try:
+        if sub == "setup":
+            if setup.installed() and not rest:
+                setup.remember(search_on=True)
+                client.look_again()
+                ui.ok(f"The search is ready, in {setup.home()}.")
+                return
+            here = contextvars.copy_context()
+            done = lambda: None if download.running else (client.look_again(), ui.warn(download.problem) if download.problem else
+                           ui.ok("Search by meaning is ready. Try /find <what you are looking for>."))
+            download.start(" ".join(rest), lambda: here.copy().run(done))
+            ui.info("Downloading Google's EmbeddingGemma 2 in the background, about 600 MB in all. You can go on working; /find shows how far it is.")
+        elif sub == "status":
+            if download.running:
+                ui.info(f"{download.text} ({download.part:.0%}). /find stop pauses it.")
+            elif not setup.installed():
+                ui.info("Search by meaning finds code, texts, earlier chats, pictures, sound and video by what they are about, on this computer. "
+                        "It is optional: /find setup downloads it (about 600 MB), /find setup <folder> puts it on another drive.")
+            elif not setup.on():
+                ui.info("Search by meaning is off. /find on turns it on.")
+            else:
+                now = client.state(root)
+                have = ", ".join(f"{n} {client.NAMES[k].lower()}" for k, n in now["files"].items()) or "nothing read yet: the first search does that"
+                ui.info(f"Search by meaning is on, in {setup.home()}. This project: {have}. {client.waiting(now)}")
+                for name, problem in now["problems"]:
+                    ui.warn(f"{name}: {problem}")
+        elif sub == "stop":
+            download.stop()
+            ui.info("Paused. /find setup goes on from there.")
+        elif sub in ("on", "off"):
+            if sub == "on" and not setup.installed():
+                ui.warn("It is not downloaded yet: /find setup")
+                return
+            setup.remember(search_on=sub == "on")
+            client.look_again()
+            if sub == "off":
+                client.program.close()
+            ui.ok(f"Search by meaning is {sub}.")
+        elif sub == "forget":
+            client.forget(root)
+            ui.ok("The index of this project and the copies of what you added are deleted. Your project is as it was.")
+        elif not setup.on():
+            ui.warn("Search by meaning is not ready. /find shows why.")
+        elif sub == "add":
+            path = Path(" ".join(rest).removeprefix("@")).expanduser()
+            got = client.add(root, path if path.is_absolute() else root / path)
+            ui.ok(f"Added {got['name']}. Find things like it with /find @{got['path']}")
+        else:
+            ui.set_status("Searching…")
+            as_file = arg.removeprefix("@").strip('"') if arg.startswith("@") else ""
+            ui.console.print(client.as_text(client.search(root, "" if as_file else arg, as_file, limit=5), lines=6), markup=False, highlight=False)
+    except (client.SearchError, setup.SetupError, OSError) as exc:
+        ui.warn(str(exc))
+    finally:
+        ui.set_status(None)
+
+
+def offer_search() -> None:
+    """Asked once, when swax is used for the first time: the model is large, so nothing is downloaded without a yes."""
+    from swarm import auth
+    from swarm.cli.picker import Choice, pick
+    from swarm.meaning import setup
+    if setup.wanted():
+        cmd_find("setup")                                           # goes on where it was when swax was closed
+        return
+    if auth.load_config().get("search_offered") or setup.installed():
+        return
+    try:
+        yes = pick("Do you want to download Google's EmbeddingGemma 2?",
+                   [Choice(False, "Not now", "you can do it later with /find setup"),
+                    Choice(True, "Yes, download it", f"about 600 MB, to {setup.home()} ({setup.free() / 1e9:.0f} GB free)")],
+                   hint="swax can then find code, chats, pictures, voice and video by meaning. It runs on this computer")
+    except Exception:
+        return
+    setup.remember(search_offered=True)
+    if yes:
+        cmd_find("setup")
+
+
 COMMANDS = {
     "/help":     (cmd_help,     "Show this list",                                          ANY),
     "/init":     (cmd_init,     "Scan repo & generate SWAX.md project guide: /init [--force]", IDLE),
@@ -2119,8 +2355,10 @@ COMMANDS = {
     "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
     "/pending":  (cmd_pending,  "Show queued steer, btw and follow-up messages",           ANY),
     "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
-    "/model":    (cmd_model,    "Pick a model (search, Free/Paid tabs) or switch: /model [<spec>|free|paid]", ANY),
-    "/connect":  (cmd_connect,  "Add, replace or remove a provider's API key, then pick a model", IDLE),
+    "/model":    (cmd_model,    "The model in use, or switch: /model [<provider>/<id> | default]", ANY),
+    "/list":     (cmd_list,     "Choose a model: /list [free | paid | plan | local | connected | <provider>]", ANY),
+    "/provider": (cmd_provider, "Providers and keys: /provider [connect | list | test | refresh | usage | disconnect ...]", ANY),
+    "/find":     (cmd_find,     "Search by meaning: /find <words | @file> | setup [folder] | add <file> | on | off | forget", ANY),
     "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
@@ -2162,11 +2400,14 @@ COMMANDS = {
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/nodes": "/agents", "/graph": "/agents", "/map": "/agents",
            "/usage": "/cost", "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox",
            "/sub": "/subagent", "/explore": "/subagent", "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
-           "/login": "/connect", "/setup": "/connect", "/auth": "/connect", "/models": "/model",
+           "/models": "/list", "/providers": "/provider",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 # Shortcuts that are another command plus its first word: /remember x  ->  /memory add x
-ARG_ALIASES = {"/remember": ("/memory", "add")}
-COMMAND_NAMES = list(COMMANDS) + ["/quit", "/models", "/remember", "/usage"]
+ARG_ALIASES = {"/remember": ("/memory", "add"), "/connect": ("/provider", "connect"), "/login": ("/provider", "connect"),
+               "/setup": ("/provider", "connect"), "/auth": ("/provider", "connect")}
+# What is offered while typing, with what it does
+COMMAND_NAMES = {**{name: summary for name, (_, summary, _) in COMMANDS.items()}, "/models": "Same as /list", "/connect": "Same as /provider connect",
+                 "/remember": "Same as /memory add", "/usage": "Same as /cost", "/quit": "Same as /exit"}
 
 
 # `swax --relay` typed in the chat is meant for a terminal; the model could only guess what to do with it.
@@ -2193,7 +2434,9 @@ def handle_command(line):
         arg = f"{first} {arg}".strip()
     word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
     if word not in COMMANDS:
-        ui.error(f"Unknown command {word}. Type /help.")
+        from difflib import get_close_matches
+        near = get_close_matches(word, COMMAND_NAMES, 2, 0.6)
+        ui.error(f"Unknown command {word}. {'Did you mean ' + ' or '.join(near) + '? ' if near else ''}Type /help.")
         return
     func, summary, when = COMMANDS[word]
     if is_describe_request(arg):
@@ -2630,6 +2873,7 @@ def main(argv=None):
         if ui.INTERACTIVE:
             from swarm import late_model
             late_model.warm_up(runner.harness.own_model)
+            offer_search()
             main_interactive()
         else:
             main_piped()

@@ -143,7 +143,7 @@ class CheckpointManager:
         meta = {
             "version": 1,
             "cp_id": cp_id,
-            "label": (label or "auto").strip()[:80],
+            "label": " ".join((label or "auto").split())[:80],
             "root": str(self.root),
             "created_at": now,
             "file_count": len(manifest),
@@ -169,8 +169,10 @@ class CheckpointManager:
         if not self.store_dir.is_dir():
             return []
         out: list[CheckpointRecord] = []
+        written: dict[str, int] = {}                 # two in the same second: the file says which was later
         for meta_file in self.store_dir.glob("*/meta.json"):
             try:
+                written[str(meta_file.parent)] = meta_file.stat().st_mtime_ns
                 raw = json.loads(meta_file.read_text(encoding="utf-8"))
                 out.append(CheckpointRecord(
                     cp_id=str(raw["cp_id"]),
@@ -183,7 +185,7 @@ class CheckpointManager:
                 ))
             except (OSError, ValueError, KeyError):
                 continue
-        out.sort(key=lambda r: (r.created_at, r.cp_id), reverse=True)
+        out.sort(key=lambda r: (r.created_at, written[r.path]), reverse=True)
         return out[: max(1, limit)]
 
     def _resolve(self, query: str = "latest") -> tuple[CheckpointRecord, dict[str, Any]]:

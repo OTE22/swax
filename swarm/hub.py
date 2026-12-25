@@ -29,10 +29,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from swarm.bus import Command, EventBus, MessageBus
 from swarm.harness import Harness, base_prompt
+from swarm.meaning import client as meaning
 from swarm.tools import agents, subagent, swarm_board
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
@@ -186,6 +187,8 @@ class Hub:
             toolbox.add_toolset("messaging", agents.messaging_toolset(self, name), agents.MESSAGING_TOOL_NAMES)
         if allow_subagent and "subagent" not in toolbox.sources:
             toolbox.add_toolset("subagent", subagent.subagent_toolset(lambda: holder[0].harness), subagent.TOOL_NAMES)
+        if not sandboxed and "local" in toolbox.sources and toolbox._enable_mcp and "meaning" not in toolbox.sources:
+            toolbox.add_toolset("meaning", meaning.toolset(), [meaning.TOOL])           # shown to the model once the user has set it up
         if allow_board and "swarm_board" not in toolbox.sources:
             toolbox.add_toolset("swarm_board", swarm_board.board_toolset(self.board, name), swarm_board.BOARD_TOOL_NAMES)
         if prompt is None and not sandboxed and (role or coordinator):
@@ -496,8 +499,11 @@ def merge_worktree(
     squash: bool = False,
     commit_message: str = "",
     cleanup: bool = True,
+    ready: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Commit any dirty worktree changes on `swax/<name>`, merge cleanly into main, and optionally clean up."""
+    """Commit any dirty worktree changes on `swax/<name>`, merge cleanly into main, and optionally clean up.
+
+    `ready` is called once nothing speaks against the merge, before anything changes: the time to close the helper."""
     clean = Workspace(name=name).name
     branch = f"swax/{clean}"
     top = Path(_run_git(["rev-parse", "--show-toplevel"], root).stdout.strip()).resolve()
@@ -514,6 +520,8 @@ def merge_worktree(
             "Main working tree has uncommitted changes; commit or stash them before merging "
             f"{branch}: {', '.join(main_dirty[:5])}"
         )
+    if ready:
+        ready()
 
     auto_committed = False
     if wt_path.is_dir():

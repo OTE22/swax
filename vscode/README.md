@@ -8,6 +8,10 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 - **Tokens**: how full the context is, what was read, written and thought, and the estimated cost where the price is known.
 - **Plan**, live command output, and a list of the files changed in the chat.
 - **Any model** swax supports, with a searchable list and the free ones marked.
+- **Search by meaning** over code, texts, chats, pictures, voice and video, on your own computer (optional download).
+- **Speak instead of typing.** A speech model on your own computer (optional download) puts the text into the box, so you can check it first.
+- **Prompt cache clock:** a countdown to when the next message costs full price again.
+- **Every command of the terminal** works in the chat, with the same result: type `/`.
 - **Chats** are saved per folder and shared with swax in the terminal. Several can run at once.
 
 ## Start
@@ -21,18 +25,75 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | | |
 |---|---|
 | `@` | mention a file |
-| `/` | commands |
+| `/` | all commands. `Tab` completes, and a space after the name shows how to use it |
 | Select code | it is sent along with your message |
-| Paste or drop | attach an image |
+| `+` | add files, pictures, voice or video, or search everything. Pasting and dropping work too (hold `Shift` when you drop from the Explorer) |
 | `Enter` while swax works | the message waits its turn. **Steer** tells swax now, **Edit** puts it back in the box, **Delete** drops it |
 | Network icon | talk to friends' swax, ask their agents, or ask a group |
+| Screen icon or `/computer` | let swax use your apps, on or off |
+| Model name or `/list` | choose a model, with class and price |
+| `/model` | see the full name of the model in use |
+| `/provider` | connect, test or remove a model provider; keys go to the computer's key store |
 | Eye icon or `/mask` | hide personal data from the model, on or off |
+| Clock icon or `/cache` | choose how long the provider keeps the prompt (5 minutes or 1 hour) and see how much time is left |
+| Microphone or `/voice` | speak a message: click to start and stop, or hold while you speak |
 | `Shift+Tab` | switch between Ask first, Auto-edit and Plan |
 | `Esc` | stop |
 | `Alt+↑` `Alt+↓` | jump between your messages |
 | Pause after many steps | press **Continue**; the work so far is kept |
 | Hover your message | copy it or use it again |
 | Light bulb on an error | Fix with swax |
+
+## Commands
+
+swax runs a command in the chat with the same code as in the terminal, so both do the same. `/status --describe` explains a command.
+
+- **While swax works** you can use most of them: `/btw` adds a note, `/steer` changes the direction, `/followup` waits for the end. `/resume`, `/rewind` and a few others need swax to be idle and say so.
+- **The square** in a command's title stops it. The other button copies its output.
+- **Helpers** (`/spawn`, `/to`, `/swarm`) each write in a block of their own.
+- **`/rewind`** brings files and chat back to a checkpoint. One is saved before every message.
+- **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net` and `/cache` open lists and pages instead of printing text. With more words, such as `/net status`, they print.
+- **`/provider connect`** asks for the key in a hidden field. A key typed after the command is not shown, sent or kept.
+- **`/exit`** closes swax. **Start swax** opens it again, with your chats.
+
+## Speaking and the cache clock
+
+- **Microphone.** swax records, turns it into text on your computer and drops the recording; nothing is written to disk or sent out. The first click offers two speech models to download. Set `swax.voiceLanguage` if you always speak one language. Esc throws a recording away.
+- **Clock.** Providers such as Anthropic can keep what the model has read, and reading it again costs much less. Putting it there costs a bit more for 5 minutes and about twice as much for 1 hour, so swax asks only when you choose it. The countdown appears only when the provider's answer says it used the cache and its lifetime is known. Some providers keep a cache by themselves without saying how long; then there is no countdown.
+
+## Search by meaning
+
+swax can download Google's [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), a free model that puts text, code, pictures, voice and video into one space, where things about the same subject lie close together. It asks once when you first use it. You can also start it from **+**, put it in a folder on another drive, or pause it and go on later. It needs about 755 MB of disk.
+
+- **You search** with `/find` or **+ → Search everything**: "the photo of the whiteboard", "where do we give money back". The button in its title bar searches with a picture, a recording or a video.
+- **swax searches** by itself when it doesn't know the exact words, and for exact names it still uses its fast text search.
+- **What you add with +** joins the project's space. Copies stay on your computer, next to the model; `/find forget` in the terminal deletes them.
+- **It runs on your computer.** Searching sends nothing out. What swax finds and uses for its answer goes to the model you chose, like every file it reads.
+- **Not searched:** files that git ignores, keys and passwords, and very large files. PDF and Office files can't be read yet.
+- **Voice and video:** swax finds what a recording is about and at which moment. It can't write down what is said.
+- The first reading of a project takes a while and goes on in the background: on a laptop without a graphics card about half an hour for 160 code files, 6 seconds for a picture. Later only changes are read, and a search takes a fraction of a second.
+- It always lists the nearest things, even when nothing really fits.
+
+## Let swax use your apps
+
+Press the screen icon next to the message box, then ask for something in an app: "Put these numbers in my open Excel sheet", "Fill in this form in Chrome, but don't send it". swax reads the window as text, clicks and types, and shows every step in the chat. **Stop** ends it at once, and so does **`Esc` pressed twice in any window**, so you can stop it while another app is in front.
+
+- **It asks first:** the first time it uses an app in a chat, and every time it is about to send, delete or pay, in every mode.
+- **Off limits:** terminals, code editors, password apps, remote desktops, the system's security windows, and password fields.
+- **You go first:** most steps need neither your mouse nor your keyboard. Where an app needs them, swax waits until you have stopped typing, and stops when you begin.
+- **Off by default:** you turn it on for one window, and it is off again when swax starts anew. Friends on the Swax Network can never use it.
+- **Keep an eye on it:** swax finds the risky buttons by their names, in several languages. A button with an unusual name, or only a picture, may not be noticed.
+- What it reads in an app goes to the model you chose. The eye icon hides personal data there too.
+- Apps that give the system no text, such as many games, can't be read. Programs that run as administrator can't be used.
+
+| System | What to know |
+| --- | --- |
+| Windows 10 and 11 | Works as it is. |
+| macOS | The first time, macOS asks you to allow it: System Settings → Privacy & Security → Accessibility → turn on Visual Studio Code. |
+| Linux with X.Org | Needs `at-spi2-core` (most desktops have it) and `libxtst6`. Start browsers anew after the first use, so that they show their pages. |
+| Linux with Wayland | Reading, buttons and most fields work. For keys the desktop asks you once. Wayland lets no program move the mouse or see `Esc` in other windows, so use **Stop**. |
+
+The Mac and Linux parts are new. They have been tested against a simulated system, not yet on a real Mac or Linux desktop, so please report what does not work.
 
 ## Privacy
 

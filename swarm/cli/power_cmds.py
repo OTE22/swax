@@ -139,7 +139,8 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
     })
 
     # 2. Provider API keys (never prints values)
-    key_names = ("API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY")
+    key_names = ("API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                 "GROQ_API_KEY", "MISTRAL_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY", "CEREBRAS_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY")
     found_keys = [k for k in key_names if os.environ.get(k)]
     checks.append({
         "check": "Model API keys",
@@ -370,7 +371,8 @@ def export_conversation(
     for msg in harness.history:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
-                txt = part.content if isinstance(part.content, str) else str(part.content)
+                from swarm.sessions import user_text
+                txt = user_text(part.content)
                 lines.extend(["## User", "", txt.strip(), ""])
             elif isinstance(part, TextPart) and (part.content or "").strip():
                 lines.extend(["## Assistant", "", part.content.strip(), ""])
@@ -395,18 +397,19 @@ def cost_summary(runner) -> dict[str, Any]:
     """Return structured USD cost, cache savings, and active model rates."""
     t = runner.totals
     model_name = runner.harness.model_name
-    in_rate, out_rate, _cache_rate = _costs.pricing_for(model_name)
+    rates = _costs.pricing_for(model_name)
     tokens = runner.ce.tokens(runner.harness.history)
     return {
         "model": model_name,
-        "input_rate_per_m": in_rate,
-        "output_rate_per_m": out_rate,
+        "input_rate_per_m": rates and rates[0],          # None: not known
+        "output_rate_per_m": rates and rates[1],
         "calls": int(t.get("calls", 0)),
         "prompt_tokens": int(t.get("prompt", 0)),
         "completion_tokens": int(t.get("completion", 0)),
         "cached_tokens": int(t.get("cached", 0)),
         "reasoning_tokens": int(t.get("reasoning", 0)),
         "cost_usd": float(t.get("cost_usd", 0.0)),
+        "spend": _costs.spend(float(t.get("cost_usd", 0.0)), int(t.get("unpriced", 0))),
         "cache_saved_usd": float(t.get("cache_saved_usd", 0.0)),
         "context_tokens": tokens,
         "context_budget": runner.ce.budget,

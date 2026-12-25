@@ -25,7 +25,7 @@ function findSwax(setting = '', { platform = process.platform, env = process.env
 function isFile(p) { try { return fs.statSync(p).isFile(); } catch { return false; } }
 
 class RpcError extends Error {
-  constructor(e) { super((e && e.message) || 'swax reported an error'); this.code = e && e.code; }
+  constructor(e) { super(((e && e.message) || 'swax reported an error').replace(/^bad params: /, '')); this.code = e && e.code; }
 }
 
 /** Events: 'notification' (method, params), 'request' (method, params, answer), 'exit' (reason, last messages). */

@@ -5,10 +5,14 @@ description = "A coding agent in the terminal on Pydantic AI and free Nemotron m
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "comtypes==1.5.0 ; sys_platform == 'win32'",
     "dbcloak==0.4.0",
+    "jeepney>=0.9.0 ; sys_platform == 'linux'",
+    "keyring>=25.7.0",
     "openai>=3.71.0",
     "prompt-toolkit>=3.0.53",
-    "pydantic-ai-slim[mcp,openai]>=2.83.0",
+    "pydantic-ai-slim[anthropic,google,groq,mcp,mistral,openai]>=2.83.0",
+    "pyobjc-framework-applicationservices>=11.1 ; sys_platform == 'darwin'",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.1",
     "rich>=15.0.0",

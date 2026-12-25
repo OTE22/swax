@@ -34,10 +34,17 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen || uv sync
 
+      - name: A screen and a small app for the Computer button's tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb openbox dbus at-spi2-core python3-gi gir1.2-gtk-3.0 libxtst6 libxss1
+
       - name: Run full unit & integration test suite
         env:
           INCLUDE_HOME_SKILLS: "0"
         run: uv run pytest -q
+
+      - name: Test the search engine without its model
+        run: uv run --with numpy --with pillow --with av pytest -q tests/test_meaning_engine.py
 
       - name: Install the built wheel and run it outside the repo
         shell: bash

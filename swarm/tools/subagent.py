@@ -169,6 +169,7 @@ async def run_subagent(
         guardrails=parent.guardrails,       # same GuardrailEngine: never a guardrail bypass!
     )
 
+    child.is_helper = True
     parent._emit("subagent_start", {
         "id": sub_id, "mode": mode, "model": child.model_name, "description": description})
     parent._child_subagents.add(child)

@@ -253,7 +253,9 @@
         i++;
         out.push(['pre', { lang: m[3] || '', open: !closed }, body.join('\n')]);
       } else if ((m = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line))) {
-        const words = m[2].trimEnd(), bare = words.replace(/#+$/, '');
+        const words = m[2].trimEnd(); let n = words.length;
+        while (words[n - 1] === '#') n--;
+        const bare = words.slice(0, n);
         out.push(['h' + m[1].length, {}, ...inline(/\s$/.test(bare) || !bare ? bare.trimEnd() : words)]); i++;
       } else if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
         out.push(['hr', {}]); i++;

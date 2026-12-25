@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -848,10 +848,17 @@ def _nearest_match_hint(content: str, needle: str) -> str:
     if not needle_first:
         return ""
     lines = content.splitlines()
+    letters, seen = Counter(needle_first), set()
     best_ratio, best_idx = 0.0, -1
     for i, ln in enumerate(lines):
         s = ln.strip()
-        if not s:
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        # The ratio can't be higher than what the lengths, and then the letters, allow. That rules out
+        # nearly every line without the slow comparison.
+        both, need = len(needle_first) + len(s), max(best_ratio, 0.45)
+        if 2.0 * min(len(needle_first), len(s)) / both < need or 2.0 * (letters & Counter(s)).total() / both < need:
             continue
         r = difflib.SequenceMatcher(None, needle_first, s).ratio()
         if r > best_ratio:

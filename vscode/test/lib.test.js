@@ -5,6 +5,9 @@ const L = require('../media/lib.js');
 
 const side = (rows, drop) => rows.filter((r) => r.type !== drop).map((r) => r.text);
 
+/** Processor time this program has used, in ms. Other programs keeping the computer busy do not count. */
+const used = () => { const c = process.cpuUsage(); return Math.round((c.user + c.system) / 1000); };
+
 test('a diff rebuilds both texts, with the right line numbers', () => {
   let seed = 7;
   const rnd = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
@@ -18,14 +21,14 @@ test('a diff rebuilds both texts, with the right line numbers', () => {
 test('a small change in a big file stays small and quick', () => {
   const a = Array.from({ length: 8000 }, (_, i) => 'line ' + i), b = [...a];
   b[10] = 'new'; b.splice(7000, 1);
-  const t = Date.now(), rows = L.diffLines(a.join('\n'), b.join('\n'));
+  const t = used(), rows = L.diffLines(a.join('\n'), b.join('\n'));
   assert.deepEqual(L.countChanges(rows), { added: 1, removed: 2 });
-  assert.ok(L.hunks(rows).length < 25 && Date.now() - t < 1000);
+  assert.ok(L.hunks(rows).length < 25 && used() - t < 1000);
 });
 test('two unrelated big texts do not hang', () => {
-  const t = Date.now();
+  const t = used();
   const rows = L.diffLines(Array.from({ length: 5000 }, (_, i) => 'a' + i).join('\n'), Array.from({ length: 5000 }, (_, i) => 'b' + i).join('\n'));
-  assert.equal(rows.length, 10000); assert.ok(Date.now() - t < 3000);
+  assert.equal(rows.length, 10000); assert.ok(used() - t < 3000);
 });
 test('new, deleted and equal files', () => {
   assert.deepEqual(L.countChanges(L.diffLines(null, 'a\nb\n')), { added: 2, removed: 0 });
@@ -69,9 +72,9 @@ test('only web links and file paths become links', () => {
   assert.deepEqual(L.inline('<img src=x onerror=alert(1)>'), ['<img src=x onerror=alert(1)>']);
 });
 test('long hard-to-match text stays quick', () => {
-  const t = Date.now();
+  const t = used();
   L.markdown('*a '.repeat(4000)); L.markdown('['.repeat(4000)); L.markdown('`a'.repeat(4000)); L.markdown('**a'.repeat(3000));
-  assert.ok(Date.now() - t < 3000, `${Date.now() - t} ms`);
+  assert.ok(used() - t < 3000, `${used() - t} ms`);
 });
 test('numbers, times and terminal output', () => {
   assert.deepEqual([0, 950, 1000, 17640, 64000, 1250000].map(L.short), ['0', '950', '1k', '18k', '64k', '1.3M']);
@@ -83,13 +86,13 @@ test('text made to be slow is drawn quickly', () => {
   const nasty = ['*'.repeat(20000), '['.repeat(20000), '`'.repeat(9999), '> '.repeat(5000) + 'x', '<b>'.repeat(9000), '_a'.repeat(20000), '~~a'.repeat(9000), '- '.repeat(3000) + 'x', '![]('.repeat(8000),
     '# ' + ' '.repeat(20000) + 'x', '# ' + '#'.repeat(20000) + 'x', '- a\n' + '\n'.repeat(20000) + 'x', 'a|b\n' + ' '.repeat(20000) + 'x', '|'.repeat(20000) + '\n|-|\n', '**a '.repeat(9000), '- - '.repeat(5000) + 'x'];
   for (const text of nasty) {
-    const t = Date.now(); L.markdown(text);
-    assert.ok(Date.now() - t < 1500, `${text.slice(0, 8)}: ${Date.now() - t} ms`);
+    const t = used(); L.markdown(text);
+    assert.ok(used() - t < 1500, `${text.slice(0, 8)}: ${used() - t} ms`);
   }
   assert.deepEqual(L.markdown('# C# \n\n## T ##').map((n) => n[2]), ['C#', 'T']);
 });
 test('a big file with changes all over it is compared quickly', () => {
   const a = Array.from({ length: 6000 }, (_, i) => `line ${i}`), b = a.map((x, i) => (i % 5 ? x : x + '!'));
-  const t = Date.now(), rows = L.diffLines(a.join('\n'), b.join('\n'));
-  assert.deepEqual([side(rows, '+').length, side(rows, '-').length], [6000, 6000]); assert.ok(Date.now() - t < 500, `${Date.now() - t} ms`);
+  const t = used(), rows = L.diffLines(a.join('\n'), b.join('\n'));
+  assert.deepEqual([side(rows, '+').length, side(rows, '-').length], [6000, 6000]); assert.ok(used() - t < 500, `${used() - t} ms`);
 });

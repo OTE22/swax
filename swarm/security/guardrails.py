@@ -64,6 +64,28 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# What a text must contain for its pattern to match. Looking for that first is much faster, and most
+# tool results contain none of it.
+_SECRET_SIGNS: dict[str, tuple[str, ...]] = {
+    "PEM_PRIVATE_KEY": ("PRIVATE KEY-----",),
+    "ANTHROPIC_KEY": ("sk-ant-",),
+    "OPENAI_KEY": ("sk-",),
+    "OPENROUTER_KEY": ("sk-or-v1-",),
+    "AWS_ACCESS_KEY": ("AKIA", "ASIA"),
+    "GITHUB_TOKEN": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    "GITHUB_PAT": ("github_pat_",),
+    "STRIPE_SECRET": ("k_live_", "k_test_"),
+    "SLACK_TOKEN": ("xox",),
+    "GOOGLE_API_KEY": ("AIza",),
+    "JWT_TOKEN": (".eyJ",),
+    "DB_URL_PASSWORD": ("postgres://", "postgresql://", "mysql://", "mongodb://", "mongodb+srv://", "redis://", "amqp://"),
+}
+
+
+def _may_hold(label: str, text: str) -> bool:
+    return any(sign in text for sign in _SECRET_SIGNS[label])
+
+
 class DLPScanner:
     """High-precision secret detector & redactor for both tool inputs and outputs."""
 
@@ -73,7 +95,7 @@ class DLPScanner:
             return []
         hits: list[str] = []
         for label, pat in _SECRET_PATTERNS:
-            if pat.search(text):
+            if _may_hold(label, text) and pat.search(text):
                 hits.append(label)
         return hits
 
@@ -84,6 +106,9 @@ class DLPScanner:
         out = text
         found: list[str] = []
         for label, pat in _SECRET_PATTERNS:
+            if not _may_hold(label, out):
+                continue
+
             def _sub(_m, lbl=label):
                 if lbl not in found:
                     found.append(lbl)

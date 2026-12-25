@@ -112,9 +112,28 @@ def last_exchange(messages: list[ModelMessage], max_chars: int = 120) -> tuple[s
     return last_user, last_assistant
 
 
+_HEAD = {"session_id", "title", "root", "model", "created_at", "updated_at", "turns", "message_count", "todos"}
+
+
+def _read_head(file_path: Path) -> Any:
+    """What a chat file says about the chat. Its messages come last and can be megabytes, so they stay unread."""
+    with file_path.open("rb") as f:
+        text = b""
+        while block := f.read(8192):
+            text += block
+            end = text.find(b'\n  "messages": ')
+            if end >= 0:
+                head = json.loads(text[:end].decode("utf-8").rstrip().removesuffix(",") + "}")
+                f.seek(max(0, f.seek(0, 2) - 2))
+                if _HEAD <= head.keys() and head["message_count"] and f.read() == b"\n}":     # a whole file
+                    return head
+                break
+    return json.loads(file_path.read_text(encoding="utf-8"))
+
+
 def _read_meta(file_path: Path) -> SessionRecord | None:
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        raw = _read_head(file_path)
         if not isinstance(raw, dict) or "session_id" not in raw:
             return None
         return SessionRecord(

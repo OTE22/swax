@@ -235,3 +235,23 @@ def test_mcp_permissions_and_headless_mcp_ops(tmp_path):
         assert replies["m3"]["ok"] and replies["m3"]["result"] is True
 
     asyncio.run(main())
+
+
+def test_a_slow_server_gets_its_tools_later_and_leaves_nothing_behind():
+    """Too slow for the first wait (npx downloading it, a busy PC): it goes on starting in the background."""
+    async def go():
+        tb = Toolbox(local=False, mcp_config=None)
+        # longer than the 5 seconds after which the MCP library gives up when it is not told otherwise
+        slow = f"import runpy, time; time.sleep(6); runpy.run_path({str(ECHO_SERVER)!r}, run_name='__main__')"
+        tb.add_stdio("echo", sys.executable, ["-c", slow], connect_timeout=0.05)
+        client = tb.mcp.clients["echo"]
+        async with tb.mcp:
+            assert not client.connected and "still starting" in client.last_error
+            async with asyncio.timeout(60):
+                while not client.connected:
+                    await asyncio.sleep(0.05)
+        assert not client.connected and not tb.mcp._late
+        async with tb.mcp:                          # closed while it is still starting
+            assert tb.mcp._late
+        assert not tb.mcp._late and not client.connected
+    asyncio.run(go())

@@ -635,7 +635,8 @@ class Runner:
             if getattr(self.hub.network.confirm, "uses_popup", False):      # else the question itself is shown here
                 ui.show_agent_line("swax-net", "🔔", f"question from {d['from']}: see the window that opened")
         elif e.kind == "net_drafting":
-            ui.show_agent_line("swax-net", "◐", f"your agent is writing an answer for {d['from']}. You check it before it is sent")
+            ui.show_agent_line("swax-net", "◐", f"your agent is writing an answer for {d['from']}"
+                               + (f", reading {self.harness.workspace.root}" if d.get("files") else "") + ". You check it before it is sent")
         elif e.kind == "net_draft_failed":
             ui.warn(f"Your agent couldn't write an answer for {d['from']}: {d['reason']}")
         elif e.kind == "net_reply_sent":
@@ -651,10 +652,13 @@ class Runner:
         elif e.kind == "net_confirm_inbound":
             ui.show_remote(f"[cyan]{d['from']} asks:[/]", d["question"],
                            f"/net draft {d['req_id']}   your agent writes an answer without seeing your files, and you check it\n"
+                           f"  /net draft {d['req_id']} --files   the same, but it may read this project (not .env, keys or ignored files)\n"
                            f"  /net reply {d['req_id']} <text>   answer yourself\n  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_reply":
+            seen = d.get("files") or []
+            read = f"Read for this: {', '.join(seen[:8])}{f' and {len(seen) - 8} more' if len(seen) > 8 else ''}\n  " if seen else ""
             ui.show_remote(f"[green]Send this answer to {d['from']}?[/]", d["draft"],
-                           f"/net approve {d['req_id']}   send it\n  /net reply {d['req_id']} <text>   send your own words instead\n"
+                           f"{read}/net approve {d['req_id']}   send it\n  /net reply {d['req_id']} <text>   send your own words instead\n"
                            f"  /net decline {d['req_id']}")
         elif e.kind == "net_confirm_greet":
             ui.show_remote(f"[cyan]{d['from']} ({d.get('role', 'dev')}) wants to be your friend:[/]",

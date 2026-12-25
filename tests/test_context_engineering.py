@@ -693,7 +693,7 @@ async def test_harness_turn_emits_the_events_the_cli_draws():
 @pytest.mark.anyio
 async def test_local_mcp_server_over_stdio_gets_the_same_context_rules():
     toolbox = Toolbox(local=False, mcp_config=None)
-    toolbox.add_stdio("echo", sys.executable, [str(ECHO_SERVER)])
+    toolbox.add_stdio("echo", sys.executable, [str(ECHO_SERVER)], connect_timeout=60)     # a busy PC is not what we test
     ce = ContextEngineering()
     script = Script(calls(("echo_shout", {"text": "hi"})), calls(("echo_big", {"lines": 200})), text("ok"))
     agent = Agent(fm(script), toolsets=toolbox.toolsets(), capabilities=[ce])

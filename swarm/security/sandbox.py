@@ -20,6 +20,7 @@ AND global PC dirs (`~/.swax/bin`, `~/.agent/bin`) AND system `PATH`, reporting 
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -207,6 +208,16 @@ def _detect_microvm(
     }
 
 
+@functools.lru_cache(maxsize=8)
+def _namespaces_work(*argv: str) -> bool:
+    """Being installed is not enough: some systems (containers, hardened kernels, Ubuntu's AppArmor rules) forbid user
+    namespaces, and then every command would fail."""
+    try:
+        return subprocess.run([*argv, "true"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def detect_backends(
     *,
     platform_name: str | None = None,
@@ -278,6 +289,10 @@ def detect_backends(
         "source": bw_src, "path": bw_path or "",
         "detail": f"{bw_src}: {bw_path}" if bw_path else ("not installed" if kind == "linux" else "Linux only"),
     }
+    real_linux = sys.platform.startswith("linux") and kind == "linux" and which_fn is shutil.which
+    if real_linux and bw_path and not _namespaces_work(bw_path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--"):
+        backends["bwrap"].update(available=False, detail=f"{bw_path} is installed, but this system does not let it work")
+        bw_path = None
 
     if kind == "macos":
         native_default = "sandbox-exec" if sb_path else "workspace"
@@ -292,6 +307,9 @@ def detect_backends(
             "available": bool(un_path), "kind": "os-native",
             "source": un_src, "path": un_path or "", "detail": un_path or "not installed",
         }
+        if real_linux and un_path and not _namespaces_work(un_path, "--user", "--map-root-user", "--net", "--"):
+            backends["unshare"].update(available=False, detail=f"{un_path} is installed, but this system does not let it work")
+            un_path = None
         native_default = "bwrap" if bw_path else ("firejail" if fj_path else ("unshare" if un_path else "workspace"))
     elif kind == "windows":
         wsb_path, wsb_src = _find_binary("WindowsSandbox", workspace_root=ws_root, which_fn=which_fn)

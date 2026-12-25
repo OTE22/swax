@@ -104,11 +104,13 @@
     if (r.stage === 'inbound') {
       const text = box('', 'Your answer'), own = el('div', { hidden: true }, text, el('div.acts', null, b('Send answer', '', 'accept', true, () => ({ text: text.value }))));
       const acts = el('div.acts', null, b('Let my agent draft', 'Your agent writes an answer without seeing your files. You check it before it is sent', 'draft', true),
-        el('button.btn', { onclick: () => { own.hidden = false; acts.children[1].hidden = true; text.focus(); } }, 'Answer myself'), b('Decline', '', 'decline'));
+        b('Draft with my files', 'Your agent may read this project for this one answer. .env, keys and ignored files stay hidden. You check the answer before it is sent', 'draft-files'),
+        el('button.btn', { onclick: () => { own.hidden = false; acts.children[2].hidden = true; text.focus(); } }, 'Answer myself'), b('Decline', '', 'decline'));
       return el('div.ask', null, el('h3', null, `${who} asks`), quote(r.question), own, acts);
     }
     const text = box(r.draft, 'The answer');
     return el('div.ask', null, el('h3', null, `Send this answer to ${who}?`), quote(r.question), text, el('p.dim', null, 'Your agent wrote it. Change what you like.'),
+      r.files && r.files.length > 0 && el('p.dim', { title: r.files.join('\n') }, `Read for this: ${r.files.slice(0, 5).join(', ')}${r.files.length > 5 ? ` and ${r.files.length - 5} more` : ''}`),
       el('div.acts', null, b('Send answer', '', 'accept', true, () => ({ text: text.value })), b('Decline', '', 'decline')));
   }
   function drawCards(online) {

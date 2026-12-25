@@ -10,7 +10,11 @@ Falls back cleanly to QueueConfirmHandler if no GUI display is available (SSH/CI
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
+import threading
+import time
+import weakref
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -55,20 +59,56 @@ def _beep() -> None:
 def _can_use_tk() -> bool:
     if sys.platform == "darwin":        # macOS ends the whole program when a window opens outside the main
         return False                    # thread, and the main thread belongs to the prompt: ask in the chat
+    for attempt in range(3):            # Tk now and then fails to read its own files on a busy PC. The answer is
+        try:                            # kept for the whole session, so one bad moment must not decide it
+            import tkinter as tk
+            root = tk.Tk()
+            try:
+                root.withdraw()
+            finally:
+                root.destroy()
+            return True
+        except ImportError:
+            return False
+        except Exception:
+            time.sleep(0.1)
+    return False
+
+
+_open = threading.local()       # .root: the window this thread is showing
+
+
+def _show(dialog, item):
+    """Show a dialog and finish with its window in this same thread. Tk ends the whole program when another thread
+    frees what is left of a window, so none of it may get out, nor an error that still holds it."""
     try:
-        import tkinter as tk
-        root = tk.Tk()
-        root.withdraw()
-        root.destroy()
-        return True
+        return dialog(item)
+    except Exception as exc:
+        error = RuntimeError(f"{type(exc).__name__}: {exc}")
+    finally:
+        _let_go()
+    raise error
+
+
+def _let_go() -> None:
+    root = _open.__dict__.pop("root", None)
+    if root is None:
+        return
+    app, left = root.tk, weakref.ref(root)      # with `app` held here, nobody else can be the one to free it
+    try:
+        root.destroy()                          # still open when something broke while it was being filled
     except Exception:
-        return False
+        pass                                    # closed by its own button, as usual
+    del root
+    if left() is not None:
+        gc.collect()
+    del app
 
 
 def _make_window(title: str, width: int = 600, height: int = 440):
     import tkinter as tk
 
-    root = tk.Tk()
+    root = _open.root = tk.Tk()
     root.title(title)
     root.configure(bg=BG)
     root.attributes("-topmost", True)
@@ -162,7 +202,7 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
         badge += "  [E2EE]"
     tk.Label(frame, text=badge, bg=BG, fg=ACCENT, font=("Segoe UI", 12, "bold"), anchor="w").pack(fill="x")
 
-    meta = f"Tags: {', '.join(offer.tags) if offer.tags else 'general'}   ·   Sandbox: Read-only (no repo / no bash)"
+    meta = f"Tags: {', '.join(offer.tags) if offer.tags else 'general'}   ·   You check every answer before it is sent"
     tk.Label(frame, text=meta, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(2, 8))
 
     qbox = tk.Text(frame, bg=CARD, fg=FG, relief="flat", highlightthickness=1, highlightbackground=BORDER,
@@ -188,6 +228,11 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
         result = InboundDecision(action="draft")
         root.destroy()
 
+    def on_draft_files():
+        nonlocal result
+        result = InboundDecision(action="draft", files=True)
+        root.destroy()
+
     def on_manual():
         nonlocal result
         text = manual_box.get("1.0", "end").strip()
@@ -203,7 +248,9 @@ def _dialog_inbound(offer: InboundOffer) -> InboundDecision:
               padx=12, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(8, 0))
     tk.Button(btns, text="Send My Answer", command=on_manual, bg=CARD, fg=FG, relief="flat",
               padx=12, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(8, 0))
-    tk.Button(btns, text="Let My Swax Draft (Sandboxed)", command=on_draft, bg=GREEN, fg="white",
+    tk.Button(btns, text="Draft, Reading My Project", command=on_draft_files, bg=CARD, fg=FG, relief="flat",
+              padx=12, pady=6, font=("Segoe UI", 9)).pack(side="right", padx=(8, 0))
+    tk.Button(btns, text="Draft Without My Files", command=on_draft, bg=GREEN, fg="white",
               activebackground=GREEN_HOVER, relief="flat", padx=14, pady=6,
               font=("Segoe UI", 9, "bold")).pack(side="right")
 
@@ -235,6 +282,10 @@ def _dialog_reply(draft: ReplyDraft) -> ReplyDecision:
                   font=("Consolas", 10), padx=8, pady=8, height=8)
     box.insert("1.0", draft.draft_answer)
     box.pack(fill="both", expand=True)
+    if draft.files_read:
+        more = f" and {len(draft.files_read) - 5} more" if len(draft.files_read) > 5 else ""
+        tk.Label(frame, text=f"Read for this: {', '.join(draft.files_read[:5])}{more}"[:160],
+                 bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(6, 0))
 
     save_var = tk.BooleanVar(value=False)
     tk.Checkbutton(frame, text="Save approved guidance as a reusable skill (~/.swax/shared_skills)",
@@ -267,7 +318,7 @@ async def _ask(handler, dialog, item, fallback):
     if handler._gui_ok:
         try:
             async with handler._lock:
-                return await asyncio.to_thread(dialog, item)
+                return await asyncio.to_thread(_show, dialog, item)
         except Exception:
             pass
     return await fallback(item)

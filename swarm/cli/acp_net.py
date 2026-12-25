@@ -29,7 +29,7 @@ INVITE = re.compile(r"(?:/net\s+join\s+)?(\S+)\s+(@[a-z0-9_-]+#[0-9a-f]+)(?:\s+-
 # What each button means at each stage. `answer` is the text the person wrote or changed.
 DECISIONS: dict[str, dict[str, dict[str, Any]]] = {
     "outbound": {"accept": {"approved": True}, "decline": {"approved": False}},
-    "inbound": {"draft": {"action": "draft"}, "accept": {"action": "manual"}, "decline": {"action": "decline"}},
+    "inbound": {"draft": {"action": "draft"}, "draft-files": {"action": "draft", "files": True}, "accept": {"action": "manual"}, "decline": {"action": "decline"}},
     "reply": {"accept": {"approved": True}, "decline": {"approved": False}},
     "greet": {"accept": {"accepted": True}, "decline": {"accepted": False}, "block": {"accepted": False, "block": True}},
     "loan": {"accept": {"approved": True}, "decline": {"approved": False}},
@@ -111,7 +111,7 @@ class NetDesk:
             if stage in ("inbound", "reply"):
                 row.update(question=p.question, tags=p.tags)
             if stage == "reply":
-                row["draft"] = p.draft_answer
+                row.update(draft=p.draft_answer, files=list(p.files_read))
             elif stage == "greet":
                 row.update(intro=p.intro, role=p.sender_role, tags=p.sender_tags)
             elif stage == "loan":

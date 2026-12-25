@@ -30,6 +30,7 @@ _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 DEFAULT_CONNECT_TIMEOUT = 15.0
+LATE_CONNECT_TIMEOUT = 180.0        # a slow server (npx downloading it, a busy PC) gets this long, in the background
 DEFAULT_CALL_TIMEOUT = 60.0
 
 
@@ -132,6 +133,8 @@ class MCPServerSpec:
     def build_toolset(self) -> AbstractToolset:
         from pydantic_ai.mcp import MCPToolset
 
+        # The library gives up after 5 seconds by itself. How long to wait is decided in ManagedMCPClient.connect.
+        wait = max(self.connect_timeout, LATE_CONNECT_TIMEOUT)
         if self.kind == "stdio":
             from fastmcp.client.transports import StdioTransport
 
@@ -140,10 +143,10 @@ class MCPServerSpec:
                 env={**os.environ, **(self.env or {})},
                 cwd=self.cwd,
             )
-            return MCPToolset(transport, id=f"mcp_{self.name}")
+            return MCPToolset(transport, id=f"mcp_{self.name}", init_timeout=wait)
         if self.headers:
-            return MCPToolset(self.url, id=f"mcp_{self.name}", headers=dict(self.headers))
-        return MCPToolset(self.url, id=f"mcp_{self.name}")
+            return MCPToolset(self.url, id=f"mcp_{self.name}", headers=dict(self.headers), init_timeout=wait)
+        return MCPToolset(self.url, id=f"mcp_{self.name}", init_timeout=wait)
 
 
 # ----------------------------------------------------- managed MCP client ---
@@ -159,6 +162,7 @@ class ManagedMCPClient:
 
         self.status: Literal["idle", "connected", "offline"] = "idle"
         self.last_error: str = ""
+        self.timed_out = False
         self.tool_names: list[str] = []
         self.calls: int = 0
         self.errors: int = 0
@@ -168,13 +172,13 @@ class ManagedMCPClient:
     def connected(self) -> bool:
         return self.status == "connected" and self._toolset is not None
 
-    async def connect(self) -> bool:
+    async def connect(self, timeout: float | None = None) -> bool:
         """Connect with timeout; never raises on failure (records status='offline' & last_error)."""
         async with self._lock:
             await self._close_unlocked()
             ts = self._factory()
             try:
-                await asyncio.wait_for(ts.__aenter__(), timeout=self.spec.connect_timeout)
+                await asyncio.wait_for(ts.__aenter__(), timeout=timeout or self.spec.connect_timeout)
             except Exception as exc:
                 try:
                     await ts.__aexit__(type(exc), exc, exc.__traceback__)
@@ -183,7 +187,9 @@ class ManagedMCPClient:
                 self._toolset = None
                 self.status = "offline"
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                self.timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
                 return False
+            self.timed_out = False
             self._toolset = ts
             self.status = "connected"
             self.last_error = ""
@@ -291,6 +297,7 @@ class MCPManager(AbstractToolset[Any]):
         self.clients: dict[str, ManagedMCPClient] = {}
         self._routes: dict[str, tuple[str, str, ToolsetTool[Any]]] = {}
         self._enter_depth: int = 0
+        self._late: dict[str, asyncio.Task] = {}        # servers that are still starting
 
     @property
     def _entered(self) -> bool:
@@ -366,6 +373,10 @@ class MCPManager(AbstractToolset[Any]):
         if not self.clients:
             return {}
         results = await asyncio.gather(*(c.connect() for c in self.clients.values()))
+        for name, client in self.clients.items():
+            if client.timed_out:
+                client.last_error = "still starting; its tools appear when it is ready"
+                self._late[name] = asyncio.create_task(client.connect(LATE_CONNECT_TIMEOUT), name=f"mcp-late-{name}")
         return {name: ok for name, ok in zip(self.clients, results)}
 
     async def reconnect(self, name: str) -> dict[str, Any]:
@@ -373,14 +384,22 @@ class MCPManager(AbstractToolset[Any]):
         client = self.clients.get(key)
         if client is None:
             raise KeyError(f"no MCP server named {name!r}")
+        await self._stop_late(key)
         await client.connect()
         return client.describe()
+
+    async def _stop_late(self, name: str) -> None:
+        task = self._late.pop(name, None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait([task], timeout=5)
 
     async def remove(self, name: str) -> bool:
         key = normalize_server_name(name)
         client = self.clients.pop(key, None)
         if client is None:
             return False
+        await self._stop_late(key)
         await client.close()
         self._routes = {k: v for k, v in self._routes.items() if v[0] != key}
         return True
@@ -402,6 +421,8 @@ class MCPManager(AbstractToolset[Any]):
         return self.describe()
 
     async def close_all(self) -> None:
+        for name in list(self._late):
+            await self._stop_late(name)
         if self.clients:
             await asyncio.gather(*(c.close() for c in self.clients.values()), return_exceptions=True)
 

@@ -36,7 +36,45 @@ HISTORY_FILE = _history_file()
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
 
 # force_terminal keeps colours when prompt_toolkit's patch_stdout wraps stdout.
-console = Console(highlight=False, force_terminal=True if INTERACTIVE else None)
+
+
+def _old_console() -> bool:
+    """The classic Windows console window (conhost). Unlike Windows Terminal it does not look in other fonts
+    for a symbol its own font lacks, and draws a box."""
+    if sys.platform != "win32" or not INTERACTIVE:
+        return False
+    try:
+        import ctypes
+        kernel, user = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+        kernel.GetConsoleWindow.restype = ctypes.c_void_p
+        window = ctypes.c_void_p(kernel.GetConsoleWindow())
+        name = ctypes.create_unicode_buffer(64)
+        user.GetClassNameW(window, name, 64)
+        return name.value == "ConsoleWindowClass" and bool(user.IsWindowVisible(window))
+    except Exception:
+        return False
+
+
+# One character for one, equally wide, so tables and boxes keep their shape. All of these are in Consolas.
+_PLAIN = str.maketrans("✓✗✕⬡⬢▶◀◆◇◈◉◎◐↳↪↦⇢⇄⇅⇐✎✚❯▦▤◧★✦❖✉⚙⌕☑⟫↵⎇ⓘ⁂⤓⧗⛨⋯⚠↗↙⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⏭",
+                       "√××○●►◄♦◊♦●○○→→→→↔↕←~+›■■□**♦*¤?√»←§i*↓○♦…!↑↓|/─\\|/─\\|/»")
+_PLAIN[ord("⚡")] = "» "          # this one is two columns wide
+OLD_CONSOLE = _old_console()
+
+
+def plain(text: str) -> str:
+    """The text with symbols this window can draw."""
+    return text.translate(_PLAIN) if OLD_CONSOLE else text
+
+
+class _Console(Console):
+    def _render_buffer(self, buffer):
+        if OLD_CONSOLE:
+            buffer = [seg if seg.control else seg._replace(text=plain(seg.text)) for seg in buffer]
+        return super()._render_buffer(buffer)
+
+
+console = _Console(highlight=False, force_terminal=True if INTERACTIVE else None)
 
 
 # ------------------------------------------------------------- small bits ---
@@ -1839,10 +1877,10 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
     Returns a function that reads one line. Its `offer_draft()` says that take_draft() has something.
     """
     if not INTERACTIVE:
-        def plain():
+        def read_plain():
             return input()
-        plain.offer_draft = lambda: None
-        return plain
+        read_plain.offer_draft = lambda: None
+        return read_plain
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -1879,7 +1917,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
         complete_while_typing=True,
         validator=Check(),
         validate_while_typing=False,
-        bottom_toolbar=lambda: _toolbar(pending_counts, hud_info),
+        bottom_toolbar=lambda: [(style, plain(text)) for style, text in _toolbar(pending_counts, hud_info)],
         refresh_interval=0.2,       # keeps the spinner, timer and live tool output moving
         # The default toolbar is reverse-video; plain looks better for the live tool box.
         style=Style.from_dict({"bottom-toolbar": "noreverse", "bottom-toolbar.text": "noreverse"}),
@@ -1887,8 +1925,8 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
 
     def mark():  # re-evaluated on every redraw, so it changes as soon as the agent starts/ends
         if name := chatting():
-            return [("bold ansimagenta", f"you → {name} ❯ ")]
-        return [("bold ansiyellow", "⋯ ")] if is_busy() else [("bold ansicyan", "❯ ")]
+            return [("bold ansimagenta", plain(f"you → {name} ❯ "))]
+        return [("bold ansiyellow", plain("⋯ "))] if is_busy() else [("bold ansicyan", plain("❯ "))]
 
     def draft():
         nonlocal filled_at

@@ -459,3 +459,38 @@ def test_the_id_can_be_left_out_when_one_request_waits(me, walid, screen):
     cli_app.route("/net decline id-ali")
     cli_app.route("/net decline")
     assert not two.result(5).accepted and not three.result(5).accepted
+
+
+def test_the_friend_agent_reads_the_project_only_when_allowed(me, walid, screen, tmp_path, monkeypatch):
+    """Our side: /net draft --files. The agent finds the port, and we see which file it read."""
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+    (tmp_path / "README.md").write_text("The API listens on port 7443.", encoding="utf-8")
+    offered = []
+
+    def reply(messages, info):
+        names = {t.name for t in info.function_tools}
+        offered.append(names)
+        if "read_project_file" in names and len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart("read_project_file", {"path": "README.md"})])
+        return ModelResponse(parts=[TextPart("Port 7443, see README.md:1." if "7443" in str(messages) else "I can't see it.")])
+
+    async def stream(messages, info):
+        for i, part in enumerate(reply(messages, info).parts):
+            from pydantic_ai.models.function import DeltaToolCall
+            yield part.content if isinstance(part, TextPart) else {i: DeltaToolCall(part.tool_name, part.args_as_json_str())}
+    me.network.consultant_model = FunctionModel(reply, stream_function=stream)
+    me.network.confirm._allow_gui = False
+    handler = me.network.confirm.fallback
+    for command, answer in (("/net draft", "I can't see it."), ("/net draft --files", "Port 7443, see README.md:1.")):
+        asked = {}
+        future = asyncio.run_coroutine_threadsafe(walid.ask(
+            from_session="x", to=me.network.identity.address, question="which port?", confirmed=True, details=asked), me.loop)
+        assert until(lambda: any(s == "inbound" for s, *_ in handler.pending.values()))
+        cli_app.route(command)
+        assert until(lambda: any(s == "reply" for s, *_ in handler.pending.values()), 15)
+        cli_app.route("/net approve")
+        future.result(15)
+        assert asked["answer"] == answer
+    assert not offered[0] & {"read_project_file", "read_file", "bash"} and not offered[-1] & {"read_file", "bash", "write_file"}
+    assert screen.getvalue().count("Read for this: README.md") == 1

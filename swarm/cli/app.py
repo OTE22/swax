@@ -630,6 +630,8 @@ _NET_DECISIONS = {
 
 
 def _net_decide(verb: str, rest: list[str], text: str) -> None:
+    files = verb == "draft" and "--files" in rest
+    rest = [w for w in rest if w != "--files"] if verb == "draft" else rest
     node = runner.network
     handler = getattr(node.confirm, "fallback", node.confirm) if node is not None else None
     waiting = {it["req_id"]: it["stage"] for it in handler.list_pending()} if hasattr(handler, "list_pending") else {}
@@ -657,7 +659,7 @@ def _net_decide(verb: str, rest: list[str], text: str) -> None:
         ui.warn(f"Usage: /net reply {req_id} <answer text>")
         return
     who = next((it.get("from") or it.get("to") for it in handler.list_pending() if it["req_id"] == req_id), "")
-    if runner.net_decide(req_id, {**decision, "answer": text, "question": text}):
+    if runner.net_decide(req_id, {**decision, "answer": text, "question": text, "files": files}):
         if "decline" == verb:
             ui.ok(f"Declined. Nothing was sent to {who}." if stage == "outbound" else f"Declined the request from {who}.")
         elif stage == "greet":

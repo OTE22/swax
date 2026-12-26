@@ -326,6 +326,28 @@ def test_a_step_answers_with_what_changed(pretend, chat):
     assert "is closed now" in chat.use("click", target=chat.ref("Bold"))
 
 
+@pytest.mark.parametrize("missed", [1, 2])
+def test_a_busy_program_that_misses_a_question_is_not_called_closed(pretend, chat, monkeypatch, missed):
+    """On Linux every program tells its windows itself, and one that is busy is left out of the list."""
+    chat.use("look", window="mail")
+    bold, everything, left = chat.ref("Bold"), pretend.windows, []
+
+    def windows():
+        found = everything()
+        return found[1:] if left and left.pop() else found
+    monkeypatch.setattr(pretend, "windows", windows, raising=False)
+
+    def is_busy():
+        left.extend([True] * missed)
+        pretend.items[1].append(("text", "Saved at 10:04"))
+    pretend.then = is_busy
+    out = chat.use("click", target=bold)
+    assert "Saved at 10:04" in out and "closed" not in out, out
+    left.append(True)
+    assert "closed" not in chat.use("look", window="w1")
+    assert "Done" in chat.use("click", target=bold)                 # and its refs are still good
+
+
 def test_a_window_as_text(pretend):
     w = pretend.open[0]
     items = [Item("window", w.title, w), Item("pane", "", w, 1), Item("text", "Name", w, 2), Item("edit", "Name", w, 2, value="Rana\nAziz", key=1),

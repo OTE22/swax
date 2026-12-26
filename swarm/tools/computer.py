@@ -576,7 +576,7 @@ def find(target: str) -> tuple[Window | None, Item | None]:
             return item.window, item
         if re.fullmatch(r"e\d+", target):
             return None, None
-    windows = desk.set_windows(screen().do("windows"))
+    windows = _windows()
     if target in desk.windows:
         return desk.windows[target], None
     low = target.lower()
@@ -710,8 +710,18 @@ def _plain(text: str | list[str]) -> str:
     return re.sub(r"\[[ew]\d+\] ?", "", text if isinstance(text, str) else "\n".join(text))
 
 
+def _windows() -> list[Window]:
+    """The open windows. A busy program can miss one question, so a window we know is only gone if it stays away."""
+    known, found = {(w.handle, w.pid) for w in desk.windows.values()}, screen().do("windows")
+    for _ in range(2):
+        if known <= {(w.handle, w.pid) for w in found} or _stop.wait(SETTLE):
+            break
+        found = screen().do("windows")
+    return desk.set_windows(found)
+
+
 def _handles() -> set[int]:
-    return {w.handle for w in desk.set_windows(screen().do("windows"))}
+    return {w.handle for w in _windows()}
 
 
 def _after(did: str, window: Window, before: set[int]) -> str:
@@ -723,7 +733,7 @@ def _after(did: str, window: Window, before: set[int]) -> str:
     for _ in range(3):                                              # slow apps get more time
         if _stop.wait(SETTLE):
             raise ComputerError(f"{did} Then the user pressed Stop")
-        now = desk.set_windows(screen().do("windows"))
+        now = _windows()
         if window.id not in desk.windows:
             break
         lines = _look_again(desk.windows[window.id])[1]
@@ -765,7 +775,7 @@ def _until_still(window: Window, now: list[Window], lines: list[str]) -> tuple[l
     while time.monotonic() < until:
         if _stop.wait(SETTLE / 2):
             break
-        now = desk.set_windows(screen().do("windows"))
+        now = _windows()
         if window.id not in desk.windows:
             return now, lines, True
         before, lines = lines, _look_again(desk.windows[window.id])[1]
@@ -866,7 +876,7 @@ def _target(target: str, *, item_needed: bool = True, said: str = "") -> tuple[W
 
 def _window_list(allowed: Callable[[str], bool]) -> str:
     lines = []
-    for w in desk.set_windows(screen().do("windows")):
+    for w in _windows():
         if off_limits(w.exe, w.pid, w.app):
             lines.append(f"[{w.id}] {w.app} (off limits)")
         elif allowed(w.exe):
@@ -881,7 +891,7 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
     patience = _Patience()
 
     def window_text(w: Window) -> str:
-        desk.set_windows(screen().do("windows"))
+        _windows()
         if w.id not in desk.windows:
             return f"The window [{w.id}] is closed now. The open windows are:\n{_window_list(allowed)}"
         w = desk.windows[w.id]
@@ -1058,7 +1068,7 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
         def work() -> str:
             step = _checked(ctx, name=name)
             patience.seen.clear()
-            before = {w.handle: w.title for w in desk.set_windows(screen().do("windows"))}
+            before = {w.handle: w.title for w in _windows()}
             if is_link(name.strip()):
                 screen().do("open_link", name.strip())
             else:
@@ -1067,7 +1077,7 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             while time.monotonic() < until:
                 if _stop.wait(0.5):
                     raise ComputerError("The user pressed Stop")
-                w, other = _opened(step, name.strip(), before, desk.set_windows(screen().do("windows")))
+                w, other = _opened(step, name.strip(), before, _windows())
                 if w is None and other is not None:
                     others = others or time.monotonic()
                     w = other if time.monotonic() - others >= OTHER_WAIT else None

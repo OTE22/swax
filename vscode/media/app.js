@@ -411,7 +411,7 @@
     if (u.thoughtTokens) parts.push(`${L.short(u.thoughtTokens)} thinking`);
     if (e.reason === 'max_turn_requests' || e.reason === 'max_tokens') {
       const cut = e.reason === 'max_tokens';
-      put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, cut ? 'The answer is not complete' : 'Paused after many steps'), el('span', null, cut ? 'It reached the most that this model writes at once.' : 'The work so far is kept. Check it, or let swax go on.')),
+      put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, cut ? 'The answer is not complete' : 'Paused'), el('span', null, cut ? 'It reached the most that this model writes at once.' : `${e.why || 'It has made many steps.'} The work so far is kept. Check it, or let swax go on.`)),
         el('button.btn.main', { onclick: (ev) => { ev.target.disabled = true; send('send', { text: cut ? 'Continue exactly where your answer was cut off.' : 'Continue where you stopped.', images: [], files: [], selection: false }); } }, 'Continue')));
     }
     put(el('div.foot.num', null, said && copyButton(said), el('span', null, parts.filter(Boolean).join(' · '))));
@@ -642,7 +642,7 @@
       working.tick = () => {
         const now = chat(); if (!now || !working) return;
         const sums = now.summarizing, shown = !sums && ((cur && cur.kind === 'think') || [...steps.values()].some((s) => s.box.classList.contains('live')));     // the step above says it
-        working.text.textContent = shown ? '' : sums ? 'Summarizing older messages' : cur && cur.kind === 'text' ? 'Writing' : 'Thinking'; working.text.hidden = shown;
+        working.text.textContent = shown ? '' : sums ? `Summarizing older messages${now.summary ? `, ${now.summary}` : ''}` : cur && cur.kind === 'text' ? 'Writing' : 'Thinking'; working.text.hidden = shown;
         working.time.textContent = L.duration(Math.floor((Date.now() - (sums || now.since)) / 1000) * 1000);
       };
       working.timer = setInterval(working.tick, 500);
@@ -822,7 +822,9 @@
       ...(view ? [el('div.fills', null, view.parts.map((p) => (p.items && p.items.length
         ? el('details', { 'data-part': p.id, open: open.has(p.id) }, el('summary.fill', { title: `${p.title}\nShow what is in it` }, icon('down', 'i turn'), row(p)), inside(p.items))
         : el('div.fill', null, el('span.turn'), row(p)))), el('div.fill.free', null, el('span.turn'), row({ id: 'free', title: 'Free space', tokens: view.free }))),
-      el('small.dim', null, `At ${L.percent(view.trim_at, 1)} swax shortens old tool results, at ${L.percent(view.summarize_at, 1)} it summarizes older messages.`)] : []));
+      el('small.dim', null, `At ${L.percent(view.trim_at, 1)} swax shortens old tool results, at ${L.percent(view.summarize_at, 1)} it summarizes older messages.`),
+        el('div.sizes', null, el('small.dim', null, view.limit ? `You set the most for this model to ${L.short(view.limit)} tokens.` : view.window ? `This model takes ${L.short(view.window)} tokens. swax uses all of it, less the room for the answer.` : 'Nobody says how much this model takes.'),
+          el('button.btn', { title: 'A smaller chat is faster, and costs less with a paid model', onclick: () => { closePop(true); complete('/context'); } }, 'Change the size'))] : []));
   }
 
   const COMMANDS = [

@@ -1269,9 +1269,8 @@ def show_stopped():
     console.print("\n[yellow]Stopped this task. Type a new prompt.[/]")
 
 
-def show_step_limit(max_steps):
-    console.print(f"[yellow]Stopped after {max_steps} steps (safety limit). The work so far is kept: say \"continue\" to go on, "
-                  "or start swax with --max-steps N.[/]")
+def show_step_limit(max_steps, why=""):
+    console.print(f"[yellow]Paused after {max_steps} steps. {why} The work so far is kept: say \"continue\" to go on.[/]")
 
 
 def show_model_error(exc):
@@ -1682,6 +1681,7 @@ def show_sandbox(info):
 
 def show_sessions(records, *, active_id="", all_projects=False, home_dir=""):
     """/sessions: saved persistent sessions stored in ~/.swax/sessions."""
+    from swarm.sessions import local_time
     if not records:
         scope = "across this PC" if all_projects else "for this folder"
         info(f"No saved sessions {scope} yet. Sessions auto-save under {home_dir or '~/.swax/sessions'} after each turn.")
@@ -1699,7 +1699,7 @@ def show_sessions(records, *, active_id="", all_projects=False, home_dir=""):
         row = [sid, _fit(r.title, 60), short_model(r.model), str(r.turns)]
         if all_projects:
             row.append(_fit(r.root, 36))
-        row.append(r.updated_at.replace("T", " ").rstrip("Z"))
+        row.append(local_time(r.updated_at))
         table.add_row(*row)
     tip = Text(
         "Commands: /resume <id|latest>  ·  /sessions --all  ·  /sessions save [title]  ·  /sessions delete <id>  ·  /sessions paths",

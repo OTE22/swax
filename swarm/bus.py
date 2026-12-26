@@ -9,7 +9,7 @@ Event kinds a session publishes (data in brackets):
     turn_start [prompt]  thinking [step]  thinking_delta [step, delta]  text_delta [step, delta]  step [step, text, calls]  answer [text]
     tool_start [tool, args, id]  tool_output [line]  tool_result [tool, args, result]  skipped
     usage [tokens, budget]  offloaded  trimmed  compacting [on]  compacted  delivered [kind, text]  outside_changes [text]
-    done [usage, seconds, steps, model, tokens, budget]  stopped  step_limit  error [exc]
+    done [usage, seconds, steps, model, tokens, budget]  stopped  step_limit [max_steps, why]  error [exc]
     rejected [kind, reason]  idle  closed
 
 Command kinds: prompt steer btw followup stop compact clear model close

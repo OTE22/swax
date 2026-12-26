@@ -637,6 +637,7 @@ def cmd_board(arg):
 
 def cmd_rewind(arg):
     """Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]"""
+    from swarm.sessions import local_time
     cp = runner.checkpoints
     words = arg.split()
     if not words or words[0].lower() == "list":
@@ -645,7 +646,7 @@ def cmd_rewind(arg):
             ui.info("No checkpoints yet. One is captured automatically before each turn, or run `/rewind save [label]`.")
             return
         for r in recs[:15]:
-            ui.info(f"  [bold cyan]{r.cp_id}[/] · {r.label} · {r.file_count} files · {r.message_count} msgs · {r.created_at}")
+            ui.info(f"  [bold cyan]{r.cp_id}[/] · {r.label} · {r.file_count} files · {r.message_count} msgs · {local_time(r.created_at)}")
         ui.info("[dim]Restore with `/rewind <cp_id>` or preview changes with `/rewind diff <cp_id>`[/]")
         return
     sub = words[0].lower()
@@ -1671,6 +1672,7 @@ def cmd_sessions(arg):
 
 def _pick_session():
     """A searchable picker over this folder's saved sessions (newest first). Returns an id or None."""
+    from swarm.sessions import local_time
     from swarm.cli.picker import Choice, pick
 
     records = runner.list_sessions(all_projects=False)
@@ -1678,7 +1680,7 @@ def _pick_session():
         ui.info("No saved sessions for this folder yet. Use `/sessions --all` to see other folders.")
         return None
     choices = [Choice(r.session_id, r.title or r.session_id,
-                      f"{r.updated_at[:16].replace('T', ' ')} · {r.turns} turn(s) · {r.model}",
+                      f"{local_time(r.updated_at)} · {r.turns} turn(s) · {r.model}",
                       status="✓ current" if r.session_id == runner.session_id else "")
                for r in records]
     return pick("Resume a session", choices)
@@ -1782,6 +1784,7 @@ def cmd_permissions(arg):
 
 def cmd_guardrails(arg):
     """6-layer AI Guardrails: /guardrails [relaxed|standard|strict|off | audit | test <text> | clear-taint]"""
+    from swarm.sessions import local_time
     from swarm.security.guardrails import (
         DLPScanner,
         InjectionScanner,
@@ -1810,8 +1813,10 @@ def cmd_guardrails(arg):
             ui.info("No guardrail audit entries yet.")
             return
         for r in rows:
-            ui.info(f"  [{r.get('ts', '')}] [cyan]{r.get('layer')}[/] {r.get('action')}: "
-                    f"{r.get('reason') or r.get('secrets') or r.get('patterns') or r.get('risks') or ''}")
+            what = r.get("reason") or r.get("secrets") or r.get("patterns") or r.get("risks") or ""
+            if not what:                                # the numbers and the tool say it then
+                what = ", ".join(f"{k} {r[k]}" for k in ("tool", "repeats", "edited", "by") if r.get(k))
+            ui.info(f"  {local_time(r.get('ts', ''))}  [cyan]{r.get('layer')}[/] {r.get('action')}: {what}")
         return
     if sub == "test" and rest:
         sec = DLPScanner.find_secrets(rest)
@@ -1904,8 +1909,9 @@ def cmd_replay(arg):
             return
         for t in tapes[:15]:
             # A tool that failed on the way is worth a look, but the turn itself was finished.
-            badge = "[green]✓ ok[/]" if not t.failed else "[yellow]! finished, with a problem[/]" if t.outcome == "done" else "[red]✗ fail[/]"
-            why = f" · {t.failure_reason[:60]}" if t.failure_reason else ""
+            badge = ("[green]✓ ok[/]" if not t.failed else "[yellow]! finished, with a problem[/]" if t.outcome == "done"
+                     else "[yellow]‖ paused[/]" if t.outcome == "step_limit" else "[yellow]■ stopped by you[/]" if t.outcome == "stopped" else "[red]✗ fail[/]")
+            why = f" · {t.failure_reason[:60]}" if t.failure_reason and t.outcome not in ("step_limit", "stopped") else ""
             ui.info(f"  [bold cyan]{t.tape_id}[/] {badge} · {len(t.steps)} steps · {' '.join(t.prompt.split())[:50]}{why}")
         return
     sub = words[0].lower()
@@ -2053,9 +2059,28 @@ def cmd_compact(arg):
         ui.set_status(None)
 
 
-def cmd_context(_):
-    ce, history = runner.ce, runner.harness.history
+def cmd_context(arg):
+    from swarm import catalog, costs
+    from swarm.context import size
+    h = runner.harness
+    if word := arg.strip():
+        try:
+            limit = size.understood(word.removeprefix("limit").strip() or word)
+        except ValueError as exc:
+            ui.warn(str(exc))
+            return
+        size.choose(h.model_name, limit)
+    h._refit()
+    window, limit, rates = catalog.window(h.model_name), size.chosen(h.model_name), costs.pricing_for(h.model_name)
+    ce, history = runner.ce, h.so_far()
+    if word:
+        ui.ok(f"{h.model_name} now remembers up to {ce.budget:,} tokens" + (", all that it can take." if not limit else "."))
+        return
     tokens = ce.tokens(history)
+    ui.info((f"{h.model_name} takes {window:,} tokens at once. " if window else f"Nobody says how much {h.model_name} takes. ")
+            + f"The chat may use {ce.budget:,}" + (", the rest is room for the answer." if window and not limit and ce.budget < window else "."))
+    if rates and rates[0] and ce.budget > 64_000:
+        ui.info(f"A full chat costs about ${ce.budget * rates[0] / 1e6:.2f} at every step, less with the prompt cache. /context 200k keeps it smaller.")
     ui.show_context(ce.breakdown(history), ce.budget, ce.trim_at, ce.summarize_at,
                     ce.meter.last_input_tokens, len(history), ce.live_block(ce.usage_line(tokens)))
 
@@ -2219,7 +2244,7 @@ def cmd_cost(_):
     tbl.add_column("Value")
     rates = "price unknown" if c["input_rate_per_m"] is None else f"${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M"
     tbl.add_row("Model", f"{c['model']}  ({rates})")
-    tbl.add_row("Model calls / history", f"{c['calls']} calls · {len(runner.harness.history)} messages in history")
+    tbl.add_row("Model calls / history", f"{c['calls']} calls · {len(runner.harness.so_far())} messages in history")
     tbl.add_row("Tokens", f"in={c['prompt_tokens']:,} · out={c['completion_tokens']:,} · cached={c['cached_tokens']:,} · reasoning={c['reasoning_tokens']:,}")
     tbl.add_row("Estimated spend", f"[bold green]{c['spend']}[/]")
     tbl.add_row("Prompt-cache savings", f"[green]${c['cache_saved_usd']:.4f}[/]")
@@ -2470,7 +2495,7 @@ COMMANDS = {
     "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
-    "/context":  (cmd_context,  "What fills the context window, and the live block",      ANY),
+    "/context":  (cmd_context,  "What fills the context window. /context 200k: use less of it",      ANY),
     "/autopilot":    (cmd_autopilot,   "Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal>", IDLE),
     "/swarm":        (cmd_swarm,       "Parallel fan-out: /swarm [--worktree] [--model M] <task1> | <task2> | ...", ANY),
     "/merge":        (cmd_merge,       "Preview or merge a worker worktree: /merge <agent> [--diff|--squash|--keep]", IDLE),
@@ -2590,6 +2615,7 @@ def show_banner():
                 if node is not None and node.connected else None)
     helpers = sum(1 for s in runner.hub.sessions.values() if s.name != "main" and not s.sandboxed)
     cat = skills.catalog()
+    runner.harness._refit()
     ui.banner(
         runner.harness.model_name, os.getcwd(), tool_names(),
         len(cat.skills), len(cat.project),
@@ -2700,7 +2726,7 @@ def parse_args(argv):
     parser.add_argument("--json", dest="print_json", action="store_true",
                         help="with -p: print structured JSON {answer, model, steps, tokens, seconds} instead of plain text")
     parser.add_argument("--max-steps", dest="max_steps", type=int, default=None, metavar="N",
-                        help="most model calls in one turn before swax stops (default: 40, or SWAX_MAX_STEPS)")
+                        help="most model calls in one turn before swax stops (default: no fixed number, or SWAX_MAX_STEPS)")
     parser.add_argument("--swarm", action="store_true",
                         help="main becomes a coordinator: it can spawn helper agents and delegate to them")
     parser.add_argument("--headless", action="store_true",

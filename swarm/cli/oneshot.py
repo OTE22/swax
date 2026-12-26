@@ -194,7 +194,7 @@ async def run_oneshot(
             status, problem = "error", f"{type(data['exc']).__name__}: {data['exc']}"
         elif kind == "step_limit":
             status = "step_limit"
-            problem = (f"stopped after {data['max_steps']} steps, before the task was finished. Go on with "
+            problem = (f"stopped after {data['max_steps']} steps, before the task was finished. {data.get('why', '')} Go on with "
                        "`swax -c -p \"continue\"`, or allow more with --max-steps N.")
         elif kind == "stopped":
             status, problem = "stopped", "the run was stopped"

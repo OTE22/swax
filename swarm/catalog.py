@@ -176,16 +176,41 @@ def find(provider: str, model: str, *, fetch: bool = True) -> Model | None:
     return next((m for m in models if m.id == model), None)
 
 
+_asked: set[str] = set()                                    # providers whose list was fetched for a size, once while swax runs
+
+
+def fetch_window(spec: str) -> int | None:
+    """`window`, and if nobody said it yet, the provider's list is fetched for it. May take some seconds."""
+    from swarm import costs
+    from swarm.providers import resolve
+    if (found := window(spec)) or " via @" in spec:
+        return found
+    try:
+        provider = resolve(spec)[0]
+    except ValueError:
+        return None
+    for name in (provider, "openrouter") if provider in costs._MAKER else (provider,):
+        if name in adapters.ADAPTERS and name not in _asked:
+            _asked.add(name)
+            provider_models(name)
+            if found := window(spec):
+                return found
+    return None
+
+
 def window(spec: str) -> int | None:
     """How many tokens this model takes at once, question and answer together, if a kept list says so: its provider's, or OpenRouter's
-    for a provider that does not tell (OpenAI)."""
+    for a provider that does not tell (OpenAI). What a server said itself counts more: a refusal, or Ollama for a loaded model."""
     from swarm import costs
+    from swarm.context import size as _size
     from swarm.providers import resolve
     try:
         provider, model = resolve(spec.partition(" via @")[0])
     except ValueError:
         return None
     base = next((model.removesuffix(v) for v in VARIANTS if model.endswith(v)), model) if provider == "openrouter" else model
+    if (adapter := adapters.ADAPTERS.get(provider)) and (told := _size.learned(spec) or adapter.loaded_window(model)):
+        return told
     if size := getattr(find(provider, base, fetch=False), "context", None):
         return size
     others = costs._openrouter_ids(provider, base) if provider in costs._MAKER else []

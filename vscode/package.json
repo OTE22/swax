@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.18",
+  "version": "0.1.20",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -94,6 +94,10 @@
         "swax.network.connectOnStart": {
           "type": "boolean", "default": false, "scope": "application",
           "description": "Connect to the Swax Network again when swax starts. Without it you connect on the Network page."
+        },
+        "swax.checkEdits": {
+          "type": "boolean", "default": true,
+          "description": "After swax edits a file, tell it what the language servers of VS Code (such as Pylance or TypeScript) find wrong in it: indentation, names that don't exist, missing imports."
         },
         "swax.notifications": {
           "type": "boolean", "default": true,

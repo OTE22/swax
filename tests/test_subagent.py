@@ -362,6 +362,25 @@ def test_rule4_wall_clock_timeout(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("longest, done", [(30.0, True), (0.6, False)])
+def test_a_slow_helper_that_gives_signs_of_life_is_not_cut_off(tmp_path, monkeypatch, longest, done):
+    from swarm.tools import subagent
+    monkeypatch.setattr(subagent, "LONGEST", longest)
+
+    async def slowly(messages, info):
+        for i in range(12):
+            await asyncio.sleep(0.1)
+            yield f"word{i} "
+
+    async def run():
+        parent = Harness(scripted_model([ModelResponse(parts=[TextPart("ok")])]), workspace=Workspace(root=tmp_path, name="main"),
+                         toolbox=Toolbox(local=False, mcp_config=None, enable_mcp=False))
+        res = await run_subagent(parent, "look", model=FunctionModel(stream_function=slowly), timeout=0.5)
+        assert res.timed_out is not done and ("word11" in res.report) is done, res
+
+    asyncio.run(run())
+
+
 def test_rule4_report_length_cap(tmp_path):
     """Overly long subagent reports are hard-capped at MAX_REPORT_CHARS."""
     huge = "A" * (MAX_REPORT_CHARS + 5000)

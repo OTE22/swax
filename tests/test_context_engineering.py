@@ -812,3 +812,69 @@ def test_mcp_config_file_with_env_vars(tmp_path, monkeypatch):
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_a_long_turn_is_saved_and_counted_while_it_runs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from swarm.cli.power_cmds import cost_summary
+    from swarm.sessions import SessionStore
+    from swarm.workspace import Workspace
+    store, seen = SessionStore(tmp_path / "sessions"), []
+    h = Harness(fm(Script(calls(("list_dir", {"path": "."})), calls(("list_dir", {"path": "tests"})), text("done"))), workspace=Workspace(tmp_path))
+    totals = dict.fromkeys(("prompt", "completion", "reasoning", "cached", "calls", "cost_usd", "unpriced", "cache_saved_usd"), 0)
+
+    def listen(kind, data):
+        if kind == "thinking":
+            rec = store.save(h, session_id="s", messages=h.so_far())
+            seen.append((rec.message_count, rec.title, cost_summary(SimpleNamespace(harness=h, ce=h.ce, totals=totals))["calls"]))
+    monkeypatch.setattr(h, "_emit", listen)
+    await h.turn("look around twice")
+    assert h.run_now is None and h.so_far() is h.history
+    counts = [n for n, _, _ in seen]
+    assert len(seen) == 3 and counts == sorted(counts) and counts[-1] > counts[0], seen
+    assert seen[-1][1] == "look around twice" and [c for *_, c in seen] == [0, 1, 2]
+    again = store.restore(h, query="s")                  # what was saved in the middle can be gone on with
+    assert again.message_count == counts[-1]
+    assert_valid(h.history)
+    h.agent.model = h.model = fm(Script(text("went on")))
+    assert "went on" in str(await h.turn("continue"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("how", ["paused", "stopped", "failed"])
+async def test_a_turn_that_did_not_finish_is_counted_too(how):
+    events = []
+
+    def second(messages, info):
+        if how == "failed":
+            raise RuntimeError("no network")
+        return calls(("list_dir", {"path": "."}))
+
+    h = Harness(fm(Script(calls(("list_dir", {"path": "."})), second, text("done"))), max_steps=1 if how == "paused" else 10,
+                listener=lambda k, d: (events.append((k, d)), k == "tool_result" and how == "stopped" and h.stop()))
+    await h.turn("look")
+    kinds = [k for k, _ in events]
+    assert {"paused": "step_limit", "stopped": "stopped", "failed": "error"}[how] in kinds and "done" not in kinds
+    [spent] = [d for k, d in events if k == "spent"]
+    assert spent["usage"].requests >= 1 and spent["usage"].output_tokens > 0 and spent["model"]
+
+
+def test_a_trimmed_file_keeps_the_names_it_defines():
+    from swarm.context.engineering import _trim_args
+    code = ('"""Rules."""\n' + "# talk\n" * 200 + "class AuthError(Exception):\n    pass\n\n"
+            + '@router.post("/api/login")\nasync def login(request: Request, body: Login) -> dict:\n    return {}\n\n'
+            + "def add_user(\n    conn, name):\n    default = 1\n")
+    part = _trim_args(ToolCallPart("write_file", {"file_path": "auth.py", "content": code}))
+    kept = part.args["content"]
+    assert len(kept) < 700 and "# talk\n" * 100 not in kept
+    for name in ("class AuthError(Exception)", '@router.post("/api/login")', "async def login(request: Request, body: Login) -> dict", "def add_user("):
+        assert name in kept, kept
+    assert "default = 1" not in kept
+    script = _trim_args(ToolCallPart("write_file", {"file_path": "a.js", "content": "x();\n" * 300 + "async function load(day) {\nconst draw = (a, b) => {\n"})).args["content"]
+    assert "async function load(day)" in script and "const draw = (a, b) =>" in script
+    many = _trim_args(ToolCallPart("write_file", {"file_path": "b.py", "content": "".join(f"def f{i}(): ...\n" for i in range(2000))})).args["content"]
+    assert len(many) < 2000
+    prose = _trim_args(ToolCallPart("write_file", {"file_path": "c.md", "content": "words " * 500})).args["content"]
+    assert "It defines" not in prose

@@ -228,7 +228,7 @@ _STOP = {"a", "an", "the", "and", "or", "for", "to", "of", "in", "on", "with", "
 
 def _words(text):
     words = set()
-    for w in re.findall(r"[a-z0-9]+", str(text).lower()):
+    for w in re.findall(r"[^\W_]+", str(text).lower()):
         if len(w) > 3 and w.endswith("s"):
             w = w[:-1]  # browsers -> browser
         if len(w) > 1 and w not in _STOP:
@@ -295,7 +295,7 @@ def search_skills(query: str, limit: int = 10) -> str:
     )
     hits = [(s, n) for s, n in ranked if s > 0][: max(1, min(int(limit), 25))]
     if not hits:
-        return f"No skills match '{query}'. Try other or fewer keywords."
+        return f"No skills match '{query}'. Try other or fewer keywords{'' if query.isascii() else ', in English too'}."
     out = [f"{len(hits)} skills match '{query}' (best first). Call read_skill with a name to load it."]
     for _, name in hits:
         desc = " ".join(str(cat.skills[name].get("description", "")).split())

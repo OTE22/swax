@@ -16,6 +16,7 @@ drive `swax` over newline-delimited JSON-RPC 2.0 with bidirectional requests:
                                                 tool_call_update (file edits as diffs), plan, usage_update
                     session/request_permission  ask the client to approve/deny a tool call (edits as a diff)
                     _swax/ask                   a question of the model, for clients that say _meta.swaxAsk
+                    _swax/problems              what the editor finds wrong in a file just edited, for clients that say _meta.swaxProblems
 
   swax's own (ACP leaves names starting with "_" to agents; the swax VS Code extension uses them):
                     _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/mask_view, _swax/cache, _swax/context, _swax/effort, _swax/computer,
@@ -36,6 +37,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +67,7 @@ from swarm.security.permissions import PermissionDecision, PermissionPolicy, Per
 from swarm.security.sandbox import Sandbox
 from swarm.sessions import SessionStore, new_session_id, user_text
 from swarm.resilience import explain
+from swarm.pace import tool_failed
 from swarm.tools import agents as _agents
 from swarm.tools import ask as _ask
 from swarm.tools import computer as _computer
@@ -93,6 +96,7 @@ MODES = [
     {"id": "yolo", "name": "Full access", "description": "Asks nothing, except before it sends, deletes or pays in an app. Use it only in a folder you can afford to lose"},
 ]
 EDIT_TOOLS = ("write_file", "str_replace", "multi_edit", "delete_path")
+SAVE_EVERY = 20                 # seconds: a running turn is saved no more often than this
 MAX_DIFF_CHARS = 400_000        # bigger edits are reported without their text
 PERMISSION_TIMEOUT = 3600.0     # a person may be away from the editor for a while
 MAX_RESULT_CHARS = 100_000      # of a tool result; the model's own copy is shortened separately
@@ -171,13 +175,6 @@ def shorten(text: str) -> str:
 
 def text_content(text: str) -> dict[str, Any]:
     return {"type": "content", "content": {"type": "text", "text": text}}
-
-
-def tool_failed(result: str) -> bool:
-    return str(result).startswith((
-        "Error", "[Permission denied", "Blocked by policy", "The user denied", "Cancelled", "[Skipped",
-        "[Guardrail blocked", "[Blocked by",
-    ))
 
 
 def diff_content(path: Any, old: str | None, new: str) -> list[dict[str, Any]]:
@@ -412,6 +409,24 @@ class ACPQuestions:
         return next((o for n, o in enumerate(q.options) if chosen == f"answer-{n}"), None)
 
 
+class EditorProblems:
+    """After an edit: what the language servers of the editor say about the file. "" when all is well or nobody answers."""
+
+    def __init__(self, conn: Any, chat_id: str):
+        self.conn, self.chat_id = conn, chat_id
+
+    async def __call__(self, path: str, since: float) -> str:
+        try:
+            said = await self.conn.request("_swax/problems", {"sessionId": self.chat_id, "path": path, "since": int(since * 1000)}, timeout=12) or {}
+            lines = [f"- line {int(p['line'])}: {p['kind']}: {str(p['text'])[:240]}{' (' + p['from'] + ')' if p.get('from') else ''}" for p in said.get("problems") or []]
+            more = int(said.get("more") or 0)
+        except (ProtocolError, AttributeError, KeyError, TypeError, ValueError):
+            return ""
+        if not lines:
+            return ""
+        return "\n⚠ The editor finds this in the file now. Fix what your edit caused:\n" + "\n".join(lines + ([f"- ... and {more} more"] if more else []))
+
+
 # ----------------------------------------------------------- ACP Chat State ---
 
 
@@ -434,6 +449,7 @@ class ACPChat:
     turn_usage: Counter = field(default_factory=Counter)
     desk: Any = None                        # runs the /commands (cli/acp_commands.py); our own extension only
     starting: bool = False                  # a turn is about to begin
+    saved_at: float = 0.0
     outside: bool = False                   # this turn was not started by the editor
     sub_seq: itertools.count = field(default_factory=lambda: itertools.count(1))
 
@@ -482,6 +498,7 @@ class ACPServer:
         self.permission_mode = permission_mode
         self.swax_client = False                # our own extension: it understands _swax/event
         self.asks = False                       # and _swax/ask
+        self.checks = False                     # and _swax/problems
 
         _paths.ensure_home_dirs()
         self.conn = ACPConnection(stdout)
@@ -536,11 +553,13 @@ class ACPServer:
             self._on_other_event(event)
             return
         kind, d = event.kind, event.data
-        if kind in ("done", "subagent_done") and chat.desk is not None and d.get("usage") is not None:
+        if kind in ("done", "spent", "subagent_done") and chat.desk is not None and d.get("usage") is not None:
             chat.desk.count(d["usage"], str(d.get("model") or ""))
 
         if kind == "thinking":
             chat.streamed_text_this_step = False
+            if time.monotonic() - chat.saved_at > SAVE_EVERY:      # a long job must survive a crash of the editor
+                self._save(chat, now=True)
         elif kind == "thinking_delta":
             if d.get("delta"):
                 self._notify_update(chat.id, {
@@ -629,7 +648,7 @@ class ACPServer:
         elif kind == "model_switched":
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
         elif kind == "compacting":
-            self._notify_swax(chat.id, "compacting", on=bool(d.get("on")))
+            self._notify_swax(chat.id, "compacting", on=bool(d.get("on")), part=int(d.get("part") or 0), parts=int(d.get("parts") or 0))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
         elif kind == "prompt_saved":
@@ -676,7 +695,7 @@ class ACPServer:
         elif kind == "subagent_done":
             if d.get("usage") is not None:
                 chat.record_usage(d["usage"])
-        elif kind == "done":
+        elif kind in ("done", "spent"):
             u = d.get("usage")
             delta = chat.record_usage(u) if u is not None else {}
             self._notify_update(chat.id, {
@@ -715,16 +734,19 @@ class ACPServer:
         if event.kind in ("spawned", "turn_start", "tool_start", "todos", "answer", "stopped", "step_limit", "error", "rejected",
                           "model_wait", "model_switched", "idle", "closed"):
             owner.desk.on_helper(event)
-        elif event.kind == "done" and event.data.get("usage") is not None:
+        elif event.kind in ("done", "spent") and event.data.get("usage") is not None:
             owner.desk.count(event.data["usage"], str(event.data.get("model") or ""))
         if event.kind == "closed" and session is None:
             self._helpers.pop(name, None)
 
-    def _save(self, chat: ACPChat) -> None:
+    def _save(self, chat: ACPChat, now: bool = False) -> None:
+        """`now`: in the middle of a turn, with what there is."""
         h = chat.session.harness
-        if h.history:
+        messages = h.so_far() if now else h.history
+        chat.saved_at = time.monotonic()
+        if messages:
             try:
-                self.store.save(h, session_id=chat.id)
+                self.store.save(h, session_id=chat.id, messages=messages)
             except Exception:
                 pass
 
@@ -743,6 +765,7 @@ class ACPServer:
     async def initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         client = (params.get("clientCapabilities") or {}).get("_meta") or {}
         self.swax_client, self.asks = bool(client.get("swax")), bool(client.get("swaxAsk"))
+        self.checks = bool(client.get("swaxProblems"))
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
@@ -813,6 +836,8 @@ class ACPServer:
         perms.prompter = ACPPermissionPrompter(self.conn, chat)
         self.chats[chat.id] = chat
         self._by_hub_name[session.name] = chat
+        if self.checks:
+            session.harness.ce.problems = EditorProblems(self.conn, chat_id)
         if self.swax_client:
             from swarm.cli.acp_commands import Desk
             chat.desk = Desk(self, chat)
@@ -895,6 +920,9 @@ class ACPServer:
         _auth.save_default_model(spec)
         _catalog.add_recent(spec)
         full, provider = await asyncio.to_thread(_catalog.full_name, spec, fetch=True)
+        h = chat.session.harness
+        await asyncio.to_thread(h._refit)                       # the list may only be here now, and the size is in it
+        self._notify_update(chat.id, {"sessionUpdate": "usage_update", "used": h.ce.tokens(h.history), "size": h.ce.budget})
         return {"_meta": {"swax": {"name": name, "id": spec, "fullName": full, "provider": provider}}}
 
     async def used_model(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1250,6 +1278,7 @@ class ACPServer:
                 ],
             })
         h = chat.session.harness
+        h._refit()
         self._notify_update(chat.id, {
             "sessionUpdate": "usage_update", "used": h.ce.tokens(h.history), "size": h.ce.budget,
         })
@@ -1330,7 +1359,7 @@ class ACPServer:
                     "thoughtTokens": chat.turn_usage["reasoning_tokens"],
                     "cachedReadTokens": chat.turn_usage["cached_tokens"],
                 },
-                "_meta": {"swax": {"model": h.model_name, "session_usage": dict(chat.usage)}},
+                "_meta": {"swax": {"model": h.model_name, "session_usage": dict(chat.usage), "paused": h.why_paused}},
             })
         except ProtocolError as err:
             self.conn.fail(request_id, err.code, str(err))

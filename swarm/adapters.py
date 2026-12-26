@@ -165,6 +165,10 @@ class Adapter:
 
     note = ""
 
+    def loaded_window(self, id: str) -> int | None:
+        """The window a local server really runs this model with, which can be far smaller than the model's own."""
+        return None
+
     def models(self) -> list[Model]:
         return [x for x in map(self.model, self.raw()) if x is not None]
 
@@ -310,10 +314,23 @@ class DeepSeek(Adapter):
 
 class Ollama(Adapter):
     local = True
+    _windows: dict[str, tuple[int | None, float]] = {}      # model -> (its window, when asked): it stays known when Ollama unloads it
 
     def raw(self):
         data = fetch(self.address().removesuffix("/v1") + "/api/tags", timeout=2).get("models")
         return [{"id": m.get("name") or m.get("model"), "name": m.get("name") or m.get("model")} for m in data or [] if isinstance(m, dict)]
+
+    def loaded_window(self, id):
+        """Ollama cuts what does not fit without a word, so the size the model was loaded with counts, not what it could take."""
+        kept, at = self._windows.get(id, (None, 0.0))
+        if time.monotonic() - at > 20:
+            try:
+                running = fetch(self.address().removesuffix("/v1") + "/api/ps", timeout=1).get("models") or []
+                kept = next((_count(m.get("context_length")) for m in running if id in (m.get("name"), m.get("model"), str(m.get("name")).removesuffix(":latest"))), kept)
+            except (Refusal, AttributeError, TypeError):
+                pass
+            self._windows[id] = kept, time.monotonic()
+        return kept
 
     def model(self, m):
         found = super().model(m)

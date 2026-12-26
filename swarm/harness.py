@@ -47,6 +47,7 @@ from pydantic_ai.usage import UsageLimits
 
 from swarm import catalog, effort, late_model, prompt_cache
 from swarm import workspace as _workspace
+from swarm.context import size
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
@@ -56,10 +57,12 @@ from swarm.security.guardrails import GuardrailEngine
 from swarm.security.masking import Mask, MaskedModel
 from swarm.tools.ask import Circles
 from swarm.tools.toolbox import Toolbox
+from swarm.pace import Pace
+from swarm.within import within
 from swarm.workspace import Workspace
 
 MODELS = {name: display_name(spec) for name, spec in ALIASES.items()}
-MAX_STEPS = 40          # safety limit: model calls per turn
+MAX_STEPS = 40          # model calls per turn for a stranger's question. Our own turns: see swarm/pace.py
 ROOM = 16_384                   # tokens for an answer, unless SWAX_MAX_OUTPUT_TOKENS says otherwise
 
 Listener = Callable[[str, dict], None]
@@ -121,18 +124,21 @@ class Harness:
         self.sandboxed = sandboxed
         if max_steps is None:
             env = os.environ.get("SWAX_MAX_STEPS", "").strip()
-            max_steps = int(env) if env.isdecimal() and int(env) else MAX_STEPS
-        self.max_steps = max(1, int(max_steps))
+            max_steps = int(env) if env.isdecimal() and int(env) else MAX_STEPS if sandboxed else None
+        self.max_steps = None if max_steps is None else max(1, int(max_steps))
+        self.pace = Pace("", self.max_steps)            # of the present turn
+        self.why_paused = ""
         self.model_spec = model if isinstance(model, str) else None
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
         self.mask = Mask(self._emit)
-        summary_model = None
+        summary_model = self._summary_spec = None
         if isinstance(model, str):
             fspec = fast_model_spec(model)
             if fspec:
                 try:
                     summary_model = MaskedModel(make_model(fspec), self.mask)
+                    self._summary_spec = fspec
                 except Exception:
                     summary_model = None
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
@@ -140,13 +146,15 @@ class Harness:
         self.hooks = None if sandboxed else HookManager(self.workspace.root)
         self.guardrails = None if sandboxed else (guardrails if guardrails is not None else GuardrailEngine(root=self.workspace.root))
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
-                                     budget=budget or int(os.environ.get("CONTEXT_BUDGET", "64000")),
+                                     budget=budget or int(os.environ.get("CONTEXT_BUDGET") or size.UNKNOWN),
                                      summary_model=summary_model,
                                      sandboxed=sandboxed, include_skills_tool=include_skills_tool,
                                      include_todos=include_todos, permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,
                                      status_provider=status_provider)
-        self._budget = self.ce.budget                   # as wished; a model with a small window gets less, see _fit
+        # A number asked for stays the most there is; without one the budget follows the model, see _fit.
+        # Not for a stranger's question: a full window of a paid model is for the owner only.
+        self._budget = self.ce.budget if budget or os.environ.get("CONTEXT_BUDGET") or sandboxed else None
         if (asks := self.toolbox.sources.get("ask")) is not None:
             self.ce.circles = Circles(asks.toolset.ask_one, self.ce._emit)
         # Main defaults to 1 so /steer skips queued tools cleanly; read-only explore subagents pass 4 for parallel reads.
@@ -158,6 +166,7 @@ class Harness:
         self.last_partial_text: str = ""
         self.last_steps: int = 0
         self.last_usage: Any = None
+        self.run_now: Any = None                # the run of the present turn, to look at
         self.last_hit_limit: bool = False
         self.last_cut: bool = False                     # the last answer ended at the model's length limit, not at its end
         self.last_cancelled: bool = False
@@ -166,6 +175,8 @@ class Harness:
         self.is_helper = False                          # a subagent: it is done in minutes
 
     def _emit(self, kind: str, data: dict) -> None:
+        if kind == "tool_result":
+            self.pace.result(data.get("tool", ""), data.get("args"), data.get("result", ""))
         if self.listener:
             self.listener(kind, data)
 
@@ -209,11 +220,20 @@ class Harness:
         self._fit(int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS") or ROOM), catalog.window(self.model_name))
 
     def _fit(self, room: int, window: int | None) -> int:
-        """The room for an answer. Question and answer share the model's window, so a small one gets less of both."""
+        """The room for an answer. Question and answer share the model's window: the budget is all that is left of it, and
+        trimming and summarizing are parts of the budget. So a chat with a large model remembers more, by itself."""
         if window:
             room = min(room, max(1024, window // 4))
-        self.ce.budget = min(self._budget, max(1024, window - room)) if window else self._budget
+        most = self._budget or size.chosen(self.model_name)
+        fits = max(1024, window - room) if window else None
+        self.ce.budget = min(filter(None, (most, fits)), default=size.UNKNOWN)
+        self.ce.summary_window = catalog.window(self._summary_spec) if self._summary_spec else None
         return room
+
+    def _too_big(self, refusal: str) -> None:
+        """The provider refused a request for its size. What follows (a summary, and every later turn) goes by the number it named."""
+        if size.learn(self.model_name, refusal):
+            self._refit()
 
     def _may_attach(self, path: str) -> bool:
         """A picture named by an agent, not by a person: only one that it could read without a question."""
@@ -244,13 +264,15 @@ class Harness:
         started, step, output = time.perf_counter(), 0, None
         self.last_partial_text = ""
         self.last_steps = 0
-        self.last_usage = None
+        self.last_usage = self.run_now = None
         self.last_hit_limit = self.last_cut = False
         self.last_cancelled = False
+        self.why_paused = ""
+        self.pace, limits = Pace(self.model_name, self.max_steps), UsageLimits(request_limit=None)
         if self.guardrails is not None:
             self.guardrails.reset_turn()
         self.ce.begin_turn()
-        run_ref = None
+        run_ref, counted = None, False
         try:
             prompt_payload, attached_imgs = prompt, []
             if not self.sandboxed:              # there, the words are a stranger's: no file of this computer
@@ -259,21 +281,28 @@ class Harness:
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
-            window = await asyncio.to_thread(catalog.window, self.model_name)
+            try:                                # a slow list keeps nobody waiting: it is there for the next message
+                window = await within(asyncio.to_thread(catalog.fetch_window, self.model_name), 5)
+            except TimeoutError:
+                window = None
             max_out = self._fit(int(fixed or ROOM), window)
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
             thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out)
             if more := thinks.get("max_tokens"):
                 thinks["max_tokens"] = self._fit(more, window)
-            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks)
+            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks,
+                                 too_big=self._too_big)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
                                        model_settings={"max_tokens": max_out, **cache},
-                                       usage_limits=UsageLimits(request_limit=self.max_steps)) as run:
-                run_ref = run
+                                       usage_limits=limits) as run:
+                run_ref = self.run_now = run
                 self.ce.attach(run)
                 async for node in run:
                     if Agent.is_model_request_node(node):
+                        self.why_paused = self.pace.pause(step, run.usage)
+                        if self.why_paused:
+                            limits.request_limit = 0        # the library stops there, with every result in the history
                         step += 1
                         self.last_steps = step
                         self._emit("thinking", {"step": step})
@@ -304,6 +333,7 @@ class Harness:
                 )
             if isinstance(output, str) and output.strip():
                 self.last_partial_text = output.strip()
+            counted = True
             self._emit("done", {"usage": run.result.usage, "seconds": time.perf_counter() - started,
                                 "steps": step,          # the one that answered, when another stood in
                                 "model": self.model_name if model.wrapped is self.model else model.model_name,
@@ -318,14 +348,29 @@ class Harness:
             self.last_hit_limit = True
             if run_ref is not None:
                 self._keep_work(run_ref)
-            self._emit("step_limit", {"max_steps": self.max_steps})
+            self.last_steps = step = max(0, step - 1)       # the last one was not made
+            self._emit("step_limit", {"max_steps": step, "why": self.why_paused})
         except Exception as exc:                        # rate limit, network
             if run_ref is not None and step > 1:        # after the first step there is work worth keeping
                 self._keep_work(run_ref)
             self._emit("error", {"exc": without_keys(exc)})
         finally:
+            self.run_now = None
+            if run_ref is not None and not counted and run_ref.usage.requests:       # stopped, paused or failed: paid for all the same
+                self._emit("spent", {"usage": run_ref.usage, "seconds": time.perf_counter() - started, "steps": step,
+                                     "model": self.model_name if model.wrapped is self.model else model.model_name,
+                                     "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
             left = self.ce.detach()
         return output, left
+
+    def so_far(self) -> list[ModelMessage]:
+        """The conversation up to now, also in the middle of a turn: without calls that have no result yet."""
+        if self.run_now is None:
+            return self.history
+        messages = list(self.run_now.all_messages())
+        while messages and isinstance(messages[-1], ModelResponse) and messages[-1].tool_calls:
+            messages.pop()
+        return messages or self.history
 
     def _keep_work(self, run) -> None:
         """Keep what a cut-off run did, so "continue" can go on from it."""

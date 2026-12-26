@@ -21,7 +21,14 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from pydantic_ai.exceptions import ModelAPIError, ModelConnectionError, ModelHTTPError, ModelQuotaExceededError, ModelTimeoutError
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelTimeoutError,
+)
 from pydantic_ai.models.wrapper import WrapperModel
 
 MAX_WAIT = 75.0                 # longer than a one-minute limit needs; a daily limit is not worth waiting for
@@ -120,10 +127,11 @@ class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
     def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
-                 own_settings: dict[str, Any] | None = None):
+                 own_settings: dict[str, Any] | None = None, too_big: Callable[[str], None] | None = None):
         super().__init__(wrapped)
         self._for, self._own_settings = wrapped, own_settings or {}     # for this model only: a stand-in may not know them
         self._resent = 0                        # for the request being sent now
+        self._too_big = too_big                 # told what the provider said about a request that does not fit
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
             self._switch("did not answer a moment ago")
@@ -153,6 +161,10 @@ class PatientModel(WrapperModel):
 
     async def _recover(self, exc: Exception, waits: list[float]) -> bool:
         """True when the same request should be sent again."""
+        if isinstance(exc, ModelContextWindowExceededError):       # Pydantic AI has the history summarized, and sends it again
+            if self._too_big and self.wrapped is self._for:
+                self._too_big(f"{exc} {getattr(exc, 'body', '')}")
+            return False
         if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
             free = is_free(self.wrapped.model_name)
             if self._resent < (2 if free else 1):
@@ -195,7 +207,7 @@ class PatientModel(WrapperModel):
         while True:
             try:
                 return await self.wrapped.request(messages, self._with_own(model_settings), model_request_parameters)
-            except (ModelHTTPError, ModelConnectionError) as exc:
+            except (ModelHTTPError, ModelConnectionError, ModelContextWindowExceededError) as exc:
                 if not await self._recover(exc, waits):
                     raise
 
@@ -220,7 +232,7 @@ class PatientModel(WrapperModel):
             opened = self.wrapped.request_stream(messages, self._with_own(model_settings), model_request_parameters, run_context)
             try:
                 stream = await self._open(opened)
-            except (ModelHTTPError, ModelConnectionError) as exc:
+            except (ModelHTTPError, ModelConnectionError, ModelContextWindowExceededError) as exc:
                 if not await self._recover(exc, waits):
                     raise
                 continue

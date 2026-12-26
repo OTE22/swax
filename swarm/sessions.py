@@ -62,6 +62,15 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def local_time(iso: str) -> str:
+    """A saved UTC time as the clock on this computer shows it, for people."""
+    try:
+        at = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return iso
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 def new_session_id(label: str = "") -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if label:
@@ -69,6 +78,9 @@ def new_session_id(label: str = "") -> str:
         if clean:
             return f"{stamp}-{clean}"
     return f"{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+UNTITLED = "(untitled session)"
 
 
 def user_text(content: object) -> str:
@@ -93,7 +105,7 @@ def _first_user_title(messages: list[ModelMessage]) -> str:
                 first = " ".join(text.strip().splitlines()[:1]).strip()
                 if first:
                     return first[:80]
-    return "(untitled session)"
+    return UNTITLED
 
 
 def _count_turns(messages: list[ModelMessage]) -> int:
@@ -198,6 +210,7 @@ class SessionStore:
         *,
         session_id: str | None = None,
         title: str = "",
+        messages: list[ModelMessage] | None = None,
     ) -> SessionRecord:
         """Persist a Harness's history + todos atomically to ~/.swax/sessions/<project>/<id>.json."""
         ws_root = harness.workspace.root.resolve()
@@ -213,13 +226,14 @@ class SessionStore:
             prev = _read_meta(target)
             if prev is not None:
                 existing_created = prev.created_at
-                existing_title = prev.title
+                existing_title = prev.title if prev.title != UNTITLED else ""
 
         now = _now_iso()
-        resolved_title = (title or "").strip() or existing_title or _first_user_title(harness.history)
-        dumped_messages = as_json(harness.history)
+        history = harness.history if messages is None else messages
+        resolved_title = (title or "").strip() or existing_title or _first_user_title(history)
+        dumped_messages = as_json(history)
         todos_data = harness.ce.todos.to_dicts()
-        turns = _count_turns(harness.history)
+        turns = _count_turns(history)
 
         payload = {
             "version": SESSION_SCHEMA_VERSION,

@@ -9,6 +9,7 @@ const { Commands } = require('./commands.js');
 const { Find, READABLE } = require('./find.js');
 const { Providers } = require('./provider');
 const { Network } = require('./network.js');
+const { Problems } = require('./problems.js');
 const { Session } = require('./session.js');
 const { Voice } = require('./voice.js');
 const { inEditorWords, draftOf, kindOf, promptBlocks, relative, titleOf } = require('./text.js');
@@ -34,6 +35,7 @@ class Swax {
     this.find = new Find(this);
     this.providers = new Providers(this);
     this.voice = new Voice(this);
+    this.problems = new Problems(); context.subscriptions.push(this.problems.listen());
     this.commands = new Commands(this);
     this.log = vscode.window.createOutputChannel('swax');
     this.status = vscode.window.createStatusBarItem('swax.status', vscode.StatusBarAlignment.Right, 90);
@@ -145,7 +147,7 @@ class Swax {
       mask: { able: this.masks, view: this.maskViews, on: this.masking, count: s ? s.masked : 0 },
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
-        id: s.id, title: s.title, busy: s.busy, since: s.since, summarizing: s.summarizing, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
+        id: s.id, title: s.title, busy: s.busy, since: s.since, summarizing: s.summarizing, summary: s.summary, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
         model: s.model, models: s.models, usage: s.usage, cache: s.cache, effort: s.effort, changes: s.changed(),
       },
     };
@@ -198,7 +200,7 @@ class Swax {
       try {
         const hello = await client.request('initialize', {
           protocolVersion: 1, clientInfo: { name: 'swax-vscode', version: this.context.extension.packageJSON.version },
-          clientCapabilities: { _meta: { swax: true, swaxAsk: true } },
+          clientCapabilities: { _meta: { swax: true, swaxAsk: true, swaxProblems: true } },
         });
         const caps = hello.agentCapabilities || {};
         this.old = !(caps._meta && caps._meta.swax);
@@ -368,7 +370,7 @@ class Swax {
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
-      else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; this.refresh(); }
+      else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; s.summary = p.on && p.parts > 1 ? `part ${p.part} of ${p.parts}` : ''; this.refresh(); }
       else if (p.kind === 'compacted') s.cache = null, s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
       else if (p.kind === 'delivered') s.add({ k: 'note', text: 'swax has read your message.' });
@@ -388,6 +390,12 @@ class Swax {
 
   asked(method, p, answer) {
     const s = this.sessions.get(p.sessionId);
+    if (method === '_swax/problems') {
+      const none = { problems: [], more: 0 };
+      if (!s || !config('checkEdits')) { answer(none); return; }
+      this.problems.of(String(p.path), Number(p.since) || 0, this.folder).then(answer, () => answer(none));
+      return;
+    }
     if (method === '_swax/ask') {
       if (!s) { answer({ answer: null }); return; }
       s.askUser(p, answer);
@@ -515,7 +523,7 @@ class Swax {
     const end = { k: 'end', reason: 'end_turn' };
     try {
       const r = await this.client.request('session/prompt', { sessionId: s.id, prompt: message.blocks });
-      end.reason = r.stopReason; end.usage = r.usage;
+      end.reason = r.stopReason; end.usage = r.usage; end.why = r._meta?.swax?.paused || '';
     } catch (e) {
       end.reason = 'error';
       s.add({ k: 'error', text: inEditorWords(e.message), key: e.code === NO_KEY || /API key/i.test(e.message) });
@@ -526,7 +534,7 @@ class Swax {
     this.files = null;
     if (s !== this.active || !this.visible()) {
       s.unread = true;
-      if (!s.queue.length && end.reason !== 'cancelled') this.notify(s, end.reason === 'error' ? `swax hit a problem: ${s.title}` : `swax has finished: ${s.title}`);
+      if (!s.queue.length && end.reason !== 'cancelled') this.notify(s, end.reason === 'error' ? `swax hit a problem: ${s.title}` : end.reason === 'max_turn_requests' ? `swax has paused and asks to go on: ${s.title}` : `swax has finished: ${s.title}`);
     }
     this.refresh();
     if (!s.queue.length) return;

@@ -238,7 +238,7 @@ def test_cost_summary_handles_three_part_pricing():
 
     runner = SimpleNamespace(
         totals={"calls": 2, "prompt": 100, "completion": 20},
-        harness=SimpleNamespace(model_name="openai:gpt-4.1-mini", history=[]),
+        harness=SimpleNamespace(model_name="openai:gpt-4.1-mini", history=[], run_now=None, so_far=list),
         ce=SimpleNamespace(tokens=lambda h: 0, budget=1000),
     )
     c = power_cmds.cost_summary(runner)

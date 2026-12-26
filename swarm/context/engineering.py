@@ -28,7 +28,7 @@ import asyncio
 import json
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -89,8 +89,12 @@ DIFF_LINES_TOTAL = 120      # ... and this many in one notice
 MAX_GIT_ENTRIES = 200       # git status entries looked at before each request
 GIT_TIMEOUT = 3             # seconds
 TRIM_MIN_CHARS = 400        # smaller tool results are not worth a stub
+TRIM_NAMES_CHARS = 1500     # of such a text, the names it defines are kept, up to this many characters
 TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than this is trimmed
 MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
+SUMMARY_PART = 600_000      # characters read for a summary at once, if the model can; more goes in several parts
+SUMMARY_PART_UNKNOWN = 120_000   # ... by a separate summary model of unknown size
+SUMMARY_PIECE = 4_000       # of one message part, for a summary
 MIN_FORCED_GAIN = 200       # /compact: a smaller gain is still worth it
 STUB_PREFIX = "[Trimmed"
 LONG_PROMPT = 0.3           # a message from the user bigger than this part of the budget goes to a file
@@ -537,6 +541,7 @@ class ContextEngineering(AbstractCapability[Any]):
     summarize_at: float = 0.80
     keep_steps: int = 3                       # tool results of the last N model steps are never trimmed
     summary_model: Any = None                 # None: summarize with the model serving the conversation
+    summary_window: int | None = None         # of summary_model, if known
     base_prompt: str = ""                     # the agent's own rules, put before the generated sections
     listener: Callable[[str, dict], None] | None = None   # UI events: trimmed, compacted, offloaded, ...
     id: str | None = "context_engineering"
@@ -560,6 +565,7 @@ class ContextEngineering(AbstractCapability[Any]):
     _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
     circles: Circles | None = None            # only where a person can be asked
+    problems: Callable[[str, float], Awaitable[str]] | None = None   # what the editor finds wrong in a file just edited
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def _serial_lock(self) -> asyncio.Lock:
@@ -819,6 +825,12 @@ class ContextEngineering(AbstractCapability[Any]):
                 self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
+        if self.problems is not None and call.tool_name in ("write_file", "str_replace", "multi_edit") and isinstance(result, str) and not result.startswith(("[", *FAILED)):
+            file = workspace.current().path(str(args.get(FILE_TOOLS[call.tool_name], ""))).resolve()
+            try:
+                result += await self.problems(str(file), file.stat().st_mtime)
+            except OSError:
+                pass
         if self.guardrails is not None:
             pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
             result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
@@ -1131,11 +1143,31 @@ class ContextEngineering(AbstractCapability[Any]):
                                 kept_from=1, metadata={"summarized_messages": len(head)})
 
     async def _summarize(self, head, focus, conversation_model) -> tuple[str, RequestUsage]:
-        transcript = render_history_as_data(
-            head, tag=TRANSCRIPT_TAG, max_chars=120_000, keep="head_and_tail", part_max_chars=4_000,
-            include=lambda p: not isinstance(p, LiveContextPart))
-        prompt = (f"Focus on: {focus}\n\n" if focus else "") + "Summarize this session so far:\n\n" + transcript
+        """One summary of `head`. What is too long for the model that writes it is read in parts, each with the summary so far:
+        with a window of a million tokens, or after a change to a smaller model, one request would lose most of the middle."""
         model = self.summary_model or conversation_model
+        room, text, used = self._summary_room(), "", RequestUsage()
+        parts = summary_parts(head, room)
+        for i, part in enumerate(parts, 1):
+            if len(parts) > 1:
+                self._emit("compacting", {"on": True, "part": i, "parts": len(parts)})
+            transcript = render_history_as_data(
+                part, tag=TRANSCRIPT_TAG, max_chars=room, keep="head_and_tail", part_max_chars=SUMMARY_PIECE,
+                include=lambda p: not isinstance(p, LiveContextPart))
+            ask = (f"This is the summary of the session until here:\n\n{text}\n\nThis is how it went on. Write one summary of all of it, "
+                   "and keep what still matters from the first one:\n\n" if text else "Summarize this session so far:\n\n")
+            text, usage = await self._summary_of((f"Focus on: {focus}\n\n" if focus else "") + ask + transcript, model)
+            used += usage
+        return text, used
+
+    def _summary_room(self) -> int:
+        """Characters of transcript in one request for a summary."""
+        if self.summary_model is not None and not self.summary_window:
+            return SUMMARY_PART_UNKNOWN
+        window = self.summary_window if self.summary_model is not None else self.budget
+        return max(10_000, min(SUMMARY_PART, int(0.6 * window * self.meter.chars_per_token)))
+
+    async def _summary_of(self, prompt: str, model: Any) -> tuple[str, RequestUsage]:
         with second_model_prompt():
             try:
                 result = await Agent(model, output_type=Summary, instructions=SUMMARY_INSTRUCTIONS,
@@ -1253,6 +1285,23 @@ def _stub(part: ToolReturnPart) -> str:
             f"grep it or read_file it if you need it again. It began: {first}]")
 
 
+_DEFINES = re.compile(r"^[ \t]*(?:@\w+(?:\.\w+)*\(.*|(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function|interface|func|fn|pub fn|struct|type)\s+\w.*"
+                      r"|(?:export\s+)?const\s+\w+\s*=\s*(?:async\s*)?\(.*|create\s+table\s.*)$", re.M | re.I)
+
+
+def _names_in(text: str) -> str:
+    """The functions, classes, routes and tables of a trimmed file: without them the model calls what it never wrote."""
+    out, room = [], TRIM_NAMES_CHARS
+    for line in _DEFINES.findall(text):
+        line = line.rstrip(" {:")[:140]
+        room -= len(line) + 1
+        if room < 0:
+            out.append("…")
+            break
+        out.append(line)
+    return "\nIt defines (read the file before you use more than these names):\n" + "\n".join(out) if out else ""
+
+
 def _trim_args(part: ToolCallPart) -> ToolCallPart:
     if part.tool_name not in ("write_file", "str_replace"):
         return part
@@ -1261,7 +1310,7 @@ def _trim_args(part: ToolCallPart) -> ToolCallPart:
     for key in ("content", "old", "new"):
         value = args.get(key)
         if isinstance(value, str) and len(value) > TRIM_ARG_CHARS:
-            args[key] = value[:200] + f"\n… [{len(value)} characters trimmed from the history]"
+            args[key] = value[:200] + f"\n… [{len(value)} characters trimmed from the history]" + _names_in(value)
             changed = True
     return replace(part, args=args) if changed else part
 
@@ -1294,6 +1343,19 @@ def trim(messages: list[ModelMessage], keep_steps: int) -> tuple[list[ModelMessa
                      for p in msg.parts if not isinstance(p, ThinkingPart)]
             out.append(replace(msg, parts=parts or msg.parts))
     return out, count
+
+
+def summary_parts(messages: list[ModelMessage], room: int) -> list[list[ModelMessage]]:
+    """`messages` in parts that fit into `room` characters each, as they are written down for a summary."""
+    parts, size = [[]], 0
+    for m in messages:
+        long = sum(min(SUMMARY_PIECE, len(part_text(p))) + 200 for p in m.parts if not isinstance(p, (LiveContextPart, ThinkingPart)))
+        if parts[-1] and size + long > room:
+            parts.append([])
+            size = 0
+        parts[-1].append(m)
+        size += long
+    return parts
 
 
 def is_cut_point(messages, k: int) -> bool:

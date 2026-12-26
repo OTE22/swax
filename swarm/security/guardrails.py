@@ -443,6 +443,12 @@ class GuardrailEngine:
         """The user was asked about them."""
         self._recent_calls.clear()
 
+    def files_changed(self) -> None:
+        """Repair, test, repair, test: after an edit the same command is a new question. The same edit again and again is not."""
+        edits = [sig for sig in self._recent_calls if sig.startswith("edit:")]
+        self._recent_calls.clear()
+        self._recent_calls.extend(edits)
+
     def over_file_cap(self, tool: str, args: dict[str, Any]) -> int:
         """How many files were edited this turn, if this call would go over the limit. Otherwise 0."""
         path = _edit_path(args) if tool in EDITS else ""
@@ -567,7 +573,7 @@ class GuardrailEngine:
         # Layer 3b: Doom-loop detection (identical repeated tool call signature)
         if cfg.doom_loop_threshold > 0:
             sig_raw = json.dumps({"t": tool, "a": args}, sort_keys=True, default=str)
-            sig = hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:16]
+            sig = ("edit:" if tool in EDITS else "") + hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:16]
             repeats = sum(1 for prev in self._recent_calls if prev == sig)
             self._recent_calls.append(sig)
             if repeats >= (max(8, cfg.doom_loop_threshold) if tool.startswith("computer_") else cfg.doom_loop_threshold):   # the same scroll, again and again, is normal
@@ -690,6 +696,8 @@ class GuardrailEngine:
         if cfg.profile == "off" or not isinstance(result, str):
             return result
 
+        if tool in EDITS and not result.startswith("Error"):
+            self.files_changed()
         out = result
         notes: list[str] = list(pre_warnings or [])
 

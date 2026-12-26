@@ -41,9 +41,11 @@ async def _sent(h: Harness) -> tuple[dict[str, int], int]:
 
 
 async def view(h: Harness) -> dict[str, Any]:
-    """{used, size, free, trim_at, summarize_at, parts: [{id, title, tokens, note, items: [{title, tokens, group}]}]}"""
-    from swarm.context import memory, skills
+    """{window, limit, used, size, free, trim_at, summarize_at, parts: [{id, title, tokens, note, items: [{title, tokens, group}]}]}"""
+    from swarm import catalog
+    from swarm.context import memory, size, skills
 
+    h._refit()
     ce, meter = h.ce, h.ce.meter
     tools, rules = await _sent(h)
     prompt = ce.system_prompt()
@@ -87,4 +89,4 @@ async def view(h: Harness) -> dict[str, Any]:
          "note": "" if remembered else "No SWAX.md, AGENTS.md or CLAUDE.md here", "items": items([(name, len(text), "") for name, text in remembered])},
     ]
     used = sum(p["tokens"] for p in parts)
-    return {"used": used, "size": ce.budget, "free": max(0, ce.budget - used), "trim_at": ce.trim_at, "summarize_at": ce.summarize_at, "parts": parts}
+    return {"window": catalog.window(h.model_name), "limit": size.chosen(h.model_name), "used": used, "size": ce.budget, "free": max(0, ce.budget - used), "trim_at": ce.trim_at, "summarize_at": ce.summarize_at, "parts": parts}

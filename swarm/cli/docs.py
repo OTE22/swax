@@ -86,7 +86,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("<base-ref>", "Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`)."),
         ],
         "examples": [
-            ("/review", "Review all uncommitted changes (falls back to staged changes if working tree is clean)."),
+            ("/review", "Review everything since the last commit: staged or not, and new files."),
             ("/review --staged", "Audit staged changes right before committing."),
             ("/review main", "Review your feature branch diff against `main`."),
         ],
@@ -299,14 +299,16 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/compact", "Summarize older turns to reclaim context window space."),
             ("/compact keep all API routes and SQL schema decisions", "Compact history while preserving specific details."),
         ],
-        "tips": "Automatic trimming triggers at 60% budget and automatic compaction at 80% budget (`CONTEXT_BUDGET`).",
+        "tips": "Automatic trimming triggers at 60% budget and automatic compaction at 80%. The budget is all that the chosen model takes at once, less the room for its answer: it changes with the model. `/context 200k` or `CONTEXT_BUDGET` makes it smaller.",
     },
     "/context": {
         "summary": "Inspect a token breakdown of what is filling your context window (system prompt, tool schemas, prompts, tool results, stubs, summary) plus the current `<live_context>` block.",
-        "usage": "/context",
-        "options": [],
+        "usage": "/context [<size> | auto]",
+        "options": [("<size>", "The most this model may remember, like 200k or 1m. A smaller chat is faster and costs less."),
+                    ("auto", "All that the model can take. This is the default.")],
         "examples": [
             ("/context", "View exact token breakdown and the live context injected on every request."),
+            ("/context 200k", "Never use more than 200,000 tokens with this model."),
         ],
         "tips": "Great for debugging context pressure or checking active sandbox/permission/board lines in `<live_context>`.",
     },

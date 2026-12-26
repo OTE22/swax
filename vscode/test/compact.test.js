@@ -27,6 +27,13 @@ test('it is shown from the start to the end, and asked for only once', async () 
   assert.equal(h.asked, 1); assert.equal(s.usage.used, 5); assert.deepEqual(notes(), ['Older messages were summarized to make room.']);
 });
 
+test('a very long chat says which part it is at, and forgets it at the end', () => {
+  const { h, s } = make(() => ({}));
+  event(h, { kind: 'compacting', on: true, part: 0, parts: 0 }); assert.equal(s.summary, '');
+  event(h, { kind: 'compacting', on: true, part: 2, parts: 4 }); assert.equal(s.summary, 'part 2 of 4');
+  event(h, { kind: 'compacting', on: false, part: 0, parts: 0 }); assert.equal(s.summary, ''); assert.equal(s.summarizing, 0);
+});
+
 test('it ends when it fails or there is nothing to do', async () => {
   const failed = make(() => { throw new Error('swax ended'); });
   await assert.rejects(failed.h.compact(), /swax ended/); assert.equal(failed.s.summarizing, 0); assert.equal(failed.drawn.pop(), false);
@@ -42,4 +49,12 @@ test('while swax works it waits for the next step, says so, and ends with the tu
   assert.equal(s.summarizing, 0); assert.match(notes()[0], /before its next step/);
   event(h, { kind: 'compacting', on: true }); assert.ok(s.summarizing);
   event(h, { kind: 'turn_end', cancelled: true }); assert.equal(s.summarizing, 0);
+});
+
+test('a paused answer says why, also when nobody is looking', async () => {
+  const { h, s } = make(() => ({ stopReason: 'max_turn_requests', _meta: { swax: { paused: 'It seems to go in circles.' } } }));
+  const told = []; Object.assign(h, { visible: () => false, notify: (_, text) => told.push(text) });
+  await h.run(s, { text: 'build it', chips: [], blocks: [] });
+  const end = s.log.find((e) => e.k === 'end');
+  assert.equal(end.reason, 'max_turn_requests'); assert.equal(end.why, 'It seems to go in circles.'); assert.match(told[0], /paused/);
 });

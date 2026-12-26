@@ -88,12 +88,27 @@ def test_scratch_shows_the_files_of_this_chat_and_git_does_not(here):
 
 def test_a_replay_that_was_finished_is_not_listed_as_failed(here, monkeypatch):
     from types import SimpleNamespace as Tape
-    tapes = [Tape(tape_id=f"tape-{o}", failed=f, outcome=o, failure_reason="", steps=[], prompt="p") for o, f in (("done", True), ("error", True), ("done", False))]
+    tapes = [Tape(tape_id=f"tape-{o}", failed=f, outcome=o, failure_reason="", steps=[], prompt="p") for o, f in (("done", True), ("error", True), ("done", False), ("step_limit", True), ("stopped", True))]
     monkeypatch.setattr("swarm.evals.replay.ReplayStore.list", lambda self, **k: tapes)
 
     async def go(c):
         lines = [line for line in (await c.type("/replay list")).splitlines() if "tape-" in line]
         assert "finished, with a problem" in lines[0] and "fail" in lines[1] and "ok" in lines[2], lines
+        assert "paused" in lines[3] and "stopped by you" in lines[4] and "fail" not in lines[3] + lines[4], lines
+    editor(go, here)
+
+
+def test_lists_show_the_time_of_this_computer_and_the_audit_says_what_happened(here):
+    from swarm.sessions import local_time
+
+    async def go(c):
+        h = c.srv.chats[c.sid].session.harness
+        for _ in range(4):
+            h.guardrails.check_pre_tool("list_dir", {"path": "."})
+        said = await c.type("/guardrails audit")
+        assert "list_dir" in said and local_time(h.guardrails.recent_audit(1)[0]["ts"]) in said, said
+        await c.type("/rewind save here")
+        assert re.search(r"msgs · \d{4}-\d\d-\d\d \d\d:\d\d$", (await c.type("/rewind list")).strip(), re.M)
     editor(go, here)
 
 

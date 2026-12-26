@@ -1,5 +1,5 @@
 # Known issues
 
-Open: `--headless` reports a wrong folder as a missing key (P4). `/skills` finds nothing for Arabic words (P4).
+Open: no known fault. swax can't look at a page in a browser by itself, so faults of the layout have to be told to it.
 
 Fixed ones: `BUGS_AND_FIXES.md`. Not verified: `BLOCKED_TESTS.md`.

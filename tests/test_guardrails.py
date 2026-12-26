@@ -149,6 +149,19 @@ def test_layer3_doom_loop_blast_radius_protected_paths_and_token_budget(tmp_path
     d_loop = gr.check_pre_tool("read_file", {"file_path": "same.py"})
     assert d_loop.allowed is False and d_loop.layer == "doom_loop"
 
+    # Repair, test, repair, test: no loop. The same repair again and again, or repairs that did not work: one.
+    gr.reset_turn()
+    test, same = ("bash", {"command": "pytest -q"}), ("str_replace", {"path": "a.py", "old": "a", "new": "b"})
+    for i in range(8):
+        assert gr.check_pre_tool(*test).allowed
+        assert gr.check_pre_tool("str_replace", {"path": "a.py", "old": f"a{i}", "new": "b"}).allowed
+        gr.filter_post_tool("str_replace", "Edited a.py")
+    gr.reset_turn()
+    for i in range(3):
+        assert gr.check_pre_tool(*test).allowed and gr.check_pre_tool(*same).allowed
+        gr.filter_post_tool("str_replace", "Edited a.py" if i else "Error: not found")
+    assert gr.check_pre_tool(*same).layer == "doom_loop"
+
     # Large deletion cap (> 200 lines deleted in one str_replace)
     gr.reset_turn()
     big_old = "\n".join(f"line {i}" for i in range(250))

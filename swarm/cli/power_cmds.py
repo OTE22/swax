@@ -272,6 +272,8 @@ def get_git_diff(root: Path, *, staged: bool = False, stat: bool = False,
 
 # ---------------------------------------------------------------- /review ---
 
+MOST_NEW = 150                                          # names of new files in a review
+
 def build_review_prompt(root: Path, *, staged: bool = False, base: str = "") -> tuple[str | None, str]:
     """Build a focused senior-engineer code review prompt from git diff. Returns `(prompt, error)`."""
     root = Path(root).resolve()
@@ -284,22 +286,26 @@ def build_review_prompt(root: Path, *, staged: bool = False, base: str = "") -> 
         cmd.append(f"{base}...HEAD" if ".." not in base else base)
         label = f"diff against `{base}`"
 
+    new: list[str] = []
+    if not staged and not base:                         # everything since the last commit: staged or not, and new files
+        if _git(root, "rev-parse", "--verify", "-q", "HEAD")[0] == 0:
+            cmd.append("HEAD")
+        rc, listed = _git(root, "-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard")
+        new = listed.splitlines() if rc == 0 else []
     rc, diff_out = _git(root, *cmd)
     if rc != 0:
         return None, f"Could not compute git diff ({diff_out})."
-    if not diff_out.strip():
-        # Fall back to staged if working tree is clean
-        if not staged and not base:
-            rc2, staged_out = _git(root, "diff", "--cached")
-            if rc2 == 0 and staged_out.strip():
-                diff_out = staged_out
-                label = "staged changes"
-        if not diff_out.strip():
-            return None, f"No {label} to review (working tree and index are clean)."
+    if not diff_out.strip() and not new:
+        return None, f"No {label} to review (working tree and index are clean)."
 
     capped = diff_out[:40_000]
     if len(diff_out) > 40_000:
         capped += f"\n\n... [diff truncated at 40,000 chars; total {len(diff_out)} chars]"
+    # By name only: what is in them comes through read_file, with its rules about secrets.
+    unseen = "" if not new else (
+        f"\n\nThese {len(new)} files are new and not in the diff. They are part of the changes: read the ones with code "
+        "before you judge, and say which you did not read.\n" + "\n".join(f"- {name}" for name in new[:MOST_NEW])
+        + (f"\n- ... and {len(new) - MOST_NEW} more" if len(new) > MOST_NEW else ""))
 
     prompt = (
         f"Perform a thorough senior-engineer code review of the {label} below.\n"
@@ -310,7 +316,7 @@ def build_review_prompt(root: Path, *, staged: bool = False, base: str = "") -> 
         "4. Missing tests or breaking API changes\n\n"
         "Format your review by severity (Critical / High / Medium / Low) with exact `file:line` references "
         "and concrete fix suggestions. Do NOT edit files unless asked.\n\n"
-        f"```diff\n{capped}\n```"
+        + (f"```diff\n{capped}\n```" if capped.strip() else "(No file that Git already knows was changed.)") + unseen
     )
     return prompt, ""
 
@@ -406,10 +412,19 @@ def export_conversation(
 
 def cost_summary(runner) -> dict[str, Any]:
     """Return structured USD cost, cache savings, and active model rates."""
-    t = runner.totals
+    t = dict(runner.totals)
     model_name = runner.harness.model_name
     rates = _costs.pricing_for(model_name)
-    tokens = runner.ce.tokens(runner.harness.history)
+    tokens = runner.ce.tokens(runner.harness.so_far())
+    if runner.harness.run_now is not None:           # the turn that runs now is only added to the totals at its end
+        u = runner.harness.run_now.usage
+        for key, name in (("calls", "requests"), ("prompt", "input_tokens"), ("completion", "output_tokens"),
+                          ("cached", "cache_read_tokens"), ("reasoning", "output_reasoning_tokens")):
+            t[key] = t.get(key, 0) + (getattr(u, name, 0) or 0)
+        cost, saved = _costs.estimate_cost(model_name, input_tokens=u.input_tokens or 0, output_tokens=u.output_tokens or 0,
+                                           cached_tokens=u.cache_read_tokens or 0, cache_write_tokens=u.cache_write_tokens or 0)
+        t["cost_usd"], t["cache_saved_usd"] = t.get("cost_usd", 0.0) + cost, t.get("cache_saved_usd", 0.0) + saved
+        t["unpriced"] = t.get("unpriced", 0) + (0 if rates else u.requests)
     return {
         "model": model_name,
         "input_rate_per_m": rates and rates[0],          # None: not known

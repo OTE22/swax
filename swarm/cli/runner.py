@@ -59,6 +59,7 @@ class Runner:
         self._future = None
         self.sessions = SessionStore()
         self.session_id: str | None = None
+        self.saved_at = time.monotonic()
         self.checkpoints = CheckpointManager(Path.cwd())
         self.web_cockpit: Any = None
         self.opik_tracer: Any = None
@@ -527,7 +528,8 @@ class Runner:
     # --------------------------------------------------- persistent sessions
 
     def save_session(self, title: str = ""):
-        rec = self.sessions.save(self.harness, session_id=self.session_id, title=title)
+        rec = self.sessions.save(self.harness, session_id=self.session_id, title=title, messages=self.harness.so_far())
+        self.saved_at = time.monotonic()
         self.session_id = rec.session_id
         return rec
 
@@ -551,10 +553,10 @@ class Runner:
     def run_subagent(self, description: str, *, mode: str = "explore",
                      model: str | None = None, keep: bool = False):
         from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
-        from swarm.tools.subagent import run_subagent as _run_sub
+        from swarm.tools.subagent import LONGEST, run_subagent as _run_sub
 
         chosen = "verify" if mode == "verify" else "explore"
-        res = self.call(_run_sub(self.harness, description, mode=chosen, model=model), timeout=210)
+        res = self.call(_run_sub(self.harness, description, mode=chosen, model=model), timeout=LONGEST + 30)
         if keep:
             note = f"[Subagent report ({chosen}) for: {description}]\n{res.report}"
             if self.busy:
@@ -758,6 +760,11 @@ class Runner:
         ui.stream_end()
         doing = self.active or "Thinking"
         ui.set_status(f"{doing}… (step {d['step']})")
+        if d["step"] > 1 and time.monotonic() - self.saved_at > 20:      # a long job must survive a crash or a closed window
+            try:
+                self.save_session()
+            except Exception:
+                self.saved_at = time.monotonic()
 
     def _on_text_delta(self, d):
         delta = d.get("delta", "")
@@ -873,6 +880,14 @@ class Runner:
                 pass
         ui.show_turn_stats(turn, d["seconds"], d["steps"], d["model"], context=(d["tokens"], d["budget"]))
 
+    def _on_spent(self, d):
+        """A turn that was stopped, paused or failed: its tokens count like any other's."""
+        self.count(d["usage"], d.get("model", ""))
+        try:
+            self.save_session()
+        except Exception:
+            pass
+
     def _on_stopped(self, d):
         ui.show_stopped()
 
@@ -881,7 +896,7 @@ class Runner:
         ui.warn(CUT + " Type `continue` for the rest.")
 
     def _on_step_limit(self, d):
-        ui.show_step_limit(d["max_steps"])
+        ui.show_step_limit(d["max_steps"], d.get("why", ""))
 
     def _on_model_wait(self, d):
         ui.stream_end()

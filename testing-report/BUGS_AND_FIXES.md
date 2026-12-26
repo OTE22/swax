@@ -105,9 +105,22 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-087 | P4 | `/replay list` called a turn failed when one tool had failed on the way but the work was finished | `! finished, with a problem` |
 | B-088 | P3 | VS Code: Enter did nothing while swax was still starting (up to 20 s after a reload), without a word | the chat says that the message goes as soon as swax is ready, and sends it then |
 | B-089 | P4 | `/eval offline` failed 2 of 8 cases where swax's own Python has no pytest (every normal install) | these cases need no pytest |
+| B-090 | P2 | `/cost` showed 0 calls and $0 for turns that were paused, stopped or failed, and while swax worked | such turns are counted (event `spent`), and the running one too |
+| B-091 | P2 | A long turn was only saved at its end: closing VS Code after 15 minutes of work lost the chat | saved every 20 seconds while it works |
+| B-092 | P3 | `E:\a\b` without quotes in a Git Bash command lost its backslashes | the path is written with `/` for Git Bash |
+| B-093 | P2 | Files the model had written were cut from its memory without a trace, and it later called functions that do not exist | the names a cut file defines stay |
+| B-094 | P4 | `/sessions` showed the time of London, not of this computer | local time |
+| B-095 | P1 | Every model got 64,000 tokens of memory, also one that takes 1,000,000. On a real project swax forgot its own files and read them again and again | the memory is the window of the chosen model less the room for its answer; trimming (60 %) and auto-compact (80 %) move with it. `/context 200k` makes it smaller, `/context auto` full again. Unknown models: 64k, or what the provider names when it refuses. Ollama: the size it really runs with |
+| B-096 | P2 | A summary read at most 120,000 characters: with a large window most of the middle would be lost | written in parts, each with the summary so far. Tried with a real free model: 186,184 tokens to 4,087, 5 of 5 facts kept |
+| B-097 | P3 | "I seem to be stuck" after repair, test, repair, test, because the test command was the same | after an edit that worked, a command counts as new; the same edit again and again is still caught |
+| B-098 | P3 | VS Code: after choosing another model in the menu the ring still showed the size of the old one | the new size is sent at once; the context window shows it, with a button to change it, and a long summary says "part 2 of 4" (extension 0.1.19) |
+| B-099 | P3 | Every turn paused after 40 steps, also when the work went well: a big job needed "Continue" many times | it pauses when something looks wrong: fewer than 10 of the last 40 steps did something new that worked, more than $5 on a model with a known price (`SWAX_MAX_COST`), or 400 steps (100 when nobody knows the price). The chat says which. `--max-steps N` is still exact; a stranger's question from the network keeps 40 (`swarm/pace.py`, extension 0.1.20) |
+| B-100 | P4 | `/rewind list` and `/guardrails audit` showed the time of London; the audit had lines without a reason; `/replay list` called a paused or stopped turn "fail" | local time; the tool and the numbers; "paused", "stopped by you" |
+| B-101 | P4 | `--headless --root` with a wrong folder was reported as a missing key; `/skills` ignored words that are not in Latin letters | says that the folder is wrong; every language |
+| B-102 | P2 | A helper (`task`, `/subagent`) was cut off after 3 minutes in all, also while it only waited for a busy free model, and came back with nothing | 3 minutes without a sign of life, 15 minutes at most |
+| B-103 | P2 | `/review` looked only at files Git already knows: a whole new app was called a "documentation-only change" | staged, unstaged and new files; new ones by name, so they are read under the usual rules |
+| B-104 | P3 | After an edit only Python and JSON were checked, and only for their form: a function that does not exist was found when the program ran | YAML and TOML too (indentation); Python names nobody defines (`pyflakes`); in VS Code also what its language servers say, tried with real JavaScript (setting `swax.checkEdits`). Pylance only looks at files on the screen, so Python is checked by swax itself |
 
 ## Known and not fixed
 
 - Voice was tried with recordings, not with a microphone.
-- `--headless` checks the key before the folder, so a wrong folder is reported as a missing key (P4).
-- `/skills` finds nothing for Arabic words (P4).

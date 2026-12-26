@@ -226,6 +226,25 @@ def test_choosing_a_model(home, monkeypatch):
     asyncio.run(run())
 
 
+def test_the_ring_gets_the_size_of_the_chosen_model(home, monkeypatch):
+    sizes = {"value": 32_768}
+    monkeypatch.setattr(catalog, "window", lambda spec: sizes["value"])
+    monkeypatch.delenv("CONTEXT_BUDGET", raising=False)
+    monkeypatch.delenv("SWAX_MAX_OUTPUT_TOKENS", raising=False)
+
+    async def run():
+        async with Client(home, "test") as c:
+            await c.new()
+            for size in (32_768, 1_232_000):
+                sizes["value"] = size
+                assert "result" in await c.call("session/set_model", {"sessionId": c.sid, "modelId": "test"})
+                told = [u["size"] for u in c.updates("usage_update")]
+                view = (await c.call("_swax/context", {"sessionId": c.sid}))["result"]
+                assert told and told[-1] == view["size"] == size - min(16_384, size // 4)
+                assert view["window"] == size and view["limit"] is None
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("tool,args", [
     ("str_replace", {"path": "f.txt", "old": "b", "new": "B"}),
     ("str_replace", {"path": "f.txt", "old": "a", "new": "A"}),                                # twice: refused
@@ -400,3 +419,18 @@ def test_an_editor_hears_when_older_messages_are_being_summarized(tmp_path, monk
             assert heard == [("compacting", True), ("compacting", False)]
 
     asyncio.run(asyncio.wait_for(go(), 60))
+
+
+def test_an_editor_hears_why_a_long_turn_paused(home, monkeypatch):
+    monkeypatch.delenv("SWAX_MAX_STEPS", raising=False)
+
+    async def same(messages, info):                     # the same call for ever
+        yield {0: DeltaToolCall(name="list_dir", json_args='{"path": "."}', tool_call_id=f"c{len(messages)}")}
+
+    async def run():
+        async with Client(home, FunctionModel(stream_function=same)) as c:
+            await c.new()
+            answer = (await c.ask("go"))["result"]
+            assert answer["stopReason"] == "max_turn_requests" and "circles" in answer["_meta"]["swax"]["paused"]
+
+    asyncio.run(run())

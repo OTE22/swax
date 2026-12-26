@@ -6,7 +6,7 @@ Four structural rules:
                              no file-editing/write/delete/swarm/network tools.
   3. Same engine & guards  — reuses Harness + ContextEngineering + parent Workspace root + Sandbox
                              + PermissionPolicy (never a privilege or sandbox escape).
-  4. Production safeguards — MAX_TURNS=12 with graceful partial-findings fallback, wall-clock timeout,
+  4. Production safeguards — MAX_TURNS=12 with graceful partial-findings fallback, a timeout,
                              cancellation propagation from parent.stop(), report length cap,
                              and token usage rollup into the parent's session totals.
 """
@@ -27,14 +27,14 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
 from swarm.workspace import Workspace
-from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.harness import Harness
 
 MAX_TURNS = 12
 SUBAGENT_BUDGET = 32_000
-DEFAULT_TIMEOUT = 180.0
+DEFAULT_TIMEOUT = 180.0          # seconds without any sign of life: a slow or busy model is not a stuck one
+LONGEST = 900.0                  # seconds in all
 MAX_REPORT_CHARS = 6_000
 TOOL_NAMES = ["task"]
 
@@ -150,13 +150,22 @@ async def run_subagent(
     sub_ws = Workspace(root=parent.workspace.root, name=sub_id, sandbox=parent.workspace.sandbox)
     tb = build_subagent_toolbox(mode)
 
+    limit: asyncio.Timeout | None = None
+    loop, end = asyncio.get_running_loop(), 0.0
+
     def _on_child_event(kind: str, data: dict) -> None:
+        if limit is not None and not limit.expired():
+            try:                                        # it lives: the time starts again, up to the end
+                limit.reschedule(min(loop.time() + quiet, end))
+            except RuntimeError:                        # it is just ending
+                pass
         if kind == "tool_start":
             parent._emit("subagent_tool", {"id": sub_id, "mode": mode, "tool": data["tool"], "args": data["args"]})
 
+    quiet = max(0.05, float(timeout))
     child = Harness(
         resolved_model,
-        budget=min(SUBAGENT_BUDGET, parent.ce.budget),
+        budget=min(max(SUBAGENT_BUDGET, parent.ce.budget // 4), parent.ce.budget),
         toolbox=tb,
         listener=_on_child_event,
         workspace=sub_ws,
@@ -182,8 +191,10 @@ async def run_subagent(
     try:
         async with child:
             try:
-                output = await within(child.turn(description, by_person=False), timeout=max(0.05, float(timeout)))
-            except asyncio.TimeoutError:
+                end = loop.time() + max(LONGEST, quiet)
+                async with asyncio.timeout(quiet) as limit:
+                    output = await child.turn(description, by_person=False)
+            except TimeoutError:
                 timed_out = True
                 child.stop()
     finally:
@@ -206,10 +217,10 @@ async def run_subagent(
     elif timed_out:
         partial = True
         if child.last_partial_text:
-            report = (f"(subagent timed out after {int(timeout)}s. Partial findings below.)\n\n"
+            report = (f"(subagent timed out after {int(seconds)}s. Partial findings below.)\n\n"
                       f"{child.last_partial_text}")
         else:
-            report = f"(subagent timed out after {int(timeout)}s with nothing to report.)"
+            report = f"(subagent timed out after {int(seconds)}s with nothing to report.)"
     elif child.last_hit_limit:
         partial = True
         if child.last_partial_text:

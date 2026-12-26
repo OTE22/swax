@@ -369,12 +369,22 @@ def _find_git_bash() -> str | None:
     return None if found and re.search(r"(?i)\\(?:system32|windowsapps)\\", found) else found
 
 
+def _bash_paths(command: str) -> str:
+    """`cd E:\\shop\\app` for Git Bash: outside quotes it eats the backslashes (E:shopapp), so that never works.
+
+    Quoted text and here-documents stay as they are."""
+    if "<<" in command:
+        return command
+    return re.sub(r"""("(?:\\.|[^"\\])*"|'[^']*')|(?<![\w/\\])([A-Za-z]:(?:\\[\w.@+~-]+)+\\?)""",
+                  lambda m: m[1] or m[2].replace("\\", "/"), command)
+
+
 def _run_posix_on_windows(command: str, *, timeout: int, env: dict[str, str] | None = None) -> str | None:
     """Try Git Bash on Windows for POSIX commands; return None if unavailable or blocked by AppContainer."""
     gb = _find_git_bash()
     if not gb:
         return None
-    out = _run_foreground([gb, "-c", command], shell=False, timeout=timeout, label=command, env=env)
+    out = _run_foreground([gb, "-c", _bash_paths(command)], shell=False, timeout=timeout, label=command, env=env)
     if "[exit code 3221225794]" in out or "[exit code -1073741502]" in out:
         return None  # MSYS2 DLL init blocked in restricted sandbox -> fall back cleanly
     return out
@@ -524,7 +534,7 @@ def bash_background(command: str, name: str = "") -> str:
     else:
         popen_args, use_shell, env = command, True, None
     if use_shell and _wants_git_bash(command) and (git_bash := _find_git_bash()):
-        popen_args, use_shell = [git_bash, "-c", command], False
+        popen_args, use_shell = [git_bash, "-c", _bash_paths(command)], False
     env, _ = _with_pytest_room(env)
     proc = subprocess.Popen(
         popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -827,19 +837,46 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
     return part
 
 
+_FROM_OUTSIDE = {"_", "ngettext", "get_ipython", "display", "reveal_type", "__class__"}      # put there by somebody else
+
+
+def _unknown_names(tree: Any, name: str) -> str:
+    """Names a Python file uses and nobody defines: often a function the model only thinks it has written."""
+    try:
+        from pyflakes import checker, messages as say
+    except ImportError:                                 # an installation older than its code: /doctor says so
+        return ""
+    try:
+        found = checker.Checker(tree, filename=name).messages
+    except Exception:                                   # the edit is done and good; only the look at it failed
+        return ""
+    if any(isinstance(m, (say.ImportStarUsed, say.ImportStarUsage)) for m in found):
+        return ""                                       # they may come from there
+    wrong = [(m.lineno, m.message % m.message_args) for m in found if isinstance(m, (
+        say.UndefinedName, say.UndefinedLocal, say.ReturnOutsideFunction, say.YieldOutsideFunction, say.BreakOutsideLoop,
+        say.ContinueOutsideLoop)) and not (m.message_args and m.message_args[0] in _FROM_OUTSIDE)]
+    if not wrong:
+        return ""
+    lines = [f"- line {line}: {text}" for line, text in sorted(wrong)[:8]] + ([f"- ... and {len(wrong) - 8} more"] if len(wrong) > 8 else [])
+    return f"\n⚠ In {name}, define or import these, or correct the name:\n" + "\n".join(lines)
+
+
 def _post_edit_syntax_check(path: Path, content: str) -> str:
-    """Instant (<1ms) syntax check for Python and JSON files after editing."""
+    """Instant syntax check for Python, JSON, YAML and TOML files after editing."""
     ext = path.suffix.lower()
     content = content.removeprefix("\ufeff")
     if ext == ".py":
         import ast
         try:
-            ast.parse(content, filename=str(path.name))
+            tree = ast.parse(content, filename=str(path.name))
         except SyntaxError as exc:
             return (
                 f"\n⚠ SYNTAX ERROR in {path.name} (line {exc.lineno}, col {exc.offset}): "
                 f"{exc.msg} — fix this before running tests!"
             )
+        except (ValueError, RecursionError):            # a null byte, or far too deep
+            return ""
+        return _unknown_names(tree, path.name)
     elif ext == ".json":
         import json as _json
         try:
@@ -849,6 +886,21 @@ def _post_edit_syntax_check(path: Path, content: str) -> str:
                 f"\n⚠ JSON SYNTAX ERROR in {path.name} (line {exc.lineno}, col {exc.colno}): "
                 f"{exc.msg} — fix this before proceeding!"
             )
+    elif ext in (".yml", ".yaml") and "{{" not in content and "{%" not in content and len(content) < 200_000:    # not a template
+        import yaml
+        try:
+            for _ in yaml.parse(content):               # the form only: tags and several documents are fine
+                pass
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            where = f" (line {mark.line + 1}, col {mark.column + 1})" if mark else ""
+            return f"\n⚠ YAML SYNTAX ERROR in {path.name}{where}: {getattr(exc, 'problem', None) or exc} — fix this before proceeding!"
+    elif ext == ".toml":
+        import tomllib
+        try:
+            tomllib.loads(content.replace("\r\n", "\n"))
+        except tomllib.TOMLDecodeError as exc:
+            return f"\n⚠ TOML SYNTAX ERROR in {path.name}: {exc} — fix this before proceeding!"
     return ""
 
 

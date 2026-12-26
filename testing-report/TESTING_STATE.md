@@ -58,4 +58,8 @@ After B-079 to B-082: full suite on Windows 1546 passed, 26 skipped, 0 failed; e
 
 After B-083 to B-089: full suite on Windows 1555 passed, 26 skipped, 0 failed; extension 70 passed; a small, a big (17,000 characters) and a very big prompt (286,000 characters) and about 75 commands tried in a real VS Code window with a free model.
 
+After B-090 to B-098: full suite on Windows 1591 passed, 26 skipped, 0 failed; extension 71 passed; the changed tests also with Python 3.11. Found while a free model built a whole web app from a 10,400-character prompt in a real VS Code window; the size of the model, `/context 200k`, `/context auto` and a summary in parts were tried there and with the real model.
+
 The waits with 500 and more also contain the work of all the simulated people on the same PC. Not measured: hours of use, slow real networks, many people over iroh (at most 100 at once by design).
+
+After B-099 to B-104: full suite on Windows 1629 passed, 26 skipped, 0 failed; extension 76 passed; the new tests also with Python 3.11. About 85 commands with real arguments were tried on a real web app in a VS Code window with free models.

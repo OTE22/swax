@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import os
 import sys
 import threading
 from typing import Any, TextIO
@@ -423,6 +424,9 @@ def main(model: Any, root: str | None = None, events: set[str] | None = None, sw
             stream.reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
+    if root is not None and not os.path.isdir(root):
+        print(f"swax --headless: --root is not a folder: {root}", file=sys.stderr)
+        return 2
     try:
         return asyncio.run(Headless(
             sys.stdin, sys.stdout, events,

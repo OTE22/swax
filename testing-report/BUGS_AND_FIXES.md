@@ -50,6 +50,12 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-032 | P4 | `/doctor` said "not a git repository" when there was no commit yet | names the branch |
 | B-033 | P3 | Network page: a friend you had just accepted was shown as offline for up to 20 seconds | their status is asked for at once |
 | B-034 | P4 | Network page: punctuation and emoji of Arabic messages stood on the wrong side | the direction follows the text |
+| B-035 | P2 | Network: Disconnect in the moment the line broke could be undone, swax connected again by itself | it stays disconnected |
+| B-036 | P2 | Relay: a big message kept everybody waiting, up to 2.1 s for five of 1.9 MB | 45 ms |
+| B-037 | P2 | Relay: a friend who stopped reading cost the sender 10 s for every message | dropped after the first 10 s |
+| B-038 | P2 | iroh: one failed call closed the door for new friends, and the page still said it was open | it goes on, and says when it can't |
+| B-039 | P4 | Relay: the list of people had no end and could grow over the limit of one message | 500, friends first |
+| B-040 | P4 | A new code for a network that isn't open gave a broken address; the voice setup did not check `onnxruntime`; `pytest -v` stopped in `test_stream_ui.py` | corrected |
 
 ## Known and not fixed
 

@@ -436,6 +436,7 @@ class SwaxNode:
         self._reconnect_task: asyncio.Task | None = None
         self._last_seen = 0.0
         self.replaced = False       # the same identity joined from somewhere else
+        self._leaving = False       # we hang up ourselves, so a broken line is no reason to connect again
         self.refused = ""           # why the network doesn't let us in any more
         self._rpc_waiters: dict[str, asyncio.Future] = {}
         self._ask_waiters: dict[str, asyncio.Future] = {}
@@ -485,7 +486,7 @@ class SwaxNode:
             await other.disconnect()
         await self._cancel(self._reconnect_task)
         self._reconnect_task = None
-        self.replaced = False
+        self.replaced = self._leaving = False
         self.refused = ""
         await self._open()
         return self._info()
@@ -582,6 +583,7 @@ class SwaxNode:
             pass
 
     async def disconnect(self) -> None:
+        self._leaving = True
         ws = self._ws
         self._ws = None
         self.loans.connection_lost()
@@ -1786,7 +1788,7 @@ class SwaxNode:
                 task.cancel()
                 if hasattr(self.confirm, "cancel"):
                     self.confirm.cancel(req_id, "connection lost")
-        if not self.replaced:                       # before telling anyone: they look at `reconnecting`
+        if not self.replaced and not self._leaving:     # before telling anyone: they look at `reconnecting`
             self._reconnect_task = asyncio.create_task(
                 self._reconnect_loop(), name=f"swax-net-reconnect-{self.identity.handle}")
         self.hub.events.publish("network", "net_connection_lost", {

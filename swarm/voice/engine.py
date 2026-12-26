@@ -135,7 +135,7 @@ class Cohere:
         return self.words(said)
 
     def words(self, said):
-        text = "".join(t for t in map(self.tokens.__getitem__, said) if not (t.startswith("<|") and t.endswith("|>")))
+        text = "".join(t for t in (self.tokens.get(i, "") for i in said) if not (t.startswith("<|") and t.endswith("|>")))
         raw = re.sub(rb"<0x([0-9A-Fa-f]{2})>", lambda m: bytes([int(m[1], 16)]), text.encode())      # rare letters come byte by byte
         return raw.decode("utf-8", "replace").replace("\u2581", " ").strip()
 

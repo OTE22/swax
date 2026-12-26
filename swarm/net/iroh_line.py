@@ -34,6 +34,7 @@ CODE_BYTES = 22                         # token_urlsafe(16)
 OPEN, WRONG = b"+", b"-"
 MAX_CALLERS = 100                       # connections at once
 CODE_SECONDS = 10.0
+RETRY_SECONDS = 0.2
 PIECE = 64 * 1024
 MISSING = "This swax can't connect over the internet by itself: the iroh package is missing or there is none for this system. Update swax, or use a relay with a public address."
 
@@ -122,6 +123,8 @@ class Door:
 
     def renew(self) -> None:
         """Invitations that were sent before don't open the door any more. Who is inside stays until the line breaks."""
+        if not self.address:
+            raise RuntimeError("The network is not open.")
         _, self._code = _keys(renew=True)
         self.address = f"{self.address.rpartition('/')[0]}/{self._code}"
 
@@ -131,11 +134,23 @@ class Door:
         task.add_done_callback(self._tasks.discard)
 
     async def _listen(self) -> None:
-        while (incoming := await self._endpoint.accept_next()) is not None:
-            if len(self._tasks) > MAX_CALLERS:
-                await incoming.refuse()
-            else:
-                self._spawn(self._let_in(incoming))
+        was_online, failed = False, 0
+        while True:
+            try:
+                incoming = await self._endpoint.accept_next()
+                if incoming is None:                        # iroh has stopped: nobody can come in any more
+                    self.online = False
+                    return
+                if failed:
+                    self.online, failed = was_online, 0
+                if len(self._tasks) > MAX_CALLERS:
+                    await incoming.refuse()
+                else:
+                    self._spawn(self._let_in(incoming))
+            except Exception:                               # one bad call must not close the door for everybody
+                was_online, failed = was_online if failed else self.online, failed + 1
+                self.online = False
+                await asyncio.sleep(min(5.0, RETRY_SECONDS * failed))
 
     async def _let_in(self, incoming: Any) -> None:
         connection = writer = None

@@ -7,8 +7,10 @@ but neither needs the other. The files are pinned: only one with the right check
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -113,7 +115,10 @@ def setup(name: str, folder: str = "", say: base.Say = lambda text, part: None, 
     try:
         if not base.env_ready(place, PACKAGES):
             say("Downloading the program parts (about 60 MB)", 0.0)
-            base.make_env(place, PACKAGES, "sherpa_onnx, kaldi_native_fbank, miniaudio, numpy")
+            needs = "sherpa_onnx, kaldi_native_fbank, miniaudio, numpy"
+            if sys.platform != "darwin" or platform.machine() == "arm64":           # as in PACKAGES
+                needs += ", onnxruntime"
+            base.make_env(place, PACKAGES, needs)
         _files(model, place / model.name, say, stopped)
     finally:
         lock.close()

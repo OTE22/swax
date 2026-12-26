@@ -38,10 +38,10 @@ def _accept_key(key: str) -> str:
 
 
 def _mask_bytes(data: bytes, mask: bytes) -> bytes:
-    out = bytearray(data)
-    for i in range(len(out)):
-        out[i] ^= mask[i & 3]
-    return bytes(out)
+    """All at once, as one big number: byte by byte, a 2 MB message kept everybody on a relay waiting."""
+    n = len(data)
+    key = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(key, "little")).to_bytes(n, "little")
 
 
 class WebSocket:
@@ -182,6 +182,11 @@ class WebSocket:
         if not isinstance(obj, dict):
             raise ValueError("expected JSON object frame")
         return obj
+
+    @property
+    def backlog(self) -> int:
+        """Bytes that wait here because the other side doesn't read."""
+        return self._writer.transport.get_write_buffer_size()
 
     def abort(self) -> None:
         """Drop the connection at once, without waiting for a peer that may be gone."""

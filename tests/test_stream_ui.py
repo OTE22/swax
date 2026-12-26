@@ -27,7 +27,7 @@ def test_above_an_input_line_only_whole_lines_are_printed(monkeypatch, capsys):
 
 def test_a_long_unfinished_line_takes_one_row(monkeypatch):
     from rich.cells import cell_len
-    monkeypatch.setattr(gui.shutil, "get_terminal_size", lambda *a: os.terminal_size((60, 20)))
+    monkeypatch.setattr(gui.shutil, "get_terminal_size", lambda *a, **kw: os.terminal_size((60, 20)))
     for text in ("word " * 40, "漢字" * 80, "مرحبا " * 40):
         monkeypatch.setattr(gui, "_unfinished", text)
         assert 50 < cell_len(gui._writing()) <= 57 and gui._writing().endswith(text[-10:])

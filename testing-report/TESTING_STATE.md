@@ -38,4 +38,14 @@ New: a network can be opened for friends in other networks over iroh, and the Ne
 
 Full suite on Windows: 1,253 passed, 23 skipped, 0 failed. The terminal test of iroh was added after it and passed. Extension: 62 passed.
 
-**Not tested, so the network is not ready for production:** two PCs in two different networks; the new code on Linux and macOS; many people on one relay; a security review by a second person.
+**Not tested, so the network is not ready for production:** two PCs in two different networks; a security review by a second person.
+
+**Many people on one relay** (`trials/relay_load.py`, everything on one PC, real swax nodes, each writes every 3 s for 15 s):
+
+| People | Connected in | Messages | Lost | Out of order | Arrives (half / worst) | Relay: one core / memory |
+|---|---|---|---|---|---|---|
+| 200 | 0.6 s | 1,000 | 0 | 0 | 2 / 39 ms | 3% / 46 MB |
+| 496 | 1.2 s | 2,480 | 0 | 0 | 6 / 941 ms | 9% / 70 MB |
+| 1,000 | 2.1 s | 5,000 | 0 | 0 | 21 / 901 ms | 19% / 110 MB |
+
+The waits with 500 and more also contain the work of all the simulated people on the same PC. Not measured: hours of use, slow real networks, many people over iroh (at most 100 at once by design).

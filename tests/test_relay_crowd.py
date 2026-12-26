@@ -1,0 +1,146 @@
+"""One relay, many people, and some of them trouble."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+
+import pytest
+
+import swarm.net.node as node_module
+import swarm.net.relay as relay_module
+from swarm.hub import Hub
+from swarm.net import iroh_line
+from swarm.net.identity import Identity, hello_bytes
+from swarm.net.node import SwaxNode
+from swarm.net.relay import Relay
+from swarm.net.ws import _mask_bytes, ws_connect
+
+
+async def line(relay, who, friends=(), visibility="private"):
+    ws = await ws_connect(relay.url)
+    nonce = (await ws.recv_json())["nonce"]
+    await ws.send_json({"type": "hello", "handle": who.handle, "ed25519_pub": who.ed25519_pub_b64, "x25519_pub": who.x25519_pub_b64,
+                        "x25519_sig": who.x25519_sig_b64, "sig": who.sign_bytes(hello_bytes(nonce)), "visibility": visibility, "friends": list(friends)})
+    assert (await ws.recv_json())["type"] == "welcome"
+    return ws
+
+
+def run(work, seconds=40):
+    asyncio.run(asyncio.wait_for(work, seconds))
+
+
+@pytest.mark.parametrize("size", [0, 1, 3, 4, 5, 125, 126, 70_001])
+def test_the_fast_mask_is_the_one_of_the_standard(size):
+    data, mask = os.urandom(size), b"\x00\xff\x12\x80"
+    masked = _mask_bytes(data, mask)
+    assert masked == bytes(b ^ mask[i % 4] for i, b in enumerate(data)) and _mask_bytes(masked, mask) == data
+
+
+def test_a_big_message_does_not_keep_others_waiting():
+    data = os.urandom(2 * 1024 * 1024)
+    began = time.process_time()
+    _mask_bytes(data, b"abcd")
+    assert time.process_time() - began < 0.1                        # it was 0.4 s on a fast PC
+
+
+def test_a_friend_who_stops_reading_is_dropped_and_holds_up_nobody_for_long(monkeypatch):
+    monkeypatch.setattr(relay_module, "SEND_TIMEOUT", 0.5)
+
+    async def main():
+        relay = await Relay("127.0.0.1", 0).start()
+        omar, stuck = Identity.generate("omar"), Identity.generate("stuck")
+        deaf = await line(relay, stuck, [omar.address])             # never reads again
+        ws = await line(relay, omar)
+        began, answers = time.monotonic(), []
+        for i in range(10):
+            await ws.send_json({"type": "direct", "req_id": str(i), "to": stuck.address, "envelope": "a" * 1_900_000})
+            answers.append((await ws.recv_json())["ok"])
+        assert answers[0] and not answers[-1] and stuck.address not in relay.peers
+        assert time.monotonic() - began < 8                         # one wait, not one for each message
+        deaf.abort()
+        ws.abort()
+        await relay.close()
+    run(main())
+
+
+def test_the_list_has_an_end_and_friends_come_first(monkeypatch):
+    monkeypatch.setattr(relay_module, "MAX_LIST", 5)
+
+    async def main():
+        relay = await Relay("127.0.0.1", 0).start()
+        omar, friend = Identity.generate("omar"), Identity.generate("friend")
+        others = [await line(relay, Identity.generate(f"p{i}"), visibility="public") for i in range(8)]
+        others.append(await line(relay, friend, [omar.address]))    # came last
+        ws = await line(relay, omar, [friend.address])
+        await ws.send_json({"type": "list_peers", "req_id": "1"})
+        peers = (await ws.recv_json())["peers"]
+        assert len(peers) == 5 and peers[0]["address"] == friend.address
+        for x in (*others, ws):
+            x.abort()
+        await relay.close()
+    run(main())
+
+
+def test_after_disconnect_it_never_connects_again_by_itself(tmp_path, monkeypatch):
+    """Also when the line breaks in the same moment."""
+    monkeypatch.setattr(node_module, "RECONNECT_DELAYS", (0.05,))
+
+    async def main():
+        relay = await Relay("127.0.0.1", 0).start()
+        for steps in range(25):
+            hub = Hub()
+            node = SwaxNode(hub, Identity.generate("omar"), relay_url=relay.url, friends_path=tmp_path / "f",
+                            audit_path=tmp_path / "a", loans_path=tmp_path / "l")
+            await node.connect()
+            closing = asyncio.ensure_future(next(iter(relay.peers.values())).ws.close())
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            await node.disconnect()
+            await closing
+            assert not [t for t in asyncio.all_tasks() if "reconnect" in t.get_name() and not t.done()], steps
+            await hub.close()
+        await relay.close()
+    run(main())
+
+
+def test_one_bad_call_does_not_close_the_door(monkeypatch):
+    monkeypatch.setattr(iroh_line, "RETRY_SECONDS", 0.01)
+
+    class Endpoint:
+        calls = [RuntimeError("no"), RuntimeError("no"), "friend", None]
+
+        async def accept_next(self):
+            call = self.calls.pop(0)
+            seen.append(door.online)
+            if isinstance(call, Exception):
+                raise call
+            return call
+
+        async def close(self):
+            pass
+
+    async def main():
+        global door
+        door = iroh_line.Door(1)
+        door._endpoint, door.online = Endpoint(), True
+        monkeypatch.setattr(door, "_let_in", let_in)
+        await door._listen()
+        await asyncio.sleep(0)
+        assert came == ["friend"] and seen == [True, False, False, True]
+        assert not door.online                                      # iroh ended: the page must not say it is open
+        await door.close()
+
+    async def let_in(who):
+        came.append(who)
+    came, seen = [], []
+    run(main())
+
+
+def test_a_door_that_is_not_open_has_no_code_to_renew(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path))
+    door = iroh_line.Door(1)
+    with pytest.raises(RuntimeError, match="not open"):
+        door.renew()
+    assert door.address == ""

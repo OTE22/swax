@@ -41,6 +41,8 @@ MAX_INBOX_PER_SENDER = 10       # so one stranger can't fill somebody's inbox
 MAX_INBOXES = 10_000
 IDLE_TIMEOUT = 90.0             # nodes ping every 25s; a silent one is gone
 SEND_TIMEOUT = 10.0
+MAX_BACKLOG = 8 * 1024 * 1024    # for one peer that doesn't read; then it is dropped
+MAX_LIST = 500                  # people in one answer, friends first
 CONFIRM_TIMEOUT = 8.0           # for a note to be confirmed; less than a node waits for its answer (15s)
 MAX_INBOX_REPLY = MAX_FRAME_BYTES - 64 * 1024
 
@@ -135,11 +137,18 @@ class Relay:
         try:
             await asyncio.wait_for(peer.ws.send_json(msg), SEND_TIMEOUT)
             return True
+        except asyncio.TimeoutError:            # it stopped reading: don't let every next message wait as long
+            peer.ws.abort()
+            return False
         except Exception:
             return False
 
     async def _send_confirmed(self, peer: _Peer, msg: dict) -> bool:
         """Send and wait until the peer has read it: a write to a line that is just closing also "works"."""
+        if peer.ws.backlog > MAX_BACKLOG:
+            peer.ws.abort()
+            return False
+
         async def go() -> bool:
             await peer.ws.send_json(msg)
             return await peer.ws.confirm()
@@ -347,7 +356,7 @@ class Relay:
             tag = str(msg.get("tag", "")).strip().lower()
             only_others = mtype == "discover"
             peers = []
-            for p in self.peers.values():
+            for p in sorted(self.peers.values(), key=lambda p: p.address not in peer.friends):
                 if only_others and p.address == peer.address:
                     continue
                 if not self._can_see(peer, p):
@@ -358,6 +367,8 @@ class Relay:
                 info["is_friend"] = p.address in peer.friends
                 info["mutual_friends"] = len(peer.friends & p.friends)
                 peers.append(info)
+                if len(peers) >= MAX_LIST:
+                    break
             await self._send_safe(peer, {"type": "peers", "req_id": msg.get("req_id"), "peers": peers})
             return
         if mtype == "lookup_peer":

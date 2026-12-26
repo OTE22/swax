@@ -32,6 +32,7 @@ from typing import Any
 
 from pydantic_ai.messages import (
     BaseToolCallPart,
+    FinalResultEvent,
     InstructionPart,
     ModelMessage,
     ModelResponse,
@@ -882,6 +883,8 @@ class MaskedStream(StreamedResponse):
                 async def pieces() -> AsyncIterator[str]:
                     yield first
                     while (more := await following()) is not None:
+                        if isinstance(more, FinalResultEvent):      # comes right after the first piece; the text goes on
+                            continue
                         next_words = words(more)
                         if next_words and not next_words[2] and isinstance(more, PartDeltaEvent):
                             # An empty piece, also of another part: OpenRouter sends empty thinking with every piece of text.

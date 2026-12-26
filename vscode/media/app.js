@@ -300,7 +300,7 @@
       case 'plan': plan = e.entries; if (openStrips.touched === undefined) openStrips.add('plan'); drawStrips(); break;
       case 'ask': {
         asks.set(e.key, e);
-        if (!steps.has(e.id) && e.tool !== 'more_files') tool({ ...e, status: 'pending' }, t);
+        if (!steps.has(e.id) && e.tool !== 'more_files' && e.own !== false) tool({ ...e, status: 'pending' }, t);
         showAsk(); break;
       }
       case 'answered': asks.delete(e.key); showAsk(); break;
@@ -426,7 +426,7 @@
     const answer = (option) => { send('answer', { key: q.key, option }); input.focus(); };
     const card = el('div.ask.question', { tabIndex: -1, role: 'dialog', 'aria-label': q.question },
       el('h3', null, el('span', { dir: 'auto' }, q.question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
-      q.note && el('div.note', null, q.note.split('\n').map((line) => el('p', null, line))),
+      q.note && el('div.why', null, q.note.split('\n').map((line) => el('p', null, line))),
       el('div.choices', null, q.options.map((o, i) => el('button.choice', { dir: 'auto', onclick: () => answer(o.id) }, el('kbd', null, String(i + 1)), el('span', null, o.name)))),
       q.own !== false && el('div.rule', null, q.options.length ? 'Or write your own answer below.' : 'Write your answer below.', el('button.btn', { title: 'swax goes on without your answer', onclick: () => answer('') }, 'Skip')));
     card.addEventListener('keydown', (ev) => {

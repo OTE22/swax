@@ -187,6 +187,26 @@ def agent(tmp_path, provider, events=None):
                    listener=lambda kind, data: events.append((kind, data)) if events is not None else None)
 
 
+def test_a_placeholder_cut_anywhere_is_put_back():
+    """After the first piece of text comes the event that says "this is the answer": it must not end the text."""
+    from pydantic_ai import Agent
+
+    async def said(cut):
+        async def stream(messages, info):
+            answer = f"Hi {token_in(str(messages))}! ok"
+            yield answer[:cut]
+            yield answer[cut:]
+
+        model = masking.MaskedModel(FunctionModel(stream_function=stream), masking.Mask())
+        async with Agent(model).run_stream(f"write to {ADA}") as result:
+            return "".join([piece async for piece in result.stream_text(delta=True, debounce_by=None)])
+
+    async def go():
+        return {cut: await said(cut) for cut in range(1, 22)}
+
+    assert {cut: text for cut, text in asyncio.run(go()).items() if text != f"Hi {ADA}! ok"} == {}
+
+
 def test_the_provider_never_sees_it_and_tools_and_the_user_do(tmp_path):
     (tmp_path / "customers.csv").write_text("id,name,email\n1,Grace Hopper,grace@navy.mil\n", encoding="utf-8")
     provider = Provider(

@@ -92,6 +92,8 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-074 | P4 | The window size of a model used directly at OpenAI, Anthropic and others was unknown when their own list does not say it | taken from OpenRouter's kept list |
 | B-075 | P4 | After `/model` the context display showed the old model's room until the next message | shown at once, also for a borrowed model |
 | B-076 | P3 | When the connection to the network dropped, swax said "off" for a moment before "reconnecting", so the network page could close the open chat | the moment in between counts as reconnecting |
+| B-077 | P4 | 0.1.15: the explanation on the new cards was split into columns in a wide chat, and "Waiting for you" stayed in the chat after the answer | lines below each other; the card leaves nothing behind |
+| B-078 | P3 | Data masking: a placeholder that began in the first piece of an answer stayed in the chat, such as `[[name-k7q2-1]]` instead of the name. Nothing reached the model | put back wherever it is cut |
 
 ## Known and not fixed
 

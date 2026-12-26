@@ -327,4 +327,4 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .term .fg13 { color: var(--vscode-terminal-ansiBrightMagenta); }
 .term .fg14 { color: var(--vscode-terminal-ansiBrightCyan); }
 .term .fg15 { color: var(--vscode-terminal-ansiBrightWhite); }
-.question .note p { margin: 0 0 7px; color: var(--vscode-descriptionForeground); }
+.question .why p { margin: 0 0 7px; color: var(--vscode-descriptionForeground); }

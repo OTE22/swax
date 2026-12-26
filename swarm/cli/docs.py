@@ -678,6 +678,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("run <suite_path>", "Run live evals against the active model or `--models m1,m2`."),
             ("--models m1,m2", "Benchmark multiple models side-by-side in one leaderboard."),
             ("--baseline FILE", "Compare against a saved baseline JSON and flag any regressions or token drift."),
+            ("--trust", "Allow a suite that swax didn't bring. Its cases run commands; asked again when they change."),
             ("--save-baseline FILE", "Save this run's report as a baseline for future regression checks."),
         ],
         "examples": [

@@ -25,7 +25,9 @@ from pathlib import Path
 from swarm import paths as _paths
 
 FILES = ("hooks.json", "mcp.json", "permissions.json", "guardrails.json")
-PROGRAMS = ("bwrap", "runsc", "firecracker", "docker", "sandbox-exec")
+# Every sandbox program that is also looked for in the project. sandbox.py finds no other one there.
+PROGRAMS = ("bwrap", "runsc", "firecracker", "docker", "sandbox-exec", "unshare", "firejail", "limactl", "multipass", "wsl", "WindowsSandbox",
+            "cloud-hypervisor", "kata-runtime")
 # From an unknown project's .env only keys and names of models are taken: no addresses, proxies, PATH, GIT_SSH_COMMAND, SWAX_*.
 _HARMLESS = re.compile(r"(?!SWAX_)[A-Z0-9_]*(?:API_KEY|_TOKEN)|FAST_MODEL|CONTEXT_BUDGET|INCLUDE_HOME_SKILLS")
 _POWERFUL = re.compile(r"(?i)SWAX_.*|.*(?:BASE_URL|API_BASE|_URL_BASE|ENDPOINT|_HOST|PROXY|CA_BUNDLE|CERT_FILE)|PATH|PATHEXT|COMSPEC|SHELL|BASH_ENV|ENV|"
@@ -115,11 +117,33 @@ def trust(root: str | Path, *, once: bool = False) -> None:
         return
     book = _read()
     book[str(here)] = _found(here)
+    _write(book)
+
+
+def _write(book: dict[str, dict[str, str]]) -> None:
     p = _book()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(book, indent=1), encoding="utf-8")
     os.replace(tmp, p)
+
+
+def _within(path: Path) -> bool:
+    return os.environ.get("SWAX_TRUST") == "1" or any(up in _this_run for up in (path, *path.parents))
+
+
+def knows(path: Path, digest: str) -> bool:
+    """A file outside of `.agent` whose contents run commands (an eval suite): was the user's yes for exactly these?"""
+    path = path.resolve()
+    return _within(path) or path.is_relative_to(_paths.swax_home()) or _read().get(f"file:{path}") == {"contents": digest}
+
+
+def learn(path: Path, digest: str, *, once: bool = False) -> None:
+    path = path.resolve()
+    if once:
+        _this_run.add(path)
+    else:
+        _write({**_read(), f"file:{path}": {"contents": digest}})
 
 
 @contextmanager

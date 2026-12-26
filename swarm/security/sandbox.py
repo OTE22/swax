@@ -81,7 +81,8 @@ def _find_binary(
     Returns (resolved_path_or_None, source) where source is 'workspace' | 'home' | 'system' | ''.
     """
     exts = ("", ".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
-    for folder in _workspace_bin_dirs(workspace_root):
+    from swarm.security.trust import PROGRAMS
+    for folder in _workspace_bin_dirs(workspace_root) if name in PROGRAMS else ():      # only what the user was asked about
         if not folder.is_dir():
             continue
         for ext in exts:
@@ -621,8 +622,9 @@ class Sandbox:
                 return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="microvm")
             if engine == "custom":
                 tmpl = mv.get("path", "")
-                rendered = tmpl.replace("{root}", str(resolved_root)).replace("{cmd}", command)
-                return PreparedCommand(args=shlex.split(rendered), shell=False,
+                fill = {"{root}": str(resolved_root), "{cmd}": command}         # after the split: the command stays one word
+                args = [re.sub(r"\{root\}|\{cmd\}", lambda m: fill[m[0]], word) for word in shlex.split(tmpl)]
+                return PreparedCommand(args=args, shell=False,
                                        cwd=resolved_root, env=clean_env, backend="microvm")
             if engine == "lima":
                 exe = mv["path"] if mv.get("source") in ("workspace", "home") else "limactl"

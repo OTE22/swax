@@ -15,7 +15,7 @@ _SPLIT = re.compile(r"&&|\|\||[;|&\n\r]")
 _HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>>?\s*(?:/dev/null|\$null|nul)\b", re.I)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _SECRET = re.compile(
-    r"(?i)(?:\.env(?:\.[^\\/\s]+)?|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|identity\.json|credentials(?:\.\w+)?|\.git-credentials|[._]netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf|"
+    r"(?i)(?:\.env(?:\.[^\\/\s]+)?|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|identity\.json|net-line\.json|auth\.json|trusted\.json|credentials(?:\.\w+)?|\.git-credentials|[._]netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf|"
     r"\.htpasswd|\.vault-token|token\.json|client_secret[^\\/]*\.json|service[-_]?account[^\\/]*\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|"
     r".*\.(?:pem|key|p12|pfx|ppk|jks|keystore|kdbx))")
 _SECRET_IN = re.compile(r"(?i)(?:^|/)(?:\.kube/config|\.docker/config\.json|\.aws/(?:config|credentials)|\.gnupg/.+|\.ssh/(?!known_hosts|.*\.pub$).+)$")

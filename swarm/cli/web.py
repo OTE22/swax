@@ -370,8 +370,7 @@ class WebCockpit:
     def _cookie(self) -> str:
         return f"swax_key_{self.port}"                      # cookies don't tell ports apart
 
-    def _check(self, method: str, headers: dict[str, str]) -> None:
-        """Raises for everybody but the person this page is for."""
+    def _check_host(self, headers: dict[str, str]) -> None:
         host = headers.get("host", "")
         try:
             name = urlsplit(f"//{host}").hostname or ""
@@ -379,8 +378,11 @@ class WebCockpit:
             name = ""
         if name not in ("127.0.0.1", "localhost", "::1", self.host.lower()):    # a foreign name that points here
             raise _Refused(403, "this address is not one of swax")
+
+    def _check(self, method: str, headers: dict[str, str]) -> None:
+        """Raises for everybody but the person this page is for."""
         origin = headers.get("origin")
-        if origin is not None and origin != f"http://{host}":
+        if origin is not None and origin != f"http://{headers.get('host', '')}":
             raise _Refused(403, "another web page may not use swax")
         cookies = dict(c.strip().partition("=")[::2] for c in headers.get("cookie", "").split(";"))
         if not self._is_key(headers.get("x-swax-key") or cookies.get(self._cookie, "")):
@@ -397,6 +399,7 @@ class WebCockpit:
                 method, target, headers, body_bytes = await asyncio.wait_for(self._read_request(reader), REQUEST_SECONDS)
             except (ValueError, asyncio.IncompleteReadError) as exc:
                 raise _Refused(400, "the request is broken") from exc
+            self._check_host(headers)
             path, _, query = target.partition("?")
             given = parse_qs(query).get("key", [""])[0]
             if method == "GET" and path == "/" and self._is_key(given):      # out of the address, into a cookie

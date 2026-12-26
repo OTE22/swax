@@ -67,6 +67,14 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-049 | P4 | Relay: no limit for connections, floods and friend lists; open checks stayed for good and an id could be taken over; web pages could connect | limits; web pages are refused |
 | B-050 | P4 | A relay could show the same signed question twice, or an old note after a restart; a loan answer with impossible numbers was taken or got lost silently; silent callers held the iroh door for 10 s | refused, told, and make room |
 | B-051 | P4 | Linux, macOS: key files were readable for others for a moment when the folder was not private | private from the start |
+| B-052 | P1 | A file name with signs like `&` or `$(...)` could run a command through a hook that uses `{path}`; names with spaces broke such hooks | put in as one word; what Windows can't quote is not run |
+| B-053 | P1 | A folder could start its own `unshare`, `firejail`, `limactl`, `multipass` or `wsl` without the trust question (on Linux `unshare` as soon as swax started) | the question knows every program that swax looks for, and no other one is taken from a folder |
+| B-054 | P2 | `/permissions ask <rule> --save` was gone after a restart, and one written by hand was deleted at the next save | kept |
+| B-055 | P2 | `swax --eval`, `/eval` and `/opik sync-evals` ran commands of a project's own `evals/` without a question, with the user's keys in the environment | they need a yes for exactly these cases, or `--trust`; without the keys |
+| B-056 | P3 | Rules for all shells (`*:git push*`) and the check for key files did not look at text typed into a running shell; `net-line.json`, `auth.json` and `trusted.json` did not count as key files | they do |
+| B-057 | P3 | `SWAX_MICROVM_CMD`: parts of a command could become options of the launcher, quotes and Windows paths were damaged | the command is one argument |
+| B-058 | P4 | The check against XML entities in Office files could be walked around with a comment or UTF-16. Python's own limit still stopped a big one | the parser itself looks |
+| B-059 | P4 | Harbor downloads could be sent on to a line without encryption; CI actions were not fixed to one version | refused; fixed |
 
 ## Known and not fixed
 

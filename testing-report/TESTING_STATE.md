@@ -50,4 +50,6 @@ Full suite on Windows: 1,253 passed, 23 skipped, 0 failed. The terminal test of 
 
 After the security fixes (B-043 to B-051): full suite on Windows 1,324 passed, 23 skipped (one test failed over a changed sentence, corrected and run again); 200 people again without loss; the two pages with and without iroh passed; old (0.1.13) and new swax tried together in four combinations: friends, question, note and direct data work.
 
+After two more scans (B-052 to B-059): full suite on Windows 1,461 passed, 24 skipped, 0 failed. Not yet run on Linux and macOS. That a folder's own `unshare` is not started on Linux is a test that only runs there.
+
 The waits with 500 and more also contain the work of all the simulated people on the same PC. Not measured: hours of use, slow real networks, many people over iroh (at most 100 at once by design).

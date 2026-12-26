@@ -164,7 +164,7 @@ swarm/
     runner.py                  Eval Harness runner, deterministic graders, baseline regression diffing & JSON reports
     harbor.py                  Harbor tasks (Skill2Env) as a suite: one Docker container per task, swax's tools act inside it
     suites/                    Built-in suites (core_regression, guardrail_redteam, hard_coding_benchmark), shipped in the
-                               package. A project's own `evals/` folder is used instead when it exists.
+                               package. A project's own `evals/` folder is used instead when it exists, after your yes (or `--trust`): cases run commands.
   net/
     identity.py                Ed25519 signing, X25519+ChaCha20Poly1305 E2EE, secret redaction, shared skills
     social.py                  Friends store (TOFU key pinning, blocking), ReplayGuard, AuditLog, reciprocity, Web-of-Trust & PoPV crypto
@@ -297,6 +297,7 @@ tests/                         25 offline test suites (198 tests)
   Probes workspace-local binaries (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
   - `auto` (default): `gvisor` or `microvm` (Kata / `SWAX_MICROVM_CMD`) if you set one up → `docker` if you chose an image (`SWAX_DOCKER_IMAGE` or `/sandbox image`) → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
   - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
+  - Your own microVM: `SWAX_MICROVM_CMD="my-vm --share {root} -- sh -c {cmd}"`. `{cmd}` is the whole command as one argument, so a shell inside must read it.
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
 - **Permissions (`--permissions` / `/permissions`):**
   - `default`, `auto-edit`, `plan` (read-only), `yolo`.
@@ -347,7 +348,7 @@ tests/                         25 offline test suites (198 tests)
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
 - **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):** Automatically injected into system prompts for all sessions and subagents. Use `/memory add [--global] <rule>` (shortcut: `/remember <rule>`) and `/memory [list | forget <idx|text> | path]`.
-- **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. Inspect with `/hooks` / `/hooks reload`.
+- **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. `{path}` and the others are quoted by swax; scripts can also read `SWAX_HOOK_PATH` and JSON on stdin. Inspect with `/hooks` / `/hooks reload`.
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV

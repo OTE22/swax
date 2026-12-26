@@ -171,6 +171,13 @@ def _hub(path: str) -> dict[str, Any]:
         raise ConnectionError(f"Harbor Hub can't be reached: {exc}") from None
 
 
+class _OnlyHttps(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise ConnectionError("Harbor Hub offered a download that is not https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch(org: str, name: str, content_hash: str) -> bytes:
     """The archive of one task: from ~/.swax/evals/harbor if it was fetched before."""
     digest = content_hash.removeprefix("sha256:")
@@ -183,7 +190,8 @@ def _fetch(org: str, name: str, content_hash: str) -> bytes:
     grant = _hub(f"/packages/versions/{quote(str(version['id']))}/archive")
     if grant.get("method") != "GET" or urlsplit(str(grant.get("url"))).scheme != "https":
         raise ConnectionError("Harbor Hub offered a download that is not https")
-    with urllib.request.urlopen(urllib.request.Request(grant["url"], headers=dict(grant.get("headers") or {})), timeout=60) as res:
+    ask = urllib.request.Request(grant["url"], headers=dict(grant.get("headers") or {}))
+    with urllib.request.build_opener(_OnlyHttps).open(ask, timeout=60) as res:
         data = res.read(MAX_ARCHIVE + 1)
     if len(data) > MAX_ARCHIVE or grant.get("size_bytes") not in (None, len(data)):
         raise ConnectionError(f"the download of {name} is not complete, or too big")

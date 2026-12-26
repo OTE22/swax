@@ -19,12 +19,19 @@ Hook JSON schema:
         ]
       }
     }
+
+{path}, {tool}, {event} and {root} are put in as one word each, with quotes where they need them: a file name can't add a
+command. That holds for the command itself. A command that hands its text to another shell (`sh -c "..."`) should use the
+variables SWAX_HOOK_PATH, SWAX_HOOK_TOOL, SWAX_HOOK_EVENT and SWAX_HOOK_ROOT. All details also come as JSON on stdin.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -66,6 +73,44 @@ class HookResult:
     exit_code: int
     output: str
     blocked: bool = False
+
+
+def _fill(command: str, values: dict[str, str], windows: bool = os.name == "nt") -> str:
+    """The command with its {names} replaced. Raises ValueError for a value that Windows' shell can't take safely."""
+    out, quote, i = [], "", 0
+    while i < len(command):
+        m = re.compile(r"\{(event|tool|path|root)\}").match(command, i)
+        if m is None:
+            c = command[i]
+            if c == "\\" and not windows and quote != "'":
+                out.append(command[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            elif not quote and (c == '"' or c == "'" and not windows):
+                quote = c
+            out.append(c)
+            i += 1
+            continue
+        i, value = m.end(), values[m[1]]
+        if m[1] == "path" and value.startswith("-"):
+            value = "./" + value                            # a file, not an option
+        if windows:
+            if re.search(r'["\r\n\0]|%.*%', value):
+                raise ValueError(f"the {m[1]} {value!r} holds signs that Windows' shell would run")
+            if not quote and value and not re.fullmatch(r"[\w.:\\/+@-]+", value):
+                value = f'"{value}"' if not value.endswith("\\") else f'"{value}\\"'
+            elif quote and command[i:i + 1] == '"' and value.endswith("\\"):
+                value += "\\"
+        elif quote == '"':
+            value = re.sub(r'([\\"$`])', r"\\\1", value)
+        elif quote:
+            value = value.replace("'", "'\"'\"'")
+        elif value:
+            value = shlex.quote(value)
+        out.append(value)
+    return "".join(out)
 
 
 class HookManager:
@@ -124,16 +169,16 @@ class HookManager:
         return rows
 
     def _run_one_sync(self, spec: HookSpec, payload: dict[str, Any]) -> HookResult:
-        cmd = (
-            spec.command
-            .replace("{event}", spec.event)
-            .replace("{tool}", str(payload.get("tool", "")))
-            .replace("{path}", str(payload.get("path", "")))
-            .replace("{root}", str(self.root))
-        )
+        values = {"event": spec.event, "tool": str(payload.get("tool", "")), "path": str(payload.get("path", "")), "root": str(self.root)}
+        try:
+            cmd = _fill(spec.command, values)
+        except ValueError as exc:
+            return HookResult(event=spec.event, command=spec.command, ok=False, exit_code=-1,
+                              output=f"hook not run: {exc}", blocked=spec.block_on_fail)
         try:
             proc = subprocess.run(
                 cmd, shell=True, cwd=self.root,
+                env={**os.environ, **{f"SWAX_HOOK_{k.upper()}": v.replace("\0", "") for k, v in values.items()}},
                 input=json.dumps(payload, ensure_ascii=False, default=str),
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=max(1.0, spec.timeout),

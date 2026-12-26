@@ -1822,11 +1822,25 @@ def cmd_guardrails(arg):
     ui.warn("Usage: /guardrails [status | relaxed|standard|strict|off | audit | test <text> | clear-taint]")
 
 
+def _may_run(suite: str, yes: bool, again: str) -> bool:
+    """Cases run commands, so a suite that swax didn't bring needs the user's yes (for exactly these cases)."""
+    from swarm.evals.runner import allow_suite, unknown_suite
+    what = unknown_suite(suite)
+    if what and not yes:
+        ui.warn(f"{what}. Nothing was run. If you know who wrote it: {again} --trust")
+        return False
+    if what:
+        allow_suite(suite)
+    return True
+
+
 def cmd_eval(arg):
     """Run Eval Harness suites (offline regression, red-team, live multi-model leaderboard, baseline diff)."""
     from swarm.evals.runner import EvalRunner
 
     words = arg.split()
+    yes = "--trust" in words
+    words = [w for w in words if w != "--trust"]
     offline = not words or words[0].lower() == "offline"
     suite = "evals"
     models = None
@@ -1857,6 +1871,8 @@ def cmd_eval(arg):
     if not models and not offline:
         models = [runner.harness.model]
     try:
+        if not _may_run(suite, yes, f"/eval {arg.strip() or 'offline'}"):
+            return
         ev = EvalRunner()
         report = runner.call(ev.run_suite(
             suite, models=models, offline=offline,
@@ -2286,7 +2302,14 @@ def cmd_opik(arg):
         return
 
     if sub in ("sync-evals", "sync", "eval"):
-        suite = rest[0] if rest else "evals"
+        names = [w for w in rest if w != "--trust"]
+        suite = names[0] if names else "evals"
+        try:
+            if not _may_run(suite, "--trust" in rest, f"/opik {arg.strip()}"):
+                return
+        except Exception as exc:
+            ui.error(f"Eval error: {exc}")
+            return
         ui.set_status(f"Running offline evals ({suite}) and syncing to Opik…")
         try:
             ev = EvalRunner()
@@ -2732,7 +2755,7 @@ def parse_args(argv):
                         help="Opik API URL override (default: OPIK_URL_OVERRIDE or http://localhost:5173/api)")
     parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
     parser.add_argument("--trust", action="store_true",
-                        help="this once, use the hooks, MCP servers, permission rules and .env addresses that this folder brings along")
+                        help="this once, use the hooks, MCP servers, permission rules, .env addresses and eval suites that this folder brings along")
     args = parser.parse_args(argv)
     args.model = args.model or args.model_option
     return args
@@ -2883,7 +2906,7 @@ def main(argv=None):
         sys.exit(0)
     if args.run_eval:
         import asyncio as _asyncio
-        from swarm.evals.runner import EvalRunner
+        from swarm.evals.runner import EvalRunner, allow_suite, unknown_suite
         models = [m.strip() for m in args.models.split(",") if m.strip()] if args.models else [chosen_model]
         from swarm.evals.harbor import is_harbor
         if args.limit is not None and args.limit < 1:
@@ -2899,6 +2922,22 @@ def main(argv=None):
         def tell_start(case, number, total):
             print(f"[{number}/{total}] {case.id} … (the first time, its image is downloaded)", flush=True)
 
+        try:
+            what = "" if is_harbor(args.suite) else unknown_suite(args.suite)
+            if what and not args.trust:
+                if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                    raise ValueError(f"{what}. Nothing was run. Add --trust if you know who wrote it.")
+                print(f"{what}.")
+                try:
+                    answer = input("Run it? [y]es, always / [o]nce / [N]o: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                if answer not in ("y", "yes", "o", "once"):
+                    raise ValueError("Nothing was run.")
+                allow_suite(args.suite, once=answer.startswith("o"))
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            print(f"swax: {exc}", file=sys.stderr)
+            sys.exit(2)
         ev = EvalRunner()
         try:
             report = _asyncio.run(ev.run_suite(

@@ -496,4 +496,6 @@ class ReplayStore:
         target = Path(out_path) if out_path is not None else (self.root_dir / f"{cid}.eval.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
+        from swarm.evals.runner import allow_suite
+        allow_suite(target)                             # the user's own session
         return target, case

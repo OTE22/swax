@@ -15,6 +15,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -30,8 +31,10 @@ from typing import Any
 from swarm import paths as _paths
 from swarm.evals.replay import _model_from_steps
 from swarm.harness import Harness
+from swarm.security import trust
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.permissions import PermissionPolicy
+from swarm.security.sandbox import scrub_env
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -179,7 +182,7 @@ def grade_case(
             cmd = str(g["command"]).replace("{python}", f'"{sys.executable}"')
             try:
                 proc = subprocess.run(
-                    cmd, shell=True, cwd=root, capture_output=True, text=True,
+                    cmd, shell=True, cwd=root, env=scrub_env(), capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=float(g.get("timeout", 30.0)),
                 )
                 ok = proc.returncode == 0
@@ -218,6 +221,27 @@ def resolve_suite(path: str | Path) -> Path:
         return BUNDLED_SUITES / p.name
     names = ", ".join(f.stem for f in sorted(BUNDLED_SUITES.glob("*.json")))
     raise FileNotFoundError(f"No eval suite at {path!s}. Built-in suites: {names} (use `evals` for all of them).")
+
+
+def unknown_suite(suite: str | Path) -> str:
+    """What a suite that didn't come with swax would do, if the user hasn't said yes to exactly these cases. Else ""."""
+    p = resolve_suite(suite)
+    if p.resolve().is_relative_to(BUNDLED_SUITES):
+        return ""
+    _, cases = load_suite(suite)
+    if not cases or trust.knows(p, _digest(cases)):
+        return ""
+    commands = [str(g.get("command", "")) for c in cases for g in c.graders if g.get("type") == "command_passes"]
+    first = f", such as: {' '.join(commands[0].split())[:110]}" if commands else ""
+    return f"{p} was not made by swax. Its {len(cases)} case(s) run commands on this computer without asking{first}"
+
+
+def allow_suite(suite: str | Path, *, once: bool = False) -> None:
+    trust.learn(resolve_suite(suite), _digest(load_suite(suite)[1]), once=once)
+
+
+def _digest(cases: list[EvalCase]) -> str:
+    return hashlib.sha256(json.dumps([asdict(c) for c in cases], sort_keys=True).encode()).hexdigest()
 
 
 def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
@@ -281,7 +305,9 @@ class EvalRunner:
         with tempfile.TemporaryDirectory(prefix=f"swax-eval-{case.id}-") as tmp:
             root = Path(tmp).resolve()
             for rel, content in case.setup_files.items():
-                fp = root / rel
+                fp = (root / rel).resolve()
+                if not fp.is_relative_to(root):
+                    raise ValueError(f"case {case.id}: the file {rel} is outside of its folder")
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text(content, encoding="utf-8")
 

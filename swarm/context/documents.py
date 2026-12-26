@@ -18,6 +18,7 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 DATABASES = (".db", ".sqlite", ".sqlite3", ".db3")
 OFFICE = (".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm")
@@ -39,6 +40,25 @@ def is_document(path: Path) -> bool:
 
 # ------------------------------------------------------------------ Office files ---
 
+class _Begun(Exception):
+    pass
+
+
+def _no_doctype(raw: bytes) -> None:
+    """Office never writes one, and it can be used to fill the memory. The parser looks: it knows every encoding and comment."""
+    def found(*_):
+        raise ValueError("This file is damaged or not what its name says.")
+
+    def root(*_):
+        raise _Begun                    # it can only stand before the first element
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler, parser.StartElementHandler = found, root
+    try:
+        parser.Parse(raw, True)
+    except _Begun:
+        pass
+
+
 class _Office:
     def __init__(self, path: Path):
         with path.open("rb") as f:
@@ -59,11 +79,10 @@ class _Office:
             raw = f.read(PART + 1)
         if len(raw) > PART:
             raise ValueError("This file is too big to read.")
-        if b"<!DOCTYPE" in raw[:2000]:                  # Office never writes one; it can be used to fill the memory
-            raise ValueError("This file is damaged or not what its name says.")
         try:
+            _no_doctype(raw)
             tree = ElementTree.fromstring(raw)
-        except ElementTree.ParseError:
+        except (ElementTree.ParseError, expat.ExpatError):
             raise ValueError("This file is damaged or not what its name says.") from None
         for e in tree.iter():
             if isinstance(e.tag, str):

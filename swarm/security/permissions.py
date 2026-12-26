@@ -175,6 +175,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     elif tool == "bash_input":                  # what is typed can be a command for a running shell
         target = f"{args.get('task_id', '')} <- {args.get('text', '')}".strip()
         dangerous = detect_dangerous_command(str(args.get("text", "")))
+        sensitive = bool(_commands.names_secret(str(args.get("text", ""))))
         suggested = f"{tool}:{args.get('task_id', '')} <- *"
     elif tool == "http_request":
         target = f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}".strip()
@@ -244,6 +245,9 @@ def matches_rule(rule: str, assessment: ToolAssessment, root: Path | None = None
     # Capitals never matter here: Windows and Mac open .env for .ENV too, and run git for GIT.
     if assessment.tool in _SHELLS:
         return any(fnmatch(c.lower(), arg_pat.lower()) for c in _commands.everything(assessment.target))
+    if assessment.tool == "bash_input":         # as a whole, or what is typed as a command
+        typed = assessment.target.partition("<- ")[2]
+        return fnmatch(assessment.target, arg_pat) or any(fnmatch(c.lower(), arg_pat.lower()) for c in _commands.everything(typed))
     if root is not None and assessment.tool in _FILE_TOOLS:
         return any(fnmatch(name.lower(), arg_pat.lower()) for path in assessment.target.split(" -> ") for name in _commands.names_of(path, root))
     return fnmatch(assessment.target, arg_pat)
@@ -378,6 +382,7 @@ class PermissionPolicy:
 
         allow: list[str] = []
         deny: list[str] = []
+        ask: list[str] = []
         mode_from_file: str | None = None
 
         sources: list[Path] = list(_paths.global_permissions_paths())
@@ -406,6 +411,10 @@ class PermissionPolicy:
                 s = str(r).strip()
                 if s and s not in deny:
                     deny.append(s)
+            for r in raw.get("ask", []):
+                s = str(r).strip()
+                if s and s not in ask:
+                    ask.append(s)
             if raw.get("mode") in VALID_MODES and (known or raw["mode"] == "plan"):
                 mode_from_file = raw["mode"]
 
@@ -413,6 +422,8 @@ class PermissionPolicy:
             self.allow_rules = allow
         if deny:
             self.deny_rules = deny
+        if ask:
+            self.ask_rules = ask
         if mode_from_file and self.mode == "default":
             self.mode = mode_from_file  # type: ignore[assignment]
 
@@ -426,7 +437,7 @@ class PermissionPolicy:
         from swarm.security import trust
 
         p.parent.mkdir(parents=True, exist_ok=True)
-        data = {"mode": self.mode, "allow": self.allow_rules, "deny": self.deny_rules}
+        data = {"mode": self.mode, "allow": self.allow_rules, "deny": self.deny_rules, "ask": self.ask_rules}
         with nullcontext() if global_scope else trust.kept(self.root):
             p.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return p

@@ -11,7 +11,7 @@
 | P1 | Deny rules could be walked around with another spelling (B-011) | They hold for every spelling that was tried |
 | P1 | A server that repeats the key in its error made swax print it (B-014) | Keys are taken out of every error |
 
-An outside audit (26 December) was checked by trying every point on this PC: B-043 to B-051 in [BUGS_AND_FIXES.md](BUGS_AND_FIXES.md), tests in `tests/test_security_audit.py`. Not true: line breaks in a relay address reaching the request (Python removes them).
+An outside audit (26 December) was checked by trying every point on this PC: B-043 to B-051 in [BUGS_AND_FIXES.md](BUGS_AND_FIXES.md), tests in `tests/test_security_audit.py`. Two more scans of the same day: B-052 to B-059, tests in `tests/test_security_scan.py`. Not true in the first: line breaks in a relay address reaching the request (Python removes them). Not true in the third: `.vsix` files in Git (they are ignored and never were).
 
 ## What stays open
 

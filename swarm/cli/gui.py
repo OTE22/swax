@@ -536,7 +536,7 @@ def show_nodes(local_sessions, net_info=None, peers=None):
             ("  ·  ", "dim"), (s["state"], "yellow" if s["busy"] else "dim"),
         )
         branch = local_tree.add(label)
-        branch.add(Text(f"root: {_fit(s['root'], 72)}", style="dim"))
+        branch.add(Text(f"root: {s['root']}", style="dim", overflow="fold"))
 
     # 2. Swax Network Tree
     if net_info and net_info.get("connected"):

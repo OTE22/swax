@@ -122,3 +122,13 @@ def test_the_attack_script_of_the_test_report():
     script = Path(__file__).resolve().parents[1] / "testing-report" / "scripts" / "permission_attacks.py"
     out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, encoding="utf-8")
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("rule, tool, args", [
+    ("read_file:.env", "read_file", {"file_path": ".ENV"}), ("read_file:.ENV", "read_file", {"file_path": ".env"}), ("bash:git push*", "bash", {"command": "GIT push"})])
+def test_a_deny_rule_does_not_care_about_capitals_on_any_system(tmp_path, monkeypatch, rule, tool, args):
+    from fnmatch import fnmatchcase
+    monkeypatch.setattr("swarm.security.permissions.fnmatch", fnmatchcase)          # as on a Mac, where .ENV opens .env all the same
+    policy = PermissionPolicy(root=tmp_path, mode="yolo")
+    policy.add_deny(rule)
+    assert policy.evaluate(tool, args, tmp_path)[0] == "deny"

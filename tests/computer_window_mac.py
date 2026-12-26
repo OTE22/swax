@@ -32,6 +32,11 @@ for view, box in ((name, (110, 260, 280, 24)), (secret, (110, 230, 280, 24)), (r
                   (status, (220, 170, 150, 20)), (notes, (10, 20, 390, 130))):
     view.setFrame_(NSMakeRect(*box))
     window.contentView().addSubview_(view)
+menu, edit = AppKit.NSMenu.alloc().init(), AppKit.NSMenu.alloc().initWithTitle_("Edit")          # as every app has: cmd+a goes through it
+edit.addItemWithTitle_action_keyEquivalent_("Select All", b"selectAll:", "a")
+for title, inside in (("App", AppKit.NSMenu.alloc().initWithTitle_("App")), ("Edit", edit)):
+    menu.addItemWithTitle_action_keyEquivalent_(title, None, "").setSubmenu_(inside)
+app.setMainMenu_(menu)
 window.makeKeyAndOrderFront_(None)
 app.activateIgnoringOtherApps_(True)
 print("ready", flush=True)

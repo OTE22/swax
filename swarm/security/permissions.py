@@ -112,8 +112,11 @@ class PermissionPrompter(Protocol):
 def _is_inside(path_str: str, root: Path) -> bool:
     if not path_str:
         return True
+    if re.match(r"\s*\w{2,}:[\\/]", path_str):              # file:///c:/x is not a file of the project on any system
+        return False
     try:
-        Workspace(root=root).path(path_str).resolve().relative_to(root.resolve())     # read it as the tools will
+        for name in {path_str, path_str.replace("\\", "/")}:       # Linux and Mac don't read ..\\x as Windows does, but it is meant that way
+            Workspace(root=root).path(name).resolve().relative_to(root.resolve())     # read it as the tools will
         return True
     except (ValueError, OSError):
         return False
@@ -238,10 +241,11 @@ def matches_rule(rule: str, assessment: ToolAssessment, root: Path | None = None
     tool_pat, _, arg_pat = r.partition(":")
     if not fnmatch(assessment.tool, tool_pat):
         return False
+    # Capitals never matter here: Windows and Mac open .env for .ENV too, and run git for GIT.
     if assessment.tool in _SHELLS:
-        return any(fnmatch(c, arg_pat) for c in _commands.everything(assessment.target))
+        return any(fnmatch(c.lower(), arg_pat.lower()) for c in _commands.everything(assessment.target))
     if root is not None and assessment.tool in _FILE_TOOLS:
-        return any(fnmatch(name, arg_pat) for path in assessment.target.split(" -> ") for name in _commands.names_of(path, root))
+        return any(fnmatch(name.lower(), arg_pat.lower()) for path in assessment.target.split(" -> ") for name in _commands.names_of(path, root))
     return fnmatch(assessment.target, arg_pat)
 
 

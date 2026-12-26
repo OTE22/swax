@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,9 +53,10 @@ class Script:
                "/send": {"role": BUTTON, "name": "Senden", "actions": ["click"], "rect": (110, 120, 80, 20)},
                "/bold": {"role": BUTTON, "name": "Bold", "rect": (200, 120, 80, 20)},
                "/remember": {"role": CHECK, "name": "Remember me", "states": SEEN | {CHECKABLE, CHECKED}, "actions": ["toggle"]},
-               "/list": {"role": LIST, "children": ["/row1", "/row2", "/bar"], "rect": (110, 150, 200, 100)},
+               "/list": {"role": LIST, "children": ["/row1", "/row2", "/side", "/bar"], "rect": (110, 150, 200, 100)},
                "/row1": {"role": LIST_ITEM, "name": "Row 1", "states": SEEN | {SELECTABLE, FOCUSABLE}, "actions": []},
                "/row2": {"role": LIST_ITEM, "name": "Row 2", "states": {ENABLED, VISIBLE, SELECTABLE, FOCUSABLE}},
+               "/side": {"role": BAR, "value": 0.0, "most": 0.0, "rect": (0, 0, 0, 0), "states": {ENABLED}},      # sideways, hidden: nothing to scroll there
                "/bar": {"role": BAR, "value": 0.0, "most": 150.0, "rect": (300, 150, 10, 100)},
                "/notes": {"role": TEXT, "name": "Notes", "states": SEEN | {EDITABLE, MULTI_LINE, FOCUSABLE}, "text": "one\ntwo", "rect": (110, 260, 200, 50)},
                "/shy": {"role": BUTTON, "name": "Hidden button", "states": {VISIBLE, ENABLED}},
@@ -332,7 +334,7 @@ def real(desktop, tmp_path, monkeypatch):
 
 
 def test_a_real_linux_window_is_read(real):
-    for line in ('edit "Your name"', 'check box "Remember me" (not checked)', 'button "Delete"', '"Row 1"', '= "line one line two"'):
+    for line in ('edit "Your name"', 'check box "Remember me" (not checked)', 'button "Delete"', "Row 1", '= "line one line two"'):
         assert line in real.look, real.look
     assert "hunter2" not in real.look and "password, only the user may fill it in" in real.look
 
@@ -343,7 +345,8 @@ def test_a_real_linux_window_is_used_without_mouse_and_keyboard(real, desktop, m
     assert '= "Rana Aziz"' in real.use("type", target=real.ref("Your name"), text="Rana Aziz", replace=True)
     assert "(checked)" in real.use("click", target=real.ref("Remember me"))
     assert "Sent 1" in real.use("click", target=real.ref("Send"))
-    assert "changed" not in real.use("scroll", target=next(i.ref for i in computer.desk.items.values() if "scroll" in i.can))
+    said = real.use("scroll", target=next(i.ref for i in computer.desk.items.values() if "scroll" in i.can))
+    assert "Nothing on the screen has changed" not in said and "Row 7" in said, said
 
 
 def test_real_keys_on_linux(real, desktop, monkeypatch):
@@ -367,6 +370,7 @@ def test_real_keys_on_linux(real, desktop, monkeypatch):
 
 def test_a_real_click_on_linux(real, monkeypatch):
     monkeypatch.setattr(linux_ui._Work, "_do", lambda *a: False)                # as if the button had no action
-    before = real.look.count("Sent")
-    assert "Sent" in real.use("click", target=real.ref("Send")) and not before
+    count = lambda text: int((re.search(r"Sent (\d+)", text) or [0, 0])[1])      # the window is shared with the tests before
+    before = count(real.look)
+    assert count(real.use("click", target=real.ref("Send"))) == before + 1
     assert "context menu" in real.use("click", target=real.ref("Delete"), button="right").lower()

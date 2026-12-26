@@ -155,7 +155,7 @@ def test_typing_ends_when_the_window_or_the_field_is_another_one(app):
 
 def test_nothing_is_ever_pressed_into_a_password_field(app):
     secret = app.item("Password")
-    for mods, key in ((), "a"), (("shift",), "a"), ((), "space"), (("ctrl",), "v"), (("shift",), "insert"):
+    for mods, key in ((), "a"), (("shift",), "a"), ((), "space"), ((computer.main_key(),), "v"), (("shift",), "insert"):
         for item in (secret, None):
             app.keyboard = "Password"
             with pytest.raises(ComputerError, match="password"):

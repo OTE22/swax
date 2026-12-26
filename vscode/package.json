@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.9",
+  "version": "0.1.12",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -71,11 +71,11 @@
         },
         "swax.maskData": {
           "type": "boolean", "default": false, "scope": "application",
-          "description": "Hide personal data from the model: it gets placeholders instead of e-mail addresses, phone numbers, bank cards, IBANs, ID numbers, API keys, and names, addresses and birth dates in data. You, your files and your commands keep the real values. Not hidden: names in ordinary sentences (add them below) and anything inside a picture."
+          "description": "Hide personal data from the model: it gets placeholders instead of names, e-mail addresses, phone numbers, addresses, birth dates, bank cards, IBANs, ID numbers, passwords and API keys, in your messages and in files. You, your files and your commands keep the real values. Not hidden: an unusual name that nothing introduces (add it below) and anything inside a picture."
         },
         "swax.maskWords": {
           "type": "array", "items": { "type": "string" }, "default": [], "scope": "application",
-          "description": "Names and other words to hide from the model as well while data masking is on, such as people, customers or project names."
+          "description": "What to hide as well while data masking is on: names, project names and other words. Also kinds of data: ip, salary, id (every id, not only of people). One entry may hold several, with commas between them."
         },
         "swax.promptCache": {
           "type": "string", "enum": ["automatic", "5m", "1h"], "default": "automatic", "scope": "application",

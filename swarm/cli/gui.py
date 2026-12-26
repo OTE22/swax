@@ -536,7 +536,7 @@ def show_nodes(local_sessions, net_info=None, peers=None):
             ("  ·  ", "dim"), (s["state"], "yellow" if s["busy"] else "dim"),
         )
         branch = local_tree.add(label)
-        branch.add(Text(f"root: {_fit(s['root'], 72)}", style="dim"))
+        branch.add(Text(f"root: {s['root']}", style="dim", overflow="fold"))
 
     # 2. Swax Network Tree
     if net_info and net_info.get("connected"):
@@ -1340,9 +1340,11 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
     table = Table(box=None, show_header=False, padding=(0, 2))
     table.add_column()
     table.add_column(justify="right")
+    table.add_column(justify="right")
     for name, tokens in parts.items():
         if tokens:
-            table.add_row(Text.assemble(("■ ", colours[name]), name), f"{tokens:,}")
+            table.add_row(Text.assemble(("■ ", colours[name]), name), f"{tokens:,}", f"{100 * tokens / budget:.1f}%")
+    table.add_row(Text("· free space", style="dim"), f"{max(0, budget - used):,}", f"{100 * max(0, budget - used) / budget:.1f}%")
     console.print(table)
     note = f"  {messages} messages in history · estimate calibrated on the last call"
     if measured:
@@ -1357,7 +1359,7 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
 def show_help(commands):
     """commands: list of (name, description, when) tuples, rendered in categorized sections."""
     groups = [
-        ("◆ Model & keys",                 ["/model", "/list", "/provider", "/borrow"]),
+        ("◆ Model & keys",                 ["/model", "/effort", "/list", "/provider", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
         ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
         ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),

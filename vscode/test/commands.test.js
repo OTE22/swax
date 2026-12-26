@@ -19,7 +19,7 @@ test('what the editor does itself never goes to swax, and the rest always does',
     '/new': 'new', '/clear': 'new', '/exit': 'exit', '/quit': 'exit', '/help': 'show commands', '/?': 'show commands', '/history': 'show history', '/resume': 'show history', '/resume latest': 'swax',
     '/model': 'usedModel', '/model anthropic:claude-x': 'model anthropic:claude-x', '/model list': 'show models', '/list free': 'show models', '/provider': 'providers', '/connect': 'providers', '/provider list': 'swax',
     '/provider test groq': 'provider groq', '/permissions': 'swax', '/permissions plan': 'swax', '/permissions yolo': 'yolo', '/mode plan': 'mode plan', '/mode': 'show modes', '/compact keep the plan': 'compact keep the plan',
-    '/cache 5m': 'cache 5m', '/cache 1h': 'cache 1h', '/cache soon': 'about Choose how long the provider keeps the prompt: /cache [5m | 1h | automatic]', '/find': 'find', '/find login code': 'find login code', '/find status': 'swax', '/find status page': 'find status page', '/find setup': 'findSetup',
+    '/mask': 'show mask', '/effort': 'show effort', '/effort high': 'swax', '/cache 5m': 'cache 5m', '/cache 1h': 'cache 1h', '/cache soon': 'about Choose how long the provider keeps the prompt: /cache [5m | 1h | automatic]', '/find': 'find', '/find login code': 'find login code', '/find status': 'swax', '/find status page': 'find status page', '/find setup': 'findSetup',
     '/net': 'show network', '/net on omar': 'swax', '/chat': 'show network', '/chat @bob hi': 'swax', '/verbose': 'show verbose', '/usage': 'show usage', '/review --describe': 'swax', '/spawn bob --worktree': 'swax',
   };
   for (const [line, answer] of Object.entries(want)) assert.equal(does(line), answer, line);

@@ -250,6 +250,8 @@ def parse_choice(text: str) -> str:
 
 def _near(word: str, specs: list[str]) -> str:
     from difflib import get_close_matches
+    if len(word) > 200:                             # not a name, and comparing it with 500 names takes minutes
+        return ""
     by_id = {s.partition(":")[2].rpartition("/")[2]: s for s in specs}
     found = get_close_matches(word.rpartition("/")[2].lower(), list(by_id), 3, 0.6)
     return f" Did you mean {' or '.join(by_id[f] for f in found)}?" if found else ""

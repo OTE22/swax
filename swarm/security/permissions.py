@@ -34,7 +34,9 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from swarm.security import commands as _commands
 from swarm.tools import computer as _computer
+from swarm.tools.ask import TOOL as ASK_USER
 from swarm.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -67,23 +69,7 @@ _OTHER_NAMES = (            # what people and other agents call our tools
     ({"websearch"}, "web_search"),
 )
 
-# Secret / credential files that escalate even read_file to require explicit approval
-_SENSITIVE_FILE_RE = re.compile(
-    r"(?i)(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|id_rsa|id_ed25519|id_ecdsa|identity\.json|"
-    r"credentials(?:\.json)?|secrets?\.(?:json|ya?ml|toml)|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$"
-)
-
-# High-risk / destructive shell patterns that ALWAYS trigger a warning confirmation (even in auto-edit)
-_DANGEROUS_CMD_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("recursive delete (rm -rf)", re.compile(r"(?i)\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r")),
-    ("recursive Windows delete (rmdir /s / del /s)", re.compile(r"(?i)\b(?:rmdir|rd)\s+/s|\bdel\s+/[fqsa\s]*s")),
-    ("PowerShell recursive force remove", re.compile(r"(?i)\bRemove-Item\b.*-Recurse")),
-    ("git reset --hard / clean -fd", re.compile(r"(?i)\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f)")),
-    ("git force push", re.compile(r"(?i)\bgit\s+push\b.*(?:--force|-f\b)")),
-    ("pipe remote script to shell", re.compile(r"(?i)\b(?:curl|wget|irm|Invoke-WebRequest)\b.*\|\s*(?:sh|bash|pwsh|powershell|iex)\b")),
-    ("disk / format / dd command", re.compile(r"(?i)\b(?:mkfs|format\s+[a-z]:|dd\s+if=|diskpart)\b")),
-    ("system shutdown / reboot", re.compile(r"(?i)\b(?:shutdown|reboot|Stop-Computer|Restart-Computer)\b")),
-]
+_SHELLS = ("bash", "bash_background", "powershell")
 
 
 @dataclass
@@ -126,18 +112,23 @@ class PermissionPrompter(Protocol):
 def _is_inside(path_str: str, root: Path) -> bool:
     if not path_str:
         return True
+    if re.match(r"\s*\w{2,}:[\\/]", path_str):              # file:///c:/x is not a file of the project on any system
+        return False
     try:
-        Workspace(root=root).path(path_str).resolve().relative_to(root.resolve())     # read it as the tools will
+        for name in {path_str, path_str.replace("\\", "/")}:       # Linux and Mac don't read ..\\x as Windows does, but it is meant that way
+            Workspace(root=root).path(name).resolve().relative_to(root.resolve())     # read it as the tools will
         return True
     except (ValueError, OSError):
         return False
 
 
 def detect_dangerous_command(command: str) -> str:
-    for label, pattern in _DANGEROUS_CMD_PATTERNS:
-        if pattern.search(command or ""):
-            return label
-    return ""
+    return _commands.destroys(command or "")
+
+
+def _secret(path: str, root: Path) -> bool:
+    """By the name it is given, and by the one it really has (a link, or a short name such as ENV~1)."""
+    return any(_commands.is_secret(name) for name in _commands.names_of(path, root)) if path else False
 
 
 def _command_prefix_rule(tool: str, command: str) -> str:
@@ -155,7 +146,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     """Classify a tool call's risk category, target, workspace boundary, and suggested allow-rule."""
     if tool in _computer.TOOLS:
         return _assess_computer(tool, args)
-    if tool in READ_TOOLS:
+    if tool in READ_TOOLS or tool == ASK_USER:
         category: Literal["read", "write", "exec", "swarm", "mcp"] = "read"
     elif tool in WRITE_TOOLS:
         category = "write"
@@ -174,10 +165,12 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     if tool in ("bash", "bash_background"):
         target = str(args.get("command", "")).strip()
         dangerous = detect_dangerous_command(target)
+        sensitive = bool(_commands.names_secret(target))
         suggested = _command_prefix_rule(tool, target)
     elif tool == "powershell":
         target = str(args.get("script") or args.get("command") or "").strip()      # the tool takes either name
         dangerous = detect_dangerous_command(target)
+        sensitive = bool(_commands.names_secret(target))
         suggested = _command_prefix_rule(tool, target)
     elif tool == "bash_input":                  # what is typed can be a command for a running shell
         target = f"{args.get('task_id', '')} <- {args.get('text', '')}".strip()
@@ -189,13 +182,18 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     elif tool in ("read_file", "write_file"):
         target = str(args.get("file_path", "")).strip()
         outside = not _is_inside(target, root)
-        sensitive = bool(_SENSITIVE_FILE_RE.search(target))
+        sensitive = _secret(target, root)
         suggested = tool
     elif tool in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "grep", "glob"):
         target = str(args.get("path", "")).strip()
         if target:
             outside = not _is_inside(target, root)
-            sensitive = bool(_SENSITIVE_FILE_RE.search(target))
+            sensitive = _secret(target, root)
+        pattern = str(args.get("pattern" if tool == "glob" else "glob") or "") if tool in ("glob", "grep") else ""
+        if pattern:                             # "../**" leaves the project, and grep in ".env" only is a way to read it
+            pieces = [p.strip() for p in pattern.split(",")]
+            outside = outside or any(".." in p.replace("\\", "/").split("/") or Path(p).is_absolute() for p in pieces)
+            sensitive = sensitive or tool == "grep" and any(not p.startswith("!") and _commands.is_secret(p) for p in pieces)
         if tool == "delete_path" and args.get("recursive"):
             dangerous = f"recursive delete of folder {target!r}"
         suggested = tool
@@ -203,7 +201,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         src, dst = str(args.get("src", "")), str(args.get("dst", ""))
         target = f"{src} -> {dst}"
         outside = (not _is_inside(src, root)) or (not _is_inside(dst, root))
-        sensitive = bool(_SENSITIVE_FILE_RE.search(src) or _SENSITIVE_FILE_RE.search(dst))
+        sensitive = _secret(src, root) or _secret(dst, root)
         suggested = tool
     else:
         target = str(args.get("to") or args.get("name") or args.get("task_id") or "")
@@ -233,14 +231,39 @@ def _assess_computer(tool: str, args: dict[str, Any]) -> ToolAssessment:
     return a
 
 
-def matches_rule(rule: str, assessment: ToolAssessment) -> bool:
+def matches_rule(rule: str, assessment: ToolAssessment, root: Path | None = None) -> bool:
+    """For rules that forbid or ask: whatever way the command or the file is written."""
     r = (rule or "").strip()
     if not r:
         return False
     if ":" not in r:
         return fnmatch(assessment.tool, r)
     tool_pat, _, arg_pat = r.partition(":")
-    return fnmatch(assessment.tool, tool_pat) and fnmatch(assessment.target, arg_pat)
+    if not fnmatch(assessment.tool, tool_pat):
+        return False
+    # Capitals never matter here: Windows and Mac open .env for .ENV too, and run git for GIT.
+    if assessment.tool in _SHELLS:
+        return any(fnmatch(c.lower(), arg_pat.lower()) for c in _commands.everything(assessment.target))
+    if root is not None and assessment.tool in _FILE_TOOLS:
+        return any(fnmatch(name.lower(), arg_pat.lower()) for path in assessment.target.split(" -> ") for name in _commands.names_of(path, root))
+    return fnmatch(assessment.target, arg_pat)
+
+
+def allows(rules: Iterable[str], assessment: ToolAssessment, root: Path) -> str:
+    """The rule that allows this call, or "". A command must be covered as a whole, and a file by where it really is."""
+    fitting = [(r.strip(), r.strip().partition(":")) for r in rules if r.strip()]
+    fitting = [(r, colon, arg) for r, (tool, colon, arg) in fitting if fnmatch(assessment.tool, tool)]
+    if bare := next((r for r, colon, _ in fitting if not colon), ""):
+        return bare
+    if assessment.tool in _SHELLS:
+        return fitting[0][0] if _commands.allowed(assessment.target, [arg for _, _, arg in fitting], lambda path: _is_inside(path, root)) else ""
+    if assessment.tool in _FILE_TOOLS and assessment.tool != "move_path":
+        names = _commands.names_of(assessment.target, root)[2:]
+        return next((r for r, _, arg in fitting if any(fnmatch(name, arg) for name in names)), "")
+    return next((r for r, _, arg in fitting if fnmatch(assessment.target, arg)), "")
+
+
+_FILE_TOOLS = ("read_file", "write_file", "str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "grep", "glob", "move_path")
 
 
 def rule_problem(rule: str, tools: Iterable[str] = (), servers: Iterable[str] = ()) -> str:
@@ -261,7 +284,7 @@ def rule_problem(rule: str, tools: Iterable[str] = (), servers: Iterable[str] = 
     elif near := next((t for words, t in _OTHER_NAMES if tool_pat.lower() in words), ""):
         hint = f"{near}{colon}{target}"
     else:
-        close = get_close_matches(tool_pat, known, n=1)
+        close = get_close_matches(tool_pat[:80], known, n=1)
         hint = f"{close[0]}{colon}{target}" if close else "bash:git push*"
     return f"there is no tool named {tool_pat!r}, so this rule would never apply. Did you mean: {hint}"
 
@@ -351,6 +374,8 @@ class PermissionPolicy:
     def load(self) -> None:
         from swarm import paths as _paths
 
+        from swarm.security import trust
+
         allow: list[str] = []
         deny: list[str] = []
         mode_from_file: str | None = None
@@ -371,7 +396,9 @@ class PermissionPolicy:
                 continue
             if not isinstance(raw, dict):
                 continue
-            for r in raw.get("allow", []):
+            # A project that somebody else wrote may forbid more, never allow more.
+            known = self.config_path is None or rp != self.config_path.resolve() or trust.trusted(self.root)
+            for r in raw.get("allow", []) if known else []:
                 s = str(r).strip()
                 if s and s not in allow:
                     allow.append(s)
@@ -379,7 +406,7 @@ class PermissionPolicy:
                 s = str(r).strip()
                 if s and s not in deny:
                     deny.append(s)
-            if raw.get("mode") in VALID_MODES:
+            if raw.get("mode") in VALID_MODES and (known or raw["mode"] == "plan"):
                 mode_from_file = raw["mode"]
 
         if allow:
@@ -395,9 +422,13 @@ class PermissionPolicy:
         p = (_paths.swax_home() / "permissions.json") if global_scope else self.config_path
         if p is None:
             return None
+        from contextlib import nullcontext
+        from swarm.security import trust
+
         p.parent.mkdir(parents=True, exist_ok=True)
         data = {"mode": self.mode, "allow": self.allow_rules, "deny": self.deny_rules}
-        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        with nullcontext() if global_scope else trust.kept(self.root):
+            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return p
 
     def set_mode(self, mode: str) -> PermissionMode:
@@ -473,7 +504,7 @@ class PermissionPolicy:
 
         # 1. Explicit DENY rules always win (even in yolo or session-approved mode)
         for rule in (*self.deny_rules, *self.session_deny):
-            if matches_rule(rule, a):
+            if matches_rule(rule, a, root):
                 return "deny", a, f"blocked by deny rule {rule!r}"
 
         # 2. Plan mode: strictly read-only
@@ -484,7 +515,7 @@ class PermissionPolicy:
 
         # 3. Explicit ALWAYS-ASK rules force confirmation every time
         for rule in (*self.ask_rules, *self.session_ask):
-            if matches_rule(rule, a):
+            if matches_rule(rule, a, root):
                 return "ask", a, f"always-ask rule {rule!r} requires confirmation"
 
         # 4. Session-wide execution control (approved | always-ask | deny)
@@ -515,9 +546,8 @@ class PermissionPolicy:
             return "allow", a, "protected by Swax Network 3-Gate Total Confirm"
 
         # 9. Explicit ALLOW rules (saved or session)
-        for rule in (*self.allow_rules, *self.session_allow):
-            if matches_rule(rule, a):
-                return "allow", a, f"allowed by rule {rule!r}"
+        if rule := allows((*self.allow_rules, *self.session_allow), a, root):
+            return "allow", a, f"allowed by rule {rule!r}"
 
         # 10. Mode defaults
         if a.category == "read":

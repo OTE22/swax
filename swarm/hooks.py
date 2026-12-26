@@ -83,7 +83,8 @@ class HookManager:
         self.hooks = {e: [] for e in VALID_EVENTS}
         total = 0
         seen: set[Path] = set()
-        for cfg in self.config_paths():
+        from swarm.security import trust
+        for cfg in self.config_paths()[:None if trust.trusted(self.root) else 1]:       # the project's own: only with the user's yes
             rp = cfg.resolve()
             if rp in seen or not rp.is_file():
                 continue

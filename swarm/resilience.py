@@ -12,6 +12,7 @@ Only a request that has not started answering is sent again, so no text is shown
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import re
 import sys
@@ -62,6 +63,36 @@ def is_down(exc: BaseException) -> bool:
     return isinstance(exc, ModelHTTPError) and exc.status_code in (404, 500, 502, 503, 504, 529)
 
 
+def without_keys(exc: BaseException) -> BaseException:
+    """The same error without API keys in it: some servers repeat the key that they refuse, and errors go to screens and logs."""
+    from swarm.auth import load_auth
+    from swarm.security.guardrails import DLPScanner
+    keys = {v for k, v in os.environ.items() if re.search(r"(?i)key|token|secret|password", k) and len(v) >= 8}
+    try:
+        keys |= {str(v.get("api_key")) for v in load_auth().values() if isinstance(v, dict) and len(str(v.get("api_key") or "")) >= 8}
+    except Exception:                               # no key store here
+        pass
+
+    def clean(x: Any, depth: int = 0) -> Any:
+        if isinstance(x, str):
+            for key in keys:
+                x = x.replace(key, "[your key]")
+            return DLPScanner.redact(re.sub(r"\b(?:sk|pk|key)-[\w*.-]{6,}", "[key]", x))[0]
+        if depth < 6 and isinstance(x, dict):
+            return {k: clean(v, depth + 1) for k, v in x.items()}
+        if depth < 6 and isinstance(x, (list, tuple)):
+            return type(x)(clean(v, depth + 1) for v in x)
+        return x
+    try:
+        for name, value in list(vars(exc).items()):
+            if isinstance(value, (str, dict, list)):
+                setattr(exc, name, clean(value))
+        exc.args = clean(exc.args)
+    except (AttributeError, TypeError):
+        pass
+    return exc
+
+
 def explain(exc: BaseException) -> str:
     """One plain sentence on what to do about a model error, or "" when we know nothing better."""
     if not isinstance(exc, ModelAPIError):
@@ -88,8 +119,10 @@ def explain(exc: BaseException) -> str:
 class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
-    def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None):
+    def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
+                 own_settings: dict[str, Any] | None = None):
         super().__init__(wrapped)
+        self._for, self._own_settings = wrapped, own_settings or {}     # for this model only: a stand-in may not know them
         self._resent = 0                        # for the request being sent now
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
@@ -137,6 +170,8 @@ class PatientModel(WrapperModel):
                 wait = BUSY_WAITS[len(waits)] if len(waits) < len(BUSY_WAITS) else None
             else:
                 wait = asked + random.uniform(0.5, 2.0)         # agents that wait together don't return together
+                if len(waits) >= 3:                 # it says "in a second" again and again: believe it less each time
+                    wait = max(wait, 2.0 ** len(waits))
             if wait is not None and wait <= MAX_WAIT and sum(waits) + wait <= MAX_TOTAL_WAIT:
                 waits.append(wait)
                 self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})
@@ -151,12 +186,15 @@ class PatientModel(WrapperModel):
             return self._switch("is not available right now")
         return False
 
+    def _with_own(self, given: Any) -> Any:
+        return {**(given or {}), **self._own_settings} if self._own_settings and self.wrapped is self._for else given
+
     async def request(self, messages, model_settings, model_request_parameters):
         waits: list[float] = []
         self._resent = 0
         while True:
             try:
-                return await self.wrapped.request(messages, model_settings, model_request_parameters)
+                return await self.wrapped.request(messages, self._with_own(model_settings), model_request_parameters)
             except (ModelHTTPError, ModelConnectionError) as exc:
                 if not await self._recover(exc, waits):
                     raise
@@ -179,7 +217,7 @@ class PatientModel(WrapperModel):
         waits: list[float] = []
         self._resent = 0
         while True:
-            opened = self.wrapped.request_stream(messages, model_settings, model_request_parameters, run_context)
+            opened = self.wrapped.request_stream(messages, self._with_own(model_settings), model_request_parameters, run_context)
             try:
                 stream = await self._open(opened)
             except (ModelHTTPError, ModelConnectionError) as exc:

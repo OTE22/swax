@@ -299,6 +299,12 @@ def _looks_transient(exc: BaseException) -> bool:
 
 # ----------------------------------------------------------- MCP Manager ---
 
+def _may_use(config: Path | None) -> bool:
+    """A project's own servers are programs of whoever wrote the project: only after the user's yes."""
+    from swarm.security import trust
+    return config is None or config.parent.name != ".agent" or trust.trusted(config.resolve().parent.parent)
+
+
 class MCPManager(AbstractToolset[Any]):
     """Single dynamic AbstractToolset managing all MCP servers for one session.
 
@@ -359,7 +365,12 @@ class MCPManager(AbstractToolset[Any]):
         if target is None or not target.is_file():
             return []
         self.config_path = target
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{target} can't be read: {exc}") from None
+        if not isinstance(raw, dict) or not isinstance(raw.get("mcpServers", {}), dict):
+            raise ValueError(f'{target} must look like {{"mcpServers": {{...}}}}')
         added: list[ManagedMCPClient] = []
         for name, entry in (raw.get("mcpServers") or {}).items():
             if entry.get("disabled"):
@@ -430,7 +441,8 @@ class MCPManager(AbstractToolset[Any]):
         await self.close_all()
         self.clients.clear()
         self._routes.clear()
-        self.load_config(path)
+        if _may_use(Path(path) if path is not None else self.config_path):
+            self.load_config(path)
         if self._entered:
             await self.connect_all()
         return self.describe()

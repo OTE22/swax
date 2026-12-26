@@ -50,6 +50,9 @@ _NATIVE = {
     "together": (("TOGETHER_API_KEY",), ("openai", "OpenAIChatModel"), ("together", "TogetherProvider")),
     "fireworks": (("FIREWORKS_API_KEY",), ("openai", "OpenAIChatModel"), ("fireworks", "FireworksProvider")),
 }
+# GPT-5.4 and later: OpenAI refuses tools together with thinking over its older API
+OPENAI_URL = "https://api.openai.com"
+ONLY_RESPONSES = "openai_chat_function_tools_require_reasoning_off"
 _BY_ADDRESS = ("nvidia", "siliconflow", "lmstudio", "vllm")     # they talk like OpenAI, at the address in swarm/adapters.py
 _OWN_CLIENT = ("groq", "mistral")               # their libraries only take a client of their own kind
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
@@ -128,6 +131,9 @@ def _key(provider: str, *names: str) -> str:
     from swarm.auth import key_for
     if value := key_for(provider, *names):
         return value
+    from swarm.updater import repair_hint
+    if hint := repair_hint():                       # a saved key that can't be read looks like no key
+        raise ValueError(hint)
     raise ValueError(f"{provider} needs {' or '.join(names)} in the environment or .env, or a key given to /provider connect {provider}")
 
 
@@ -164,6 +170,9 @@ def make_model(spec: str):
         options = {"api_key": _key(provider, e.env_var, *e.alt_env_vars)}
         found = catalog.find(provider, model)
         if found is None:
+            models, why = catalog.provider_models(provider)
+            if not models and why:                  # a wrong key, no internet: not the fault of the name
+                raise ValueError(why)
             raise ValueError(f"{e.name} has no model {model!r} that swax can use, or its list could not be loaded. /list {provider} shows them.")
         api, options["base_url"] = found.api, found.base.removesuffix("/v1") if found.api == "messages" else found.base
     elif provider == "compat":
@@ -196,7 +205,10 @@ def make_model(spec: str):
             from pydantic_ai.providers.ollama import OllamaProvider as Provider
         else:
             from pydantic_ai.providers.openai import OpenAIProvider as Provider
-        return (OpenAIResponsesModel if api == "responses" else OpenAIChatModel)(model, provider=Provider(**options))
+        made = Provider(**options)
+        newer = (provider == "openai" and (options["base_url"] or OPENAI_URL).startswith(OPENAI_URL)     # another server may only know the older one
+                 and (made.model_profile(model) or {}).get(ONLY_RESPONSES))
+        return (OpenAIResponsesModel if newer or api == "responses" else OpenAIChatModel)(model, provider=made)
 
     from swarm.late_model import LateModel, openai_loaded
     return build() if client is None or openai_loaded() and provider not in _NATIVE else LateModel(model, build)

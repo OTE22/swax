@@ -21,6 +21,7 @@ def test_load_env_reads_project_env_from_the_current_folder_upward(tmp_path, mon
     (project / "src" / "deep").mkdir(parents=True)
     (project / ".env").write_text("SWAX_T_PROJECT=project\nSWAX_T_SHARED=project\n", encoding="utf-8")
     monkeypatch.setenv("SWAX_HOME", str(home))
+    monkeypatch.setenv("SWAX_TRUST", "1")                 # without a yes: tests/test_trust.py
     monkeypatch.chdir(project / "src" / "deep")
 
     paths.load_env()

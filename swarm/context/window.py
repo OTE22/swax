@@ -1,0 +1,90 @@
+"""What fills the context window, for the user: messages, tools, skills, prompt, memory, and what is still free.
+
+Counted from what the next request sends, so it is also right before the first message, after /mcp add, and when a tool is turned off.
+Tokens are characters divided by what the provider's own counts showed (`Meter`).
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from swarm.harness import Harness
+
+MOST_ITEMS = 60
+
+_MESSAGES = {"your prompts": "Your messages", "agent replies + tool calls": "Answers and tool calls", "tool results": "Tool results",
+             "trimmed stubs": "Shortened tool results", "summary": "Summary of older messages"}
+
+
+def tool_chars(tool: Any) -> int:
+    return len(tool.name) + len(tool.description or "") + len(json.dumps(tool.parameters_json_schema))
+
+
+async def _sent(h: Harness) -> tuple[dict[str, int], int]:
+    """The tools of the next request with their size, and the size of the rules that some of them bring along."""
+    from pydantic_ai import RunContext
+    from pydantic_ai.usage import RunUsage
+
+    ctx = RunContext(deps=None, model=h.model, usage=RunUsage())
+    sets = [*h.toolbox.toolsets(), h.ce.get_toolset()]
+    tools: dict[str, int] = {}
+    rules = 0
+    for toolset in filter(None, sets):
+        for name, tool in (await toolset.get_tools(ctx)).items():
+            tools[name] = tool_chars(tool.tool_def)
+        said = await toolset.get_instructions(ctx)
+        for part in said if isinstance(said, (list, tuple)) else [said]:
+            rules += len(getattr(part, "content", part) or "")
+    return tools, rules
+
+
+async def view(h: Harness) -> dict[str, Any]:
+    """{used, size, free, trim_at, summarize_at, parts: [{id, title, tokens, note, items: [{title, tokens, group}]}]}"""
+    from swarm.context import memory, skills
+
+    ce, meter = h.ce, h.ce.meter
+    tools, rules = await _sent(h)
+    prompt = ce.system_prompt()
+    remembered = [] if ce.sandboxed else memory.sections(h.workspace.root)
+    memory_chars = len(memory.load_memory_prompt(h.workspace.root)) if remembered else 0
+    listed = "Available skills:\n" + skills.skills_prompt()
+    skill_chars = len(listed) if listed in prompt else 0
+    mcp = {name: route[0] for name, route in h.toolbox.mcp._routes.items() if name in tools}
+
+    # The ring in the editor and the automatic summary use the same numbers.
+    meter.prompt_chars, meter.tool_chars = len(prompt) + rules, sum(tools.values())
+    meter.fixed_chars = meter.prompt_chars + meter.tool_chars
+
+    def tokens(chars: float) -> int:
+        return round(chars / meter.chars_per_token)
+
+    def items(sizes: list[tuple[str, int, str]]) -> list[dict[str, Any]]:
+        sizes = sorted(sizes, key=lambda x: (x[2], -x[1]))
+        out = [{"title": title, "tokens": tokens(size), **({"group": group} if group else {})} for title, size, group in sizes[:MOST_ITEMS]]
+        if rest := sizes[MOST_ITEMS:]:
+            out.append({"title": f"{len(rest)} more", "tokens": tokens(sum(size for _, size, _ in rest))})
+        return out
+
+    said = ce.breakdown(h.history)
+    messages = [{"title": title, "tokens": said[key]} for key, title in _MESSAGES.items() if said[key]]
+    project = skills.catalog().project if skill_chars else []
+    servers = [c for c in h.toolbox.mcp.clients.values() if c.connected]
+    parts = [
+        {"id": "messages", "title": "Messages", "tokens": sum(m["tokens"] for m in messages), "items": messages},
+        {"id": "tools", "title": "System tools", "tokens": tokens(sum(size for name, size in tools.items() if name not in mcp)),
+         "items": items([(name, size, "") for name, size in tools.items() if name not in mcp])},
+        {"id": "skills", "title": "Skills", "tokens": tokens(skill_chars), "note": "" if skill_chars else "None listed",
+         "items": items([(name, len(f"- {name}: {skills.catalog().skills[name].get('description', '')}"), "") for name in project])},
+        {"id": "mcp", "title": "MCP tools", "tokens": tokens(sum(tools[name] for name in mcp)),
+         "note": "" if mcp else "The connected servers have none" if servers else "No server connected",
+         "items": items([(name.removeprefix(server + "_"), tools[name], server) for name, server in mcp.items()])},
+        {"id": "prompt", "title": "System prompt", "tokens": tokens(meter.prompt_chars - memory_chars - skill_chars), "items": []},
+        # Pydantic AI leaves them out unless asked: a server writes them itself, and the model would obey them like swax's own rules.
+        {"id": "mcp_instructions", "title": "MCP server instructions", "tokens": 0, "note": "Not sent to the model, for safety", "items": []},
+        {"id": "memory", "title": "Memory files", "tokens": tokens(memory_chars),
+         "note": "" if remembered else "No SWAX.md, AGENTS.md or CLAUDE.md here", "items": items([(name, len(text), "") for name, text in remembered])},
+    ]
+    used = sum(p["tokens"] for p in parts)
+    return {"used": used, "size": ce.budget, "free": max(0, ce.budget - used), "trim_at": ce.trim_at, "summarize_at": ce.summarize_at, "parts": parts}

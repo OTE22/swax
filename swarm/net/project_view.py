@@ -14,7 +14,7 @@ from pathlib import Path
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.net.identity import sanitize_outbound
-from swarm.security.permissions import _SENSITIVE_FILE_RE
+from swarm.security.commands import is_secret
 
 MAX_FILES = 20_000
 MAX_BYTES = 1_000_000           # larger files are data, not code
@@ -37,7 +37,7 @@ class ProjectView:
     def _allowed(self, name: str) -> bool:
         parts = Path(name).parts
         low = parts[-1].lower() if parts else ""
-        if not parts or any(p in SKIP_DIRS for p in parts[:-1]) or _SENSITIVE_FILE_RE.search(name) or low.startswith(PRIVATE_NAMES):
+        if not parts or any(p in SKIP_DIRS for p in parts[:-1]) or is_secret(name) or low.startswith(PRIVATE_NAMES):
             return False
         if Path(low).suffix in DATA_ENDINGS and any(w in low for w in PRIVATE_WORDS):
             return False

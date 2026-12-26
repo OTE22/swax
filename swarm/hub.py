@@ -100,6 +100,8 @@ class Session:
             return h.stop()
         if kind == "compact":
             return await h.compact(text)
+        if kind == "context":
+            return await h.context_view()
         if kind == "clear":
             if self.busy:
                 raise SessionBusy(f"{self.name} is working; stop it before /clear")

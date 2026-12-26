@@ -151,6 +151,14 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
 
     # 3. Git repository
     rc, branch = _git(ws_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    from swarm import updater as _updater
+    missing = _updater.missing_packages()
+    checks.append({
+        "check": "Packages",
+        "status": "fail" if missing else "ok",
+        "detail": f"Missing: {', '.join(missing)}" if missing else "All that this version needs",
+        "fix": "swax --update" if missing else "",
+    })
     checks.append({
         "check": "Git workspace",
         "status": "ok" if rc == 0 else "info",

@@ -155,7 +155,7 @@ def test_typing_ends_when_the_window_or_the_field_is_another_one(app):
 
 def test_nothing_is_ever_pressed_into_a_password_field(app):
     secret = app.item("Password")
-    for mods, key in ((), "a"), (("shift",), "a"), ((), "space"), (("ctrl",), "v"), (("shift",), "insert"):
+    for mods, key in ((), "a"), (("shift",), "a"), ((), "space"), ((computer.main_key(),), "v"), (("shift",), "insert"):
         for item in (secret, None):
             app.keyboard = "Password"
             with pytest.raises(ComputerError, match="password"):
@@ -211,12 +211,18 @@ def test_the_thread_starts_again_after_a_failed_start():
 
 @pytest.fixture
 def escape(monkeypatch):
-    state = {"down": False}
-    monkeypatch.setattr(computer, "_ui", lambda: type("Ui", (), {"escape_down": staticmethod(lambda: state["down"])}))
+    state = {"down": False, "looked": 0}
 
-    def tap(pause=0.05):
-        for state["down"] in (True, False):
-            time.sleep(pause)
+    def down():
+        state["looked"] += 1
+        return state["down"]
+    monkeypatch.setattr(computer, "_ui", lambda: type("Ui", (), {"escape_down": staticmethod(down)}))
+
+    def tap():
+        for state["down"] in (True, False):                 # each until it was surely seen, however busy the computer is
+            seen, until = state["looked"], time.monotonic() + 5
+            while state["looked"] < seen + 3 and time.monotonic() < until:
+                time.sleep(0.005)
     return tap
 
 

@@ -90,8 +90,24 @@ test('a long text is cut, and says so', async () => {
 });
 test('small parts', () => {
   assert.equal(decode(Buffer.from([0xff, 0xfe, 104, 0])), 'h'); assert.equal(decode(Buffer.from([0xc3, 0x28])), null);
+  assert.equal(decode(Buffer.from([0x63, 0x2c, 0xd3, 0xc7, 0xe3, 0xd1]), 'a.csv'), 'c,سامر'); assert.equal(decode(Buffer.from('Ren\u00e9,T\u00e9l', 'latin1'), 'a.csv'), 'René,Tél');
   assert.deepEqual(describe({ name: 'added:talk-12.wav', kind: 'sound', a: 75, text: '' }, 'unmute'), { label: '$(unmute) talk-12.wav', description: 'at 1:15  ·  added by you', detail: undefined });
   assert.equal(describe({ name: 'src/a.py', kind: 'code', a: 3, text: 'def  f():\n  x' }, 'code').description, 'line 3  ·  src');
   const saved = promptBlocks('What is it?', [{ uri: 'C:\\s\\talk-12.wav', text: 'about' }]).map((b) => (b.type === 'text' ? b.text : `<file uri="${b.resource.uri}">\n${b.resource.text}\n</file>`)).join('\n\n');
   assert.deepEqual(readPrompt(saved), { text: 'What is it?', chips: [{ kind: 'sound', name: 'talk-12.wav' }] });
+});
+
+test('with masking on, a file that is added is checked first; databases and documents come in as text', async () => {
+  const t = make({ offered: true }), out = fs.mkdtempSync(path.join(os.tmpdir(), 'swax-out-')), looked = [];
+  const put = (name, dir = out) => { const at = path.join(dir, name); fs.writeFileSync(at, 'x'); return at; };
+  Object.assign(t.swax, { active: { id: 's1' }, masking: true, maskViews: true, documents: true, previewMask: async (file) => { assert.ok(fs.existsSync(file)); looked.push(path.basename(file)); return { name: path.basename(file), hidden: 2 }; } });
+  t.swax.client.request = async (method, r) => { assert.equal(method, '_swax/mask_view'); assert.equal(r.read, true); return { text: 'Table a: 1 rows' }; };
+  await t.find.attach([put('people.csv'), put('note.txt'), put('shop.DB'), put('cv.docx'), put('paper.PDF'), put('in.sqlite', t.root), put('photo.png')]);
+  await t.find.dropped('dropped.csv', new TextEncoder().encode('name'));
+  assert.deepEqual(looked, ['people.csv', 'note.txt', 'shop.DB', 'cv.docx', 'paper.PDF', 'in.sqlite', 'dropped.csv']);
+  const files = t.posted.filter((m) => m.files).map((m) => m.files[0]);
+  for (const name of ['shop.DB', 'cv.docx', 'paper.PDF']) assert.equal(files.find((f) => f.name === name).file.text, 'Table a: 1 rows');
+  assert.equal(t.posted.filter((m) => m.t === 'maskChecked').length, 7);
+  t.swax.masking = false; await t.find.attach([put('more.csv')]); assert.equal(looked.length, 7);
+  fs.rmSync(out, { recursive: true, force: true }); t.done();
 });

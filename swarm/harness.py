@@ -45,15 +45,16 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import UsageLimits
 
-from swarm import late_model, prompt_cache
+from swarm import effort, late_model, prompt_cache
 from swarm import workspace as _workspace
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
 from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
-from swarm.resilience import PatientModel
+from swarm.resilience import PatientModel, without_keys
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.masking import Mask, MaskedModel
+from swarm.tools.ask import Circles
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
@@ -76,8 +77,13 @@ def base_prompt(root) -> str:
 {facts()}
 - Read the `<live_context>` block before every step: it gives your live git branch, sandbox backend, permission mode, running background tasks, sibling agents, MCP servers, Swax Network status, context budget, stale files, active todos, and `plan.md` notes. Always trust `<live_context>` over older messages.
 
+## Do as much as the message asks for
+- A greeting, thanks, small talk or somebody saying who they are ("hi, I am ..."): answer in one or two friendly sentences and ask what they want to do. Use no tools. Don't look around the workspace, describe the project, or list what you could do.
+- A question you can answer from what you already know: just answer it, without tools.
+- Use tools only for a task or question that needs them, and only as many as it needs. Keep answers short, unless the user wants details.
+
 ## Tools & Best Practices
-- Explore first: use `list_dir`, `glob`, `grep`, and `file_info` before reading files (never use `dir`/`findstr` in bash). Read only the lines you need with `read_file(file_path, offset, limit)`.
+- When a task is about the code, explore before you change or explain anything: use `list_dir`, `glob`, `grep`, and `file_info` before reading files (never use `dir`/`findstr` in bash). Read only the lines you need with `read_file(file_path, offset, limit)`.
 - Edit safely: use `str_replace` for single surgical edits, `multi_edit` for atomic multi-hunk edits in one file, `write_file` for new files, and `move_path`/`delete_path` for workspace file operations.
 - Run commands cleanly: use `bash` for builds, git and scripts, and `powershell` for Windows itself (see "Which one" above, when it is there); use `bash_background` + `bash_status` + `bash_input` + `bash_kill` + `bash_list` for dev servers, watchers, or interactive processes (never block foreground `bash` on a long-running server, and kill background servers you started when done). Use `env_check` to inspect available binaries.
 - Test-Driven Fix Loop (`run_tests`): ALWAYS prefer `run_tests(target=..., failed_only=..., fail_fast=...)` over raw `bash("pytest")` — it auto-detects the project's `.venv` pytest (or npm/cargo/go) and returns exact `file:line` + `E` assertion diffs. When a test fails: (1) read the failing `file:line` and source code, (2) fix the root cause (NEVER weaken or delete test assertions just to make them pass), (3) re-run the failing test first (`target=...` or `failed_only=True`), then (4) run the full test suite to verify zero regressions.
@@ -137,6 +143,8 @@ class Harness:
                                      include_todos=include_todos, permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,
                                      status_provider=status_provider)
+        if (asks := self.toolbox.sources.get("ask")) is not None:
+            self.ce.circles = Circles(asks.toolset.ask_one, self.ce._emit)
         # Main defaults to 1 so /steer skips queued tools cleanly; read-only explore subagents pass 4 for parallel reads.
         # retries=3: a model may get a tool call wrong (ModelRetry) a few times in a row before it fixes it.
         self.agent = Agent(self.model, toolsets=self.toolbox.toolsets(), capabilities=[self.ce],
@@ -147,6 +155,7 @@ class Harness:
         self.last_steps: int = 0
         self.last_usage: Any = None
         self.last_hit_limit: bool = False
+        self.last_cut: bool = False                     # the last answer ended at the model's length limit, not at its end
         self.last_cancelled: bool = False
         self._child_subagents: set[Harness] = set()
         self._stand_ins = stand_ins
@@ -209,7 +218,7 @@ class Harness:
         self.last_partial_text = ""
         self.last_steps = 0
         self.last_usage = None
-        self.last_hit_limit = False
+        self.last_hit_limit = self.last_cut = False
         self.last_cancelled = False
         if self.guardrails is not None:
             self.guardrails.reset_turn()
@@ -219,9 +228,11 @@ class Harness:
             prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
-            max_out = int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS", "16384"))
+            fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
+            max_out = int(fixed or "16384")
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
-            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list)
+            thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out)
+            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
                                        model_settings={"max_tokens": max_out, **cache},
@@ -278,7 +289,7 @@ class Harness:
         except Exception as exc:                        # rate limit, network
             if run_ref is not None and step > 1:        # after the first step there is work worth keeping
                 self._keep_work(run_ref)
-            self._emit("error", {"exc": exc})
+            self._emit("error", {"exc": without_keys(exc)})
         finally:
             left = self.ce.detach()
         return output, left
@@ -301,6 +312,9 @@ class Harness:
         if calls:
             self._emit("step", {"step": step, "text": text, "calls": calls})
         else:
+            self.last_cut = response.finish_reason == "length"
+            if self.last_cut:
+                self._emit("cut", {"tokens": response.usage.output_tokens if response.usage else 0})
             self._emit("answer", {"text": text})
 
     def stop(self) -> bool:
@@ -320,6 +334,12 @@ class Harness:
             self.history = await self.ce.compact_idle(self.agent, self.history, focus,
                                                          model=MaskedModel(self.model, self.mask))
         return False
+
+    async def context_view(self) -> dict[str, Any]:
+        """What fills the context window: see swarm/context/window.py."""
+        from swarm.context import window
+        with _workspace.use(self.workspace):
+            return await window.view(self)
 
     def clear(self) -> None:
         self.history = []

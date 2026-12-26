@@ -250,7 +250,7 @@ class _Work(screens.Work):
                 up.update(dict.fromkeys(below[ref], ref))
                 level += below[ref]
         for parent, bar in bars:                            # it tells how far its neighbour can be scrolled
-            if parent in items and bar.value:
+            if parent in items and bar.value and bar.rect[3] > bar.rect[1]:      # a hidden one has no size, so nobody can tell which way it goes
                 items[parent].can |= {"scroll"}
                 others = [b for b in self._bars.get(parent, []) if b[0] != bar.element]
                 self._bars[parent] = [*others, (bar.element, bar.rect[3] - bar.rect[1] >= bar.rect[2] - bar.rect[0])]
@@ -376,7 +376,7 @@ class _Work(screens.Work):
         return "no" if plain(there) == plain(now.value) else "changed"
 
     def _scroll_part(self, part: Item, direction: str) -> str:
-        upright, on = direction in ("up", "down"), direction in ("down", "right")
+        upright, on, end = direction in ("up", "down"), direction in ("down", "right"), False
         for bar, stands in self._bars.get(part.element, []):
             if stands != upright:
                 continue
@@ -384,12 +384,13 @@ class _Work(screens.Work):
             page = 0.9 * ((part.rect[3] - part.rect[1]) if upright else (part.rect[2] - part.rect[0]))
             goal = min(most, now + page) if on else max(least, now - page)
             if abs(goal - now) < 0.5:
-                return "end"
+                end = True                                  # another bar may still go on
+                continue
             self.bus.one(bar, "org.freedesktop.DBus.Properties", "Set", "ssv", A11Y + "Value", "CurrentValue", ("d", float(goal)))
             if _value(self.bus.one(*_get(bar, "Value", "CurrentValue")), now) != now:
                 return "yes"
-        if not upright:
-            return "no"
+        if end or not upright:
+            return "end" if end else "no"
         read = next((r for r in reversed(self._seen.get(part.window.handle, ())) if any(i is part for i in r)), [])      # a page: the last line goes to its top
         at = next((n for n, i in enumerate(read) if i is part), 0)
         lines = [i for i in itertools.takewhile(lambda i: i.depth > part.depth, read[at + 1:]) if i.name and not i.offscreen

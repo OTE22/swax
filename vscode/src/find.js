@@ -9,16 +9,20 @@ const { aboutMedia, kindOf, relative } = require('./text.js');
 const PICTURES = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
 const RECORDINGS = ['wav', 'mp3', 'm4a', 'ogg', 'opus', 'flac', 'aac', 'wma', 'amr', 'mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', '3gp'];
 const KINDS = [['code', 'Code', 'code'], ['text', 'Texts', 'book'], ['chat', 'Earlier chats', 'comment-discussion'], ['image', 'Pictures', 'file-media'], ['sound', 'Sound', 'unmute'], ['video', 'Videos', 'device-camera-video']];
+const DATABASES = ['db', 'sqlite', 'sqlite3', 'db3'], OFFICE = ['docx', 'docm', 'xlsx', 'xlsm', 'pptx', 'pptm', 'pdf', 'doc', 'xls', 'ppt', 'rtf', 'odt', 'ods', 'odp'];
+const typeOf = (name) => name.split('.').pop().toLowerCase();
 const MAX_PICTURE = 8e6, MAX_TEXT = 100000;
 const WHAT = 'With it, swax finds code, chats, pictures, voice and video by what they are about. It runs only on this computer.';
 const clock = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 const mb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`);
 
-/** The text of a file, or null when it is something else. */
-function decode(bytes) {
+/** The text of a file, or null when it is something else. Excel on Windows saves CSV in the old Arabic or Western letters. */
+function decode(bytes, name = '') {
   const wide = bytes[0] === 0xff && bytes[1] === 0xfe;
   if (!wide && bytes.includes(0)) return null;
-  try { return new TextDecoder(wide ? 'utf-16le' : 'utf-8', { fatal: true }).decode(bytes); } catch { return null; }
+  try { return new TextDecoder(wide ? 'utf-16le' : 'utf-8', { fatal: true }).decode(bytes); } catch { if (wide || !/\.(csv|tsv|txt)$/i.test(name)) return null; }
+  const arabic = new TextDecoder('windows-1256').decode(bytes), count = (r) => (arabic.match(r) || []).length;
+  return count(/[\u0621-\u064a]{2,}/g) > count(/[a-z][^\x00-\x7f]|[^\x00-\x7f][a-z]/gi) ? arabic : new TextDecoder('windows-1252').decode(bytes);
 }
 
 /** One line for the list of results: {label, description, detail}. */
@@ -140,6 +144,7 @@ class Find {
       this.reading = [...this.reading, entry]; this.swax.refresh();
       try {
         this.swax.post({ t: 'insert', text: '', focus: true, add: true, ...await this.read(file, name, copy) });
+        if (this.swax.masking && this.swax.maskViews && !['image', 'sound', 'video'].includes(kindOf(name))) this.swax.post({ t: 'maskChecked', file: await this.swax.previewMask(file) });
       } catch (e) {
         vscode.window.showWarningMessage(`${name} was not added. ${e.message}`);
       } finally { this.reading = this.reading.filter((x) => x !== entry); this.swax.refresh(); }
@@ -161,9 +166,14 @@ class Find {
       return { images: [{ name, data: `data:image/${type};base64,${(await fs.readFile(file)).toString('base64')}` }] };
     }
     if (mine) return { text: `@${/\s/.test(inside) ? `"${inside}"` : inside} ` };
+    if (this.swax.documents ? [...DATABASES, ...OFFICE].includes(typeOf(name)) : this.swax.maskViews && DATABASES.includes(typeOf(name))) {
+      if (about.size > 5e7) throw new Error('Documents and databases can be up to 50 MB.');
+      const { text } = await this.swax.client.request('_swax/mask_view', { sessionId: this.swax.active.id, path: file, read: true });
+      return { files: [{ name, kind: 'code', file: { uri: copy ? name : file, text } }] };
+    }
     if (about.size > 5e6) throw new Error('Texts can be up to 5 MB.');
-    const text = decode(await fs.readFile(file));
-    if (text === null) throw new Error('swax can read texts, code, pictures, sound and video. PDF and Office files must be saved as text first.');
+    const text = decode(await fs.readFile(file), name);
+    if (text === null) throw new Error('swax can read texts, code, CSV, JSON, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, SQLite databases, pictures, sound and video.');
     const long = text.length > MAX_TEXT;
     if (this.info && this.info.on) { const kept = this.keep(file, name); if (copy) await kept; }
     return { files: [{ name, kind: 'code', file: { uri: copy ? name : file, text: long ? `${text.slice(0, MAX_TEXT)}\n[Cut here: ${text.length - MAX_TEXT} more characters. search_meaning finds the rest if the search is on.]` : text } }] };
@@ -227,4 +237,4 @@ class Find {
   }
 }
 
-module.exports = { Find, decode, describe };
+module.exports = { Find, READABLE: ['csv', 'tsv', 'json', ...DATABASES, ...OFFICE.slice(0, 7)], decode, describe };

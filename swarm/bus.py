@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-COMMANDS = {"prompt", "steer", "btw", "followup", "stop", "compact", "clear", "model", "close"}
+COMMANDS = {"prompt", "steer", "btw", "followup", "stop", "compact", "context", "clear", "model", "close"}
 
 
 @dataclass(frozen=True)

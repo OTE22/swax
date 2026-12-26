@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Client, findSwax } = require('./client.js');
 const { Commands } = require('./commands.js');
-const { Find } = require('./find.js');
+const { Find, READABLE } = require('./find.js');
 const { Providers } = require('./provider');
 const { Network } = require('./network.js');
 const { Session } = require('./session.js');
@@ -107,7 +107,7 @@ class Swax {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src ${web.cspSource}; script-src 'nonce-${nonce}'">
 <link rel="stylesheet" href="${at('app.css')}"><title>swax</title></head>
-<body><div id="app"></div><script nonce="${nonce}" src="${at('lib.js')}"></script><script nonce="${nonce}" src="${at('app.js')}"></script><script nonce="${nonce}" src="${at('net.js')}"></script></body></html>`;
+<body><div id="app"></div><script nonce="${nonce}" src="${at('lib.js')}"></script><script nonce="${nonce}" src="${at('app.js')}"></script><script nonce="${nonce}" src="${at('net.js')}"></script><script nonce="${nonce}" src="${at('mask.js')}"></script></body></html>`;
     this.views.add(entry);
     view.onDidDispose(() => this.views.delete(entry));
   }
@@ -141,11 +141,12 @@ class Swax {
       folder: this.root() ? path.basename(this.root()) : '',
       computer: { able: this.computes, on: this.computing }, find: this.find.state(), voice: this.voice.state(),
       cache: { able: this.caches, keep: this.keep() },
-      mask: { able: this.masks, on: this.masking, count: s ? s.masked : 0 },
+      contextView: this.contextView,
+      mask: { able: this.masks, view: this.maskViews, on: this.masking, count: s ? s.masked : 0 },
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
         id: s.id, title: s.title, busy: s.busy, since: s.since, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
-        model: s.model, models: s.models, usage: s.usage, cache: s.cache, changes: s.changed(),
+        model: s.model, models: s.models, usage: s.usage, cache: s.cache, effort: s.effort, changes: s.changed(),
       },
     };
   }
@@ -197,15 +198,19 @@ class Swax {
       try {
         const hello = await client.request('initialize', {
           protocolVersion: 1, clientInfo: { name: 'swax-vscode', version: this.context.extension.packageJSON.version },
-          clientCapabilities: { _meta: { swax: true } },
+          clientCapabilities: { _meta: { swax: true, swaxAsk: true } },
         });
         const caps = hello.agentCapabilities || {};
         this.old = !(caps._meta && caps._meta.swax);
         this.masks = Boolean(!this.old && caps._meta.swax.mask);
+        this.documents = Boolean(!this.old && caps._meta.swax.documents);
+        this.contextView = Boolean(!this.old && caps._meta.swax.context);
+        this.maskViews = Boolean(!this.old && caps._meta.swax.maskView);
         this.computes = Boolean(!this.old && caps._meta.swax.computer); this.computing = false;
         if (!await this.applyMask()) return;
         this.caches = Boolean(!this.old && caps._meta.swax.cache);
         await this.applyCache();
+        this.efforts = Boolean(!this.old && caps._meta.swax.effort);
         this.network.begin(Boolean(!this.old && caps._meta.swax.network)).catch((e) => this.log.appendLine(`Swax Network: ${e.message}`));
         this.find.begin(Boolean(!this.old && caps._meta.swax.find)).catch((e) => this.log.appendLine(`Search: ${e.message}`));
         this.voice.begin(Boolean(!this.old && caps._meta.swax.voice)).catch((e) => this.log.appendLine(`Voice: ${e.message}`));
@@ -250,8 +255,28 @@ class Swax {
     this.refresh();
   }
 
+  /** Asks how hard the model of this chat may be told to think, or chooses it (`level`, '' for the model's own choice). */
+  async applyEffort(s, level) {
+    if (!this.client || !this.efforts || !s || !s.id) return;
+    const model = s.model, r = await this.client.request('_swax/effort', { sessionId: s.id, ...(level !== undefined && { level }) });
+    for (const o of this.sessions.values()) if (o.model === model) o.effort = r;       // swax remembers it for the model
+    this.refresh();
+  }
+  askEffort(s) { this.applyEffort(s).catch((e) => this.log.appendLine(`Effort: ${e.message}`)); }
+
   /** The setting is what counts; changing it calls applyMask in every window. */
   async toggleMask(on = !config('maskData')) { await vscode.workspace.getConfiguration('swax').update('maskData', on, vscode.ConfigurationTarget.Global); }
+
+  /** A table as it is, and as the model would get it. Nothing is sent. */
+  async previewMask(file) {
+    const s = this.active, name = path.basename(file);
+    try { return { ...await this.client.request('_swax/mask_view', { sessionId: s.id, path: file }), name }; } catch (e) { return { name, error: e.message }; }
+  }
+  async checkMask(reply) {
+    if (!this.active || !this.active.id || !this.client) return;
+    const at = await vscode.window.showOpenDialog({ openLabel: 'Check', title: 'See what the model would get', defaultUri: vscode.Uri.file(this.root()), filters: { 'Tables, documents and texts': [...READABLE, 'txt', 'md', 'sql', 'xml', 'log'], 'All files': ['*'] } });
+    if (at && at[0]) reply({ t: 'maskFile', show: true, file: await this.previewMask(at[0].fsPath) });
+  }
 
   /** The Computer button. It is for this window and until swax ends, so nobody finds it on by surprise. */
   async toggleComputer(on = !this.computing) {
@@ -343,13 +368,13 @@ class Swax {
       else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
-      else if (p.kind === 'masked') { s.masked = p.count; this.refresh(); }
+      else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
       else if (p.kind === 'compacted') s.cache = null, s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
       else if (p.kind === 'delivered') s.add({ k: 'note', text: 'swax has read your message.' });
       else if (p.kind === 'note') s.add({ k: 'note', text: p.text });
       else if (p.kind === 'command' || p.kind === 'helper') this.commands.heard(s, p);
-      else if (p.kind === 'settings') { s.setup(p); this.refresh(); }
+      else if (p.kind === 'settings') { s.setup(p); this.refresh(); this.askEffort(s); }
       else if (p.kind === 'replay') s.replay();
       else if (p.kind === 'replayed') { s.replayed(); if (s === this.active) this.post({ t: 'log', log: s.log }); this.refresh(); }
       else if (p.kind === 'turn') { s.busy = true; s.since = Date.now(); if (!s.title) s.title = titleOf(p.text); s.add({ k: 'user', text: p.text, chips: [] }); this.refresh(); }
@@ -363,6 +388,13 @@ class Swax {
 
   asked(method, p, answer) {
     const s = this.sessions.get(p.sessionId);
+    if (method === '_swax/ask') {
+      if (!s) { answer({ answer: null }); return; }
+      s.askUser(p, answer);
+      this.refresh();
+      if (s !== this.active || !this.visible()) this.notify(s, `swax has a question: ${p.question}`);
+      return;
+    }
     if (method !== 'session/request_permission' || !s) { answer({ outcome: { outcome: 'cancelled' } }); return; }
     s.ask(p, answer);
     this.refresh();
@@ -385,7 +417,7 @@ class Swax {
     this.active = s;
     s.unread = false;
     this.post({ t: 'log', log: s.log });
-    this.refresh();
+    this.refresh(); this.askEffort(s);
   }
 
   async newChat() {
@@ -646,7 +678,7 @@ class Swax {
       case 'history': await this.history(); return;
       case 'models': reply({ t: 'models', ...(await this.client.request('_swax/models')) }); return;
       case 'files': reply({ t: 'files', typed: m.typed, names: await this.findFiles(m.typed) }); return;
-      case 'answer': if (s) { s.answer(m.key, m.option); this.refresh(); } return;
+      case 'answer': if (s) { s.answer(m.key, m.option, m.text); this.refresh(); } return;
       case 'unqueue': if (s && s.take(m.id)) this.refresh(); return;
       case 'editQueued': {
         const q = s && s.take(m.id);
@@ -657,7 +689,18 @@ class Swax {
       case 'mode': await this.setMode(m.id); return;
       case 'network': await this.network.act(m, reply); return;
       case 'mask': await this.toggleMask(m.on); return;
+      case 'context': {
+        if (!s || !s.id || !this.client || !this.contextView) return;
+        const view = await this.client.request('_swax/context', { sessionId: s.id }).catch((e) => { this.log.appendLine(`Context: ${e.message}`); return null; });
+        if (view) { s.usage.used = view.used; s.usage.size = view.size; }
+        reply({ t: 'context', chat: s.id, view }); if (view) this.refresh();
+        return;
+      }
+      case 'maskView': if (s && s.id && this.client) reply({ t: 'maskView', view: await this.client.request('_swax/mask_view', { sessionId: s.id }) }); return;
+      case 'maskFile': await this.checkMask(reply); return;
+      case 'maskWords': await vscode.commands.executeCommand('workbench.action.openSettings', 'swax.maskWords'); return;
       case 'cache': await this.setCache(m.keep); return;
+      case 'effort': await this.applyEffort(s, m.level); return;
       case 'computer': await this.toggleComputer(); return;
       case 'add': await this.find.pick(m.what); return;
       case 'voice': await this.voice.act(m.what); return;
@@ -729,11 +772,11 @@ class Swax {
     try {
       const r = await this.client.request('session/set_model', { sessionId: s.id, modelId: id });
       const now = (r._meta || {}).swax || {};
-      if (s.model !== (now.id || id)) s.cache = null;          // each model has its own
+      if (s.model !== (now.id || id)) s.cache = s.effort = null;          // each model has its own
       s.model = now.id || id;
       s.models = [{ modelId: s.model, name: now.name || id }, ...s.models.filter((x) => x.modelId !== s.model)];
       if (now.fullName) s.add({ k: 'note', text: `Model changed to ${now.fullName} (${now.provider}).` });
-      this.refresh();
+      this.refresh(); this.askEffort(s);
     } catch (e) {
       if (e.code !== NO_KEY) throw e;
       if (await vscode.window.showInformationMessage(e.message, 'Set Up API Key')) await this.providers.open();

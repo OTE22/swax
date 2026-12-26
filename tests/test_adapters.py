@@ -391,6 +391,9 @@ def test_new_providers_make_the_right_model(home, monkeypatch):
     assert str(built("nvidia:meta/x").base_url).startswith("https://integrate.api.nvidia.com/v1")
     assert str(built("vllm:mine").base_url).startswith("http://localhost:8000/v1")
     monkeypatch.setattr(catalog, "find", lambda *a, **_: None)
+    with pytest.raises(ValueError, match="no network"):                      # no list: that is the problem, not the name
+        make_model("opencode:m1")
+    monkeypatch.setattr(catalog, "provider_models", lambda *a, **_: ([Model("m2", "opencode")], ""))
     with pytest.raises(ValueError, match="has no model"):
         make_model("opencode:m1")
 
@@ -427,3 +430,15 @@ def test_no_command_is_registered_twice():
 def test_an_unknown_command_gets_a_hint(said):
     cli_app.handle_command("/provder list")
     assert "Did you mean /provider" in said[0]
+
+
+def test_a_price_for_every_request_is_not_free():
+    """google/lyria takes nothing for tokens and $0.08 for every request: it was listed among the free models."""
+    from swarm import adapters
+    make = adapters.OpenRouter.model
+    one = next(a for a in vars(adapters).values() if isinstance(a, dict) and isinstance(a.get("openrouter"), adapters.OpenRouter))["openrouter"]
+    song = make(one, {"id": "google/lyria-3", "pricing": {"prompt": "0", "completion": "0", "request": "0.08"}})
+    assert song.tier == "paid" and "0.08" in song.note
+    assert make(one, {"id": "a/b:free", "pricing": {"prompt": "0", "completion": "0"}}).tier == "free"
+    assert make(one, {"id": "a/b:free", "pricing": {"prompt": "0.000001", "completion": "0"}}).tier == "paid"       # not by its name
+    assert make(one, {"id": "a/b:free"}).tier == "free"

@@ -5,6 +5,7 @@ per-call timeouts, one-shot auto-reconnect, output normalization, permissions, a
 
 from __future__ import annotations
 
+import pytest
 import asyncio
 import io
 import json
@@ -255,3 +256,13 @@ def test_a_slow_server_gets_its_tools_later_and_leaves_nothing_behind():
             assert tb.mcp._late
         assert not tb.mcp._late and not client.connected
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("text", ["", "{", "[]", "null", '{"mcpServers": []}'])
+def test_a_damaged_list_of_servers_does_not_stop_swax(tmp_path, capsys, text):
+    from swarm.tools.toolbox import Toolbox
+    (tmp_path / "mcp.json").write_text(text, encoding="utf-8")
+    box = Toolbox(mcp_config=tmp_path / "mcp.json", load_global_mcp=False)
+    assert box.mcp.clients == {} and str(tmp_path / "mcp.json") in capsys.readouterr().err
+    with pytest.raises(ValueError, match="mcp.json"):
+        box.mcp.load_config(tmp_path / "mcp.json")

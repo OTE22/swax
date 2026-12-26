@@ -7,5 +7,7 @@
 """
 import os
 
+# Windows looks for a program in the current folder first: a project with a git.exe in it would have it run instead of Git.
+os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")           # no banner, no daily network version check
 os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")

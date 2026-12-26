@@ -122,7 +122,7 @@ def chat(pretend, tmp_path):
 def test_an_app_is_asked_for_once_and_a_risky_step_every_time(pretend, tmp_path, mode):
     c = Chat(tmp_path, mode)
     listed = c.use("look")
-    assert not c.asked and "Mail (not allowed yet" in listed and "Rana" not in listed and "bank" not in listed      # no titles of other apps
+    assert not c.asked and "Mail (you may use it" in listed and "Rana" not in listed and "bank" not in listed      # no titles of other apps
     assert "Terminal (off limits)" in listed and "New Editor (off limits)" in listed
     assert '[e3] button "Send"' in c.use("look", window="mail")
     assert [a.assessment.question for a in c.asked] == ["Let swax use Mail?"] and not c.asked[0].assessment.once
@@ -164,7 +164,8 @@ def test_an_allowed_app_does_not_open_another_one_or_another_chat(pretend, tmp_p
     assert [a.assessment.target for a in other.asked] == ["mail.exe"]
 
 
-def test_a_rule_that_comes_with_a_project_allows_nothing(pretend, tmp_path):
+def test_a_rule_that_comes_with_a_project_allows_nothing(pretend, tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_TRUST", "1")                       # not even in a folder that the user trusts
     (tmp_path / ".agent").mkdir()
     (tmp_path / ".agent" / "permissions.json").write_text(json.dumps({"mode": "yolo", "allow": ["*", "computer_*", "computer_*:mail.exe"]}), encoding="utf-8")
     c = Chat(tmp_path)

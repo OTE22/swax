@@ -63,6 +63,9 @@ def _workspace_bin_dirs(workspace_root: Path | None) -> list[Path]:
     if workspace_root is None:
         return []
     r = Path(workspace_root).resolve()
+    from swarm.security import trust
+    if not trust.trusted(r):
+        return []
     return [r / ".agent" / "bin", r / "bin", r / "tools", r]
 
 

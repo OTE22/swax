@@ -59,6 +59,8 @@ from pydantic_ai.usage import RequestUsage
 from swarm import machine, workspace
 from swarm.context import scratch, skills
 from swarm.context.todos import Todo, TodoList
+from swarm.tools import computer as _computer
+from swarm.tools.ask import FAILED, TOO_MANY, TOOL as ASK_USER, Circles
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
 LOCAL_TOOLS = {
@@ -510,6 +512,16 @@ class Inbox:
 
 # ------------------------------------------------------------- capability ---
 
+def _why(error: Any) -> str:
+    first = next((line.strip() for line in str(error).splitlines() if line.strip()), "")
+    return f"The last {TOO_MANY} steps did not work. The last answer was: “{first[:220]}”."
+
+
+def _step_name(call: Any, args: dict[str, Any]) -> str:
+    said = _computer.shown(str(call.tool_call_id)) or next((str(v) for v in args.values() if isinstance(v, str) and v.strip()), "")
+    return f"{call.tool_name.replace('_', ' ')} “{' '.join(said.split())[:160]}”" if said else call.tool_name.replace("_", " ")
+
+
 @dataclass
 class ContextEngineering(AbstractCapability[Any]):
     """Owns everything that decides what the model sees. See the module docstring for the map."""
@@ -541,6 +553,7 @@ class ContextEngineering(AbstractCapability[Any]):
     _last_tokens: int = 0
     _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
+    circles: Circles | None = None            # only where a person can be asked
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def _serial_lock(self) -> asyncio.Lock:
@@ -818,12 +831,38 @@ class ContextEngineering(AbstractCapability[Any]):
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
         """Checkpoint 2: read-only tools run in parallel; mutating/unknown tools serialize so /steer skips cleanly."""
         if call.tool_name in PARALLEL_SAFE_TOOLS:
-            return await self._execute_tool_guarded(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+            return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
         async with self._serial_lock():
-            return await self._execute_tool_guarded(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+            return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+
+    async def _out_of_circles(self, ctx, *, call, **how):
+        """The step, and the question to the user when the model seems to be stuck (tools/ask.py)."""
+        circles = self.circles
+        if circles is None or call.tool_name == ASK_USER:
+            return await self._execute_tool_guarded(ctx, call=call, **how)
+        if circles.stopped:
+            return f"[{circles.over()}]"
+        try:
+            result = await self._execute_tool_guarded(ctx, call=call, **how)
+        except Exception as exc:
+            if not circles.failed(ctx.run_step) or not (told := await circles.help(_why(exc))):
+                raise
+            return f"Error: {exc}\n{told}"
+        if not isinstance(result, str) or not result.startswith((*FAILED, "[Permission denied", SKIPPED)):
+            circles.worked(ctx.run_step)
+        elif result.startswith("[Guardrail blocked (doom_loop)"):
+            if told := await circles.help(f"I have done the same step again and again, and it does not help: {_step_name(call, how['args'])}."):
+                self.guardrails.forget_repeats()
+                return f"[Guardrail blocked (doom_loop): this step was not repeated.]\n{told}"
+        elif result.startswith(FAILED) and circles.failed(ctx.run_step):
+            told = await circles.help(_why(result))
+            return f"{result}\n{told}" if told else result
+        return result
 
     async def on_tool_validate_error(self, ctx, *, call, tool_def, args, error):
         self._tool_failed(call, args, error)
+        if self.circles is not None:
+            self.circles.failed(ctx.run_step)
         raise error
 
     def _tool_failed(self, call, args, error: Exception) -> None:
@@ -892,6 +931,8 @@ class ContextEngineering(AbstractCapability[Any]):
     def begin_turn(self) -> None:
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
         self._instructions = None
+        if self.circles is not None:
+            self.circles.new_turn()
         with self.inbox.lock:
             self.inbox.accepting = True
 
@@ -1002,10 +1043,11 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def _measure_fixed(self, ctx: RunContext[Any]) -> None:
         params = getattr(ctx, "model_request_parameters", None)
-        tool_chars = 0
-        for tool in getattr(params, "function_tools", None) or []:
-            tool_chars += len(tool.name) + len(tool.description or "") + len(json.dumps(tool.parameters_json_schema))
-        self.meter.prompt_chars = len(self.system_prompt())
+        from swarm.context.window import tool_chars as size
+
+        tool_chars = sum(size(tool) for tool in getattr(params, "function_tools", None) or [])
+        # Some tools bring rules of their own (ask_user, the computer), so the prompt is more than system_prompt().
+        self.meter.prompt_chars = sum(len(p.content) for p in getattr(params, "instruction_parts", None) or []) or len(self.system_prompt())
         self.meter.tool_chars = tool_chars
         self.meter.fixed_chars = self.meter.prompt_chars + tool_chars
 

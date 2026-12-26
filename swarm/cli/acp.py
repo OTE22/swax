@@ -15,9 +15,10 @@ drive `swax` over newline-delimited JSON-RPC 2.0 with bidirectional requests:
   agent -> client   session/update              agent_message_chunk, agent_thought_chunk, tool_call,
                                                 tool_call_update (file edits as diffs), plan, usage_update
                     session/request_permission  ask the client to approve/deny a tool call (edits as a diff)
+                    _swax/ask                   a question of the model, for clients that say _meta.swaxAsk
 
   swax's own (ACP leaves names starting with "_" to agents; the swax VS Code extension uses them):
-                    _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/cache, _swax/computer,
+                    _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/mask_view, _swax/cache, _swax/context, _swax/effort, _swax/computer,
                     _swax/net (see acp_net.py), _swax/find (search by meaning), _swax/voice (speech to text)
                     _swax/event     live command output, waiting for a model, compaction...; only sent to
                                     clients that say clientCapabilities._meta.swax
@@ -53,9 +54,11 @@ from pydantic_ai.messages import (
 from swarm import auth as _auth
 from swarm import catalog as _catalog
 from swarm import paths as _paths
+from swarm import effort as _effort
 from swarm import prompt_cache as _prompt_cache
 from swarm.costs import estimate_cost, pricing_for
 from swarm.harness import base_prompt
+from swarm.updater import repair_hint as _repair_hint
 from swarm.hub import Hub, Session
 from swarm.security import masking as _masking
 from swarm.security.permissions import PermissionDecision, PermissionPolicy, PermissionRequest
@@ -63,6 +66,7 @@ from swarm.security.sandbox import Sandbox
 from swarm.sessions import SessionStore, new_session_id, user_text
 from swarm.resilience import explain
 from swarm.tools import agents as _agents
+from swarm.tools import ask as _ask
 from swarm.tools import computer as _computer
 from swarm.tools.local import planned_edit
 from swarm.tools.mcp_client import MCPServerSpec
@@ -145,6 +149,7 @@ TOOL_KINDS: dict[str, str] = {
     "send_message": "fetch",
     "list_peers": "read",
     **dict.fromkeys(_computer.TOOLS, "other"),
+    _ask.TOOL: "other",
 }
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "llm_calls")
@@ -195,8 +200,10 @@ def replayed_diffs(cwd: Path, name: str, args: dict[str, Any]) -> list[dict[str,
 
 
 def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
+    if name == _ask.TOOL:
+        return str(args.get("question") or "A question")[:160]
     if name in _computer.TOOLS:                 # a ref such as e12 says nothing to a person
-        verb = {"look": "Look at", "type": "Type into"}.get(name[9:], name[9:].capitalize())
+        verb = {"look": "Look at", "type": "Type into", "wait": "Wait for"}.get(name[9:], name[9:].capitalize())
         return _computer.shown(call_id) or f"{verb} {args.get('window') or args.get('target') or args.get('name') or 'the open windows'}"
     if name == "bash":
         return str(args.get("command") or "bash")[:120]
@@ -375,6 +382,35 @@ class ACPPermissionPrompter:
         return PermissionDecision(action="deny", reason="denied by client")
 
 
+class ACPQuestions:
+    """ask_user: a card in our own extension; in other editors the buttons they have for permissions."""
+
+    def __init__(self, server: "ACPServer", chat_id: str):
+        self.server, self.chat_id = server, chat_id
+
+    async def __call__(self, q: _ask.Question) -> str | None:
+        server, chat = self.server, self.server.chats.get(self.chat_id)
+        if chat is None or chat.cancelled:
+            return None
+        call = {"sessionId": self.chat_id, "toolCallId": q.call_id, "question": q.text, "options": list(q.options)}
+        try:
+            if server.swax_client:
+                answer = (await server.conn.request("_swax/ask", call, timeout=PERMISSION_TIMEOUT) or {}).get("answer")
+                return str(answer) if answer else None
+            if not q.options:
+                raise _ask.NotPossible
+            answer = await server.conn.request("session/request_permission", {
+                "sessionId": self.chat_id,
+                "toolCall": {"toolCallId": q.call_id, "title": q.text, "kind": "other", "status": "pending"},
+                "options": [*({"optionId": f"answer-{n}", "name": o, "kind": "allow_once"} for n, o in enumerate(q.options)),
+                            {"optionId": "skip", "name": "Skip", "kind": "reject_once"}],
+            }, timeout=PERMISSION_TIMEOUT)
+        except ProtocolError:
+            return None
+        chosen = str(((answer or {}).get("outcome") or {}).get("optionId") or "")
+        return next((o for n, o in enumerate(q.options) if chosen == f"answer-{n}"), None)
+
+
 # ----------------------------------------------------------- ACP Chat State ---
 
 
@@ -444,6 +480,7 @@ class ACPServer:
         self.sandbox_mode = sandbox_mode
         self.permission_mode = permission_mode
         self.swax_client = False                # our own extension: it understands _swax/event
+        self.asks = False                       # and _swax/ask
 
         _paths.ensure_home_dirs()
         self.conn = ACPConnection(stdout)
@@ -595,7 +632,7 @@ class ACPServer:
         elif kind == "cache":
             self._notify_swax(chat.id, "cache", **d)
         elif kind == "masked":
-            self._notify_swax(chat.id, "masked", count=int(d.get("count") or 0))
+            self._notify_swax(chat.id, "masked", count=int(d.get("count") or 0), new=d.get("new") or {})
         elif kind == "delivered":
             if d.get("kind") == "followup":
                 chat.streamed_text_this_step = False
@@ -699,7 +736,8 @@ class ACPServer:
     # ---------------------------------------------------- JSON-RPC methods ---
 
     async def initialize(self, params: dict[str, Any]) -> dict[str, Any]:
-        self.swax_client = bool(((params.get("clientCapabilities") or {}).get("_meta") or {}).get("swax"))
+        client = (params.get("clientCapabilities") or {}).get("_meta") or {}
+        self.swax_client, self.asks = bool(client.get("swax")), bool(client.get("swaxAsk"))
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
@@ -707,7 +745,7 @@ class ACPServer:
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 "sessionCapabilities": {"systemPrompt": {}, "list": {}},
-                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "cache": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
+                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "maskView": 1, "documents": 1, "cache": 1, "context": 1, "effort": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
             },
             "agentInfo": {"name": "swax", "title": "swax", "version": package_version()},
             "authMethods": [],
@@ -727,17 +765,27 @@ class ACPServer:
         if not cwd.exists():
             raise ProtocolError(INVALID_PARAMS, f"cwd does not exist: {cwd}")
         if isinstance(self.model, str) and not _auth.has_credentials_for(self.model):
-            raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. Run `swax --setup` in a terminal to add one.")
+            raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
 
         hub_name = f"acp_{chat_id}"
         sb = Sandbox(mode=self.sandbox_mode, workspace_root=cwd)  # type: ignore[arg-type]
         perms = PermissionPolicy(mode=self.permission_mode, root=cwd)  # type: ignore[arg-type]
 
+        from swarm import paths as _paths
+        from swarm.security import trust
+        if self.swax_client:                        # VS Code starts the extension only in folders that the user trusts
+            trust.trust(cwd, once=True)
+            _paths.load_env()
+        elif not trust.trusted(cwd):
+            print(f"swax: this folder brings settings of its own ({'; '.join(trust.wants(cwd)[:3])}). They are not used. "
+                  "Start `swax` there once to allow them.", file=sys.stderr)
         tb = Toolbox(mcp_config=cwd / ".agent" / "mcp.json", enable_mcp=True)
         for spec in parse_acp_mcp_servers(mcp_entries):
             tb.mcp.register(spec, replace=True)
         if _computer.supported():               # there, but not shown to the model while the Computer button is off
             tb.add_toolset("computer", _computer.toolset(perms.may_use), list(_computer.TOOLS))
+        if self.asks or not self.swax_client:   # an older extension has no card for it
+            tb.add_toolset("ask", _ask.toolset(ACPQuestions(self, chat_id)), [_ask.TOOL])
 
         prompt_parts = [base_prompt(cwd)]
         if self.swarm:
@@ -836,7 +884,7 @@ class ACPServer:
         if gone:
             raise ProtocolError(INVALID_PARAMS, why)
         if not _auth.has_credentials_for(spec):
-            raise ProtocolError(AUTH_REQUIRED, f"No API key for {spec}. Run `swax --setup` in a terminal to add one.")
+            raise ProtocolError(AUTH_REQUIRED, f"No API key for {spec}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
         name = await asyncio.wrap_future(self.hub.send(chat.hub_name, "model", spec))
         self.model = spec
         _auth.save_default_model(spec)
@@ -932,10 +980,46 @@ class ACPServer:
                                                 "`pip install dbcloak` in its Python environment") from None
         return {"on": now.on, "words": len(now.words)}
 
+    async def mask_view(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What masking does, for the user's own screen. {}: this chat so far. {path}: a file as the model would get it.
+        {path, read: true}: a Word, Excel, PowerPoint, PDF or database file as text, to add it to a message."""
+        from swarm.security import mask_view
+        mask, path = self._chat(params).session.harness.mask, params.get("path")
+
+        def run() -> dict[str, Any]:
+            if not path:
+                return mask_view.view(mask)
+            at = Path(str(path))
+            at = at if at.is_absolute() else Path(self._chat(params).session.harness.workspace.root) / at
+            if params.get("read"):
+                from swarm.context import documents
+                return {"text": documents.text(at, 100_000)}
+            return mask_view.preview(mask if mask.on else _masking.Mask(), at)      # off: only an example
+        try:
+            return await asyncio.to_thread(run)
+        except (OSError, ValueError) as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+        except ImportError:
+            raise ProtocolError(INTERNAL_ERROR, "the dbcloak package is missing. Install swax again") from None
+
     async def cache(self, params: dict[str, Any]) -> dict[str, Any]:
         """How long providers are asked to keep the prompt: "", "5m" or "1h", for every chat from its next message on."""
         try:
             return {"keep": _prompt_cache.configure(params.get("keep"))}
+        except ValueError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
+    async def effort(self, params: dict[str, Any]) -> dict[str, Any]:
+        """How hard this chat's model may be told to think. With `level` ("" for the model's own) also chooses it, for every
+        chat with this model, from the next message on. No levels: the model has no such choice."""
+        h, level = self._chat(params).session.harness, params.get("level")
+
+        def run() -> dict[str, Any]:
+            if level is not None:
+                _effort.choose(h.model_name, _effort.understood(str(level), _effort.choices(h.model, h.model_name)))
+            return _effort.view(h.model, h.model_name)
+        try:
+            return await asyncio.to_thread(run)
         except ValueError as exc:
             raise ProtocolError(INVALID_PARAMS, str(exc)) from None
 
@@ -1075,6 +1159,10 @@ class ACPServer:
         report = h.ce.last_report or {}
         return {"used": h.ce.tokens(h.history), "size": h.ce.budget, "note": str(report.get("error") or "")}
 
+    async def context(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What fills this chat's context window, part by part: see swarm/context/window.py."""
+        return await asyncio.wrap_future(self.hub.send(self._chat(params).hub_name, "context"))
+
     async def session_load(self, params: dict[str, Any]) -> dict[str, Any]:
         """Reopen a saved ~/.swax session and replay its history as ACP session/update notifications."""
         session_id = str(params["sessionId"])
@@ -1143,6 +1231,9 @@ class ACPServer:
                         })
                     elif isinstance(part, ToolCallPart):
                         calls[part.tool_call_id] = (part.tool_name, part.args_as_dict())
+                if msg.state != "complete" or msg.finish_reason == "length":        # half an answer must not look like a whole one
+                    self._notify_swax(chat.id, "note", text="This answer is not complete: " + (
+                        "it reached the most that the model writes at once." if msg.finish_reason == "length" else "it was stopped."))
 
         if todos:
             status_map = {"pending": "pending", "in_progress": "in_progress", "done": "completed"}
@@ -1216,11 +1307,13 @@ class ACPServer:
                 stop_reason = "cancelled"
             elif h.last_hit_limit:
                 stop_reason = "max_turn_requests"
+            elif h.last_cut:
+                stop_reason = "max_tokens"
             else:
                 stop_reason = "end_turn"
 
             self._save(chat)
-            if chat.error and stop_reason == "end_turn":
+            if chat.error and stop_reason in ("end_turn", "max_tokens"):
                 raise ProtocolError(INTERNAL_ERROR, chat.error)
 
             self.conn.reply(request_id, {
@@ -1285,7 +1378,10 @@ class ACPServer:
             "_swax/delete_session": self.delete_session,
             "_swax/net": self.network,
             "_swax/mask": self.mask,
+            "_swax/mask_view": self.mask_view,
             "_swax/cache": self.cache,
+            "_swax/context": self.context,
+            "_swax/effort": self.effort,
             "_swax/computer": self.computer,
             "_swax/find": self.find,
             "_swax/voice": self.voice,
@@ -1299,7 +1395,7 @@ class ACPServer:
         if handler is None:
             self.conn.fail(request_id, METHOD_NOT_FOUND, f"method not found: {method}")
             return
-        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
+        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/effort", "_swax/mask_view", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
             task = asyncio.create_task(self._answer(handler, request_id, params), name=f"acp-side-{request_id}")
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)

@@ -39,6 +39,14 @@ test('a question is answered once, and dropped ones are cancelled', () => {
   s.answer('p1', 'yes'); s.answer('p1', 'yes'); s.dropQuestions();
   assert.deepEqual(got, [{ outcome: { outcome: 'selected', optionId: 'yes' } }, { outcome: { outcome: 'cancelled' } }]);
 });
+test('a question of the model is answered with an option, with own words, or not at all', () => {
+  const s = new Session(root, () => {}), got = [], q = { toolCallId: 'c', question: 'Which mail?', options: ['Gmail', 'Outlook'] };
+  for (let i = 0; i < 4; i++) s.askUser(q, (r) => got.push(r));
+  const [first] = s.log;
+  assert.deepEqual([first.ask, first.question, first.options], [true, 'Which mail?', [{ id: '0', name: 'Gmail' }, { id: '1', name: 'Outlook' }]]);
+  s.answer('p1', '1'); s.answer('p1', '0'); s.answer('p2', '', ' the one from work '); s.answer('p3', ''); s.dropQuestions();
+  assert.deepEqual(got, [{ answer: 'Outlook' }, { answer: 'the one from work' }, { answer: null }, { answer: null }]);
+});
 test('a question about an app keeps the words swax chose for it', () => {
   const s = new Session(root, () => {}), said = { tool: 'computer_click', question: 'Click “Send” in Mail?', note: 'swax asks before every step like this.', step: 'Click “Send” in Mail', danger: 'it can send something' };
   s.ask({ toolCall: { toolCallId: 'c', title: 'Click “Send” in Mail' }, options: [], _meta: { swax: said } }, () => {});
@@ -80,4 +88,11 @@ test('the cache time counts from when the request left', () => {
   assert.equal(s.cache.until, 1300500);
   s.cached({ read: 10, write: 0, asked: '', began: 1000.5, seconds: null });
   assert.equal(s.cache.until, 0);
+});
+
+test('the effort of another model is forgotten', () => {
+  const s = new Session('/w', () => {}), models = (id) => ({ models: { availableModels: [], currentModelId: id } });
+  s.setup(models('a')); s.effort = { levels: [], default: '', now: '' };
+  s.setup(models('a')); assert.ok(s.effort);
+  s.setup(models('b')); assert.equal(s.effort, null);
 });

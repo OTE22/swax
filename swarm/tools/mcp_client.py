@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic_ai import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
@@ -131,6 +132,13 @@ class MCPServerSpec:
     headers: dict[str, str] | None = None
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     call_timeout: float = DEFAULT_CALL_TIMEOUT
+
+    def open_secret(self) -> str:
+        """Headers (often a key) that go through a network where others can read them."""
+        host = (urlsplit(self.url).hostname or "").lower() if self.url.lower().startswith("http://") else ""
+        if not self.headers or not host or host == "localhost" or host == "::1" or host.startswith("127."):
+            return ""
+        return f"its headers go to {host} without encryption: anyone on the way can read them. Use https://"
 
     def kept_back(self) -> str:
         """For a server that did not start: the secrets in the environment that it was not given. Names only."""
@@ -287,6 +295,7 @@ class ManagedMCPClient:
             "calls": self.calls,
             "errors": self.errors,
             "error": self.last_error,
+            "warning": self.spec.open_secret(),
         }
 
 

@@ -8,14 +8,22 @@ Pure-stdlib asyncio HTTP + Server-Sent Events (SSE) server attached directly to 
   - POST /api/perm        Approve or deny a pending permission request
   - POST /api/net_decide  Approve or decline a pending Swax Network confirmation
   - POST /api/board       Add a task or post a finding to the shared Swarm Blackboard
+
+Whoever can use this page can give the agent work and approve what it does. So it opens only with the link that
+swax shows (`?key=…`, new at every start; it becomes a cookie), answers only to this computer's own names, and takes
+only JSON from its own page: other web pages and other users of this computer stay out. Scripts send `X-Swax-Key`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import re
+import secrets
 from collections import deque
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
 
 from swarm.bus import _plain
 
@@ -23,6 +31,20 @@ if TYPE_CHECKING:
     from swarm.hub import Hub
 
 DEFAULT_WEB_PORT = 8787
+MAX_HEADER_LINES = 100
+MAX_BODY_BYTES = 1024 * 1024
+MAX_CLIENTS = 100
+REQUEST_SECONDS = 10.0          # for a whole request to arrive
+_REASONS = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+            413: "Content Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error"}
+_CLOSED = (b"<!doctype html><meta charset=utf-8><title>SWAX</title><p>Open the whole link that swax shows, with its key. "
+           b"It is new at every start: <code>/web status</code> shows it again.")
+
+
+class _Refused(Exception):
+    def __init__(self, status: int, why: str):
+        super().__init__(why)
+        self.status = status
 
 
 _DASHBOARD_HTML = """<!doctype html>
@@ -31,7 +53,7 @@ _DASHBOARD_HTML = """<!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>SWAX · Mission Control</title>
-<style>
+<style nonce="@NONCE@">
   :root { --bg:#0b0f17; --card:#121826; --border:#1f2937; --fg:#e5e7eb; --muted:#94a3b8;
           --cyan:#38bdf8; --green:#22c55e; --mag:#c084fc; --yellow:#facc15; --red:#ef4444; }
   * { box-sizing:border-box; }
@@ -78,7 +100,7 @@ _DASHBOARD_HTML = """<!doctype html>
     <form class="row" id="promptForm">
       <input id="promptInput" placeholder="Send prompt to main session..." autocomplete="off" />
       <button type="submit">Send</button>
-      <button type="button" class="nobtn" onclick="sendStop()">Stop</button>
+      <button type="button" class="nobtn" id="stop">Stop</button>
     </form>
   </section>
   <section class="card">
@@ -90,9 +112,9 @@ _DASHBOARD_HTML = """<!doctype html>
     </form>
   </section>
 </main>
-<script>
+<script nonce="@NONCE@">
 const $ = id => document.getElementById(id);
-function esc(s){ return String(s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function esc(s){ return String(s||'').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
 async function post(url, body){
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
   return r.json();
@@ -114,9 +136,9 @@ function renderState(s){
       <div><span class="badge warn">PERM</span> <strong>${esc(p.tool)}</strong> ${esc(p.target)}</div>
       <div class="muted">${esc(p.reason)}</div>
       <div class="btnrow">
-        <button class="okbtn" onclick="decidePerm('${esc(p.req_id)}','allow_once')">Allow Once</button>
-        <button class="sec" onclick="decidePerm('${esc(p.req_id)}','allow_session')">Session</button>
-        <button class="nobtn" onclick="decidePerm('${esc(p.req_id)}','deny')">Deny</button>
+        <button class="okbtn" data-perm="${esc(p.req_id)}" data-do="allow_once">Allow Once</button>
+        <button class="sec" data-perm="${esc(p.req_id)}" data-do="allow_session">Session</button>
+        <button class="nobtn" data-perm="${esc(p.req_id)}" data-do="deny">Deny</button>
       </div>
     </div>`);
   const nets = (s.pending_network||[]).map(n => `
@@ -124,8 +146,8 @@ function renderState(s){
       <div><span class="badge info">NET ${esc(n.stage)}</span> <strong>${esc(n.from||n.to||'')}</strong></div>
       <div class="muted">${esc((n.question||'').slice(0,140))}</div>
       <div class="btnrow">
-        <button class="okbtn" onclick="decideNet('${esc(n.req_id)}',true)">Approve</button>
-        <button class="nobtn" onclick="decideNet('${esc(n.req_id)}',false)">Decline</button>
+        <button class="okbtn" data-net="${esc(n.req_id)}" data-do="yes">Approve</button>
+        <button class="nobtn" data-net="${esc(n.req_id)}" data-do="no">Decline</button>
       </div>
     </div>`);
   $('approvals').innerHTML = [...perms, ...nets].join('') || '<div class="muted">No pending approvals.</div>';
@@ -146,6 +168,12 @@ async function refresh(){ const r = await fetch('/api/state'); renderState(await
 async function decidePerm(id, action){ await post('/api/perm', {req_id:id, action}); refresh(); }
 async function decideNet(id, ok){ await post('/api/net_decide', {req_id:id, approved:ok, accepted:ok, action: ok?'draft':'decline'}); refresh(); }
 async function sendStop(){ await post('/api/prompt', {to:'main', kind:'stop', text:''}); }
+$('stop').addEventListener('click', sendStop);
+$('approvals').addEventListener('click', ev => {        // ids come from other people: they are data, never code
+  const b = ev.target.closest('button'); if (!b) return;
+  if (b.dataset.perm !== undefined) decidePerm(b.dataset.perm, b.dataset.do);
+  else if (b.dataset.net !== undefined) decideNet(b.dataset.net, b.dataset.do === 'yes');
+});
 $('promptForm').addEventListener('submit', async ev => {
   ev.preventDefault(); const v = $('promptInput').value.trim(); if(!v) return;
   $('promptInput').value = ''; await post('/api/prompt', {to:'main', kind:'prompt', text:v}); refresh();
@@ -185,12 +213,25 @@ class WebCockpit:
         self._server: asyncio.Server | None = None
         self._recent: deque[dict[str, Any]] = deque(maxlen=150)
         self._sse_queues: set[asyncio.Queue[str]] = set()
+        self._key = secrets.token_urlsafe(24)
+        self._clients = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub = self.hub.events.subscribe(self._on_event)
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
+
+    @property
+    def link(self) -> str:
+        """What the person opens: the address with the key."""
+        return f"{self.url}/?key={self._key}"
+
+    @staticmethod
+    def _offer(q: asyncio.Queue[str], data: str) -> None:
+        if q.full():                    # a page that doesn't keep up loses the oldest lines
+            q.get_nowait()
+        q.put_nowait(data)
 
     def _on_event(self, event) -> None:
         payload = _plain(event.to_dict())
@@ -203,7 +244,7 @@ class WebCockpit:
             return
         for q in list(self._sse_queues):
             try:
-                loop.call_soon_threadsafe(q.put_nowait, data)
+                loop.call_soon_threadsafe(self._offer, q, data)
             except Exception:
                 pass
 
@@ -267,7 +308,7 @@ class WebCockpit:
             self._unsub = None
         for q in list(self._sse_queues):
             try:
-                q.put_nowait("")
+                self._offer(q, "")
             except Exception:
                 pass
         self._sse_queues.clear()
@@ -282,41 +323,98 @@ class WebCockpit:
         status: int,
         content_type: str,
         body: bytes,
+        extra: str = "",
+        nonce: str = "",
     ) -> None:
-        reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 500: "Internal Server Error"}.get(status, "OK")
+        own = f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; " if nonce else ""
         headers = (
-            f"HTTP/1.1 {status} {reason}\r\n"
+            f"HTTP/1.1 {status} {_REASONS[status]}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"Content-Security-Policy: default-src 'none'; {own}base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            f"{extra}"
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii")
         writer.write(headers + body)
         await writer.drain()
 
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    @staticmethod
+    async def _read_request(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
+        parts = (await reader.readline()).decode("latin-1").split()
+        if len(parts) < 2:
+            raise _Refused(400, "this is not a web request")
+        headers: dict[str, str] = {}
+        for _ in range(MAX_HEADER_LINES + 1):
+            line = await reader.readline()                  # asyncio refuses lines over 64 KB
+            if line in (b"\r\n", b"\n", b""):
+                break
+            k, _, v = line.decode("latin-1").partition(":")
+            headers[k.strip().lower()] = v.strip()
+        else:
+            raise _Refused(413, "too many headers")
+        size = headers.get("content-length", "0")
+        if not re.fullmatch(r"[0-9]{1,12}", size) or "transfer-encoding" in headers:
+            raise _Refused(400, "the length of the request is missing or wrong")
+        if int(size) > MAX_BODY_BYTES:
+            raise _Refused(413, "the request is too big")
+        return parts[0].upper(), parts[1], headers, await reader.readexactly(int(size))
+
+    def _is_key(self, given: str) -> bool:
+        return hmac.compare_digest(given.encode("utf-8", "replace"), self._key.encode())
+
+    @property
+    def _cookie(self) -> str:
+        return f"swax_key_{self.port}"                      # cookies don't tell ports apart
+
+    def _check(self, method: str, headers: dict[str, str]) -> None:
+        """Raises for everybody but the person this page is for."""
+        host = headers.get("host", "")
         try:
-            req_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-            if not req_line:
-                return
-            parts = req_line.decode("utf-8", errors="replace").strip().split()
-            if len(parts) < 2:
-                return
-            method, path = parts[0].upper(), parts[1].split("?", 1)[0]
+            name = urlsplit(f"//{host}").hostname or ""
+        except ValueError:
+            name = ""
+        if name not in ("127.0.0.1", "localhost", "::1", self.host.lower()):    # a foreign name that points here
+            raise _Refused(403, "this address is not one of swax")
+        origin = headers.get("origin")
+        if origin is not None and origin != f"http://{host}":
+            raise _Refused(403, "another web page may not use swax")
+        cookies = dict(c.strip().partition("=")[::2] for c in headers.get("cookie", "").split(";"))
+        if not self._is_key(headers.get("x-swax-key") or cookies.get(self._cookie, "")):
+            raise _Refused(401, "the key is missing or old")
+        if method == "POST" and headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+            raise _Refused(415, "send JSON")
 
-            headers: dict[str, str] = {}
-            while True:
-                h_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-                if not h_line or h_line in (b"\r\n", b"\n"):
-                    break
-                k, _, v = h_line.decode("utf-8", errors="replace").partition(":")
-                headers[k.strip().lower()] = v.strip()
-
-            content_len = int(headers.get("content-length") or 0)
-            body_bytes = await reader.readexactly(content_len) if content_len > 0 else b""
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._clients += 1
+        try:
+            if self._clients > MAX_CLIENTS:
+                return
+            try:
+                method, target, headers, body_bytes = await asyncio.wait_for(self._read_request(reader), REQUEST_SECONDS)
+            except (ValueError, asyncio.IncompleteReadError) as exc:
+                raise _Refused(400, "the request is broken") from exc
+            path, _, query = target.partition("?")
+            given = parse_qs(query).get("key", [""])[0]
+            if method == "GET" and path == "/" and self._is_key(given):      # out of the address, into a cookie
+                await self._send_http(writer, 303, "text/plain", b"", extra=(
+                    f"Location: /\r\nSet-Cookie: {self._cookie}={self._key}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+                return
+            try:
+                self._check(method, headers)
+            except _Refused as exc:
+                if exc.status == 401 and method == "GET" and path == "/":
+                    await self._send_http(writer, 401, "text/html; charset=utf-8", _CLOSED)
+                    return
+                raise
 
             if method == "GET" and path == "/":
-                await self._send_http(writer, 200, "text/html; charset=utf-8", _DASHBOARD_HTML.encode("utf-8"))
+                nonce = secrets.token_urlsafe(16)
+                await self._send_http(writer, 200, "text/html; charset=utf-8",
+                                      _DASHBOARD_HTML.replace("@NONCE@", nonce).encode("utf-8"), nonce=nonce)
                 return
             if method == "GET" and path == "/api/state":
                 raw = json.dumps(_plain(self.state_snapshot()), ensure_ascii=False).encode("utf-8")
@@ -326,7 +424,8 @@ class WebCockpit:
                 writer.write(
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: text/event-stream\r\n"
-                    b"Cache-Control: no-cache\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
                     b"Connection: keep-alive\r\n\r\n"
                 )
                 await writer.drain()
@@ -348,19 +447,30 @@ class WebCockpit:
                     self._sse_queues.discard(q)
                 return
             if method == "POST" and path.startswith("/api/"):
-                payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
-                res = await self._handle_post(path, payload)
+                try:
+                    payload = json.loads(body_bytes) if body_bytes else {}
+                except ValueError as exc:
+                    raise _Refused(400, "this is not JSON") from exc
+                if not isinstance(payload, dict):
+                    raise _Refused(400, "send one JSON object")
+                try:
+                    res = await self._handle_post(path, payload)
+                except LookupError as exc:
+                    res = {"ok": False, "error": str(exc.args[0]) if exc.args else "not found"}
                 raw = json.dumps(_plain(res), ensure_ascii=False).encode("utf-8")
                 await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
                 return
             await self._send_http(writer, 404, "application/json", b'{"error":"not found"}')
+        except (asyncio.TimeoutError, ConnectionError):         # too slow, or gone
+            pass
         except Exception as exc:
+            status, why = (exc.status, str(exc)) if isinstance(exc, _Refused) else (500, "swax could not do this")
             try:
-                err = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}).encode("utf-8")
-                await self._send_http(writer, 500, "application/json", err)
+                await self._send_http(writer, status, "application/json", json.dumps({"ok": False, "error": why}).encode())
             except Exception:
                 pass
         finally:
+            self._clients -= 1
             try:
                 writer.close()
                 await writer.wait_closed()

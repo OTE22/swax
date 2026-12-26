@@ -753,7 +753,7 @@ def cmd_hooks(arg):
 
 
 def cmd_web(arg):
-    """Start or stop the Live Web Mission Control Cockpit (`http://127.0.0.1:8787`)."""
+    """Start or stop the Live Web Mission Control Cockpit (on this computer only, port 8787)."""
     words = arg.split()
     sub = words[0].lower() if words else "start"
     if sub == "stop":
@@ -761,7 +761,7 @@ def cmd_web(arg):
         return
     if sub == "status":
         wc = runner.web_cockpit
-        ui.info(f"Web Mission Control running at {wc.url}" if wc else "Web Mission Control is not running. Use `/web start`.")
+        ui.info(f"Web Mission Control running at {wc.link}" if wc else "Web Mission Control is not running. Use `/web start`.")
         return
     if sub != "start":
         ui.warn("Usage: /web [start [port] | status | stop]")
@@ -773,8 +773,8 @@ def cmd_web(arg):
             return
         port = int(words[1])
     if runner.web_cockpit:
-        ui.info(f"Web Mission Control is already running at {runner.web_cockpit.url}. "
-                "Use `/web stop` first to change the port.")
+        ui.info(f"Web Mission Control is already running at {runner.web_cockpit.link} "
+                "(use `/web stop` first to change the port).")
         return
     try:
         url = runner.start_web(port=port)
@@ -1334,7 +1334,7 @@ def cmd_net(arg):
         elif res.get("queued"):
             ui.ok(f"{rest[0]} is offline. The note waits on the relay for up to 24 hours.")
         else:
-            ui.warn(f"{rest[0]} is offline and their inbox is full. The note was not sent.")
+            ui.warn(f"The note was not sent to {rest[0]}: {res.get('reason') or 'their inbox is full'}.")
         return
 
     if sub == "discover":

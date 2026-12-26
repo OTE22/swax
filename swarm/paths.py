@@ -87,6 +87,18 @@ def ensure_home_dirs() -> Path:
     return home
 
 
+def write_private(path: Path, text: str) -> None:
+    """Whole or not at all, and at no moment readable for other users of this computer."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{os.urandom(4).hex()}.tmp")
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def global_skill_dirs() -> list[Path]:
     """Ordered list of global PC skill directories (first wins on duplicate skill names)."""
     sh = swax_home()

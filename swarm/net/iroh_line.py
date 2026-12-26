@@ -111,6 +111,7 @@ class Door:
         self._code = ""
         self._endpoint: Any = None
         self._tasks: set[asyncio.Task] = set()
+        self._strangers: dict[asyncio.Task, None] = {}      # callers who haven't shown the code yet, oldest first
 
     @property
     def online(self) -> bool:
@@ -164,9 +165,12 @@ class Door:
                 failed = 0
                 self._calm_down(None)
                 self._now(failing=False)
-                if len(self._tasks) > MAX_CALLERS:
+                if len(self._tasks) > MAX_CALLERS and not self._strangers:
                     await incoming.refuse()
                 else:
+                    if len(self._tasks) > MAX_CALLERS:      # who only holds the line makes room for the next
+                        (silent := next(iter(self._strangers))).cancel()
+                        del self._strangers[silent]
                     self._spawn(self._let_in(incoming))
             except Exception:                               # one bad call must not close the door for everybody
                 failed += 1
@@ -183,6 +187,8 @@ class Door:
 
     async def _let_in(self, incoming: Any) -> None:
         connection = writer = None
+        me = asyncio.current_task()
+        self._strangers[me] = None
         try:
             async with asyncio.timeout(CODE_SECONDS):
                 connection = await (await incoming.accept()).connect()
@@ -194,12 +200,14 @@ class Door:
                     await out.finish()
                     await asyncio.wait_for(connection.closed(), 3)
                     return
+                self._strangers.pop(me, None)
                 reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
                 await out.write_all(OPEN)
             await _first(_from_iroh(inn, writer), _to_iroh(reader, out))
         except Exception:                                   # a caller that breaks off is no news
             pass
         finally:
+            self._strangers.pop(me, None)
             if writer is not None:
                 writer.close()
             if connection is not None:

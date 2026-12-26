@@ -58,6 +58,15 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-040 | P4 | A new code for a network that isn't open gave a broken address; the voice setup did not check `onnxruntime`; `pytest -v` stopped in `test_stream_ui.py` | corrected |
 | B-041 | P3 | Computer control, Linux: a window whose program answered late once was called closed, and its refs were forgotten | swax asks again before it believes that |
 | B-042 | P3 | iroh: after one error, or a start without internet, the Network page could go on saying that friends can't come in although they could | it follows what is true, at once |
+| B-043 | P1 | `swax --web`: any web page open in the browser could give the agent work, and other users of the PC could read and approve everything | opens only with the link swax shows, whose key is new at every start; only its own page, only JSON |
+| B-044 | P1 | `swax --web` with the network on: a stranger's question with a prepared id ran code in the page, without a click | ids are data there, and swax takes only plain ids |
+| B-045 | P3 | `swax --web`: requests without an end stayed open or filled the memory | limits for size, number and time |
+| B-046 | P2 | Relay: notes of up to 2 MB were kept for addresses that don't exist, without a limit for all together; notes for people who never came back filled the places for good | 256 KB for one, 4 MB for a sender, 64 MB for all; old ones are cleared |
+| B-047 | P2 | "Friends of friends": a stranger could claim an absent person as a common friend and be let through | the common friend must be online and know both |
+| B-048 | P3 | `allow_domains`, `deny_domains` and `ssrf_block_private_ips` did not count for redirects, nor for names that point to a private address; the README said private addresses are blocked, which is an option | they count for every step and for the address really reached; README corrected |
+| B-049 | P4 | Relay: no limit for connections, floods and friend lists; open checks stayed for good and an id could be taken over; web pages could connect | limits; web pages are refused |
+| B-050 | P4 | A relay could show the same signed question twice, or an old note after a restart; a loan answer with impossible numbers was taken or got lost silently; silent callers held the iroh door for 10 s | refused, told, and make room |
+| B-051 | P4 | Linux, macOS: key files were readable for others for a moment when the folder was not private | private from the start |
 
 ## Known and not fixed
 

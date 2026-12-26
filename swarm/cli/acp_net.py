@@ -463,7 +463,7 @@ class NetDesk:
                 entry["sent"] = "yes" if res.get("delivered") else "waiting" if res.get("queued") else "no"
                 entry["removed"] = res.get("redactions") or []
                 if entry["sent"] == "no":
-                    entry["why"] = "too many messages already wait for them"
+                    entry["why"] = res.get("reason") or "too many messages already wait for them"
             except Exception as exc:
                 entry.update(sent="no", why=_why(exc))
             self.changed()

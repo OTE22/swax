@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 import uuid
 from collections import deque
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 from pydantic_ai.framing import neutralize_tags
 from pydantic_ai.toolsets import FunctionToolset
 
+from swarm import paths as _paths
 from swarm.net.identity import (
     default_shared_skills_dir,
     Identity,
@@ -66,6 +68,8 @@ if TYPE_CHECKING:
 
 DEFAULT_RELAY_URL = "ws://127.0.0.1:8765"
 VALID_STATUSES = ("online", "idle-only", "dnd")
+ASK_MAX_AGE = 3600.0        # the clocks of two PCs may differ a little
+REQUEST_ID = re.compile(r"[\w.:-]{1,64}", re.ASCII)
 PING_INTERVAL = 25.0        # routers and proxies drop connections that stay quiet for a minute or so
 PONG_TIMEOUT = 60.0         # no traffic for this long means the line is dead, even if TCP hasn't noticed
 RECONNECT_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
@@ -402,6 +406,13 @@ class QueueConfirmHandler:
 
 # --------------------------------------------------------------- SwaxNode ---
 
+def _seen_before(path: Path) -> list[str]:
+    try:
+        return [str(x) for x in json.loads(path.read_text(encoding="utf-8"))]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
 class SwaxNode:
     """Connects a local Hub to a Swax Network Relay."""
 
@@ -428,6 +439,7 @@ class SwaxNode:
         self.replay = ReplayGuard()
         self._inbox_replay = ReplayGuard(INBOX_TTL_SECONDS + 3600)      # queued requests may be a day old
         self.audit = AuditLog(audit_path)
+        self._seen_file = self.friends.path.with_name(f"{self.friends.path.stem}-notes-seen.json")
         self.loans = LoanBook(self, loans_path)
 
         self._ws: WebSocket | None = None
@@ -446,7 +458,8 @@ class SwaxNode:
         self._inbound_tasks: dict[str, asyncio.Task] = {}
         self.peers_online: int = 0
         self.inbox_count: int = 0
-        self._notes_seen: deque[str] = deque(maxlen=500)    # the relay may send a note twice, never lose it
+        self._notes_seen: deque[str] = deque(_seen_before(self._seen_file), maxlen=500)     # the relay may send a note twice, never lose it
+        self._asks_seen: deque[str] = deque(maxlen=2000)
 
     def _infer_model_family(self) -> str:
         sess = self.hub.sessions.get("main") or next(iter(self.hub.sessions.values()), None)
@@ -770,7 +783,7 @@ class SwaxNode:
             itype = item.get("type")
             if itype == "incoming_greet":
                 sender = str(item.get("from", ""))
-                if self.friends.is_blocked(sender):
+                if self.friends.is_blocked(sender) or not REQUEST_ID.fullmatch(str(item.get("req_id", ""))):
                     continue
                 processed.append({
                     "kind": "greet",
@@ -809,9 +822,14 @@ class SwaxNode:
                 env, expected_aad=f"offline:{sender}:{self.identity.address}")
         except Exception:
             return None
-        if item["sig"] in self._notes_seen:
+        mark = sha256_hex(item["sig"])
+        if mark in self._notes_seen:
             return None
-        self._notes_seen.append(item["sig"])
+        self._notes_seen.append(mark)
+        try:                            # so that a note shown today isn't new again after a restart
+            _paths.write_private(self._seen_file, json.dumps(list(self._notes_seen)))
+        except OSError:
+            pass
         return {"kind": "note", "from": sender, "body": {**opened, "text": clean_remote(opened.get("text"))}}
 
     async def send_direct(self, to: str, payload: dict) -> None:
@@ -888,7 +906,7 @@ class SwaxNode:
         if problem := self._key_problem(peer, prefix=""):
             return {"peer": target_addr, "ok": False, "error": problem}
         aad = f"ask:{req_id}:{self.identity.address}:{target_addr}"
-        envelope = self.identity.seal_for(peer["x25519_pub"], {"question": question, "tags": tags}, aad=aad)
+        envelope = self.identity.seal_for(peer["x25519_pub"], {"question": question, "tags": tags, "ts": time.time()}, aad=aad)
         sig = self.identity.sign_obj({"req_id": req_id, "to": target_addr, "envelope": envelope})
 
         fut = asyncio.get_running_loop().create_future()
@@ -1184,7 +1202,7 @@ class SwaxNode:
         if direct and peer_info is not None:
             aad = f"ask:{req_id}:{self.identity.address}:{to}"
             envelope = self.identity.seal_for(
-                peer_info["x25519_pub"], {"question": final_question, "tags": final_tags}, aad=aad)
+                peer_info["x25519_pub"], {"question": final_question, "tags": final_tags, "ts": time.time()}, aad=aad)
             packet["envelope"] = envelope
             packet["sig"] = self.identity.sign_obj({"req_id": req_id, "to": to, "envelope": envelope})
         else:
@@ -1326,8 +1344,13 @@ class SwaxNode:
                     envelope, expected_aad=f"ask:{req_id}:{sender}:{self.identity.address}")
                 question = clean_remote(opened.get("question")).strip()
                 tags = list(opened.get("tags") or tags)
+                asked_at = opened.get("ts")             # an older swax doesn't say
+                old = asked_at is not None and not abs(time.time() - float(asked_at)) < ASK_MAX_AGE
             except Exception:
                 await self._send_decline(req_id, "decrypt_failed")
+                return
+            if old:
+                await self._send_decline(req_id, "too old, or a clock is wrong")
                 return
             encrypted = True
         else:
@@ -1339,6 +1362,10 @@ class SwaxNode:
                 return
             encrypted = False
 
+        if sig in self._asks_seen:              # a relay that sends the same signed question again
+            await self._send_decline(req_id, "repeated")
+            return
+        self._asks_seen.append(sig)
         question = clean_remote(question)
         tags = [clean_remote(t) for t in tags]
         if not question:
@@ -1736,6 +1763,8 @@ class SwaxNode:
                     fut = self._verify_waiters[req_id]
                     if not fut.done():
                         fut.set_result(msg)
+                elif mtype in ("incoming_ask", "incoming_greet", "incoming_verify") and not REQUEST_ID.fullmatch(req_id):
+                    continue                        # somebody else chose it, and it is shown and used as a name here
                 elif mtype == "incoming_ask" and req_id:
                     task = asyncio.create_task(self._handle_incoming_ask(msg), name=f"net-in-{req_id}")
                     self._inbound_tasks[req_id] = task

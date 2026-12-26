@@ -428,16 +428,16 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "usage": "/web [start [port] | status | stop]",
         "options": [
             ("start [port]", "Start the local web dashboard (default port 8787)."),
-            ("status", "Show whether Web Mission Control is running and its URL."),
+            ("status", "Show whether Web Mission Control is running and the link to open."),
             ("stop", "Shut down the local web dashboard server."),
         ],
         "examples": [
-            ("/web start", "Launch Mission Control at `http://127.0.0.1:8787`."),
+            ("/web start", "Launch Mission Control on port 8787 and show the link to open."),
             ("/web start 9090", "Launch Mission Control on port 9090."),
             ("/web status", "Check the active dashboard URL."),
             ("/web stop", "Stop the web server."),
         ],
-        "tips": "You can also start it at launch with `swax --web [--web-port 8787]`.",
+        "tips": "You can also start it at launch with `swax --web [--web-port 8787]`. Open the whole link: its key is new at every start, and keep it to yourself, because the page can give the agent work.",
     },
     "/spawn": {
         "summary": "Manually start a persistent helper agent in this Hub so it can work in parallel alongside `main`.",

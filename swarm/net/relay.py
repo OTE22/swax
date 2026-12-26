@@ -15,13 +15,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 
 from swarm.net.identity import (
+    FINGERPRINT_HEX,
     fingerprint_from_pub,
     hello_bytes,
     normalize_handle,
@@ -39,6 +41,13 @@ INBOX_TTL_SECONDS = 86_400.0    # 24h store-and-forward TTL for E2EE offline mes
 MAX_INBOX_PER_PEER = 50
 MAX_INBOX_PER_SENDER = 10       # so one stranger can't fill somebody's inbox
 MAX_INBOXES = 10_000
+MAX_NOTE_BYTES = 256 * 1024
+MAX_WAITING_BYTES = 64 * 1024 * 1024        # all notes that wait here, in memory
+MAX_WAITING_PER_SENDER = 4 * 1024 * 1024
+MAX_FRIENDS = 5_000
+VERIFY_SECONDS = 1800.0         # a person may have to say yes first
+FLOOD = 20                      # so many times the rate limit is no person and no swax: hang up
+ADDRESS = re.compile(rf"@[a-z0-9_-]{{2,24}}#[0-9a-f]{{{FINGERPRINT_HEX}}}")
 IDLE_TIMEOUT = 90.0             # nodes ping every 25s; a silent one is gone
 SEND_TIMEOUT = 10.0
 MAX_BACKLOG = 8 * 1024 * 1024    # for one peer that doesn't read; then it is dropped
@@ -65,6 +74,8 @@ class _Peer:
     approved_count: int = 0
     active_claims: int = 0
     rate_times: deque[float] = field(default_factory=deque)
+    frames: int = 0                     # in the minute that began at `minute`, pings too
+    minute: float = 0.0
 
     def public_info(self) -> dict:
         return {
@@ -102,9 +113,11 @@ class Relay:
         self.rate_limit = rate_limit
         self.peers: dict[str, _Peer] = {}
         self.pending: dict[str, _PendingAsk] = {}
-        self.pending_verifies: dict[str, tuple[str, str]] = {}   # req_id -> (requester_addr, verifier_addr)
+        self.pending_verifies: dict[str, tuple[str, str, float]] = {}   # req_id -> (requester, verifier, time)
         self.pending_greets: dict[str, tuple[str, str, float]] = {}   # req_id -> (sender, target, time)
         self.offline_inbox: dict[str, list[dict]] = {}           # recipient_addr -> opaque E2EE/signed items
+        self._waiting_bytes: Counter[str] = Counter()            # sender -> how much of theirs waits
+        self._swept = 0.0
         self._deliveries: set[asyncio.Task] = set()
         self._server: WSServer | None = None
 
@@ -165,10 +178,17 @@ class Relay:
 
     async def _deliver_note(self, sender: _Peer, to: str, packet: dict, req_id: object) -> None:
         online = self.peers.get(to)
-        delivered = online is not None and await self._send_confirmed(online, packet)
-        queued = not delivered and self._enqueue_offline(to, packet)
-        await self._send_safe(sender, {"type": "offline_send_ack", "req_id": req_id,
-                                       "delivered": delivered, "queued": queued})
+        reason = ""
+        if not ADDRESS.fullmatch(to):
+            reason = "that is not a full address"
+        elif _size(packet) > MAX_NOTE_BYTES:
+            reason = f"the message is too long (at most {MAX_NOTE_BYTES // 1024} KB)"
+        elif online is not None and sender.address not in online.friends:       # their swax would not show it either
+            reason = "you are not in their friends list"
+        delivered = not reason and online is not None and await self._send_confirmed(online, packet)
+        queued = not reason and not delivered and self._enqueue_offline(to, packet)
+        await self._send_safe(sender, {"type": "offline_send_ack", "req_id": req_id, "delivered": delivered, "queued": queued,
+                                       "reason": reason or ("" if delivered or queued else "too many messages already wait")})
 
     async def _deliver_inbox(self, peer: _Peer, req_id: object) -> None:
         waiting = list(self._prune_inbox(peer.address))
@@ -178,13 +198,10 @@ class Relay:
             if items and size > MAX_INBOX_REPLY:
                 break
             items.append(waiting.pop(0))
-        if waiting:
-            self.offline_inbox[peer.address] = waiting
-        else:
-            self.offline_inbox.pop(peer.address, None)
+        self._set_inbox(peer.address, waiting)
         reply = {"type": "inbox_items", "req_id": req_id, "items": items, "more": bool(waiting)}
         if not await self._send_confirmed(peer, reply) and items and size <= MAX_INBOX_REPLY:
-            self.offline_inbox[peer.address] = items + self.offline_inbox.get(peer.address, [])
+            self._set_inbox(peer.address, items + self.offline_inbox.get(peer.address, []))
 
     async def _handle_ws(self, ws: WebSocket) -> None:
         nonce = os.urandom(24).hex()
@@ -224,7 +241,7 @@ class Relay:
         if visibility not in VALID_VISIBILITIES:
             visibility = "private"
         model_family = str(hello.get("model_family", ""))[:48]
-        friends = {str(a).strip() for a in (hello.get("friends") or []) if str(a).strip()}
+        friends = _friends(hello.get("friends"))
         bio = str(hello.get("bio", ""))[:160]
 
         old = self.peers.get(address)
@@ -245,6 +262,9 @@ class Relay:
         try:
             while True:
                 msg = await asyncio.wait_for(ws.recv_json(), IDLE_TIMEOUT)
+                if self._is_flood(peer):
+                    ws.abort()
+                    break
                 await self._dispatch(peer, msg)
         except asyncio.TimeoutError:
             ws.abort()
@@ -256,6 +276,14 @@ class Relay:
     async def _disconnect(self, peer: _Peer) -> None:
         if self.peers.get(peer.address) is peer:
             self.peers.pop(peer.address, None)
+        for req_id, (asker, verifier, _) in list(self.pending_verifies.items()):
+            if peer.address == asker:
+                self.pending_verifies.pop(req_id, None)
+            elif peer.address == verifier:
+                self.pending_verifies.pop(req_id, None)
+                if other := self.peers.get(asker):
+                    await self._send_safe(other, {"type": "verify_result", "req_id": req_id, "ok": False,
+                                                  "status": "unavailable", "reason": f"{verifier} left"})
         # Auto-decline any pending asks offered to or claimed by this disconnected peer
         for req_id, ask in list(self.pending.items()):
             if ask.asker == peer.address:
@@ -292,9 +320,17 @@ class Relay:
         if viewer.address in target.friends:
             return True
         if target.visibility == "friends-of-friends":
-            return any(m not in self.peers or viewer.address in self.peers[m].friends
+            # The common friend must confirm it too. While they are away nobody can, and a claim is not enough.
+            return any(m in self.peers and viewer.address in self.peers[m].friends
                        for m in viewer.friends & target.friends)
         return False
+
+    def _is_flood(self, peer: _Peer) -> bool:
+        now = time.monotonic()
+        if now - peer.minute > RATE_LIMIT_WINDOW:
+            peer.minute, peer.frames = now, 0
+        peer.frames += 1
+        return peer.frames > FLOOD * max(self.rate_limit, 1)
 
     def _check_rate_limit(self, peer: _Peer) -> bool:
         now = time.time()
@@ -310,20 +346,40 @@ class Relay:
         items = self.offline_inbox.get(address) or []
         now = time.time()
         fresh = [it for it in items if now - float(it.get("queued_at", now)) <= INBOX_TTL_SECONDS]
-        if fresh:
-            self.offline_inbox[address] = fresh[-MAX_INBOX_PER_PEER:]
+        self._set_inbox(address, fresh[-MAX_INBOX_PER_PEER:])
+        return self.offline_inbox.get(address, [])
+
+    def _set_inbox(self, address: str, items: list[dict]) -> None:
+        """The only place that changes an inbox, so that the sizes stay right."""
+        for sign, some in ((-1, self.offline_inbox.get(address, [])), (1, items)):
+            for it in some:
+                self._waiting_bytes[str(it.get("from"))] += sign * it["size"]
+        for it in self.offline_inbox.get(address, []):
+            if self._waiting_bytes[str(it.get("from"))] <= 0:
+                del self._waiting_bytes[str(it.get("from"))]
+        if items:
+            self.offline_inbox[address] = items
         else:
             self.offline_inbox.pop(address, None)
-        return self.offline_inbox.get(address, [])
+
+    def _full(self, address: str, size: int) -> bool:
+        return (address not in self.offline_inbox and len(self.offline_inbox) >= MAX_INBOXES
+                or self._waiting_bytes.total() + size > MAX_WAITING_BYTES)
 
     def _enqueue_offline(self, recipient: str, packet: dict) -> bool:
         items = self._prune_inbox(recipient)
-        if len(items) >= MAX_INBOX_PER_PEER or (not items and len(self.offline_inbox) >= MAX_INBOXES):
+        size = _size(packet)
+        if self._full(recipient, size) and time.monotonic() - self._swept > 60:
+            self._swept = time.monotonic()
+            for address in list(self.offline_inbox):        # what waits for people who never came back
+                self._prune_inbox(address)
+        if len(items) >= MAX_INBOX_PER_PEER or size > MAX_NOTE_BYTES or self._full(recipient, size):
+            return False
+        if self._waiting_bytes[str(packet.get("from"))] + size > MAX_WAITING_PER_SENDER:
             return False
         if sum(it.get("from") == packet.get("from") for it in items) >= MAX_INBOX_PER_SENDER:
             return False
-        entry = {**packet, "queued_at": time.time()}
-        self.offline_inbox.setdefault(recipient, []).append(entry)
+        self._set_inbox(recipient, [*items, {**packet, "queued_at": time.time(), "size": size}])
         return True
 
     def _match_topic_peers(self, asker_addr: str, tags: list[str]) -> list[_Peer]:
@@ -396,7 +452,7 @@ class Relay:
             if "model_family" in msg:
                 peer.model_family = str(msg["model_family"])[:48]
             if "friends" in msg and isinstance(msg["friends"], list):
-                peer.friends = {str(a).strip() for a in msg["friends"] if str(a).strip()}
+                peer.friends = _friends(msg["friends"])
             await self._send_safe(peer, {"type": "status_ack", "req_id": msg.get("req_id"),
                                          "peer": peer.public_info()})
             return
@@ -481,7 +537,7 @@ class Relay:
             self.pending_greets[req_id] = (sender.address, target.address if target else to, now)
         if target is None:
             # If full address @handle#fp was given, queue it in their offline inbox!
-            if "#" in to and to.startswith("@"):
+            if ADDRESS.fullmatch(to):
                 queued = self._enqueue_offline(to, packet)
                 await self._send_safe(sender, {"type": "greet_result", "req_id": req_id,
                                                "ok": queued, "status": "queued_offline" if queued else "inbox_full",
@@ -545,7 +601,13 @@ class Relay:
             await self._send_safe(requester, {"type": "verify_result", "req_id": req_id,
                                               "ok": False, "status": "bad_request", "reason": "cannot self-verify"})
             return
-        self.pending_verifies[req_id] = (requester.address, target.address)
+        now = time.monotonic()
+        self.pending_verifies = {k: v for k, v in self.pending_verifies.items() if now - v[2] < VERIFY_SECONDS}
+        if not req_id or req_id in self.pending_verifies:
+            await self._send_safe(requester, {"type": "verify_result", "req_id": req_id, "ok": False,
+                                              "status": "bad_request", "reason": "request id already in use"})
+            return
+        self.pending_verifies[req_id] = (requester.address, target.address, now)
         await self._send_safe(target, {
             "type": "incoming_verify",
             "req_id": req_id,
@@ -729,6 +791,14 @@ class Relay:
                 if ask.claimed_by == addr:
                     other.active_claims = max(0, other.active_claims - 1)
                 await self._send_safe(other, {"type": "withdraw", "req_id": req_id, "reason": "asker_cancelled"})
+
+
+def _size(packet: dict) -> int:
+    return len(json.dumps(packet, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def _friends(raw: object) -> set[str]:
+    return {a.strip() for a in (raw if isinstance(raw, list) else [])[:MAX_FRIENDS] if isinstance(a, str) and a.strip()}
 
 
 def lan_addresses() -> list[str]:

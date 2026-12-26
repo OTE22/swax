@@ -16,7 +16,6 @@ from __future__ import annotations
 import getpass
 import json
 import os
-import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -172,15 +171,14 @@ def config_path() -> Path:
 
 
 def _write_json_secure(path: Path, data: dict[str, Any], *, secret: bool = False) -> None:
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    if secret:
+        _paths.write_private(path, text)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
-    if secret and os.name != "nt":
-        try:
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
 
 
 _read: dict[str, tuple[Any, dict[str, dict[str, str]]]] = {}     # file -> its state, what it said (with the keys)

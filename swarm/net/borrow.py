@@ -377,8 +377,13 @@ class LoanBook:
             self._event("net_loan_answer", ok=False, peer=peer, reason=clean_remote(msg.get("reason") or "declined")[:200])
             return
         now = time.time()
-        loan = Loan(loan_id, peer, "borrowed", int(msg["tokens"]), int(msg["calls"]),
-                    now + min(float(msg["seconds"]), LOAN_SECONDS), now, model=clean_remote(msg.get("model"))[:80])
+        tokens, calls, seconds = msg.get("tokens"), msg.get("calls"), msg.get("seconds")
+        if not (type(tokens) is int and 0 < tokens <= MAX_TOKENS and type(calls) is int and 0 < calls <= MAX_TOKENS
+                and type(seconds) in (int, float) and seconds > 0):         # not true for NaN either
+            self._event("net_loan_answer", ok=False, peer=peer, reason="their answer can't be read")
+            return
+        loan = Loan(loan_id, peer, "borrowed", tokens, calls,
+                    now + min(float(seconds), LOAN_SECONDS), now, model=clean_remote(msg.get("model"))[:80])
         self.loans[loan_id] = loan
         self.save()
         self._event("net_loan_answer", ok=True, peer=peer, loan_id=loan_id, tokens=loan.granted, calls=loan.calls,
@@ -476,8 +481,9 @@ class LoanBook:
             if task and (loan := self.loans.get(task.get_name().removeprefix("loan-"))) and loan.peer == peer:
                 task.cancel()
         elif op == "call_result":
-            _, fut = self._waiting.get(str(msg.get("call_id", "")), ("", None))
-            if fut and not fut.done():
+            loan_id, fut = self._waiting.get(str(msg.get("call_id", "")), ("", None))
+            loan = self.loans.get(loan_id)
+            if fut and not fut.done() and loan and loan.peer == peer:       # only the lender may answer
                 fut.set_result(msg)
 
     def connection_lost(self) -> None:

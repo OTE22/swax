@@ -11,7 +11,7 @@ swax --update                                           # self-update swax to th
 swax --bench                                            # run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads)
 swax ultra                                              # nemotron-3-ultra
 swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
-swax --web                                              # launch Live Web Mission Control at http://127.0.0.1:8787
+swax --web                                              # launch Live Web Mission Control and show its link
 swax --continue                                         # (-c) resume latest saved session for this folder
 swax --resume <id>                                      # (-r) resume a saved session by index (1, 2...), ID, or title
 swax --session <name>                                   # resume a named session if it exists, or start a new one with that ID
@@ -245,7 +245,7 @@ tests/                         25 offline test suites (198 tests)
 
 ### 3. Built-in Web Search & Fetch (`web_search`, `web_fetch`)
 - Zero-config `web_search` uses DuckDuckGo HTML out of the box and automatically upgrades to **Tavily**, **Brave**, or **Exa** when their API key is set in `.env`.
-- `web_fetch` strips HTML/scripts/styles to clean text, enforces `SSRFGuard` (blocks loopback, RFC-1918 private networks, and cloud metadata IPs), and routes output through indirect prompt-injection quarantine.
+- `web_fetch` strips HTML/scripts/styles to clean text, enforces `SSRFGuard` (blocks cloud metadata and link-local addresses, also behind a name or a redirect; your own `localhost` stays reachable), and routes output through indirect prompt-injection quarantine.
 
 ### Search by Meaning (`/find`, `search_meaning`)
 - Optional: `/find setup` downloads Google's EmbeddingGemma 2 (about 600 MB; `/find setup E:\models` puts it on another drive). swax asks once at the first start. A download that was cut off goes on where it stopped.
@@ -305,7 +305,7 @@ tests/                         25 offline test suites (198 tests)
   - Profiles: `relaxed`, `standard` (default), `strict`, `off`.
   - **Layer 1:** Indirect prompt-injection detection & taint quarantine on untrusted tool outputs (`web_search`, `web_fetch`, `http_request`, MCP tools, files).
   - **Layer 2:** Outbound & inbound DLP / secret redaction (API keys, private keys, JWTs, cloud creds).
-  - **Layer 3:** `SSRFGuard` blocking loopback, RFC-1918 private IPs, and cloud metadata endpoints (`169.254.169.254`).
+  - **Layer 3:** `SSRFGuard` blocking cloud metadata and link-local addresses (`169.254.169.254`) for `web_fetch` and `http_request`. `allow_domains`, `deny_domains` and `ssrf_block_private_ips` (for localhost and private networks, off by default) in `~/.swax/guardrails.json` also count for every redirect.
   - **Layer 4:** Data-exfiltration & taint-escalation blocking (blocks shell/HTTP exfiltration after tainted input in `strict` mode).
   - **Layer 5:** Loop & token-budget circuit breaker.
   - **Layer 6:** Structured JSONL guardrail audit log (`~/.swax/guardrails_audit.jsonl`).
@@ -366,7 +366,7 @@ tests/                         25 offline test suites (198 tests)
   - *Different networks, your own server:* the relay needs an address both PCs can reach: a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.
   - Set `SWAX_RELAY` to make an address the default. A dropped connection reconnects by itself.
   - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join. With `/net host anywhere` it can be reached only from your PC and with the code of your invitation.
-- **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
+- **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends` (found through a common friend who is online).
 - **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
 - **Borrowing tokens (`/borrow`):** when your tokens run out, ask a friend with `/borrow @alice 200k`. If they run `/borrow approve <id> [tokens]`, their swax runs your model requests on their account and counts the tokens. API keys are never shared, and your tools still run only on your PC.
   - Lenders set a daily limit for each friend (`/borrow limit 100k`) and can stop at any time (`/borrow revoke @bob`). Loans end after 24 hours.
@@ -386,7 +386,7 @@ tests/                         25 offline test suites (198 tests)
   Fans out a redacted E2EE question across `N` peers (prioritizing friends + diverse model families), collects Ed25519-signed Claims, cross-audits via distinct peer verifiers (`APPROVE` | `CORRECT` | `DISPUTE`) inside read-only sandboxes with human Total Confirm, mints an offline-verifiable `VerificationReceipt`, and optionally saves it as a Peer-Verified Skill.
 
 ### 10. Live Web Mission Control (`swax --web`), ACP v1 (`swax --acp`) & Headless (`swax --headless`)
-- **Live Web Cockpit (`swax --web [--web-port 8787]` or `/web start`):** Local HTTP + SSE dashboard (`http://127.0.0.1:8787`) displaying live nodes, Swarm Blackboard, real-time tool/event stream, prompt input, and one-click Approve/Deny cards for permissions and Swax Network prompts.
+- **Live Web Cockpit (`swax --web [--web-port 8787]` or `/web start`):** Local HTTP + SSE dashboard on `127.0.0.1:8787` (open the link swax shows: it has a key that is new at every start, so other web pages and other users of the computer stay out; scripts send it as `X-Swax-Key`) displaying live nodes, Swarm Blackboard, real-time tool/event stream, prompt input, and one-click Approve/Deny cards for permissions and Swax Network prompts.
 - **Agent Client Protocol v1 (`swax --acp`):** Bidirectional JSON-RPC 2.0 over stdin/stdout with FD isolation (`initialize`, `authenticate`, `session/new`, `session/load` full replay, `session/prompt`, `session/cancel`, live `session/update` streaming, and bidirectional `session/request_permission`). Example **Zed** config:
   ```json
   {

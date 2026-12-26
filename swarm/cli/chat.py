@@ -234,7 +234,7 @@ class Chat:
         if res.get("delivered"):
             self._told_away.discard(peer)
         elif not res.get("queued"):
-            ui.warn(f"Not sent: too many messages are already waiting for {who}. Your message was: {start}")
+            ui.warn(f"Not sent: {res.get('reason') or 'too many messages already wait'} ({who}). Your message was: {start}")
         elif peer not in self._told_away:
             self._told_away.add(peer)
             ui.info(f"{who} is offline. Your messages wait for them for up to 24 hours.")

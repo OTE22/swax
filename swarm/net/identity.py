@@ -174,7 +174,6 @@ class Identity:
 
     def save(self, path: Path | None = None) -> Path:
         target = Path(path or self.path or default_identity_path())
-        target.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "handle": self.handle,
             "ed25519_priv": _b64e(self.ed25519_priv.private_bytes(
@@ -182,11 +181,7 @@ class Identity:
             "x25519_priv": _b64e(self.x25519_priv.private_bytes(
                 serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())),
         }
-        target.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
+        _paths.write_private(target, json.dumps(data, indent=2))
         self.path = target
         return target
 

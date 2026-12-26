@@ -21,6 +21,7 @@ Defense-in-depth layers applied uniformly to main, subagents, parallel swarm wor
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
@@ -28,6 +29,7 @@ import socket
 import threading
 import urllib.request
 import uuid
+from contextvars import ContextVar
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -205,31 +207,71 @@ class SSRFGuard:
         return True, ""
 
 
+# What the person set for the session whose tool runs now (check_pre_tool sets it): counts for redirects and names too.
+_RULES: ContextVar[dict[str, Any]] = ContextVar("egress_rules", default={})
+
+
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _refuse_unsafe(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _check_address(address: str) -> tuple[bool, str]:
+    return SSRFGuard.check_url(f"http://[{address}]/" if ":" in address else f"http://{address}/",
+                               block_private_ips=_RULES.get().get("block_private_ips", False))
+
+
 def _refuse_unsafe(url: str) -> None:
-    ok, why = SSRFGuard.check_url(url)
+    ok, why = SSRFGuard.check_url(url, **_RULES.get())
     if ok:
         try:                            # a harmless-looking name can point at a blocked address
             found = socket.getaddrinfo(urlparse(url).hostname, None, type=socket.SOCK_STREAM)
         except (OSError, UnicodeError):
             return
         for address in {a[4][0].partition("%")[0] for a in found}:
-            ok, why = SSRFGuard.check_url(f"http://[{address}]/" if ":" in address else f"http://{address}/")
+            ok, why = _check_address(address)
             if not ok:
                 break
     if not ok:
         raise PermissionError(f"blocked: {why}")
 
 
+def _check_line(conn: http.client.HTTPConnection) -> None:
+    """The name may have changed its address since it was looked up: what counts is where the line really goes."""
+    ok, why = _check_address(str(conn.sock.getpeername()[0]).partition("%")[0])
+    if not ok:
+        conn.close()
+        raise PermissionError(f"blocked: {why}")
+
+
+class _HTTP(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _check_line(self)
+
+
+class _HTTPS(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _check_line(self)
+
+
+class _CheckedHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):           # through a proxy the line goes to the proxy, which the person chose
+        return self.do_open(http.client.HTTPConnection if req.has_proxy() else _HTTP, req)
+
+
+class _CheckedHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(http.client.HTTPSConnection if getattr(req, "_tunnel_host", None) else _HTTPS, req,
+                            context=self._context)
+
+
 def safe_urlopen(request: urllib.request.Request, timeout: float):
     """urlopen for addresses an agent chose: the first address and every redirect must pass the SSRF guard."""
     _refuse_unsafe(request.full_url)
-    return urllib.request.build_opener(_CheckedRedirects).open(request, timeout=timeout)
+    return urllib.request.build_opener(_CheckedRedirects, _CheckedHTTP, _CheckedHTTPS).open(request, timeout=timeout)
 
 
 # ------------------------------- Layer 5: Static Code-Safety Scanner ---
@@ -536,7 +578,9 @@ class GuardrailEngine:
         # Layer 4: SSRF & network egress on http_request and web_fetch
         if tool in ("http_request", "web_fetch"):
             url = str(args.get("url", ""))
-            if cfg.ssrf_block_metadata or cfg.allow_domains or cfg.deny_domains:
+            _RULES.set({"allow_domains": cfg.allow_domains, "deny_domains": cfg.deny_domains,
+                        "block_private_ips": cfg.ssrf_block_private_ips})
+            if cfg.ssrf_block_metadata or cfg.allow_domains or cfg.deny_domains or cfg.ssrf_block_private_ips:
                 ok_url, url_reason = SSRFGuard.check_url(
                     url,
                     allow_domains=cfg.allow_domains,

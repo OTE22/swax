@@ -85,8 +85,8 @@ class FakeRunner:
 
     def start_web(self, port):
         self.started.append(port)
-        self.web_cockpit = SimpleNamespace(url=f"http://127.0.0.1:{port}")
-        return self.web_cockpit.url
+        self.web_cockpit = SimpleNamespace(link=f"http://127.0.0.1:{port}")
+        return self.web_cockpit.link
 
 
 def test_web_validates_subcommand_and_port(monkeypatch, screen):

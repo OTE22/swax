@@ -162,11 +162,11 @@ class Runner:
     def start_web(self, host: str = "127.0.0.1", port: int = 8787) -> str:
         from swarm.cli.web import WebCockpit
         if self.web_cockpit is not None:
-            return self.web_cockpit.url
+            return self.web_cockpit.link
         wc = WebCockpit(self.hub, host=host, port=port, sandbox=self.sandbox, permissions=self.permissions, main=self.name)
         self.call(wc.start(), timeout=10)
         self.web_cockpit = wc
-        return wc.url
+        return wc.link
 
     def stop_web(self) -> bool:
         if self.web_cockpit is None:

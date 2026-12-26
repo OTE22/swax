@@ -13,12 +13,15 @@ import json
 import os
 import ssl
 import struct
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlparse
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME_BYTES = 2 * 1024 * 1024       # 2 MB cap per message
+MAX_LINES = 2_000                       # open connections of one server
+MAX_LINES_PER_ADDRESS = 200             # an office behind one address fits. Not for this PC: friends over iroh come from here
 
 OP_CONT = 0x0
 OP_TEXT = 0x1
@@ -287,15 +290,22 @@ class WSServer:
 
 async def ws_serve(handler: Callable[[WebSocket], Awaitable[None]], host: str = "127.0.0.1",
                    port: int = 0) -> WSServer:
-    """Start an asyncio RFC 6455 WebSocket server."""
+    """Start an asyncio RFC 6455 WebSocket server. For programs: a web page (it always sends its Origin) is refused."""
+    lines: Counter[str] = Counter()
 
     async def on_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         ws: WebSocket | None = None
+        who = str((writer.get_extra_info("peername") or ("",))[0])
+        near = who in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        if lines.total() >= MAX_LINES or (lines[who] >= MAX_LINES_PER_ADDRESS and not near):
+            writer.transport.abort()
+            return
+        lines[who] += 1
         try:
             _, headers = await asyncio.wait_for(_read_http_headers(reader), timeout=10.0)
             key = headers.get("sec-websocket-key")
-            if not key or headers.get("upgrade", "").lower() != "websocket":
-                writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            if not key or headers.get("upgrade", "").lower() != "websocket" or "origin" in headers:
+                writer.write(b"HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n" % (b"403 Forbidden" if "origin" in headers else b"400 Bad Request"))
                 await writer.drain()
                 writer.close()
                 return
@@ -312,6 +322,9 @@ async def ws_serve(handler: Callable[[WebSocket], Awaitable[None]], host: str = 
         except Exception:
             pass
         finally:
+            lines[who] -= 1
+            if not lines[who]:
+                del lines[who]
             if ws is not None:
                 await ws.close()
             else:

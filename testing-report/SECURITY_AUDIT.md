@@ -11,7 +11,12 @@
 | P1 | Deny rules could be walked around with another spelling (B-011) | They hold for every spelling that was tried |
 | P1 | A server that repeats the key in its error made swax print it (B-014) | Keys are taken out of every error |
 
+An outside audit (26 December) was checked by trying every point on this PC: B-043 to B-051 in [BUGS_AND_FIXES.md](BUGS_AND_FIXES.md), tests in `tests/test_security_audit.py`. Not true: line breaks in a relay address reaching the request (Python removes them).
+
 ## What stays open
+
+- Relay: whoever can make many identities from many addresses can still fill its places. A relay on the open internet needs a proxy in front of it. Without `wss://` the relay's line shows who talks to whom, not what.
+- A tool server with headers and a plain `http://` address is used, and `/mcp` warns about it.
 
 - Commands are read, not run in a shell of our own. A program that deletes files in a way nobody listed is caught only by the question that swax asks before every command in the default mode.
 - With full access (`yolo`) nothing is asked, on purpose. Deny rules still hold.

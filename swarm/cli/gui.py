@@ -22,6 +22,7 @@ from typing import Any
 from rich import box
 from rich.console import Console, Group
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.syntax import Syntax
@@ -1576,6 +1577,8 @@ def show_mcp(servers, config_path=None):
             detail = ", ".join(s["tools"][:8]) + (f" (+{len(s['tools']) - 8} more)" if len(s["tools"]) > 8 else "")
         else:
             detail = f"[dim]{s['target']}[/]"
+        if s.get("warning"):
+            detail += f"\n[yellow]⚠ {escape(s['warning'])}[/]"
         calls_s = f"{s.get('calls', 0)}" + (f" [red]({s['errors']} err)[/]" if s.get("errors") else "")
         table.add_row(s["name"], s["kind"], st_cell, detail, calls_s)
     tip = Text("Commands: /mcp add <name> <url|cmd...> · /mcp reconnect <name> · /mcp remove <name> · /mcp reload", style="dim")

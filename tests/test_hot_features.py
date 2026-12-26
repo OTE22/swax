@@ -266,14 +266,15 @@ def test_web_mission_control_dashboard_state_board_and_perm_api(tmp_path):
             await cockpit.start()
 
             def _get(path: str):
-                with urllib.request.urlopen(cockpit.url + path, timeout=5) as r:
+                with urllib.request.urlopen(urllib.request.Request(
+                        cockpit.url + path, headers={"X-Swax-Key": cockpit._key}), timeout=5) as r:
                     return r.status, r.read().decode("utf-8")
 
             def _post(path: str, data: dict):
                 req = urllib.request.Request(
                     cockpit.url + path,
                     data=json.dumps(data).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Swax-Key": cockpit._key},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=5) as r:

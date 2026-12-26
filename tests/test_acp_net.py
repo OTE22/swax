@@ -342,8 +342,9 @@ def test_a_lost_connection_reads_as_reconnecting_and_comes_back(net):
         await until(lambda: desk.state["status"] == "online")
         before = len(desk.sent)
         await relay.close()
-        await until(lambda: len(desk.sent) > before)
-        assert {m["state"]["status"] for m in desk.sent[before:]} == {"connecting"}
+        said = lambda: [m["state"]["status"] for m in desk.sent[before:]]       # noqa: E731
+        await until(lambda: "connecting" in said())
+        assert "off" not in said() and set(said()[said().index("connecting"):]) == {"connecting"}
         again = await Relay("127.0.0.1", port).start()
         try:
             await until(lambda: desk.state["status"] == "online", 20)

@@ -483,6 +483,9 @@ class SwaxNode:
 
     @property
     def reconnecting(self) -> bool:
+        """Also in the moment in which the line is gone and swax has not begun to look for a new one."""
+        if self._ws is not None and self._ws.closed and not self._leaving and not self.replaced:
+            return True
         return self._reconnect_task is not None and not self._reconnect_task.done()
 
     def _info(self) -> dict:
@@ -1796,8 +1799,8 @@ class SwaxNode:
             if lost:
                 ws.abort()
             if self._ws is ws:
-                self._ws = None
                 await self._cancel(self._ping_task)
+                self._ws = None                     # nothing waits between here and _connection_lost: see `reconnecting`
                 self._fail_waiters("Connection to Swax Network closed")
                 if lost:
                     self._connection_lost()

@@ -328,6 +328,7 @@ class NetDesk:
                     await door.close()
                     raise
                 self.door = door
+                door.changed = self.changed                     # so that the page says it at once
             res = await self.do_connect({**p, "relay": self.relay.url})
         except BaseException:
             await self._unhost()

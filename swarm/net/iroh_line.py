@@ -35,6 +35,7 @@ OPEN, WRONG = b"+", b"-"
 MAX_CALLERS = 100                       # connections at once
 CODE_SECONDS = 10.0
 RETRY_SECONDS = 0.2
+CALM_SECONDS = 2.0                      # listening so long without an error: it works again
 PIECE = 64 * 1024
 MISSING = "This swax can't connect over the internet by itself: the iroh package is missing or there is none for this system. Update swax, or use a relay with a public address."
 
@@ -102,10 +103,30 @@ class Door:
     """Lets friends from other networks in to the relay on this PC."""
 
     def __init__(self, port: int):
-        self.port, self.address, self.online = port, "", False
+        self.port, self.address = port, ""
+        self.changed: Callable[[], None] = lambda: None     # called when `online` changes
+        self._reached = self._failing = False               # iroh's servers know us; friends can't come in just now
+        self._calm: asyncio.TimerHandle | None = None
+        self._waiting: asyncio.Task | None = None
         self._code = ""
         self._endpoint: Any = None
         self._tasks: set[asyncio.Task] = set()
+
+    @property
+    def online(self) -> bool:
+        """Friends in other networks can come in."""
+        return self._reached and not self._failing
+
+    def _now(self, *, reached: bool | None = None, failing: bool | None = None) -> None:
+        before = self.online
+        self._reached = self._reached if reached is None else reached
+        self._failing = self._failing if failing is None else failing
+        if self.online != before:
+            self.changed()
+
+    async def _reach(self) -> None:
+        await self._endpoint.online()
+        self._now(reached=True)
 
     async def open(self, seconds: float = 20.0) -> None:
         if not available():
@@ -115,11 +136,9 @@ class Door:
         self._endpoint = await _endpoint(iroh, secret_key=key, alpns=[ALPN])
         self.address = f"{SCHEME}{self._endpoint.id().to_bytes().hex()}/{self._code}"
         self._spawn(self._listen())
-        try:
-            await asyncio.wait_for(self._endpoint.online(), seconds)
-            self.online = True
-        except asyncio.TimeoutError:                        # no internet: inside this network it may still work
-            self.online = False
+        # Without internet it may still work inside this network, and it goes on waiting for the internet to come back.
+        self._waiting = asyncio.create_task(self._reach())
+        await asyncio.wait([self._waiting], timeout=seconds)
 
     def renew(self) -> None:
         """Invitations that were sent before don't open the door any more. Who is inside stays until the line breaks."""
@@ -134,23 +153,33 @@ class Door:
         task.add_done_callback(self._tasks.discard)
 
     async def _listen(self) -> None:
-        was_online, failed = False, 0
+        failed = 0
         while True:
             try:
                 incoming = await self._endpoint.accept_next()
                 if incoming is None:                        # iroh has stopped: nobody can come in any more
-                    self.online = False
+                    self._calm_down(None)
+                    self._now(reached=False)
                     return
-                if failed:
-                    self.online, failed = was_online, 0
+                failed = 0
+                self._calm_down(None)
+                self._now(failing=False)
                 if len(self._tasks) > MAX_CALLERS:
                     await incoming.refuse()
                 else:
                     self._spawn(self._let_in(incoming))
             except Exception:                               # one bad call must not close the door for everybody
-                was_online, failed = was_online if failed else self.online, failed + 1
-                self.online = False
-                await asyncio.sleep(min(5.0, RETRY_SECONDS * failed))
+                failed += 1
+                self._now(failing=True)
+                wait = min(5.0, RETRY_SECONDS * failed)
+                self._calm_down(wait + CALM_SECONDS)
+                await asyncio.sleep(wait)
+
+    def _calm_down(self, seconds: float | None) -> None:
+        """No friend may call for hours, so silence after an error also means that it works again."""
+        if self._calm is not None:
+            self._calm.cancel()
+        self._calm = asyncio.get_running_loop().call_later(seconds, lambda: self._now(failing=False)) if seconds else None
 
     async def _let_in(self, incoming: Any) -> None:
         connection = writer = None
@@ -177,7 +206,9 @@ class Door:
                 connection.close(0, b"")
 
     async def close(self) -> None:
-        tasks = list(self._tasks)
+        self.changed = lambda: None
+        self._calm_down(None)
+        tasks = [*self._tasks, *([self._waiting] if self._waiting else [])]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -187,7 +218,7 @@ class Door:
                 await asyncio.wait_for(endpoint.close(), 5)
             except Exception:
                 pass
-        self.address, self.online = "", False
+        self.address, self._reached = "", False
 
 
 async def _first(*work: Any) -> None:
@@ -238,6 +269,9 @@ class Writer:
                 await self._out.write_all(data)
             except Exception as exc:
                 raise ConnectionResetError(f"the line broke ({exc})") from exc
+
+    def get_write_buffer_size(self) -> int:
+        return len(self._waiting)
 
     def close(self) -> None:
         if self._closing is None:

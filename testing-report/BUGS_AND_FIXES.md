@@ -55,8 +55,9 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-037 | P2 | Relay: a friend who stopped reading cost the sender 10 s for every message | dropped after the first 10 s |
 | B-038 | P2 | iroh: one failed call closed the door for new friends, and the page still said it was open | it goes on, and says when it can't |
 | B-039 | P4 | Relay: the list of people had no end and could grow over the limit of one message | 500, friends first |
-| B-041 | P3 | Computer control, Linux: a window whose program answered late once was called closed, and its refs were forgotten | swax asks again before it believes that |
 | B-040 | P4 | A new code for a network that isn't open gave a broken address; the voice setup did not check `onnxruntime`; `pytest -v` stopped in `test_stream_ui.py` | corrected |
+| B-041 | P3 | Computer control, Linux: a window whose program answered late once was called closed, and its refs were forgotten | swax asks again before it believes that |
+| B-042 | P3 | iroh: after one error, or a start without internet, the Network page could go on saying that friends can't come in although they could | it follows what is true, at once |
 
 ## Known and not fixed
 

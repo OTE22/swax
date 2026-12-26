@@ -16,7 +16,7 @@ from swarm.net import iroh_line
 from swarm.net.identity import Identity, hello_bytes
 from swarm.net.node import SwaxNode
 from swarm.net.relay import Relay
-from swarm.net.ws import _mask_bytes, ws_connect
+from swarm.net.ws import WebSocket, _mask_bytes, ws_connect
 
 
 async def line(relay, who, friends=(), visibility="private"):
@@ -126,9 +126,10 @@ def test_one_bad_call_does_not_close_the_door(monkeypatch):
             pass
 
     async def main():
-        global door
+        nonlocal door
         door = iroh_line.Door(1)
-        door._endpoint, door.online = Endpoint(), True
+        door._endpoint = Endpoint()
+        door._now(reached=True)
         monkeypatch.setattr(door, "_let_in", let_in)
         await door._listen()
         await asyncio.sleep(0)
@@ -138,7 +139,7 @@ def test_one_bad_call_does_not_close_the_door(monkeypatch):
 
     async def let_in(who):
         came.append(who)
-    came, seen = [], []
+    came, seen, door = [], [], None
     run(main())
 
 
@@ -148,3 +149,69 @@ def test_a_door_that_is_not_open_has_no_code_to_renew(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="not open"):
         door.renew()
     assert door.address == ""
+
+
+@pytest.mark.parametrize("internet_first", [True, False])
+def test_an_error_while_opening_does_not_leave_the_door_marked_as_closed(monkeypatch, internet_first):
+    """And the page hears of every change at once: nobody may call for hours."""
+    pytest.importorskip("iroh")
+    monkeypatch.setattr(iroh_line, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(iroh_line, "CALM_SECONDS", 0.1)
+    monkeypatch.setattr(iroh_line, "_keys", lambda renew=False: (b"k" * 32, "x" * 22))
+
+    class Endpoint:
+        def __init__(self):
+            self.internet, self.errors = asyncio.Event(), 1
+
+        def id(self):
+            return self
+
+        def to_bytes(self):
+            return b"a" * 32
+
+        async def accept_next(self):
+            if self.errors:
+                self.errors -= 1
+                raise RuntimeError("once")
+            await asyncio.sleep(0.3)
+            self.errors = 1 if not came else 0                      # one more error later, then silence
+            came.append(1)
+            if self.errors:
+                return await self.accept_next()
+            await asyncio.Event().wait()
+
+        async def online(self):
+            await self.internet.wait()
+
+        async def close(self):
+            pass
+
+    async def main():
+        endpoint = Endpoint()
+
+        async def bind(*_, **__):
+            return endpoint
+        monkeypatch.setattr(iroh_line, "_endpoint", bind)
+        door, said = iroh_line.Door(1), []
+        if internet_first:
+            endpoint.internet.set()
+        await door.open(0.02)
+        door.changed = lambda: said.append(door.online)
+        endpoint.internet.set()                                     # or it comes back only now
+        await asyncio.sleep(1)
+        assert door.online and said == [True, False, True], said
+        await door.close()
+        assert not door.online and len(said) == 3
+    came = []
+    run(main())
+
+
+def test_a_line_over_iroh_also_tells_what_waits():
+    async def main():
+        async def nothing():
+            pass
+        ws = WebSocket(asyncio.StreamReader(), iroh_line.Writer(None, nothing), is_client=True)      # type: ignore[arg-type]
+        assert ws.backlog == 0
+        ws._writer.write(b"abc")
+        assert ws.backlog == 3
+    run(main())

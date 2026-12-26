@@ -197,11 +197,20 @@ class Harness:
         self._own = None
         return True
 
-    async def turn(self, prompt: str) -> str | None:
-        """One user turn. Follow-ups queued during it, and never delivered, run right after it."""
+    def _may_attach(self, path: str) -> bool:
+        """A picture named by an agent, not by a person: only one that it could read without a question."""
+        rules = self.ce.permissions
+        if rules is None:
+            return (self.workspace.root / path).resolve().is_relative_to(self.workspace.root)
+        return rules.evaluate("read_file", {"file_path": path}, self.workspace.root)[0] == "allow"
+
+    async def turn(self, prompt: str, *, by_person: bool = True) -> str | None:
+        """One user turn. Follow-ups queued during it, and never delivered, run right after it.
+        `by_person=False`: another agent wrote the prompt."""
         output = None
         while prompt is not None:
-            output, left = await self._run(prompt)
+            output, left = await self._run(prompt, by_person)
+            by_person = False                       # a follow-up can be from another agent
             # after /stop nothing queued may start: the user was told it was dropped
             followups = [] if self.last_cancelled else [text for kind, text in left if kind == "followup"]
             prompt = "\n\n".join(followups) if followups else None
@@ -209,11 +218,11 @@ class Harness:
                 self._emit("delivered", {"kind": "followup", "text": prompt})
         return output
 
-    async def _run(self, prompt: str):
+    async def _run(self, prompt: str, by_person: bool = True):
         with _workspace.use(self.workspace):          # tools and hooks see this session's folder
-            return await self._run_in_workspace(prompt)
+            return await self._run_in_workspace(prompt, by_person)
 
-    async def _run_in_workspace(self, prompt: str):
+    async def _run_in_workspace(self, prompt: str, by_person: bool = True):
         started, step, output = time.perf_counter(), 0, None
         self.last_partial_text = ""
         self.last_steps = 0
@@ -225,7 +234,10 @@ class Harness:
         self.ce.begin_turn()
         run_ref = None
         try:
-            prompt_payload, attached_imgs = parse_prompt_with_images(prompt, self.workspace.root)
+            prompt_payload, attached_imgs = prompt, []
+            if not self.sandboxed:              # there, the words are a stranger's: no file of this computer
+                prompt_payload, attached_imgs = parse_prompt_with_images(
+                    prompt, self.workspace.root, None if by_person else self._may_attach)
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")

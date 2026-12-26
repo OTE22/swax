@@ -77,7 +77,7 @@ class HookResult:
 
 def _fill(command: str, values: dict[str, str], windows: bool = os.name == "nt") -> str:
     """The command with its {names} replaced. Raises ValueError for a value that Windows' shell can't take safely."""
-    out, quote, i = [], "", 0
+    out, quote, i, percents = [], "", 0, 0
     while i < len(command):
         m = re.compile(r"\{(event|tool|path|root)\}").match(command, i)
         if m is None:
@@ -97,7 +97,8 @@ def _fill(command: str, values: dict[str, str], windows: bool = os.name == "nt")
         if m[1] == "path" and value.startswith("-"):
             value = "./" + value                            # a file, not an option
         if windows:
-            if re.search(r'["\r\n\0]|%.*%', value):
+            percents += value.count("%")                    # two of them, also from two values, can name a variable
+            if re.search(r'["\r\n\0]', value) or percents > 1:
                 raise ValueError(f"the {m[1]} {value!r} holds signs that Windows' shell would run")
             if not quote and value and not re.fullmatch(r"[\w.:\\/+@-]+", value):
                 value = f'"{value}"' if not value.endswith("\\") else f'"{value}\\"'

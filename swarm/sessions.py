@@ -222,9 +222,7 @@ class SessionStore:
             "messages": dumped_messages,
         }
 
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(target)
+        _paths.write_private(target, json.dumps(payload, indent=2, ensure_ascii=False))
 
         return SessionRecord(
             session_id=sid,

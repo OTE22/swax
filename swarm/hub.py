@@ -39,6 +39,7 @@ from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
 
 OUTCOMES = {"done", "stopped", "step_limit", "error"}
+PEOPLE = {"user", "acp", "web"}          # senders whose words a person typed: the terminal, the editor, the browser
 
 
 class SessionBusy(RuntimeError):
@@ -114,7 +115,7 @@ class Session:
     async def _turn(self, prompt: str, sender: str, future: concurrent.futures.Future) -> None:
         self.publish("turn_start", {"prompt": prompt, "sender": sender})
         try:
-            output = await self.harness.turn(prompt)
+            output = await self.harness.turn(prompt, by_person=sender in PEOPLE)
             if not future.done():
                 future.set_result(output)
         except BaseException as exc:          # the harness reports its own errors; this is a bug or a cancel

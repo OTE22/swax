@@ -181,7 +181,7 @@ async def run_subagent(
     try:
         async with child:
             try:
-                output = await asyncio.wait_for(child.turn(description), timeout=max(0.05, float(timeout)))
+                output = await asyncio.wait_for(child.turn(description, by_person=False), timeout=max(0.05, float(timeout)))
             except asyncio.TimeoutError:
                 timed_out = True
                 child.stop()

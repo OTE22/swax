@@ -152,7 +152,7 @@ class CheckpointManager:
             "todos": todos_json,
             "messages": messages_json,
         }
-        (cp_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        _paths.write_private(cp_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False))
         self._prune_old()
         return CheckpointRecord(
             cp_id=cp_id, label=meta["label"], root=str(self.root),

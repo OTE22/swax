@@ -75,6 +75,10 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-057 | P3 | `SWAX_MICROVM_CMD`: parts of a command could become options of the launcher, quotes and Windows paths were damaged | the command is one argument |
 | B-058 | P4 | The check against XML entities in Office files could be walked around with a comment or UTF-16. Python's own limit still stopped a big one | the parser itself looks |
 | B-059 | P4 | Harbor downloads could be sent on to a line without encryption; CI actions were not fixed to one version | refused; fixed |
+| B-060 | P1 | A question or claim from the Swax Network with `@C:/.../picture.png` made the "no files" session read that picture and send it to the owner's model service. Agents' own prompts could do the same past the permissions | a stranger's words take no picture along; an agent's only what it may read without a question |
+| B-061 | P3 | Pictures: read whole before the size was checked, no limit on their number, kind taken from the name | at most 10 MB each, 10 pictures, 30 MB together; the contents say the kind; what is left out is named |
+| B-062 | P4 | Windows hooks: two values side by side in one pair of quotes, each with a `%`, could name a variable | not run |
+| B-063 | P4 | Linux, macOS: saved chats, tapes and checkpoints could be read by other users when `SWAX_HOME` was an open folder | only for the owner |
 
 ## Known and not fixed
 

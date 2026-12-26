@@ -288,9 +288,7 @@ class ReplayStore:
         self.root_dir.mkdir(parents=True, exist_ok=True)
         target = self.root_dir / f"{tape.tape_id}.json"
         tape.path = str(target)
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(tape.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(target)
+        _paths.write_private(target, json.dumps(tape.to_dict(), indent=2, ensure_ascii=False))
         return tape
 
     def list(self, *, failed_only: bool = False, limit: int = 30) -> list[SessionTape]:

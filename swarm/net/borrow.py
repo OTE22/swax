@@ -154,6 +154,7 @@ class LoanBook:
         self._asked: dict[str, str] = {}                    # loan_id -> lender we asked
         self._reserved: dict[str, int] = {}                 # loan_id -> tokens held by calls in progress
         self._running: dict[str, asyncio.Task] = {}         # call_id -> a call we run for a borrower
+        self._telling: set[asyncio.Task] = set()            # kept here: asyncio may drop a task nobody holds
         self._waiting: dict[str, asyncio.Future] = {}       # call_id -> a call we made as borrower
         self._pending_from: set[str] = set()
         self.load()
@@ -415,7 +416,9 @@ class LoanBook:
         except asyncio.TimeoutError:
             raise BorrowError(f"{loan.peer} did not answer in time.") from None
         except asyncio.CancelledError:
-            asyncio.ensure_future(self._tell_quietly(loan.peer, {"op": "call_cancel", "call_id": call_id}))
+            task = asyncio.ensure_future(self._tell_quietly(loan.peer, {"op": "call_cancel", "call_id": call_id}))
+            self._telling.add(task)
+            task.add_done_callback(self._telling.discard)
             raise
         except (ConnectionError, LookupError) as exc:
             raise BorrowError(f"Can't reach the lender: {exc}") from exc

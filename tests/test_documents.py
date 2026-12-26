@@ -141,3 +141,17 @@ def test_a_database_that_is_none(tmp_path):
     assert not documents.is_document(tmp_path / "x.db")
     sqlite3.connect(tmp_path / "y.db").close()
     assert not documents.is_document(tmp_path / "y.db")                             # empty
+
+
+def test_a_document_is_closed_after_reading_also_when_it_is_damaged(tmp_path, monkeypatch):
+    opened = []
+
+    class Kept(documents.zipfile.ZipFile):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            opened.append(self)
+    path = packed(tmp_path / "bad.docx", **{"word/document.xml": "<broken"})
+    monkeypatch.setattr(documents.zipfile, "ZipFile", Kept)
+    with pytest.raises(ValueError):
+        documents._word(path)
+    assert opened and all(z.fp is None for z in opened)

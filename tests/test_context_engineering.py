@@ -535,7 +535,7 @@ def test_auto_trim_in_a_run():
 @pytest.mark.anyio
 async def test_auto_summary_when_trimming_is_not_enough():
     events = []
-    ce = ContextEngineering(budget=2000, summary_model=summarizer(), listener=lambda k, d: events.append(k))
+    ce = ContextEngineering(budget=2000, summary_model=summarizer(), listener=lambda k, d: events.append(k + str(d.get("on", ""))))
     tools = FunctionToolset()
 
     @tools.tool_plain
@@ -547,6 +547,8 @@ async def test_auto_summary_when_trimming_is_not_enough():
 
     history = result.all_messages()
     assert "compacted" in events
+    assert events.index("compactingTrue") < events.index("compactingFalse") < events.index("compacted")
+    assert events.count("compactingTrue") == events.count("compactingFalse")
     summaries = parts(history, CompactionPart)
     assert summaries and "## Task" in summaries[-1].content
     assert ce.last_report["summarized"] > 0 and not ce.last_report.get("error")
@@ -586,6 +588,24 @@ async def test_compact_while_idle_keeps_the_current_task_word_for_word():
     assert summary and ce.last_report["forced"]
     assert len(new) < len(history)
     assert_valid(new)
+
+
+@pytest.mark.anyio
+async def test_a_stopped_summary_says_that_it_ended():
+    import asyncio
+    said, begun = [], asyncio.Event()
+
+    async def slow(messages, info):
+        begun.set()
+        await asyncio.sleep(60)
+
+    ce = ContextEngineering(summary_model=FunctionModel(slow), listener=lambda k, d: said.append((k, d.get("on"))))
+    task = asyncio.ensure_future(ce.compact_idle(Agent(fm(Script(text("x"))), capabilities=[ce]), _history(6, size=1500)))
+    await begun.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [s for s in said if s[0] != "usage"] == [("compacting", True), ("compacting", False)]
 
 
 # ----------------------------------------------------------------- todos ---

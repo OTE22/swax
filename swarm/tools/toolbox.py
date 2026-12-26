@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 import sys
 import re
 from dataclasses import dataclass, field
@@ -46,7 +45,6 @@ from swarm.tools.mcp_client import (_may_use,
     DEFAULT_CONNECT_TIMEOUT,
     MCPManager,
     MCPServerSpec,
-    expand_env as _expand_env,
     normalize_server_name,
 )
 
@@ -472,22 +470,3 @@ class Toolbox:
     def kill_all_background(ws=None) -> int:
         """Stop every background shell process owned by this session (used on close)."""
         return _local.kill_all_background(ws)
-
-
-_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
-
-
-def _expand_env(value):
-    if isinstance(value, str):
-        def sub(m):
-            if m.group(1) in os.environ:
-                return os.environ[m.group(1)]
-            if m.group(2) is not None:
-                return m.group(2)
-            raise ValueError(f"environment variable {m.group(1)} is not set")
-        return _VAR.sub(sub, value)
-    if isinstance(value, list):
-        return [_expand_env(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _expand_env(v) for k, v in value.items()}
-    return value

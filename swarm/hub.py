@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
@@ -452,7 +453,6 @@ def _identity_args(cwd: str | Path) -> list[str]:
 
 
 def _run_git(args: list[str], cwd: str | Path, *, check: bool = True) -> subprocess.CompletedProcess:
-    import subprocess
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=60, encoding="utf-8", errors="replace")
     if check and r.returncode != 0:

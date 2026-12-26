@@ -628,6 +628,8 @@ class ACPServer:
                               why=str(d.get("why") or ""))
         elif kind == "model_switched":
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
+        elif kind == "compacting":
+            self._notify_swax(chat.id, "compacting", on=bool(d.get("on")))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
         elif kind == "cache":
@@ -1156,9 +1158,9 @@ class ACPServer:
     async def compact(self, params: dict[str, Any]) -> dict[str, Any]:
         chat = self._chat(params)
         h = chat.session.harness
-        await asyncio.wrap_future(self.hub.send(chat.hub_name, "compact", str(params.get("text") or "")))
-        report = h.ce.last_report or {}
-        return {"used": h.ce.tokens(h.history), "size": h.ce.budget, "note": str(report.get("error") or "")}
+        queued = await asyncio.wrap_future(self.hub.send(chat.hub_name, "compact", str(params.get("text") or "")))
+        report = {} if queued else h.ce.last_report or {}       # queued: the last report is about an earlier time
+        return {"used": h.ce.tokens(h.history), "size": h.ce.budget, "note": str(report.get("error") or ""), "queued": bool(queued)}
 
     async def context(self, params: dict[str, Any]) -> dict[str, Any]:
         """What fills this chat's context window, part by part: see swarm/context/window.py."""

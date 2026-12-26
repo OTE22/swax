@@ -41,6 +41,9 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb openbox dbus at-spi2-core python3-gi gir1.2-gtk-3.0 libxtst6 libxss1
 
+      - name: Names that don't exist
+        run: uvx ruff@0.12.0 check --select E9,F811,F821 swarm
+
       - name: Run full unit & integration test suite
         env:
           INCLUDE_HOME_SKILLS: "0"

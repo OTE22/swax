@@ -5,12 +5,17 @@ Doom-Loop & Blast-Radius Circuit Breakers, SSRF Egress, Static Code Safety, and 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import io
 import json
 from pathlib import Path
+
+import pytest
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
+from swarm.adapters import fetch as real_fetch
 from swarm.cli.app import parse_args
 from swarm.harness import Harness
 from swarm.security.guardrails import (
@@ -212,3 +217,27 @@ def test_layer5_and_layer6_code_safety_warn_vs_block_and_config_override(tmp_pat
     # CLI flag parses cleanly
     args = parse_args(["--guardrails", "strict"])
     assert args.guardrails == "strict"
+
+
+def test_the_rules_for_the_agents_addresses_do_not_stop_a_provider(tmp_path, monkeypatch):
+    """allow_domains is about where the agent's tools may go, not about the model service the person has chosen."""
+    from swarm import adapters
+    from swarm.security import guardrails as g
+    here = contextvars.copy_context()
+    monkeypatch.setattr(g.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+
+    class Opener:
+        def open(self, request, timeout):
+            return io.BytesIO(b'{"data": []}')
+    monkeypatch.setattr(adapters.urllib.request, "build_opener", lambda *a: Opener())
+
+    def go():
+        gr = GuardrailEngine(profile="standard", root=tmp_path, audit_path=tmp_path / "a.jsonl")
+        gr.config.allow_domains = ["example.com"]
+        assert gr.check_pre_tool("web_fetch", {"url": "https://example.com/"}).allowed
+        with pytest.raises(PermissionError):
+            g._refuse_unsafe("https://openrouter.ai/api/v1/models")          # a redirect of the agent's tool
+        assert real_fetch("https://openrouter.ai/api/v1/models") == {"data": []}
+        with pytest.raises(adapters.Refusal):                                # never the address of a cloud's own data
+            real_fetch("http://169.254.169.254/latest")
+    here.run(go)

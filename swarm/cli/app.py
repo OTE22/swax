@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from swarm.cli import gui as ui
@@ -1467,10 +1468,9 @@ def cmd_net(arg):
 
     if sub == "verify-receipt" and rest:
         import json as _json
-        from pathlib import Path as _Path
         from swarm.net.social import verify_receipt_offline
         try:
-            raw = _json.loads(_Path(rest[0]).read_text(encoding="utf-8"))
+            raw = _json.loads(Path(rest[0]).read_text(encoding="utf-8"))
             ok, info = verify_receipt_offline(raw)
             if ok:
                 ui.ok(f"VALID PoPV Receipt {info['receipt_id']} [{info['quorum_status']}] · "

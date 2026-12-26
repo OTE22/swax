@@ -635,15 +635,15 @@
 
   function drawWorking() {
     const c = chat();
-    if (!c || !c.busy) { if (working) { clearInterval(working.timer); working.box.remove(); working = null; } return; }
+    if (!c || !(c.busy || c.summarizing)) { if (working) { clearInterval(working.timer); working.box.remove(); working = null; } return; }
     if (!working) {
       const time = el('span.num'), text = el('span'), box = el('div.working', { role: 'status' }, cells(), text, time);
       working = { box, time, text }; feed.append(box);
       working.tick = () => {
         const now = chat(); if (!now || !working) return;
-        const shown = (cur && cur.kind === 'think') || [...steps.values()].some((s) => s.box.classList.contains('live'));     // the step above says it
-        working.text.textContent = shown ? '' : cur && cur.kind === 'text' ? 'Writing' : 'Thinking'; working.text.hidden = shown;
-        working.time.textContent = L.duration(Math.floor((Date.now() - now.since) / 1000) * 1000);
+        const sums = now.summarizing, shown = !sums && ((cur && cur.kind === 'think') || [...steps.values()].some((s) => s.box.classList.contains('live')));     // the step above says it
+        working.text.textContent = shown ? '' : sums ? 'Summarizing older messages' : cur && cur.kind === 'text' ? 'Writing' : 'Thinking'; working.text.hidden = shown;
+        working.time.textContent = L.duration(Math.floor((Date.now() - (sums || now.since)) / 1000) * 1000);
       };
       working.timer = setInterval(working.tick, 500);
     } else if (feed.lastChild !== working.box) feed.append(working.box);

@@ -103,7 +103,7 @@ class Screen:
 
     def __init__(self, server: "ACPServer", chat_id: str, id: str, columns: int):
         self.server, self.chat_id, self.id = server, chat_id, id
-        self.sent, self.muted = 0, False
+        self.sent, self.muted, self.stop_next = 0, False, False
         self._lock, self._text = threading.Lock(), ""
         self.console = _Page(file=self, width=columns, height=50, force_terminal=True, color_system="standard",  # type: ignore[arg-type]
                                no_color=False, legacy_windows=False, highlight=False, _environ={"TERM": "xterm"})
@@ -243,8 +243,11 @@ class Desk(Runner):
 
     def call(self, coro, timeout: float | None = None):
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        _, waits = self._running.get(_command.get(""), (None, set()))
+        screen, waits = self._running.get(_command.get(""), (None, set()))
         waits.add(future)
+        if screen is not None and screen.stop_next:       # stopped before it had begun to wait for anything
+            screen.stop_next = False
+            future.cancel()
         try:
             return future.result(timeout)
         except concurrent.futures.CancelledError:
@@ -345,6 +348,7 @@ class Desk(Runner):
         if screen is None:
             return False
         screen.muted = True
+        screen.stop_next = not waits
         for future in list(waits):
             future.cancel()
         return True

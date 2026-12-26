@@ -145,7 +145,7 @@ class Swax {
       mask: { able: this.masks, view: this.maskViews, on: this.masking, count: s ? s.masked : 0 },
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
-        id: s.id, title: s.title, busy: s.busy, since: s.since, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
+        id: s.id, title: s.title, busy: s.busy, since: s.since, summarizing: s.summarizing, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
         model: s.model, models: s.models, usage: s.usage, cache: s.cache, effort: s.effort, changes: s.changed(),
       },
     };
@@ -311,7 +311,7 @@ class Swax {
     if (this.client !== client) return;
     this.client = null; this.masking = false; this.computing = false;
     this.network.ended(); this.find.ended(); this.voice.ended(); this.commands.ended();
-    for (const s of this.sessions.values()) { s.questions.clear(); s.busy = false; }
+    for (const s of this.sessions.values()) { s.questions.clear(); s.busy = false; s.summarizing = 0; }
     this.problem = { kind: 'failed', text: `${reason}\n${said}`.trim() };
     this.refresh();
   }
@@ -368,6 +368,7 @@ class Swax {
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
+      else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; this.refresh(); }
       else if (p.kind === 'compacted') s.cache = null, s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
       else if (p.kind === 'delivered') s.add({ k: 'note', text: 'swax has read your message.' });
@@ -379,7 +380,7 @@ class Swax {
       else if (p.kind === 'turn') { s.busy = true; s.since = Date.now(); if (!s.title) s.title = titleOf(p.text); s.add({ k: 'user', text: p.text, chips: [] }); this.refresh(); }
       else if (p.kind === 'turn_end') {
         if (p.error) s.add({ k: 'error', text: inEditorWords(p.error) });
-        s.dropQuestions(); s.busy = false; s.add({ k: 'end', reason: p.error ? 'error' : p.cancelled ? 'cancelled' : 'end_turn', ms: Date.now() - s.since }); this.refresh();
+        s.dropQuestions(); s.busy = false; s.summarizing = 0; s.add({ k: 'end', reason: p.error ? 'error' : p.cancelled ? 'cancelled' : 'end_turn', ms: Date.now() - s.since }); this.refresh();
         if (s.queue.length && !p.error && !p.cancelled) this.run(s, s.queue.shift()).catch((e) => this.fail(e));
       }
     }
@@ -520,7 +521,7 @@ class Swax {
       s.add({ k: 'error', text: inEditorWords(e.message), key: e.code === NO_KEY || /API key/i.test(e.message) });
     }
     s.dropQuestions();
-    s.busy = false; end.ms = Date.now() - s.since;
+    s.busy = false; s.summarizing = 0; end.ms = Date.now() - s.since;
     s.add(end);
     this.files = null;
     if (s !== this.active || !this.visible()) {
@@ -752,10 +753,16 @@ class Swax {
 
   /** `focus`: what the summary should keep, in the user's words. */
   async compact(focus = '') {
-    const s = this.active, r = await this.client.request('_swax/compact', { sessionId: s.id, text: focus });
-    s.usage.used = r.used; s.usage.size = r.size;
-    if (r.note) s.add({ k: 'note', text: `Not summarized: ${r.note}.` });
-    this.refresh();
+    const s = this.active;
+    if (!s.log.some((e) => e.k === 'user')) { s.add({ k: 'note', text: 'Nothing to summarize yet.' }); return; }
+    if (s.summarizing) return;                       // it is on the way, and the chat says so
+    if (!s.busy) { s.summarizing = Date.now(); this.refresh(); }
+    try {
+      const r = await this.client.request('_swax/compact', { sessionId: s.id, text: focus });
+      if (r.queued) { s.add({ k: 'note', text: 'swax summarizes older messages before its next step.' }); return; }
+      s.usage.used = r.used; s.usage.size = r.size; s.summarizing = 0;
+      if (r.note) s.add({ k: 'note', text: `Not summarized: ${r.note}.` });
+    } catch (e) { s.summarizing = 0; throw e; } finally { this.refresh(); }
   }
 
   async usedModel() {

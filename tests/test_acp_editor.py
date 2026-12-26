@@ -332,8 +332,6 @@ def test_providers_and_the_model_in_use(home, monkeypatch):
 
 
 def test_a_reopened_chat_says_which_answer_was_cut_off(home):
-    from pydantic_ai.models.function import FunctionModel
-
     async def slow(messages, info):
         whole = "whole" in str(messages[-1])
         for i in range(3 if whole else 2000):
@@ -368,3 +366,37 @@ def test_a_folder_with_programs_of_its_own_in_an_editor(home, swax, monkeypatch)
             await c.new()
             assert len(c.srv.chats[c.sid].session.harness.hooks.describe()) == int(swax)
     asyncio.run(run())
+
+
+def test_an_editor_hears_when_older_messages_are_being_summarized(tmp_path, monkeypatch):
+    """/compact can take a while: the editor is told when it begins and when it ends, also when it failed."""
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    fails, heard = [], []
+
+    async def said(messages, info):
+        yield "word " * 1500
+
+    def summary(messages, info):
+        if fails:
+            raise RuntimeError("no answer")
+        return ModelResponse(parts=[TextPart("## Task\nwords")])
+
+    async def go():
+        async with Client(tmp_path, FunctionModel(summary, stream_function=said)) as c:
+            await c.new()
+            monkeypatch.setattr(c.srv, "_notify_swax", lambda sid, kind, **d: heard.append((kind, d.get("on"))) if kind.startswith("compact") else None)
+
+            async def talk():
+                for _ in range(3):
+                    await c.call("session/prompt", {"sessionId": c.sid, "prompt": [{"type": "text", "text": "say words"}]})
+            await talk()
+            done = (await c.call("_swax/compact", {"sessionId": c.sid}))["result"]
+            assert done["note"] == "" and done["queued"] is False
+            assert heard == [("compacting", True), ("compacting", False), ("compacted", None)]
+            await talk()
+            heard.clear()
+            fails.append(1)
+            assert "no answer" in (await c.call("_swax/compact", {"sessionId": c.sid}))["result"]["note"]
+            assert heard == [("compacting", True), ("compacting", False)]
+
+    asyncio.run(asyncio.wait_for(go(), 60))

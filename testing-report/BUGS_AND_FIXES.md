@@ -94,6 +94,10 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-076 | P3 | When the connection to the network dropped, swax said "off" for a moment before "reconnecting", so the network page could close the open chat | the moment in between counts as reconnecting |
 | B-077 | P4 | 0.1.15: the explanation on the new cards was split into columns in a wide chat, and "Waiting for you" stayed in the chat after the answer | lines below each other; the card leaves nothing behind |
 | B-078 | P3 | Data masking: a placeholder that began in the first piece of an answer stayed in the chat, such as `[[name-k7q2-1]]` instead of the name. Nothing reached the model | put back wherever it is cut |
+| B-079 | P3 | VS Code: nothing was shown while `/compact` ran, and nothing said that it waits when swax is working; then an old error could be shown too | "Summarizing older messages" with the time, also when swax does it by itself; a line says when it waits |
+| B-080 | P2 | Terminal: `/find add <file>` ended with an error (`Path` was not imported) | works; the CI now looks for names that don't exist |
+| B-082 | P3 | VS Code: Stop pressed in the first moment of a command (`/subagent` for example) hid its output, but the command went on | it stops |
+| B-081 | P4 | A document that could not be read stayed open while the error was kept; the message that stops a borrowed model's answer could be dropped by Python; the public model list was read without a size limit; `allow_domains` could have applied to the user's own model service (not seen in a real turn) | closed; kept until sent; at most 30 MB; only for the agent's tools |
 
 ## Known and not fixed
 

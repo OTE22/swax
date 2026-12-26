@@ -15,6 +15,7 @@ class Session {
     this.changes = new Map();             // path -> {before, after}: what swax did to it in this chat
     this.modes = []; this.mode = 'default'; this.models = []; this.model = '';
     this.usage = { used: 0, size: 0, input: 0, output: 0, thinking: 0, cached: 0, cost: 0 };
+    this.summarizing = 0;                 // since when older messages are being summarized; 0: they are not
     this.masked = 0;                      // how many values data masking has hidden from the model
     this.effort = null;                   // how hard the model may be told to think: {levels, default, now}
     this.cache = null;                    // what the provider said about its prompt cache, with the last answer

@@ -1071,6 +1071,7 @@ class ContextEngineering(AbstractCapability[Any]):
             return None
 
         head, tail = messages[:cut], messages[cut:]
+        self._emit("compacting", {"on": True})      # the model may need a while
         try:
             summary, usage = await self._summarize(head, request.focus, request.conversation_request.model)
         except Exception as exc:                 # rate limit, bad output: keep the history as it is
@@ -1078,6 +1079,8 @@ class ContextEngineering(AbstractCapability[Any]):
             self.last_report = report
             self._emit("compacted", report)
             return None
+        finally:                                 # also when the user stopped it
+            self._emit("compacting", {"on": False})
 
         if not any(isinstance(p, UserPromptPart) for m in tail for p in m.parts):
             prompt = last_user_prompt(head)

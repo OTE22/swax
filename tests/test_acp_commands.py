@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import subprocess
+import threading
 import time
 
 import pytest
@@ -265,6 +266,29 @@ def test_a_command_can_be_stopped(here, monkeypatch):
         async with Editor(here, model_of(SAY_OK, gate=asyncio.Event()), mode="default") as c:
             await c.new()
             await go(c)
+    asyncio.run(asyncio.wait_for(main(), 60))
+
+
+def test_a_command_can_be_stopped_before_it_waits_for_anything(here, monkeypatch):
+    """Stop in the first moment: it used to hide the output only, and the command went on."""
+    reached, go_on = threading.Event(), threading.Event()
+    real = app.handle_command
+
+    def late(line):
+        reached.set()
+        go_on.wait(10)
+        return real(line)
+    monkeypatch.setattr(app, "handle_command", late)
+
+    async def main():
+        async with Editor(here, model_of(SAY_OK, gate=asyncio.Event()), mode="default") as c:
+            await c.new()
+            slow = asyncio.create_task(c.type("/subagent look"))
+            await until(reached.is_set)
+            await c.srv.handle_message({"id": 901, "method": "_swax/command", "params": {"sessionId": c.sid, "stop": "c1"}})
+            go_on.set()
+            await asyncio.wait_for(slow, 10)
+            assert not c.srv.chats[c.sid].desk._running
     asyncio.run(asyncio.wait_for(main(), 60))
 
 

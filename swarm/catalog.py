@@ -49,7 +49,10 @@ def _cache_file():
 def _get_json(url: str, timeout: float):
     req = urllib.request.Request(url, headers={"User-Agent": "swax", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(adapters.MAX_ANSWER + 1)
+    if len(raw) > adapters.MAX_ANSWER:
+        raise ValueError("the answer is too long")
+    return json.loads(raw.decode("utf-8"))
 
 
 def size(tokens: int | None) -> str:

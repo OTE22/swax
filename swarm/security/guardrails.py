@@ -226,20 +226,22 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _check_address(address: str) -> tuple[bool, str]:
+def _check_address(address: str, rules: dict[str, Any] | None = None) -> tuple[bool, str]:
     return SSRFGuard.check_url(f"http://[{address}]/" if ":" in address else f"http://{address}/",
-                               block_private_ips=_RULES.get().get("block_private_ips", False))
+                               block_private_ips=(_RULES.get() if rules is None else rules).get("block_private_ips", False))
 
 
-def _refuse_unsafe(url: str) -> None:
-    ok, why = SSRFGuard.check_url(url, **_RULES.get())
+def _refuse_unsafe(url: str, rules: dict[str, Any] | None = None) -> None:
+    """`rules`: instead of those for the agent's tools."""
+    rules = _RULES.get() if rules is None else rules
+    ok, why = SSRFGuard.check_url(url, **rules)
     if ok:
         try:                            # a harmless-looking name can point at a blocked address
             found = socket.getaddrinfo(urlparse(url).hostname, None, type=socket.SOCK_STREAM)
         except (OSError, UnicodeError):
             return
         for address in {a[4][0].partition("%")[0] for a in found}:
-            ok, why = _check_address(address)
+            ok, why = _check_address(address, rules)
             if not ok:
                 break
     if not ok:

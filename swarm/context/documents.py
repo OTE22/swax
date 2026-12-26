@@ -71,6 +71,12 @@ class _Office:
             raise ValueError("This file is damaged or not what its name says.") from None
         self.names = self.zip.namelist()
 
+    def __enter__(self) -> _Office:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.zip.close()
+
     def xml(self, name: str) -> ElementTree.Element | None:
         """A part with its names shortened: {http://...}p -> p."""
         if name not in self.names:
@@ -138,101 +144,102 @@ def _blocks(parent: ElementTree.Element) -> Iterator[str]:
 
 
 def _word(path: Path) -> str:
-    office = _Office(path)
-    if "word/document.xml" not in office.names:
-        raise ValueError("This file is damaged or not what its name says.")
-    out = []
-    for title, pattern in (("", r"word/document\.xml"), ("Header", r"word/header\d*\.xml"), ("Footer", r"word/footer\d*\.xml"), ("Footnotes", r"word/footnotes\.xml"),
-                           ("Endnotes", r"word/endnotes\.xml"), ("Comments", r"word/comments\.xml")):
-        for part in office.like(pattern):
-            tree = office.xml(part)
-            text = re.sub(r"\n{3,}", "\n\n", "\n".join(_blocks(tree))).strip() if tree is not None else ""
-            if text and f"[{title}]\n{text}" not in out:
-                out.append(f"[{title}]\n{text}" if title else text)
-    return "\n\n".join(out)
+    with _Office(path) as office:
+        if "word/document.xml" not in office.names:
+            raise ValueError("This file is damaged or not what its name says.")
+        out = []
+        for title, pattern in (("", r"word/document\.xml"), ("Header", r"word/header\d*\.xml"), ("Footer", r"word/footer\d*\.xml"), ("Footnotes", r"word/footnotes\.xml"),
+                               ("Endnotes", r"word/endnotes\.xml"), ("Comments", r"word/comments\.xml")):
+            for part in office.like(pattern):
+                tree = office.xml(part)
+                text = re.sub(r"\n{3,}", "\n\n", "\n".join(_blocks(tree))).strip() if tree is not None else ""
+                if text and f"[{title}]\n{text}" not in out:
+                    out.append(f"[{title}]\n{text}" if title else text)
+        return "\n\n".join(out)
 
 
 def _slides(path: Path) -> str:
-    office, out = _Office(path), []
-    for i, part in enumerate(office.like(r"ppt/slides/slide\d+\.xml"), 1):
-        notes = office.xml(part.replace("slides/slide", "notesSlides/notesSlide"))
-        text = "\n".join(t for t in _blocks(office.xml(part)) if t.strip())
-        said = "\n".join(t for t in _blocks(notes) if t.strip() and not t.strip().isdigit()) if notes is not None else ""
-        out.append(f"[Slide {i}]\n{text}" + (f"\n[Notes]\n{said}" if said else ""))
-    return "\n\n".join(out)
+    out = []
+    with _Office(path) as office:
+        for i, part in enumerate(office.like(r"ppt/slides/slide\d+\.xml"), 1):
+            notes = office.xml(part.replace("slides/slide", "notesSlides/notesSlide"))
+            text = "\n".join(t for t in _blocks(office.xml(part)) if t.strip())
+            said = "\n".join(t for t in _blocks(notes) if t.strip() and not t.strip().isdigit()) if notes is not None else ""
+            out.append(f"[Slide {i}]\n{text}" + (f"\n[Notes]\n{said}" if said else ""))
+        return "\n\n".join(out)
 
 
 _DATES = {14, 15, 16, 17, 22, 27, 30, 36, 45, 46, 47, 50, 57}
 
 
 def _sheets(path: Path) -> Iterator[tuple[str, int, str]]:
-    office = _Office(path)
-    book = office.xml("xl/workbook.xml")
-    if book is None:
-        raise ValueError("This file is damaged or not what its name says.")
-    shared = office.xml("xl/sharedStrings.xml")
-    strings = ["".join(t.text or "" for t in s.iter("t") if t is not None) for s in shared.iter("si")] if shared is not None else []
-    styles, dated = office.xml("xl/styles.xml"), []
-    if styles is not None:
-        own = {f.get("numFmtId"): re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", f.get("formatCode") or "") for f in styles.iter("numFmt")}
-        cells = styles.find("cellXfs")
-        for x in cells if cells is not None else ():
-            n = x.get("numFmtId") or "0"
-            dated.append(int(n) in _DATES or bool(re.search(r"[ymdhs]", own.get(n, ""), re.I)))
-    properties = book.find("workbookPr")
-    start = datetime.datetime(1904, 1, 1) if properties is not None and properties.get("date1904") in ("1", "true") else datetime.datetime(1899, 12, 30)
-    links = office.xml("xl/_rels/workbook.xml.rels")
-    target = {r.get("Id"): (r.get("Target") or "").lstrip("/") for r in links} if links is not None else {}
+    with _Office(path) as office:
+        book = office.xml("xl/workbook.xml")
+        if book is None:
+            raise ValueError("This file is damaged or not what its name says.")
+        shared = office.xml("xl/sharedStrings.xml")
+        strings = ["".join(t.text or "" for t in s.iter("t") if t is not None) for s in shared.iter("si")] if shared is not None else []
+        styles, dated = office.xml("xl/styles.xml"), []
+        if styles is not None:
+            own = {f.get("numFmtId"): re.sub(r'"[^"]*"|\[[^\]]*\]|\\.', "", f.get("formatCode") or "") for f in styles.iter("numFmt")}
+            cells = styles.find("cellXfs")
+            for x in cells if cells is not None else ():
+                n = x.get("numFmtId") or "0"
+                dated.append(int(n) in _DATES or bool(re.search(r"[ymdhs]", own.get(n, ""), re.I)))
+        properties = book.find("workbookPr")
+        start = datetime.datetime(1904, 1, 1) if properties is not None and properties.get("date1904") in ("1", "true") else datetime.datetime(1899, 12, 30)
+        links = office.xml("xl/_rels/workbook.xml.rels")
+        target = {r.get("Id"): (r.get("Target") or "").lstrip("/") for r in links} if links is not None else {}
 
-    def value(c: ElementTree.Element) -> str:
-        kind, v = c.get("t"), c.findtext("v")
-        if kind == "inlineStr":
-            return "".join(t.text or "" for t in c.iter("t"))
-        if v is None:
-            return ""
-        if kind == "s":
-            return strings[int(v)] if v.isdigit() and int(v) < len(strings) else ""
-        if kind == "b":
-            return "TRUE" if v == "1" else "FALSE"
-        if kind in ("str", "e", "d"):
-            return v
-        try:
-            number = float(v)
-            style = int(c.get("s") or 0)
-            if style < len(dated) and dated[style] and 0 <= number < 2_958_466:
-                when = start + datetime.timedelta(seconds=round(number * 86400))
-                return when.strftime("%H:%M:%S") if number < 1 else when.date().isoformat() if when.time() == datetime.time() else when.isoformat(" ")
-            return str(int(number)) if number.is_integer() and abs(number) < 1e15 else repr(number) if len(v) > 15 else v       # 70123456.0, 7.0123456E7
-        except (ValueError, OverflowError):
-            return v
+        def value(c: ElementTree.Element) -> str:
+            kind, v = c.get("t"), c.findtext("v")
+            if kind == "inlineStr":
+                return "".join(t.text or "" for t in c.iter("t"))
+            if v is None:
+                return ""
+            if kind == "s":
+                return strings[int(v)] if v.isdigit() and int(v) < len(strings) else ""
+            if kind == "b":
+                return "TRUE" if v == "1" else "FALSE"
+            if kind in ("str", "e", "d"):
+                return v
+            try:
+                number = float(v)
+                style = int(c.get("s") or 0)
+                if style < len(dated) and dated[style] and 0 <= number < 2_958_466:
+                    when = start + datetime.timedelta(seconds=round(number * 86400))
+                    return when.strftime("%H:%M:%S") if number < 1 else when.date().isoformat() if when.time() == datetime.time() else when.isoformat(" ")
+                return str(int(number)) if number.is_integer() and abs(number) < 1e15 else repr(number) if len(v) > 15 else v       # 70123456.0, 7.0123456E7
+            except (ValueError, OverflowError):
+                return v
 
-    for sheet in book.iter("sheet"):
-        part = target.get(_attr(sheet, "id") or "", "")
-        tree = office.xml(part if part.startswith("xl/") else f"xl/{part}")
-        data = tree.find("sheetData") if tree is not None else None
-        if data is None:
-            continue
-        rows, total = [], 0
-        for row in data.iter("row"):
-            line: list[str] = []
-            for c in row.iter("c"):
-                letters = re.match(r"[A-Z]+", c.get("r") or "")
-                at = len(line)
-                if letters:
-                    at = 0
-                    for letter in letters[0]:
-                        at = at * 26 + ord(letter) - 64
-                    at -= 1
-                line += [""] * (min(at, 16_384) - len(line))
-                line.append(" ".join(value(c).split("\n")))
-            if any(line):
-                total += 1
-                if len(rows) <= ROWS:
-                    rows.append(line)
-        while rows and len(rows) > 2 and sum(map(bool, rows[0])) < 2 <= sum(map(bool, rows[1])):       # a heading over the table
-            rows.pop(0)
-            total -= 1
-        yield _attr(sheet, "name") or "Sheet", max(0, total - 1), _csv(rows)
+        for sheet in book.iter("sheet"):
+            part = target.get(_attr(sheet, "id") or "", "")
+            tree = office.xml(part if part.startswith("xl/") else f"xl/{part}")
+            data = tree.find("sheetData") if tree is not None else None
+            if data is None:
+                continue
+            rows, total = [], 0
+            for row in data.iter("row"):
+                line: list[str] = []
+                for c in row.iter("c"):
+                    letters = re.match(r"[A-Z]+", c.get("r") or "")
+                    at = len(line)
+                    if letters:
+                        at = 0
+                        for letter in letters[0]:
+                            at = at * 26 + ord(letter) - 64
+                        at -= 1
+                    line += [""] * (min(at, 16_384) - len(line))
+                    line.append(" ".join(value(c).split("\n")))
+                if any(line):
+                    total += 1
+                    if len(rows) <= ROWS:
+                        rows.append(line)
+            while rows and len(rows) > 2 and sum(map(bool, rows[0])) < 2 <= sum(map(bool, rows[1])):       # a heading over the table
+                rows.pop(0)
+                total -= 1
+            yield _attr(sheet, "name") or "Sheet", max(0, total - 1), _csv(rows)
 
 
 def _csv(rows: list[list[object]]) -> str:

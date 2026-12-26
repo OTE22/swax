@@ -335,6 +335,11 @@ def test_find_words_in_the_terminal(project, engine, monkeypatch):
     for line in ("off by one errors", "@photo.jpg", "where is it"):
         app.cmd_find(line)
     assert said == [("off by one errors", ""), ("", "photo.jpg"), ("where is it", "")] and setup.on()
+    added = []
+    monkeypatch.setattr(client, "add", lambda root, path: (added.append(path), {"name": path.name, "path": path.name})[1])
+    app.cmd_find("add photo.jpg")
+    app.cmd_find(f"add {project / 'my notes.txt'}")
+    assert added == [project / "photo.jpg", project / "my notes.txt"]
     app.cmd_find("off")
     assert not setup.on()
 

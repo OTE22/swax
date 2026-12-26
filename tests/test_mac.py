@@ -1,6 +1,5 @@
 """What is special on a Mac. The last test uses the real Seatbelt, so it only runs there (GitHub's Mac jobs)."""
 
-import asyncio
 import subprocess
 import sys
 import tempfile
@@ -8,31 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from swarm.cli import popup
-from swarm.hub import Hub
 from swarm.security.sandbox import Sandbox, _seatbelt_profile
-
-
-def test_no_popup_window_on_a_mac(monkeypatch):
-    """macOS ends the program when a window opens outside the main thread, so the question goes to the chat."""
-    import builtins
-    real = builtins.__import__
-
-    def no_tkinter(name, *args, **kw):
-        if name == "tkinter":
-            pytest.fail("a window was about to open")
-        return real(name, *args, **kw)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(builtins, "__import__", no_tkinter)
-
-    async def scenario():
-        prompter = popup.DesktopPermissionPrompter(Hub(), allow_gui=True)
-
-        async def in_chat(req):
-            return "asked in the chat"
-        prompter.fallback.ask_permission = in_chat
-        return prompter.uses_popup, await prompter.ask_permission(None)
-    assert asyncio.run(scenario()) == (False, "asked in the chat")
 
 
 def test_the_mac_sandbox_may_write_to_the_temp_folder(tmp_path, monkeypatch):

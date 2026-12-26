@@ -118,7 +118,22 @@ def chat(pretend, tmp_path):
 
 # ------------------------------------------------------------- what needs a yes ---
 
-@pytest.mark.parametrize("mode", ["default", "auto-edit", "yolo"])
+def test_full_access_asks_only_for_the_risky_steps(pretend, tmp_path):
+    c = Chat(tmp_path, "yolo", "deny")
+    assert '[e3] button "Send"' in c.use("look", window="mail")
+    c.use("click", target=c.ref("Bold"))
+    assert not c.asked and [d[0] for d in pretend.done] == ["click"]
+    assert c.use("click", target=c.ref("Send")).startswith("denied") and len(pretend.done) == 1        # sending is asked, and "no" counts
+    assert [a.assessment.question for a in c.asked] == ["Click “Send” in Mail?"]
+    listed = c.use("look")
+    assert "Terminal (off limits)" in listed and "New Editor (off limits)" in listed
+    c.policy.add_ask("computer_*:notepad.exe")
+    assert c.use("look", window="notepad").startswith("denied")                                        # the user's own rule stays
+    c.policy.set_mode("default")
+    assert c.use("look", window="mail").startswith("denied")                                           # it is over with the mode
+
+
+@pytest.mark.parametrize("mode", ["default", "auto-edit"])
 def test_an_app_is_asked_for_once_and_a_risky_step_every_time(pretend, tmp_path, mode):
     c = Chat(tmp_path, mode)
     listed = c.use("look")
@@ -137,7 +152,7 @@ def test_an_app_is_asked_for_once_and_a_risky_step_every_time(pretend, tmp_path,
 
 
 def test_a_no_stops_the_step(pretend, tmp_path):
-    c = Chat(tmp_path, "yolo", "deny")
+    c = Chat(tmp_path, "default", "deny")
     assert c.use("look", window="mail").startswith("denied") and not pretend.seen
     c.answer = lambda req: "deny" if req.assessment.once else "allow_session"
     c.use("look", window="mail")
@@ -425,7 +440,7 @@ def test_the_button_in_the_extension(home, pretend):  # noqa: F811
             async for part in stream(messages, info):
                 yield part
         inner.stream_function = watch
-        async with Client(home, inner) as c:                                        # full access: these are asked for all the same
+        async with Client(home, inner, mode="auto-edit") as c:
             caps = (await c.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"_meta": {"swax": True}}}))["result"]["agentCapabilities"]
             assert caps["_meta"]["swax"]["computer"] == 1
             await c.new()

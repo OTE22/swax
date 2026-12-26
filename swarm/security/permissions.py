@@ -38,6 +38,7 @@ from swarm.security import commands as _commands
 from swarm.tools import computer as _computer
 from swarm.tools.ask import TOOL as ASK_USER
 from swarm.workspace import Workspace
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
@@ -346,7 +347,7 @@ class QueuePermissionPrompter:
             "suggested_rule": req.assessment.suggested_rule,
         })
         try:
-            return await asyncio.wait_for(fut, timeout=self.timeout)
+            return await within(fut, timeout=self.timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             self.pending.pop(req.req_id, None)
             return PermissionDecision(action="deny", reason="permission prompt timed out")
@@ -368,6 +369,7 @@ class PermissionPolicy:
     session_ask: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        self._mode_of_file = False
         if self.root is not None:
             self.load()
 
@@ -426,6 +428,7 @@ class PermissionPolicy:
             self.ask_rules = ask
         if mode_from_file and self.mode == "default":
             self.mode = mode_from_file  # type: ignore[assignment]
+            self._mode_of_file = True
 
     def save(self, *, global_scope: bool = False) -> Path | None:
         from swarm import paths as _paths
@@ -447,7 +450,13 @@ class PermissionPolicy:
         if m not in VALID_MODES:
             raise ValueError(f"Permission mode must be one of: {', '.join(VALID_MODES)}")
         self.mode = m  # type: ignore[assignment]
+        self._mode_of_file = False
         return self.mode
+
+    @property
+    def full_access(self) -> bool:
+        """The user chose it, here or when swax was started. For the user's apps a file in the project is not enough."""
+        return self.mode == "yolo" and not self._mode_of_file
 
     def add_allow(self, rule: str, *, persist: bool = False) -> None:
         r = rule.strip()
@@ -572,11 +581,13 @@ class PermissionPolicy:
 
     def may_use(self, app: str) -> bool:
         """Whether the user has allowed this program in this chat. A rule in a file never does: the project may have brought it."""
+        if self.full_access:
+            return True
         a = ToolAssessment("computer_look", "computer", app, "", "")
         return any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow)
 
     def _evaluate_computer(self, a: ToolAssessment, step: _computer.Step) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
-        """The same in every mode, full access included."""
+        """Full access answers which apps may be used. Sending, deleting, paying and signing in are asked in every mode."""
         for rule in (*self.deny_rules, *self.session_deny):
             if matches_rule(rule, a):
                 return "deny", a, f"blocked by deny rule {rule!r}"
@@ -592,6 +603,8 @@ class PermissionPolicy:
             return "allow", a, "only the list of windows, or nothing"
         if self.session_policy == "always-ask" or any(matches_rule(rule, a) for rule in (*self.ask_rules, *self.session_ask)):
             return "ask", a, "an always-ask rule requires confirmation"
+        if self.full_access:
+            return "allow", a, "full access"
         if any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow):
             return "allow", a, f"{step.app_name} is allowed in this chat"
         return "ask", a, f"swax has not used {step.app_name} in this chat yet"

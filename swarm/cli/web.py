@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from swarm.bus import _plain
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
@@ -396,7 +397,7 @@ class WebCockpit:
             if self._clients > MAX_CLIENTS:
                 return
             try:
-                method, target, headers, body_bytes = await asyncio.wait_for(self._read_request(reader), REQUEST_SECONDS)
+                method, target, headers, body_bytes = await within(self._read_request(reader), REQUEST_SECONDS)
             except (ValueError, asyncio.IncompleteReadError) as exc:
                 raise _Refused(400, "the request is broken") from exc
             self._check_host(headers)
@@ -437,7 +438,7 @@ class WebCockpit:
                 try:
                     while True:
                         try:
-                            chunk = await asyncio.wait_for(q.get(), timeout=20.0)
+                            chunk = await within(q.get(), timeout=20.0)
                         except asyncio.TimeoutError:
                             writer.write(b": keepalive\n\n")
                             await writer.drain()

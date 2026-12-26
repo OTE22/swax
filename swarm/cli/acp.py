@@ -72,6 +72,7 @@ from swarm.tools.local import planned_edit
 from swarm.tools.mcp_client import MCPServerSpec
 from swarm.tools.toolbox import Toolbox
 from swarm.updater import package_version
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.cli.acp_net import NetDesk
@@ -89,7 +90,7 @@ MODES = [
     {"id": "default", "name": "Ask first", "description": "Asks before it edits files or runs commands"},
     {"id": "auto-edit", "name": "Auto-edit", "description": "Edits files by itself, asks before commands"},
     {"id": "plan", "name": "Plan", "description": "Reads and plans only, changes nothing"},
-    {"id": "yolo", "name": "Full access", "description": "Never asks. Use it only in a folder you can afford to lose"},
+    {"id": "yolo", "name": "Full access", "description": "Asks nothing, except before it sends, deletes or pays in an app. Use it only in a folder you can afford to lose"},
 ]
 EDIT_TOOLS = ("write_file", "str_replace", "multi_edit", "delete_path")
 MAX_DIFF_CHARS = 400_000        # bigger edits are reported without their text
@@ -306,7 +307,7 @@ class ACPConnection:
         self._waiting[req_id] = fut
         self.send({"id": req_id, "method": method, "params": params})
         try:
-            msg = await asyncio.wait_for(fut, timeout=timeout)
+            msg = await within(fut, timeout=timeout)
         except asyncio.TimeoutError as exc:
             self._waiting.pop(req_id, None)
             raise ProtocolError(INTERNAL_ERROR, f"client timed out answering {method}") from exc
@@ -938,7 +939,7 @@ class ACPServer:
         for p, a in adapters.ADAPTERS.items():
             st, e = adapters.status(p), a.entry
             answer["providers"].append({
-                "id": p, "name": e.name, "about": e.summary, "state": st.state, "detail": st.detail, "ready": adapters.ready(p),
+                "id": p, "name": e.name, "about": e.summary, "state": st.state, "detail": "; ".join(filter(None, [st.detail, _auth.two_keys(p)])), "ready": adapters.ready(p),
                 "needsKey": bool(e.env_var), "hasKey": bool(e.env_var and a.key()), "keyUrl": e.key_url, "variable": e.env_var,
                 "address": (a.address() or e.default_base_url) if e.base_url_env else None, "saved": p in _auth.load_auth()})
         return answer

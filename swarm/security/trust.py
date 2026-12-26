@@ -121,11 +121,7 @@ def trust(root: str | Path, *, once: bool = False) -> None:
 
 
 def _write(book: dict[str, dict[str, str]]) -> None:
-    p = _book()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(book, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    _paths.write_private(_book(), json.dumps(book, indent=1))
 
 
 def _within(path: Path) -> bool:

@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Literal
 from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
+from swarm.within import within
+
 if TYPE_CHECKING:
     from swarm.hub import Hub
 
@@ -131,7 +133,7 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
             if future is None:
                 return f"## {name}\n(no task was sent to {name} with message_agent)"
             try:
-                answer = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout_seconds)
+                answer = await within(asyncio.shield(asyncio.wrap_future(future)), timeout_seconds)
             except asyncio.TimeoutError:
                 return f"## {name}\n(still working after {timeout_seconds}s; wait again later)"
             except Exception as exc:
@@ -329,7 +331,7 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
             turn = session.turn
             if turn is not None:
                 try:
-                    await asyncio.wait_for(asyncio.shield(turn), timeout_seconds)
+                    await within(asyncio.shield(turn), timeout_seconds)
                 except asyncio.TimeoutError:
                     return f"Delivered note to '{target}', but it is still working after {timeout_seconds}s."
             return f"Delivered note to '{target}' and its turn completed ({session.last_outcome or 'done'})."
@@ -338,7 +340,7 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
         if not wait:
             return f"Sent message to '{target}'. It is now processing it."
         try:
-            answer = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout_seconds)
+            answer = await within(asyncio.shield(asyncio.wrap_future(future)), timeout_seconds)
         except asyncio.TimeoutError:
             return f"Sent message to '{target}', still working after {timeout_seconds}s."
         except Exception as exc:

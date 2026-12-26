@@ -22,7 +22,6 @@ class NetPrefs:
     tags: list[str] = field(default_factory=list)
     role: str = "dev"
     visibility: str = "private"
-    popup: bool = True
     auto: bool = False              # connect when swax starts
     host_port: int = 0              # run a relay when swax starts (0: no)
     host_anywhere: bool = False     # that relay can also be reached from other networks, over iroh

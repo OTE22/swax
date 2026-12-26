@@ -37,6 +37,7 @@ from swarm.meaning import client as meaning
 from swarm.tools import agents, subagent, swarm_board
 from swarm.tools.toolbox import Toolbox
 from swarm.workspace import Workspace
+from swarm.within import within
 
 OUTCOMES = {"done", "stopped", "step_limit", "error"}
 PEOPLE = {"user", "acp", "web"}          # senders whose words a person typed: the terminal, the editor, the browser
@@ -130,7 +131,7 @@ class Session:
         if self.busy:
             self.harness.stop()
             try:
-                await asyncio.wait_for(asyncio.shield(self.turn), 10)
+                await within(asyncio.shield(self.turn), 10)
             except Exception:
                 self.turn.cancel()
         try:
@@ -326,7 +327,7 @@ class Hub:
                     permissions=base_perms,
                     guardrails=base_guardrails,
                 )
-                answer = await asyncio.wait_for(
+                answer = await within(
                     self.ask(sess.name, spec["task"], sender=parent),
                     timeout=max(5, int(timeout_seconds)),
                 )

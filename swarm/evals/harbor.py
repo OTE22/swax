@@ -50,6 +50,7 @@ from swarm import paths as _paths
 from swarm.security.sandbox import PreparedCommand, Sandbox, scrub_env
 from swarm.tools import toolbox as _tools
 from swarm.workspace import Workspace
+from swarm.within import within
 
 HUB = "https://api.harborframework.com/functions/v1/api/v1"
 HUB_VERSION = "2026-12-07.websocket-trial-summary-relay-url-leaderboards"     # the API version this code was written for
@@ -649,7 +650,7 @@ async def run_task(task: HarborTask, *, model: Any, offline: bool = False):
                 late = asyncio.create_task(watch())
                 try:
                     async with h:
-                        output = (await asyncio.wait_for(h.turn(prompt), limit + 60)) or h.last_partial_text
+                        output = (await within(h.turn(prompt), limit + 60)) or h.last_partial_text
                 except TimeoutError:
                     h.last_cancelled = True
                 finally:

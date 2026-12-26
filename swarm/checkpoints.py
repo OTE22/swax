@@ -133,10 +133,11 @@ class CheckpointManager:
             except OSError:
                 continue
 
+        from swarm.sessions import as_json
         messages_json: list[Any] = []
         todos_json: list[dict[str, Any]] = []
         if harness is not None:
-            messages_json = ModelMessagesTypeAdapter.dump_python(harness.history, mode="json")
+            messages_json = as_json(harness.history)
             todos_json = harness.ce.todos.to_dicts()
 
         now = _now_iso()

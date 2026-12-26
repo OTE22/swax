@@ -133,7 +133,7 @@ class Session {
   askUser(params, answer) {
     const key = `p${this.nextKey++}`, options = (params.options || []).map(String);
     this.questions.set(key, { options, answer });
-    this.add({ k: 'ask', ask: true, key, id: params.toolCallId, tool: 'ask_user', title: params.question || '', kind: 'other', input: { question: params.question || '' }, question: params.question || '',
+    this.add({ k: 'ask', ask: true, key, id: params.toolCallId, tool: 'ask_user', title: params.question || '', kind: 'other', input: { question: params.question || '' }, question: params.question || '', note: params.note || '', own: params.own !== false,
       options: options.map((name, i) => ({ id: String(i), name })), diffs: [], text: '' });
   }
 
@@ -148,6 +148,15 @@ class Session {
     }
     reply({ outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } });
     this.add({ k: 'answered', key, option: optionId || '' });
+  }
+
+  /** Full access was given: the open questions about permission are answered. Not the risky steps in an app (only yes or no) and the user's own always-ask rules. */
+  allowOpen() {
+    for (const e of [...this.log]) {
+      if (e.k !== 'ask' || e.ask || !this.questions.has(e.key) || /always-ask/.test(e.reason) || !e.options.some((o) => o.kind === 'allow_always')) continue;
+      const once = e.options.find((o) => o.kind === 'allow_once');
+      if (once) this.answer(e.key, once.id);
+    }
   }
 
   dropQuestions() { for (const key of [...this.questions.keys()]) this.answer(key, ''); }

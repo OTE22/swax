@@ -111,7 +111,7 @@ def test_stop_ends_a_wait(outlook, chat):  # noqa: F811
 
 
 def test_waiting_needs_the_same_yes_as_looking(outlook, tmp_path):
-    c = Chat(tmp_path, "yolo", "deny")
+    c = Chat(tmp_path, "default", "deny")
     assert c.use("wait", window="outlook").startswith("denied") and "off limits" in c.use("wait", window="terminal")
     assert [a.assessment.question for a in c.asked] == ["Let swax use Microsoft Outlook?"]
 

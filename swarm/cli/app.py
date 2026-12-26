@@ -1016,7 +1016,7 @@ def _say(text):
             pass                                        # the chat reports it
 
 
-def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="private", popup=True) -> bool:
+def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="private") -> bool:
     """Join, remember how, and say so."""
     from swarm.net import prefs
     if not relay_url and runner.relay is not None:
@@ -1026,9 +1026,8 @@ def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="privat
     try:
         first = not prefs.load().auto
         info = runner.net_connect(handle, relay_url=relay_url, tags=list(tags), role=role,
-                                  visibility=visibility, popup=popup, remember=True)
-        mode = ("desktop popup" if getattr(runner.network.confirm, "uses_popup", False) else
-                "CLI /net fallback" if runner.screen else "questions wait on the Network page")
+                                  visibility=visibility, remember=True)
+        mode = "swax asks you here" if runner.screen else "questions wait on the Network page"
         ui.ok(f"Joined Swax Network as {info['address']} ({role}, visibility={info['visibility']}, {mode}) "
               f"· {info['peers_online']} online")
         if first and prefs.load().auto:
@@ -1052,7 +1051,7 @@ def _net_rejoin(relay_url=None) -> bool:
     """Join as we joined last time."""
     from swarm.net import prefs
     p = prefs.load()
-    return _net_join(p.handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility, popup=p.popup)
+    return _net_join(p.handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility)
 
 
 def _net_host(rest):
@@ -1157,7 +1156,7 @@ def _net_accept_invite(rest):
     node = runner.network
     if node is None or not node.connected or node.relay_url != relay_url or node.identity.handle != handle.lower().lstrip("@"):
         p = prefs.load()
-        if not _net_join(handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility, popup=p.popup):
+        if not _net_join(handle, relay_url=relay_url, tags=p.tags, role=p.role, visibility=p.visibility):
             return
         node = runner.network
     if friend == node.identity.address:
@@ -1223,10 +1222,10 @@ def cmd_net(arg):
             _net_rejoin()
             return
         if not rest or rest[0].startswith("--"):
-            ui.warn("Usage: /net on <handle> [tag1,tag2] [--senior] [--discoverable] [--relay ws://...] [--no-popup]")
+            ui.warn("Usage: /net on <handle> [tag1,tag2] [--senior] [--discoverable] [--relay ws://...]")
             return
         handle = rest[0]
-        relay_url, tags, role, popup, visibility = None, [], "dev", True, "private"
+        relay_url, tags, role, visibility = None, [], "dev", "private"
         i = 1
         while i < len(rest):
             tok = rest[i]
@@ -1237,7 +1236,7 @@ def cmd_net(arg):
             elif tok == "--fof":
                 visibility = "friends-of-friends"
             elif tok == "--no-popup":
-                popup = False
+                pass                            # swax opens no windows any more
             elif tok == "--relay":
                 if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
                     ui.warn("--relay needs an address, e.g. --relay ws://192.168.1.5:8765")
@@ -1250,7 +1249,7 @@ def cmd_net(arg):
             else:
                 tags += [t.strip().lower() for t in tok.split(",") if t.strip()]
             i += 1
-        _net_join(handle, relay_url=relay_url, tags=tags, role=role, visibility=visibility, popup=popup)
+        _net_join(handle, relay_url=relay_url, tags=tags, role=role, visibility=visibility)
         return
 
     if sub == "off":
@@ -1735,6 +1734,8 @@ def cmd_permissions(arg):
     if sub in ("default", "auto-edit", "plan", "yolo"):
         pm.set_mode(sub)
         ui.ok(f"Permission mode set to {sub}.")
+        if sub == "yolo" and hasattr(runner, "full_access"):
+            runner.full_access()
         return
     if sub == "session":
         if not rest:
@@ -1774,7 +1775,7 @@ def cmd_permissions(arg):
         req_id = words[1]
         action = "deny" if sub == "deny-req" else sub.replace("-", "_")
         ok = runner.perm_decide(req_id, action)
-        ui.ok(f"Recorded {action} for {req_id}.") if ok else ui.warn(f"No pending permission request {req_id!r}.")
+        ui.ok(_DECIDED[action]) if ok else ui.warn(f"No pending permission request {req_id!r}.")
         return
     ui.warn("Usage: /permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny <rule>]")
 
@@ -1820,6 +1821,10 @@ def cmd_guardrails(arg):
                 f"  Prompt injection: {inj or '(none)'}\n  Code safety:      {risk or '(none)'}")
         return
     ui.warn("Usage: /guardrails [status | relaxed|standard|strict|off | audit | test <text> | clear-taint]")
+
+
+_DECIDED = {"allow_once": "Allowed once.", "allow_session": "Allowed until swax closes.", "allow_always": "Allowed, and remembered for this project.",
+            "always_ask": "Allowed once. swax asks again every time.", "deny_session": "Not allowed until swax closes.", "deny": "Not allowed."}
 
 
 def _may_run(suite: str, yes: bool, again: str) -> bool:
@@ -2616,7 +2621,11 @@ def hud_info():
 
 
 def route(line):
-    """Send one line where it belongs: a command, the friend being chatted with, or the agent."""
+    """Send one line where it belongs: a question of swax, a command, the friend being chatted with, or the agent."""
+    if (command := runner.questions.answer(line)) is not None:
+        if command:
+            handle_command(command)
+        return
     chat = runner.chat
     if chat.is_message(line):
         if line.lower() in ("exit", "quit"):        # leaves the chat, not swax
@@ -2647,7 +2656,8 @@ def main_piped():
 
 def main_interactive():
     read = ui.make_prompt(COMMAND_NAMES, busy, is_command, pending_counts, hud_info=hud_info,
-                          chatting=lambda: runner.chat.name, take_draft=lambda: runner.chat.take_draft())
+                          chatting=lambda: runner.chat.name, take_draft=lambda: runner.chat.take_draft(),
+                          questions=runner.questions)
     runner.chat.on_draft = read.offer_draft
     with ui.output_guard():                  # agent output prints above the input line
         while True:

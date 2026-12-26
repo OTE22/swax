@@ -319,7 +319,7 @@ WARNING = "Containers set to restart by themselves start too, with everything th
 async def offer_docker(sandbox, permissions, emit: Callable[[str, dict], None]) -> None:
     """The user chose the Docker sandbox and Docker is off: ask once whether to start it, and wait for it.
 
-    Always a question, in every permission mode. After a no, the command is refused as before.
+    With full access it is started without asking. After a no, the command is refused as before.
     """
     if sandbox is None or sandbox.mode not in ("docker", "gvisor") or permissions is None or permissions.prompter is None:
         return
@@ -331,8 +331,8 @@ async def offer_docker(sandbox, permissions, emit: Callable[[str, dict], None]) 
         await asyncio.to_thread(sandbox.refresh)
         if sandbox.docker_ready or not sandbox.docker_installed:
             return
-        from swarm.security.permissions import PermissionRequest, ToolAssessment
-        answer = await permissions.prompter.ask_permission(PermissionRequest(
+        from swarm.security.permissions import PermissionDecision, PermissionRequest, ToolAssessment
+        answer = PermissionDecision("allow_once") if permissions.mode == "yolo" else await permissions.prompter.ask_permission(PermissionRequest(
             req_id=uuid.uuid4().hex[:10], tool="start_docker", args={},
             assessment=ToolAssessment("start_docker", "exec", f"Start Docker now?\n\n{WARNING}", "start_docker", "start_docker",
                                       dangerous_reason="starts Docker and its containers"),

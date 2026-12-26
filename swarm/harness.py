@@ -60,6 +60,7 @@ from swarm.workspace import Workspace
 
 MODELS = {name: display_name(spec) for name, spec in ALIASES.items()}
 MAX_STEPS = 40          # safety limit: model calls per turn
+ROOM = 16_384                   # tokens for an answer, unless SWAX_MAX_OUTPUT_TOKENS says otherwise
 
 Listener = Callable[[str, dict], None]
 
@@ -180,6 +181,7 @@ class Harness:
         self.use_own_model()
         self.model = model
         self.model_name = display_name(name)
+        self._refit()
         return self.model_name
 
     @property
@@ -192,13 +194,19 @@ class Harness:
         if self._own is None:
             self._own = (self.model, self.model_name, self.ce.summary_model)
         self.model, self.model_name, self.ce.summary_model = model, model.model_name, None
+        self._refit()
 
     def use_own_model(self) -> bool:
         if self._own is None:
             return False
         self.model, self.model_name, self.ce.summary_model = self._own
         self._own = None
+        self._refit()
         return True
+
+    def _refit(self) -> None:
+        """Another model: its budget is shown at once, not only after the next message."""
+        self._fit(int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS") or ROOM), catalog.window(self.model_name))
 
     def _fit(self, room: int, window: int | None) -> int:
         """The room for an answer. Question and answer share the model's window, so a small one gets less of both."""
@@ -252,7 +260,7 @@ class Harness:
                 self._emit("vision_attached", {"images": attached_imgs})
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
             window = await asyncio.to_thread(catalog.window, self.model_name)
-            max_out = self._fit(int(fixed or "16384"), window)
+            max_out = self._fit(int(fixed or ROOM), window)
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
             thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out)
             if more := thinks.get("max_tokens"):

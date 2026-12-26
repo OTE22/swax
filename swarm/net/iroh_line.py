@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm import paths as _paths
+from swarm.within import within
 
 SCHEME = "iroh://"
 ADDRESS = re.compile(r"iroh://([0-9a-f]{64})/([A-Za-z0-9_-]{22})")
@@ -198,7 +199,7 @@ class Door:
                 if not hmac.compare_digest(code, self._code.encode()):
                     await out.write_all(WRONG)
                     await out.finish()
-                    await asyncio.wait_for(connection.closed(), 3)
+                    await within(connection.closed(), 3)
                     return
                 self._strangers.pop(me, None)
                 reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
@@ -223,7 +224,7 @@ class Door:
         if self._endpoint is not None:
             endpoint, self._endpoint = self._endpoint, None
             try:
-                await asyncio.wait_for(endpoint.close(), 5)
+                await within(endpoint.close(), 5)
             except Exception:
                 pass
         self.address, self._reached = "", False
@@ -308,7 +309,7 @@ async def dial(address: str) -> tuple[asyncio.StreamReader, Writer, Callable[[],
         try:
             if connection is not None:
                 connection.close(0, b"")
-            await asyncio.wait_for(endpoint.close(), 5)
+            await within(endpoint.close(), 5)
         except Exception:
             pass
 

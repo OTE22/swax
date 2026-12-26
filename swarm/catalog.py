@@ -174,14 +174,19 @@ def find(provider: str, model: str, *, fetch: bool = True) -> Model | None:
 
 
 def window(spec: str) -> int | None:
-    """How many tokens this model takes at once, question and answer together, if its provider's kept list says so."""
+    """How many tokens this model takes at once, question and answer together, if a kept list says so: its provider's, or OpenRouter's
+    for a provider that does not tell (OpenAI)."""
+    from swarm import costs
     from swarm.providers import resolve
     try:
         provider, model = resolve(spec.partition(" via @")[0])
     except ValueError:
         return None
     base = next((model.removesuffix(v) for v in VARIANTS if model.endswith(v)), model) if provider == "openrouter" else model
-    return getattr(find(provider, base, fetch=False), "context", None)
+    if size := getattr(find(provider, base, fetch=False), "context", None):
+        return size
+    others = costs._openrouter_ids(provider, base) if provider in costs._MAKER else []
+    return next((m.context for id in others if (m := find("openrouter", id, fetch=False)) and m.context), None)
 
 
 # ------------------------------------------------- names, and what was typed ---

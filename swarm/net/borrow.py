@@ -42,6 +42,7 @@ from pydantic_ai.models import CompletedStreamedResponse, Model, ModelRequestPar
 
 from swarm import paths as _paths
 from swarm.net.identity import clean_remote, scrub_keys
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.net.node import SwaxNode
@@ -179,10 +180,7 @@ class LoanBook:
         with self._lock:
             keep = [asdict(ln) for ln in self.loans.values() if ln.created > cutoff]
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps({"daily_limit": self.daily_limit, "loans": keep}, indent=2), encoding="utf-8")
-                tmp.replace(self.path)
+                _paths.write_private(self.path, json.dumps({"daily_limit": self.daily_limit, "loans": keep}, indent=2))
             except OSError:
                 pass
 
@@ -413,7 +411,7 @@ class LoanBook:
         self._waiting[call_id] = (loan.loan_id, fut)
         try:
             await self.node.send_direct(loan.peer, body)
-            res = await asyncio.wait_for(fut, CALL_TIMEOUT)
+            res = await within(fut, CALL_TIMEOUT)
         except asyncio.TimeoutError:
             raise BorrowError(f"{loan.peer} did not answer in time.") from None
         except asyncio.CancelledError:

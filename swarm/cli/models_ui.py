@@ -188,8 +188,9 @@ def needs_an_answer(provider: str) -> bool:
 
 def status_line(provider: str, status: adapters.Status) -> str:
     good = status.state == adapters.CONNECTED
+    said = "; ".join(filter(None, [status.detail, auth.two_keys(provider)]))
     return f"{'✓' if good else '✗' if status.state not in (adapters.UNTESTED, adapters.MISSING, adapters.DISABLED) else '·'} " \
-           f"{adapters.ADAPTERS[provider].entry.name}: {status.state}" + (f" ({status.detail})" if status.detail else "")
+           f"{adapters.ADAPTERS[provider].entry.name}: {status.state}" + (f" ({said})" if said else "")
 
 
 def save(provider: str, key: str | None, address: str | None) -> None:

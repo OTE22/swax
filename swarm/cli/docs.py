@@ -555,7 +555,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("off", "Disconnect, and don't join by itself any more."),
             ("discover [tag]", "Discover visible peers on the network (respects private/fof/public visibility)."),
             ("discoverable on|off|fof", "Change your visibility live (`public`, `private`, or `friends-of-friends`)."),
-            ("greet @handle [intro]", "Send a signed friend request (human-confirmed popup on receiver)."),
+            ("greet @handle [intro]", "Send a signed friend request (the other person decides)."),
             ("friends / unfriend / block / unblock @handle", "List friends, remove one, or block a peer (blocked people can't ask, greet or send notes)."),
             ("note @friend <text>", "Send a friend an E2EE note. It waits on the relay for up to 24h if they are offline."),
             ("draft [id] --files", "Let your agent read this project for one friend's question. Never .env, keys or ignored files."),

@@ -99,6 +99,15 @@ def write_private(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def add_private(path: Path, line: str) -> None:
+    """One more line for a log that is only for its owner."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as f:
+        if os.name != "nt" and os.fstat(f.fileno()).st_mode & 0o077:            # made by an older swax
+            os.fchmod(f.fileno(), 0o600)
+        f.write(line + "\n")
+
+
 def global_skill_dirs() -> list[Path]:
     """Ordered list of global PC skill directories (first wins on duplicate skill names)."""
     sh = swax_home()

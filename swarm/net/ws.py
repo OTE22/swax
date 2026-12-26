@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlparse
 
+from swarm.within import within
+
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME_BYTES = 2 * 1024 * 1024       # 2 MB cap per message
 MAX_LINES = 2_000                       # open connections of one server
@@ -228,7 +230,7 @@ async def ws_connect(url: str, *, timeout: float = 15.0, ssl_context: ssl.SSLCon
     """Open an outbound RFC 6455 WebSocket connection to ws:// or wss://, or to a relay behind iroh://."""
     if url.startswith("iroh://"):
         from swarm.net import iroh_line
-        reader, writer, path = await asyncio.wait_for(iroh_line.dial(url), timeout=timeout)
+        reader, writer, path = await within(iroh_line.dial(url), timeout=timeout)
         try:
             ws = await _greet(reader, writer, "/", "swax", timeout)          # type: ignore[arg-type]
         except BaseException:
@@ -249,7 +251,7 @@ async def ws_connect(url: str, *, timeout: float = 15.0, ssl_context: ssl.SSLCon
         path += "?" + parsed.query
     ctx = (ssl_context or ssl.create_default_context()) if secure else None
 
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ctx), timeout=timeout)
+    reader, writer = await within(asyncio.open_connection(host, port, ssl=ctx), timeout=timeout)
     return await _greet(reader, writer, path, f"{host}:{port}" if parsed.port else host, timeout)
 
 
@@ -264,8 +266,8 @@ async def _greet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, pat
         f"Sec-WebSocket-Version: 13\r\n\r\n"
     )
     writer.write(req.encode("ascii"))
-    await asyncio.wait_for(writer.drain(), timeout=timeout)
-    status_line, headers = await asyncio.wait_for(_read_http_headers(reader), timeout=timeout)
+    await within(writer.drain(), timeout=timeout)
+    status_line, headers = await within(_read_http_headers(reader), timeout=timeout)
     if " 101 " not in status_line or headers.get("sec-websocket-accept") != _accept_key(key):
         writer.close()
         raise ConnectionError(f"WebSocket handshake failed: {status_line}")
@@ -302,7 +304,7 @@ async def ws_serve(handler: Callable[[WebSocket], Awaitable[None]], host: str = 
             return
         lines[who] += 1
         try:
-            _, headers = await asyncio.wait_for(_read_http_headers(reader), timeout=10.0)
+            _, headers = await within(_read_http_headers(reader), timeout=10.0)
             key = headers.get("sec-websocket-key")
             if not key or headers.get("upgrade", "").lower() != "websocket" or "origin" in headers:
                 writer.write(b"HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n" % (b"403 Forbidden" if "origin" in headers else b"400 Bad Request"))

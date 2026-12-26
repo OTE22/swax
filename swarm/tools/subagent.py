@@ -27,6 +27,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
 from swarm.workspace import Workspace
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.harness import Harness
@@ -181,7 +182,7 @@ async def run_subagent(
     try:
         async with child:
             try:
-                output = await asyncio.wait_for(child.turn(description, by_person=False), timeout=max(0.05, float(timeout)))
+                output = await within(child.turn(description, by_person=False), timeout=max(0.05, float(timeout)))
             except asyncio.TimeoutError:
                 timed_out = True
                 child.stop()

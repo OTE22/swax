@@ -99,9 +99,7 @@ class AuditLog:
         line = json.dumps(entry, ensure_ascii=False, default=str)
         with self._lock:
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.path, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+                _paths.add_private(self.path, line)
             except OSError:
                 pass
 
@@ -205,16 +203,13 @@ class FriendStore:
     def save(self) -> None:
         with self._lock:
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
                 data = {
                     "version": 1,
                     "friends": {k: v.to_dict() for k, v in self.friends.items()},
                     "blocked": sorted(self.blocked),
                     "sent_greets": self.sent_greets,
                 }
-                tmp = self.path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                tmp.replace(self.path)
+                _paths.write_private(self.path, json.dumps(data, indent=2))
             except OSError:
                 pass
 

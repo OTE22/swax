@@ -40,6 +40,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | Clock icon or `/cache` | choose how long the provider keeps the prompt (5 minutes or 1 hour) and see how much time is left |
 | Microphone or `/voice` | speak a message: click to start and stop, or hold while you speak |
 | `Shift+Tab` | switch between Ask first, Auto-edit and Plan |
+| Shield icon or `/mode` | choose what swax may do without asking. **Full access** is for this chat or for every chat of the folder |
 | `Esc` | stop |
 | `Alt+↑` `Alt+↓` | jump between your messages |
 | Pause after many steps | press **Continue**; the work so far is kept |
@@ -92,7 +93,7 @@ It works with every model and every tool. Some models don't notice that they are
 
 Press the screen icon next to the message box, then ask for something in an app: "Put these numbers in my open Excel sheet", "Fill in this form in Chrome, but don't send it". swax reads the window as text, clicks and types, and shows every step in the chat. **Stop** ends it at once, and so does **`Esc` pressed twice in any window**, so you can stop it while another app is in front.
 
-- **It asks first:** the first time it uses an app in a chat, and every time it is about to send, delete or pay, in every mode.
+- **It asks first:** the first time it uses an app in a chat (not with full access), and every time it is about to send, delete or pay, in every mode.
 - **Off limits:** terminals, code editors, password apps, remote desktops, the system's security windows, and password fields.
 - **You go first:** most steps need neither your mouse nor your keyboard. Where an app needs them, swax waits until you have stopped typing, and stops when you begin.
 - **Off by default:** you turn it on for one window, and it is off again when swax starts anew. Friends on the Swax Network can never use it.

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai.messages import ModelMessagesTypeAdapter, TextPart, ToolCallPart, UserPromptPart
+from pydantic_ai.messages import TextPart, ToolCallPart, UserPromptPart
 
 from swarm import costs as _costs
 from swarm import paths as _paths
@@ -358,12 +358,13 @@ def export_conversation(
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if as_json:
+        from swarm.sessions import as_json as plain
         payload = {
             "exported_at": stamp,
             "model": harness.model_name,
             "root": str(ws_root),
             "todos": harness.ce.todos.to_dicts(),
-            "messages": ModelMessagesTypeAdapter.dump_python(harness.history, mode="json"),
+            "messages": plain(harness.history),
         }
         target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return target

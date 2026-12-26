@@ -38,10 +38,11 @@ class Runner:
         from swarm import paths as _paths
         from swarm.checkpoints import CheckpointManager
         from swarm.cli.chat import Chat
-        from swarm.cli.popup import DesktopPermissionPrompter
+        from swarm.cli.questions import PERMISSION_SECONDS, Questions
         from swarm.evals.replay import ReplayRecorder
         from swarm.security.guardrails import GuardrailEngine
         from swarm.net.prefs import WindowLock
+        from swarm.security.permissions import QueuePermissionPrompter
         from swarm.sessions import SessionStore
 
         _paths.ensure_home_dirs()
@@ -61,6 +62,7 @@ class Runner:
         self.web_cockpit: Any = None
         self.opik_tracer: Any = None
         self.chat = Chat(self)
+        self.questions = Questions(lambda: bool(self.chat.name))
         self.relay: Any = None                            # a relay run by this window (/net host)
         self.door: Any = None                             # lets friends from other networks in to it (/net host anywhere)
         self._say_lock = asyncio.Lock()                   # chat messages leave in the order they were typed
@@ -73,14 +75,14 @@ class Runner:
         self.sandbox = Sandbox(mode=sandbox_mode, workspace_root=Path.cwd(), lazy=True)  # type: ignore[arg-type]
         self.permissions = PermissionPolicy(
             mode=permission_mode, root=Path.cwd(),        # type: ignore[arg-type]
-            prompter=DesktopPermissionPrompter(self.hub, allow_gui=ui.INTERACTIVE),
+            prompter=QueuePermissionPrompter(self.hub, PERMISSION_SECONDS if ui.INTERACTIVE else 180.0),
         )
         self.guardrails = GuardrailEngine(profile=guardrail_profile, root=Path.cwd())  # type: ignore[arg-type]
         self.recorder = ReplayRecorder(self.hub, session_name=self.name)
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
         toolbox = Toolbox(mcp_config=Path.cwd() / ".agent" / "mcp.json")
         if ui.INTERACTIVE:                                     # nobody sits in front of a pipe
-            toolbox.add_toolset("ask", ask.toolset(self.permissions.prompter.ask_user), [ask.TOOL])
+            toolbox.add_toolset("ask", ask.toolset(self.questions.ask_user), [ask.TOOL])
         self.session = self.call(self.hub.spawn(
             self.name, model, coordinator=swarm, sandbox=self.sandbox, toolbox=toolbox,
             permissions=self.permissions, guardrails=self.guardrails))
@@ -243,17 +245,17 @@ class Runner:
 
     def net_connect(self, handle: str, *, relay_url: str | None = None, tags: list[str] | None = None,
                     role: str = "dev", bio: str = "", status: str = "online",
-                    visibility: str = "private", popup: bool = True, remember: bool = False,
+                    visibility: str = "private", remember: bool = False,
                     keep_trying: bool = False) -> dict:
-        from swarm.cli.popup import DesktopConfirmHandler
+        from swarm.cli.questions import NETWORK_SECONDS
         from swarm.net import prefs
         from swarm.net.identity import Identity
-        from swarm.net.node import SwaxNode
+        from swarm.net.node import QueueConfirmHandler, SwaxNode
 
         if self.hub.network is not None:            # also stops one that is still reconnecting
             self.call(self.hub.network.disconnect(), timeout=10)
         ident = Identity.load_or_create(handle)
-        confirm = DesktopConfirmHandler(self.hub, allow_gui=popup and ui.INTERACTIVE)
+        confirm = QueueConfirmHandler(self.hub, NETWORK_SECONDS if ui.INTERACTIVE else 180.0)
         node = SwaxNode(self.hub, ident, relay_url=relay_url, tags=tags, role=role,
                         bio=bio, status=status, visibility=visibility, confirm=confirm)  # type: ignore[arg-type]
         self._net_lock.acquire()
@@ -263,7 +265,7 @@ class Runner:
         info = self.call(node.connect(), timeout=20)
         if remember:
             prefs.update(handle=ident.handle, relay=node.relay_url, tags=node.tags, role=node.role,
-                         visibility=node.visibility, popup=popup, auto=True)
+                         visibility=node.visibility, auto=True)
         return info
 
     def net_autostart(self):
@@ -290,7 +292,7 @@ class Runner:
             if wants_net:
                 try:
                     self.net_connect(saved.handle, relay_url=saved.relay or None, tags=saved.tags, role=saved.role,
-                                     visibility=saved.visibility, popup=saved.popup, keep_trying=True)
+                                     visibility=saved.visibility, keep_trying=True)
                     if not self.network.connected:
                         ui.info(f"No answer yet from {relay_name(self.network.relay_url)}. Swax keeps trying. /net off stops that.")
                 except Exception as exc:
@@ -485,6 +487,17 @@ class Runner:
             return False
         return self.call(self._perm_decide_on_loop(handler, req_id, action, rule), timeout=10)
 
+    def full_access(self) -> None:
+        """Full access was given while a question was open: it is the answer to every one that full access answers."""
+        for req_id, (req, _) in list(self.permissions.prompter.pending.items()):
+            if self.permissions.evaluate(req.tool, req.args, Path.cwd())[0] == "allow":
+                self.perm_decide(req_id, "allow_once")
+
+    def _net_question(self, req_id: str):
+        """What waits for the answer to this request of the network, or None."""
+        entry = getattr(self.hub.network.confirm, "pending", {}).get(req_id) if self.hub.network is not None else None
+        return entry[2] if entry else None
+
     async def _perm_decide_on_loop(self, handler, req_id: str, action: str, rule: str) -> bool:
         return handler.decide(req_id, action, rule=rule)
 
@@ -555,7 +568,9 @@ class Runner:
     def on_event(self, event) -> None:
         if event.session == "permissions":
             d = event.data
-            if event.kind == "perm_request":
+            if event.kind == "perm_request" and ui.INTERACTIVE:
+                self.questions.permission(*self.permissions.prompter.pending[d["req_id"]])
+            elif event.kind == "perm_request":
                 ui.warn(f"Permission required [{d['req_id']}] {d['tool']} ({d['target'][:80]}): {d['reason']}\n"
                         f"  Use: /permissions allow-once {d['req_id']}  |  allow-session {d['req_id']}  |  always-ask {d['req_id']}  |  deny-session {d['req_id']}  |  deny-req {d['req_id']}")
             return
@@ -624,6 +639,8 @@ class Runner:
                 ui.warn("Swax Network: this identity joined from another swax, so this one was signed out.")
             else:
                 ui.show_agent_line("swax-net", "○", "connection lost, reconnecting…", dim=True)
+        elif e.kind.startswith("net_confirm_") and ui.INTERACTIVE and (waits := self._net_question(d["req_id"])):
+            self.questions.network(e.kind, d, waits)
         elif e.kind == "net_note":
             self.chat.receive(d["from"], d["text"])
         elif e.kind == "net_confirm_loan":
@@ -668,9 +685,6 @@ class Runner:
             ui.show_agent_line("swax-net", "×", f"cancelled outbound ask to {d['to']}", dim=True)
         elif e.kind == "net_ask_failed":
             ui.show_agent_line("swax-net", "✗", f"network ask failed: {d['reason']}")
-        elif e.kind == "net_request_received":
-            if getattr(self.hub.network.confirm, "uses_popup", False):      # else the question itself is shown here
-                ui.show_agent_line("swax-net", "🔔", f"question from {d['from']}: see the window that opened")
         elif e.kind == "net_drafting":
             ui.show_agent_line("swax-net", "◐", f"your agent is writing an answer for {d['from']}"
                                + (f", reading {self.harness.workspace.root}" if d.get("files") else "") + ". You check it before it is sent")

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 from test_acp_editor import SAY_OK, Client, call, home, model_of  # noqa: F401
 
-from swarm.cli import popup
 from swarm.security.permissions import PermissionPolicy
 from swarm.tools import ask
 
@@ -119,18 +118,6 @@ def test_it_needs_no_permission_and_one_question_comes_after_the_other(tmp_path)
         tool, ctx = ask.toolset(answer).tools["ask_user"].function, SimpleNamespace(tool_call_id="1")
         return await asyncio.gather(tool(ctx, "a?"), tool(ctx, "b?"), tool(ctx, "  "))
     assert asyncio.run(run()) == ["The user answered: A?", "The user answered: B?", "Error: the question is empty."]
-
-
-def test_in_a_terminal_without_a_display_it_ends_the_turn(monkeypatch):
-    prompter = popup.DesktopPermissionPrompter(SimpleNamespace(), allow_gui=False)
-
-    async def run():
-        return await ask.toolset(prompter.ask_user).tools["ask_user"].function(SimpleNamespace(tool_call_id="1"), "Which?", ["a", "b"])
-    assert "End your turn with the question" in asyncio.run(run())
-    shown = []
-    prompter._gui_ok = True
-    monkeypatch.setattr(popup, "_show", lambda dialog, q: shown.append((dialog.__name__, q.options)) or "a")
-    assert asyncio.run(run()) == "The user answered: a" and shown == [("_dialog_question", ("a", "b"))]
 
 
 # ------------------------------------------- swax asks when the model does not see that it is stuck ---

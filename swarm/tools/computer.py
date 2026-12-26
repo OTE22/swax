@@ -4,9 +4,9 @@
     computer_click, _type, _press, _scroll, _open ──▶ one step ──▶ what changed on the screen
     computer_wait ──▶ sleeps until the window changes; looking at a window that stays the same ends after a few times
 
-What it may do is decided here and asked for in security/permissions.py, in every permission mode, Auto included:
+What it may do is decided here and asked for in security/permissions.py, in every permission mode:
 
-    each app        only after the user allowed it in this chat; the names of the other apps are all that is seen
+    each app        only after the user allowed it in this chat, or gave it full access; the names of the other apps are all that is seen
     each risky step sending, deleting, paying, agreeing: the user clicks Allow for that very step
     never           terminals, code editors (this is where swax asks its questions), password apps, the system's
                     own security windows; reading or filling in a password field

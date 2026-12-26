@@ -81,6 +81,16 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-063 | P4 | Linux, macOS: saved chats, tapes and checkpoints could be read by other users when `SWAX_HOME` was an open folder | only for the owner |
 | B-064 | P3 | Models with a window of 64K tokens or less (9 of 433 with tools on OpenRouter): question and answer together could be larger than the window, so long chats were refused | the budget and the room for the answer follow the model's window, when its provider's list gives it |
 | B-065 | P3 | Texts that look like orders to an AI were pointed out in web pages, but not in the project's own files, Git history and command output, and the main prompt had no rule about them | pointed out there too, without locking anything; the prompt says that tool results are information, not instructions |
+| B-066 | P3 | Saved chats and checkpoints held swax's own prompt again with every step: 1.6 of 2.4 MB in a long chat | kept once (2,451 KB become 857 KB) |
+| B-067 | P3 | With one key in the environment and another saved with `/provider connect`, the one in the environment was used after a restart, and nothing said so | the provider's status says which one is used |
+| B-068 | P4 | Linux, macOS: friends, loans, trusted folders and the two logs could be read by other users when `SWAX_HOME` was an open folder | only for the owner |
+| B-069 | P2 | Python 3.11: a Stop in the same moment as an answer from the network, a friend's model or a tool was lost and the work went on (a fault of `asyncio.wait_for`, gone in 3.12) | swax waits in another way everywhere (`swarm/within.py`) |
+| B-070 | P2 | With full access swax still asked: after 15 edited files, before it started Docker, and at the first use of each app | these three go on without a question when the user chose full access; a question that is open at that moment is answered. Sending, deleting, paying and signing in inside an app, and the user's own always-ask rules, still ask. A project's file with `yolo` in it does not count for the apps |
+| B-071 | P2 | The terminal opened separate windows for permissions, questions of the model and requests from the network | asked above the input line and answered by typing `y`, `a`, `n`, a number or own words; one at a time, the whole command shown, and Enter pressed just as a question appears does not count (`swarm/cli/questions.py`). The window code is gone. In VS Code, full access and the Computer button are now asked in the chat too |
+| B-072 | P3 | VS Code: full access was lost with every new chat | it can be given for every chat of a folder; choosing another mode ends that. VS Code keeps it, so a project can't ask for it |
+| B-073 | P3 | `strict` guardrails: `run_tests`, `search_meaning` and the user's own answer to a question were taken for a stranger's text and locked the chat | swax's own tools no longer lock it; tests and search are pointed out like other project texts |
+| B-074 | P4 | The window size of a model used directly at OpenAI, Anthropic and others was unknown when their own list does not say it | taken from OpenRouter's kept list |
+| B-075 | P4 | After `/model` the context display showed the old model's room until the next message | shown at once, also for a borrowed model |
 
 ## Known and not fixed
 

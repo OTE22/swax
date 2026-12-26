@@ -287,13 +287,12 @@ class Swax {
       return;
     }
     if (on && !this.context.globalState.get('computerExplained')) {
-      const yes = await vscode.window.showWarningMessage('Let swax use the apps on this computer?', {
-        modal: true, detail: 'swax can then read the windows of your apps as text, and click and type in them. What it reads goes to the model you have chosen.\n\n'
-          + 'It asks before it uses an app for the first time in a chat, and always before it sends, deletes or pays. It never touches terminals, code editors, password apps or password fields.\n\n'
+      const turnOn = 'Turn it on';
+      if (await this.choose(this.active, 'Let swax use the apps on this computer?', [turnOn, 'Not now'],
+        'swax can then read the windows of your apps as text, and click and type in them. What it reads goes to the model you have chosen.\n'
+          + 'It asks before it uses an app for the first time in a chat, unless the chat has full access, and always before it sends, deletes or pays. It never touches terminals, code editors, password apps or password fields.\n'
           + 'It finds risky buttons by their names, so keep an eye on what it does. Stop ends it at once, and so does Esc pressed twice in any window.'
-          + (process.platform === 'darwin' ? '\n\nmacOS asks you to allow it first, in System Settings under Privacy & Security, Accessibility.' : ''),
-      }, 'Turn On');
-      if (!yes) return;
+          + (process.platform === 'darwin' ? '\nmacOS asks you to allow it first, in System Settings under Privacy & Security, Accessibility.' : '')) !== turnOn) return;
       await this.context.globalState.update('computerExplained', true);
     }
     const client = this.client;
@@ -302,7 +301,7 @@ class Swax {
     if (this.client !== client) return;
     this.computing = now;
     if (this.active && this.active.log.length) {
-      this.active.add({ k: 'note', text: now ? 'Computer is on. swax can use your apps, and asks before each new one. Press Esc twice to stop it.' : 'Computer is off. swax can no longer see or use your apps.' });
+      this.active.add({ k: 'note', text: now ? 'Computer is on. swax can use your apps, and asks before each new one (not with full access). Press Esc twice to stop it.' : 'Computer is off. swax can no longer see or use your apps.' });
     }
     this.refresh();
   }
@@ -401,6 +400,16 @@ class Swax {
     if (s !== this.active || !this.visible()) this.notify(s, `swax needs your permission: ${(p.toolCall || {}).title || s.title}`);
   }
 
+  /** Asks in the chat itself, not in a window of VS Code. The option that was chosen, or null. */
+  async choose(s, question, options, note = '') {
+    if (!s || s.choosing) return null;
+    s.choosing = true;
+    try {
+      await this.show();
+      return await new Promise((done) => { s.askUser({ question, options, note, own: false }, (r) => done(r.answer)); this.refresh(); });
+    } finally { s.choosing = false; }
+  }
+
   async notify(s, text) {
     if (!config('notifications')) return;
     if (await vscode.window.showInformationMessage(text, 'Open Chat') && this.sessions.has(s.id)) { this.activate(s); await this.show(); }
@@ -428,6 +437,7 @@ class Swax {
       const made = await this.client.request('session/new', { cwd: this.folder, mcpServers: [] });
       s.id = made.sessionId;
       s.setup(made);
+      await this.keepAccess(s);
       this.sessions.set(s.id, s);
       this.problem = null;
       this.activate(s);
@@ -445,6 +455,7 @@ class Swax {
     this.sessions.set(id, s);
     try {
       s.setup(await this.client.request('session/load', { sessionId: id, cwd: this.folder, mcpServers: [] }) || {});
+      await this.keepAccess(s);
       s.loading = false;
       this.activate(s);
     } catch (e) { this.sessions.delete(id); throw e; }
@@ -755,15 +766,26 @@ class Swax {
   async setMode(id) {
     const s = this.active;
     if (!s || id === s.mode) return;
+    let every = false;
     if (id === 'yolo') {
-      const yes = await vscode.window.showWarningMessage('Give swax full access in this chat?', {
-        modal: true, detail: 'It will edit files and run any command without asking you first. Safer: "Auto-edit", which still asks before commands.',
-      }, 'Give Full Access');
-      if (!yes) { this.refresh(); return; }
+      const here = 'Yes, in this chat', always = 'Yes, in every chat of this folder';
+      const said = await this.choose(s, 'Give swax full access?', [here, always, 'No'],
+        'It will edit files, run any command and use your apps without asking you first. It still asks before it sends, deletes or pays in an app. Safer: "Auto-edit", which still asks before commands.');
+      if (said !== here && said !== always) { this.refresh(); return; }
+      every = said === always;
     }
     await this.client.request('session/set_mode', { sessionId: s.id, modeId: id });
     s.mode = id;
+    if (id === 'yolo') s.allowOpen();                             // what it was asking when the user said yes to everything
+    await this.context.workspaceState.update('fullAccess', every || undefined);
     this.refresh();
+  }
+
+  /** Full access for every chat of this folder, once the user has chosen that. Kept by VS Code, not in the folder: a project can't ask for it. */
+  async keepAccess(s) {
+    if (!this.context.workspaceState.get('fullAccess') || s.mode === 'yolo' || !s.modes.some((m) => m.id === 'yolo')) return;
+    await this.client.request('session/set_mode', { sessionId: s.id, modeId: 'yolo' });
+    s.mode = 'yolo';
   }
 
   async setModel(id) {
@@ -787,5 +809,6 @@ class Swax {
 }
 
 let swax;
+exports.Swax = Swax;            // for the tests
 exports.activate = (context) => { swax = new Swax(context); return { swax }; };
 exports.deactivate = () => {};

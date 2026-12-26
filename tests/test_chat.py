@@ -440,7 +440,7 @@ def test_what_is_typed_while_reconnecting_is_sent_once_in_order(me, walid, scree
 
 def test_the_id_can_be_left_out_when_one_request_waits(me, walid, screen):
     from swarm.net.node import GreetOffer
-    handler = me.network.confirm.fallback
+    handler = me.network.confirm
     me.network.confirm._allow_gui = False
 
     def greet(name):
@@ -482,7 +482,7 @@ def test_the_friend_agent_reads_the_project_only_when_allowed(me, walid, screen,
             yield part.content if isinstance(part, TextPart) else {i: DeltaToolCall(part.tool_name, part.args_as_json_str())}
     me.network.consultant_model = FunctionModel(reply, stream_function=stream)
     me.network.confirm._allow_gui = False
-    handler = me.network.confirm.fallback
+    handler = me.network.confirm
     for command, answer in (("/net draft", "I can't see it."), ("/net draft --files", "Port 7443, see README.md:1.")):
         asked = {}
         future = asyncio.run_coroutine_threadsafe(walid.ask(

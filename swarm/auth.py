@@ -313,6 +313,17 @@ def key_source(provider_id: str) -> str:
     return ""
 
 
+def two_keys(provider_id: str) -> str:
+    """Which of two different keys counts, "" unless there is one in the environment (or .env) and another saved one."""
+    prov = PROVIDER_BY_ID.get(provider_id)
+    env = os.environ.get(prov.env_var, "") if prov and prov.env_var else ""
+    saved = "" if _in_a_unit_test() else str((load_auth().get(provider_id) or {}).get("api_key") or "")
+    if not env or not saved or env == saved:
+        return ""
+    when = "from the next start on, " if provider_id in _new_here else ""
+    return f"{when}{prov.env_var} from the environment or .env is used, not the saved key. Remove it there to use the saved one"
+
+
 def load_config() -> dict[str, Any]:
     try:
         p = config_path()

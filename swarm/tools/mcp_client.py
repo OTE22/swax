@@ -28,6 +28,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 
 from swarm.security.sandbox import scrub_env
+from swarm.within import within
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 _VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -201,7 +202,7 @@ class ManagedMCPClient:
             await self._close_unlocked()
             ts = self._factory()
             try:
-                await asyncio.wait_for(ts.__aenter__(), timeout=timeout or self.spec.connect_timeout)
+                await within(ts.__aenter__(), timeout=timeout or self.spec.connect_timeout)
             except Exception as exc:
                 try:
                     await ts.__aexit__(type(exc), exc, exc.__traceback__)
@@ -220,7 +221,7 @@ class ManagedMCPClient:
             # Eagerly discover tool names if possible so /mcp and /tools show them immediately
             try:
                 if hasattr(ts, "list_tools"):
-                    listed = await asyncio.wait_for(ts.list_tools(), timeout=self.spec.connect_timeout)
+                    listed = await within(ts.list_tools(), timeout=self.spec.connect_timeout)
                     self.tool_names = [f"{self.spec.name}_{getattr(t, 'name', str(t))}" for t in listed]
             except Exception:
                 pass
@@ -236,7 +237,7 @@ class ManagedMCPClient:
         self.status = "idle"
         if ts is not None:
             try:
-                await asyncio.wait_for(ts.__aexit__(None, None, None), timeout=5.0)
+                await within(ts.__aexit__(None, None, None), timeout=5.0)
             except Exception:
                 pass
 
@@ -244,7 +245,7 @@ class ManagedMCPClient:
         if not self.connected or self._toolset is None:
             return {}
         try:
-            tools = await asyncio.wait_for(self._toolset.get_tools(ctx), timeout=self.spec.connect_timeout)
+            tools = await within(self._toolset.get_tools(ctx), timeout=self.spec.connect_timeout)
             self.tool_names = [f"{self.spec.name}_{name}" for name in tools]
             return tools
         except Exception as exc:
@@ -266,7 +267,7 @@ class ManagedMCPClient:
             try:
                 inner_ctx = replace(ctx, tool_name=raw_name)
                 inner_tool = replace(raw_tool, tool_def=replace(raw_tool.tool_def, name=raw_name))
-                result = await asyncio.wait_for(
+                result = await within(
                     self._toolset.call_tool(raw_name, tool_args, inner_ctx, inner_tool),
                     timeout=self.spec.call_timeout,
                 )

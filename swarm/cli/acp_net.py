@@ -21,6 +21,7 @@ from swarm.net import iroh_line
 from swarm.net import prefs as _prefs
 from swarm.net.identity import whole_text
 from swarm.net.social import FriendStore
+from swarm.within import within
 
 MAX_CHARS = 10_000
 KEEP = 50                           # messages remembered per friend, for this session
@@ -296,7 +297,7 @@ class NetDesk:
         node = SwaxNode(self.hub, Identity.load_or_create(handle), relay_url=relay, tags=saved.tags, role=saved.role,
                         visibility=saved.visibility, confirm=QueueConfirmHandler(self.hub, timeout=DECIDE_SECONDS))  # type: ignore[arg-type]
         try:
-            await asyncio.wait_for(node.connect(), 20)
+            await within(node.connect(), 20)
         except (OSError, asyncio.TimeoutError) as exc:
             self.lock.release()
             if node.relay_url.startswith(iroh_line.SCHEME):
@@ -360,7 +361,7 @@ class NetDesk:
         if door is not None:
             await door.close()
         if relay is not None:
-            await asyncio.wait_for(relay.close(), 5)
+            await within(relay.close(), 5)
 
     async def do_disconnect(self, p) -> None:
         await self.leave()

@@ -258,12 +258,21 @@ def many_files(count):
 @pytest.mark.parametrize("choice, files, asked", [("allow_once", 35, 2), ("allow_always", 35, 1), ("reject_once", 15, 1)])
 def test_a_task_with_many_files_asks_before_it_goes_on(home, choice, files, asked):
     async def run():
-        async with Client(home, model_of(*many_files(35)), choice=choice) as c:
+        async with Client(home, model_of(*many_files(35)), mode="auto-edit", choice=choice) as c:
             await c.new()
             assert (await c.ask())["result"]["stopReason"] == "end_turn"
             questions = [m["params"] for m in c.wire.messages if m.get("method") == "session/request_permission"]
             assert (len(list(home.glob("*.txt"))), len(questions)) == (files, asked)
             assert questions[0]["_meta"]["swax"]["tool"] == "more_files" and "f15.txt" in questions[0]["_meta"]["swax"]["reason"]
+    asyncio.run(run())
+
+
+def test_full_access_never_asks_about_many_files(home):
+    async def run():
+        async with Client(home, model_of(*many_files(35)), choice="reject_once") as c:
+            await c.new()
+            assert (await c.ask())["result"]["stopReason"] == "end_turn"
+            assert len(list(home.glob("*.txt"))) == 35 and not [m for m in c.wire.messages if m.get("method") == "session/request_permission"]
     asyncio.run(run())
 
 

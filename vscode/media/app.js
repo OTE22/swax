@@ -421,13 +421,14 @@
   // ----------------------------------------------------------- permission ---
 
   /** The question of the model that waits for an answer, if one is next. What is typed in the message box is the answer then. */
-  const openQuestion = () => { const [q] = asks.values(); return q && q.ask ? q : null; };
+  const openQuestion = () => { const [q] = asks.values(); return q && q.ask && q.own !== false ? q : null; };
   function questionCard(q) {
     const answer = (option) => { send('answer', { key: q.key, option }); input.focus(); };
     const card = el('div.ask.question', { tabIndex: -1, role: 'dialog', 'aria-label': q.question },
       el('h3', null, el('span', { dir: 'auto' }, q.question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
+      q.note && el('div.note', null, q.note.split('\n').map((line) => el('p', null, line))),
       el('div.choices', null, q.options.map((o, i) => el('button.choice', { dir: 'auto', onclick: () => answer(o.id) }, el('kbd', null, String(i + 1)), el('span', null, o.name)))),
-      el('div.rule', null, q.options.length ? 'Or write your own answer below.' : 'Write your answer below.', el('button.btn', { title: 'swax goes on without your answer', onclick: () => answer('') }, 'Skip')));
+      q.own !== false && el('div.rule', null, q.options.length ? 'Or write your own answer below.' : 'Write your answer below.', el('button.btn', { title: 'swax goes on without your answer', onclick: () => answer('') }, 'Skip')));
     card.addEventListener('keydown', (ev) => {
       const o = q.options[Number(ev.key) - 1];
       if (o && !ev.ctrlKey && !ev.altKey && !ev.metaKey) { ev.preventDefault(); answer(o.id); }

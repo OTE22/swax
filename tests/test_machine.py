@@ -128,7 +128,7 @@ class Person:
         return PermissionDecision(action=self.action)
 
 
-def offer(person, sandbox, times=1, mode="yolo"):
+def offer(person, sandbox, times=1, mode="default"):
     events = []
 
     async def main():
@@ -145,6 +145,12 @@ def test_docker_starts_after_a_yes_and_two_agents_ask_once(docker):
     assert sb.active_backend == "docker"
     assert events == [("docker_starting", {}), ("docker_started", {"ok": True, "problem": ""})]
     assert "restart by themselves" in person.asked[0].assessment.target          # what else will start
+
+
+def test_full_access_starts_docker_without_a_question(docker):
+    person, sb = Person("deny"), Sandbox(mode="docker", _probe=docker_probe(False))
+    offer(person, sb, mode="yolo")
+    assert person.asked == [] and docker.starts == 1 and sb.active_backend == "docker"
 
 
 def test_a_no_starts_nothing_and_is_not_asked_again_until_chosen_anew(docker):
@@ -185,7 +191,7 @@ def test_the_agents_first_command_brings_the_question(docker, tmp_path, monkeypa
     person = Person("allow_once")
     h = Harness(FunctionModel(stream_function=stream), toolbox=Toolbox(local=True, mcp_config=None, enable_mcp=False),
                 workspace=Workspace(root=tmp_path, sandbox=Sandbox(mode="docker", _probe=docker_probe(False))),
-                permissions=PermissionPolicy(mode="yolo", root=tmp_path, prompter=person))
+                permissions=PermissionPolicy(allow_rules=["bash"], root=tmp_path, prompter=person))
     assert asyncio.run(h.turn("list")) == "done"
     assert [r.tool for r in person.asked] == ["start_docker"]
     assert ran == [True]                                    # Docker was up before the command ran

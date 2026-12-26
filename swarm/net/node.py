@@ -1,7 +1,7 @@
 """SwaxNode: connects a Hub to the Swax Network Relay with 3-Gate Total Confirmation.
 
 Gate 1 (Asker):   sanitize_outbound() strips secrets -> Asker explicitly confirms before sending.
-Gate 2 (Senior):  Incoming question popup -> Senior chooses [Draft with Swax], [Write Myself], or [Decline].
+Gate 2 (Senior):  Incoming question -> Senior chooses [Draft with Swax], [Write Myself], or [Decline].
 Sandbox:          Drafting runs in an isolated consultant session (ZERO bash, ZERO file/MCP tools,
                   ZERO git diffs; only Senior's model + explicitly shared ~/.swax/shared_skills/).
 Gate 3 (Senior):  Senior reviews & optionally edits the drafted reply -> [Approve & Send] (or Cancel).
@@ -62,6 +62,7 @@ from swarm.net.social import (
 )
 from swarm.net.ws import WebSocket, ws_connect
 from swarm.tools.toolbox import Toolbox
+from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
@@ -320,7 +321,7 @@ class QueueConfirmHandler:
             "redactions": prompt.redactions, "peer": prompt.peer_info,
         })
         try:
-            res = await asyncio.wait_for(fut, timeout=self.timeout)
+            res = await within(fut, timeout=self.timeout)
             if isinstance(res, OutboundDecision):
                 return res
             return OutboundDecision(
@@ -338,7 +339,7 @@ class QueueConfirmHandler:
             "question": offer.question, "direct": offer.direct, "encrypted": offer.encrypted,
         })
         try:
-            res = await asyncio.wait_for(fut, timeout=self.timeout)
+            res = await within(fut, timeout=self.timeout)
             if isinstance(res, InboundDecision):
                 return res
             action = res.get("action", "decline")
@@ -356,7 +357,7 @@ class QueueConfirmHandler:
             "draft": draft.draft_answer, "files": draft.files_read,
         })
         try:
-            res = await asyncio.wait_for(fut, timeout=self.timeout)
+            res = await within(fut, timeout=self.timeout)
             if isinstance(res, ReplyDecision):
                 return res
             return ReplyDecision(
@@ -377,7 +378,7 @@ class QueueConfirmHandler:
             "intro": offer.intro,
         })
         try:
-            res = await asyncio.wait_for(fut, timeout=self.timeout)
+            res = await within(fut, timeout=self.timeout)
             if isinstance(res, GreetDecision):
                 return res
             return GreetDecision(
@@ -396,7 +397,7 @@ class QueueConfirmHandler:
             "room": offer.room, "model": offer.model,
         })
         try:
-            res = await asyncio.wait_for(fut, timeout=ANSWER_SECONDS)
+            res = await within(fut, timeout=ANSWER_SECONDS)
             return res if isinstance(res, LoanDecision) else LoanDecision(
                 approved=bool(res.get("approved")), tokens=res.get("tokens"), calls=res.get("calls"))
         except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -520,7 +521,7 @@ class SwaxNode:
     async def _open(self) -> None:
         ws = await ws_connect(self.relay_url)
         try:
-            challenge = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
+            challenge = await within(ws.recv_json(), timeout=15.0)
             if challenge.get("type") != "challenge" or "nonce" not in challenge:
                 raise ConnectionError(f"Unexpected relay greeting: {challenge}")
             await ws.send_json({
@@ -538,7 +539,7 @@ class SwaxNode:
                 "model_family": self.model_family,
                 "friends": self.friends.friend_addresses(),
             })
-            welcome = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
+            welcome = await within(ws.recv_json(), timeout=15.0)
             if welcome.get("type") != "welcome":
                 raise ConnectionError(welcome.get("error") or f"Relay rejected hello: {welcome}")
         except BaseException:
@@ -563,7 +564,7 @@ class SwaxNode:
                 ws.abort()
                 return
             try:
-                await asyncio.wait_for(ws.send_json({"type": "ping"}), timeout=10.0)
+                await within(ws.send_json({"type": "ping"}), timeout=10.0)
             except Exception:
                 ws.abort()
                 return
@@ -608,7 +609,7 @@ class SwaxNode:
         self._reconnect_task = self._ping_task = self._reader_task = None
         if ws is not None:
             try:
-                await asyncio.wait_for(ws.close(), timeout=3.0)
+                await within(ws.close(), timeout=3.0)
             except asyncio.TimeoutError:
                 ws.abort()
         self._fail_waiters("Disconnected from Swax Network")
@@ -651,7 +652,7 @@ class SwaxNode:
         self._rpc_waiters[req_id] = fut
         try:
             await self._send({**payload, "req_id": req_id})
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await within(fut, timeout=timeout)
         finally:
             self._rpc_waiters.pop(req_id, None)
 
@@ -726,7 +727,7 @@ class SwaxNode:
                 "type": "greet", "req_id": req_id, "to": to,
                 "intro": clean_intro, "timestamp": ts, "nonce": nonce, "sig": sig,
             })
-            res = await asyncio.wait_for(fut, timeout=timeout)
+            res = await within(fut, timeout=timeout)
         except asyncio.TimeoutError:
             return {"ok": False, "status": "waiting",
                     "reason": "no answer yet. You'll be told if they accept."}
@@ -794,7 +795,7 @@ class SwaxNode:
                     "intro": item.get("intro", ""),
                     "raw": item,
                 })
-                # Also trigger live handler asynchronously so human can accept via popup or CLI
+                # Also trigger live handler asynchronously so human can accept it in the chat
                 rid = str(item.get("req_id") or uuid.uuid4().hex[:12])
                 task = asyncio.create_task(self._handle_incoming_greet(item, queued=True), name=f"net-inbox-greet-{rid}")
                 self._inbound_tasks[rid] = task
@@ -916,7 +917,7 @@ class SwaxNode:
                 "type": "ask", "req_id": req_id, "to": target_addr,
                 "tags": tags, "envelope": envelope, "sig": sig,
             })
-            res = await asyncio.wait_for(fut, timeout=timeout)
+            res = await within(fut, timeout=timeout)
         except asyncio.TimeoutError:
             return {"peer": target_addr, "ok": False, "error": "timed out"}
         except ConnectionError as exc:
@@ -988,7 +989,7 @@ class SwaxNode:
                 "type": "verify_req", "req_id": req_id, "to": peer["address"],
                 "envelope": envelope, "timestamp": ts, "nonce": nonce, "sig": sig,
             })
-            res = await asyncio.wait_for(fut, timeout=timeout)
+            res = await within(fut, timeout=timeout)
         except (asyncio.TimeoutError, ConnectionError):
             return None
         finally:
@@ -1216,7 +1217,7 @@ class SwaxNode:
             "req_id": req_id, "to": to, "tags": final_tags, "encrypted": direct})
         try:
             await self._send(packet)
-            result = await asyncio.wait_for(fut, timeout=timeout)
+            result = await within(fut, timeout=timeout)
         except asyncio.TimeoutError:
             try:
                 await self._send({"type": "cancel_ask", "req_id": req_id})
@@ -1295,7 +1296,7 @@ class SwaxNode:
         self._claim_waiters[req_id] = fut
         try:
             await self._send({"type": "claim", "req_id": req_id})
-            resp = await asyncio.wait_for(fut, timeout=10.0)
+            resp = await within(fut, timeout=10.0)
             return bool(resp.get("ok"))
         except Exception:
             return False
@@ -1450,7 +1451,7 @@ class SwaxNode:
             self._claim_waiters[req_id] = ack
             try:
                 await self._send({"type": "reply", "req_id": req_id, "envelope": envelope, "sig": reply_sig})
-                res = await asyncio.wait_for(ack, timeout=15.0)
+                res = await within(ack, timeout=15.0)
             except (ConnectionError, asyncio.TimeoutError) as exc:
                 res = {"ok": False, "reason": str(exc) or "the relay did not confirm it"}
             finally:

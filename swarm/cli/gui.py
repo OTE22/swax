@@ -613,7 +613,7 @@ def show_nodes(local_sessions, net_info=None, peers=None):
         gates = Text.assemble(
             ("1. Gate 1 ", "bold cyan"), ("Redact secrets & You confirm\n", "dim"),
             ("   ▼ ", "dim"), ("Relay matches @handle or ?tags\n", "white"),
-            ("2. Gate 2 ", "bold yellow"), ("Senior sees popup -> Draft / Manual / Decline\n", "dim"),
+            ("2. Gate 2 ", "bold yellow"), ("Senior is asked -> Draft / Manual / Decline\n", "dim"),
             ("   ▼ ", "dim"), ("0-Tool Consultant Sandbox drafts (no repo / no bash)\n", "magenta"),
             ("3. Gate 3 ", "bold green"), ("Senior edits & approves -> E2EE reply (+ optional shared skill)", "dim"),
         )
@@ -1155,6 +1155,20 @@ def show_remote(header, text, hint=""):
     console.print(Text("  " + str(text).replace("\n", "\n  ")))
     if hint:
         info(f"  {hint}")
+
+
+def show_question(title, text, options, notes, hint, *, danger=False):
+    """A question that waits for an answer (questions.py). What it is about is never read as styling."""
+    colour = "red" if danger else "yellow"
+    card = Text(("⚠ " if danger else "? ") + title + "\n", style=f"bold {colour}")
+    card.append("  " + text.strip().replace("\n", "\n  "), style="not bold default")
+    for n, option in enumerate(options, 1):
+        card.append(f"\n  {n}. {option}", style="not bold cyan")
+    for note in notes:
+        card.append(f"\n  {note}", style="not bold dim default")
+    card.append(f"\n  {hint}", style="bold default")
+    console.print()
+    console.print(card)
 
 
 def show_chat(name, text, *, mine=False, hint=""):
@@ -1915,7 +1929,7 @@ BUSY_HINT = ("Agent is busy: /steer <msg> to change course now · /btw <msg> to 
 
 
 def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=None, chatting=lambda: "",
-                take_draft=lambda: ""):
+                take_draft=lambda: "", questions=None):
     """Build the input line.
 
     command_names:    {command: what it does}, offered while typing
@@ -1925,6 +1939,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
     hud_info():       optional dict {helpers, net_addr, net_status} for live HUD pills
     chatting():       the friend's name while in /chat, else "". Text then goes to them, busy or not
     take_draft():     text to put in the input line for the user to check and send, or ""
+    questions:        what swax is asking (questions.py). Its answers are let through while the agent is busy
 
     While the agent is busy, Enter on plain text is refused (the text stays in
     the box) and BUSY_HINT is shown, so nothing reaches the model by accident.
@@ -1954,12 +1969,17 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
         def validate(self, document):
             if document.text.strip() and time.monotonic() - filled_at < DRAFT_PAUSE:
                 raise ValidationError(len(document.text), "This draft just arrived. Read it, then press Enter to send it.")
+            asking = questions.now if questions else None
+            if asking and (problem := questions.problem(document.text)):
+                raise ValidationError(len(document.text), problem)
+            if asking and asking.command(document.text, bool(chatting())) is not None:
+                return
             if not allowed(document.text):
-                raise ValidationError(len(document.text), BUSY_HINT)
+                raise ValidationError(len(document.text), f"swax waits for your answer: {asking.hint()}" if asking else BUSY_HINT)
 
     class History(FileHistory):
         def store_string(self, string):
-            if not chatting():                  # private messages don't belong in the prompt history on disk
+            if not chatting() and not (questions and questions.now):        # private messages don't belong in the prompt history on disk
                 super().store_string(string)
 
     hist_file = _history_file()
@@ -1980,6 +2000,8 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
     def mark():  # re-evaluated on every redraw, so it changes as soon as the agent starts/ends
         if name := chatting():
             return [("bold ansimagenta", plain(f"you → {name} ❯ "))]
+        if questions and (asking := questions.now):
+            return [("bold ansiyellow", plain(f"{asking.label} ❯ "))]
         return [("bold ansiyellow", plain("⋯ "))] if is_busy() else [("bold ansicyan", plain("❯ "))]
 
     def draft():

@@ -166,6 +166,19 @@ def _read_meta(file_path: Path) -> SessionRecord | None:
         return None
 
 
+def as_json(history: "list[ModelMessage]") -> "list[dict[str, Any]]":
+    """The messages for a file. Each request holds swax's whole prompt again, three quarters of a long chat; it is made anew
+    for every turn, so only the last one is kept."""
+    out = ModelMessagesTypeAdapter.dump_python(history, mode="json")
+    seen = False
+    for message in reversed(out):
+        if message.get("instructions"):
+            if seen:
+                message["instructions"] = None
+            seen = True
+    return out
+
+
 class SessionStore:
     """Read/write persistent sessions under ~/.swax/sessions/."""
 
@@ -204,7 +217,7 @@ class SessionStore:
 
         now = _now_iso()
         resolved_title = (title or "").strip() or existing_title or _first_user_title(harness.history)
-        dumped_messages = ModelMessagesTypeAdapter.dump_python(harness.history, mode="json")
+        dumped_messages = as_json(harness.history)
         todos_data = harness.ce.todos.to_dicts()
         turns = _count_turns(harness.history)
 

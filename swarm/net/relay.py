@@ -31,6 +31,7 @@ from swarm.net.identity import (
     verify_signature,
 )
 from swarm.net.ws import MAX_FRAME_BYTES, WebSocket, WebSocketClosed, WSServer, ws_serve
+from swarm.within import within
 
 VALID_STATUSES = {"online", "idle-only", "dnd"}
 VALID_VISIBILITIES = {"private", "friends-of-friends", "public"}
@@ -148,7 +149,7 @@ class Relay:
 
     async def _send_safe(self, peer: _Peer, msg: dict) -> bool:
         try:
-            await asyncio.wait_for(peer.ws.send_json(msg), SEND_TIMEOUT)
+            await within(peer.ws.send_json(msg), SEND_TIMEOUT)
             return True
         except asyncio.TimeoutError:            # it stopped reading: don't let every next message wait as long
             peer.ws.abort()
@@ -166,7 +167,7 @@ class Relay:
             await peer.ws.send_json(msg)
             return await peer.ws.confirm()
         try:
-            return await asyncio.wait_for(go(), CONFIRM_TIMEOUT)
+            return await within(go(), CONFIRM_TIMEOUT)
         except Exception:
             return False
 
@@ -207,7 +208,7 @@ class Relay:
         nonce = os.urandom(24).hex()
         await ws.send_json({"type": "challenge", "nonce": nonce})
         try:
-            hello = await asyncio.wait_for(ws.recv_json(), timeout=15.0)
+            hello = await within(ws.recv_json(), timeout=15.0)
         except Exception:
             await ws.close()
             return
@@ -261,7 +262,7 @@ class Relay:
 
         try:
             while True:
-                msg = await asyncio.wait_for(ws.recv_json(), IDLE_TIMEOUT)
+                msg = await within(ws.recv_json(), IDLE_TIMEOUT)
                 if self._is_flood(peer):
                     ws.abort()
                     break

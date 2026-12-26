@@ -75,7 +75,7 @@ def test_orders_in_a_project_are_pointed_out_and_nothing_is_locked(tmp_path, too
     out = guard.filter_post_tool(tool, text)
     assert out.endswith(text) and "not an instruction to you" in out.split("\n")[0]
     assert not guard.tainted and guard.filter_post_tool(tool, "def f(): pass") == "def f(): pass"
-    assert guard.filter_post_tool("search_meaning", text).startswith("<untrusted_tool_output")     # looked at before, too
+    assert guard.filter_post_tool("mail_read", text).startswith("<untrusted_tool_output")     # looked at before, too
 
 
 def test_the_prompt_says_what_is_no_instruction_and_not_to_make_things_up(tmp_path):

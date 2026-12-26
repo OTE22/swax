@@ -8,7 +8,7 @@ wants to do the same step again and again, or when several steps in a row have f
 
     extension   a card above the message box (cli/acp.py ──▶ _swax/ask)
     editors     the buttons they show for permissions, so only with answers to choose from
-    terminal    a window (cli/popup.py)
+    terminal    above the input line, answered by typing (cli/questions.py)
 """
 
 from __future__ import annotations

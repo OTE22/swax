@@ -177,7 +177,7 @@ swarm/
     oneshot.py                 `swax -p` one-shot mode: plain final answer only (strips `**`), stdin pipe & `--json`
     runner.py                  Terminal Hub client: live token streaming, USD cost totals, sessions, checkpoints, web cockpit
     gui.py                     Rich terminal cockpit, live streaming, tool cards, node topology, HUD pills, prompt_toolkit
-    popup.py                   Native desktop popups (tkinter) for permissions, friend requests & Total Confirm
+    questions.py               Permissions, questions of the model, friend requests & Total Confirm, answered in the input line
     web.py                     swax --web: Live Web Mission Control Cockpit (HTTP + SSE)
     acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server with live chunk streaming
     headless.py                swax --headless: JSONL automation API over EventBus & MessageBus
@@ -300,7 +300,8 @@ tests/                         25 offline test suites (198 tests)
   - Your own microVM: `SWAX_MICROVM_CMD="my-vm --share {root} -- sh -c {cmd}"`. `{cmd}` is the whole command as one argument, so a shell inside must read it.
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
 - **Permissions (`--permissions` / `/permissions`):**
-  - `default`, `auto-edit`, `plan` (read-only), `yolo`.
+  - `default`, `auto-edit`, `plan` (read-only), `yolo` (full access: asks nothing, except your own always-ask rules and, in VS Code, before it sends, deletes or pays in an app).
+  - swax asks above the input line: `y` once, `a` until swax closes, `s` always in this project, `n` no. It opens no windows. In a `/chat` with a friend, put a `/` in front.
   - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
 - **6-Layer AI Guardrails (`--guardrails` / `/guardrails`):**
   - Profiles: `relaxed`, `standard` (default), `strict`, `off`.
@@ -368,7 +369,7 @@ tests/                         25 offline test suites (198 tests)
   - Set `SWAX_RELAY` to make an address the default. A dropped connection reconnects by itself.
   - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join. With `/net host anywhere` it can be reached only from your PC and with the code of your invitation.
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends` (found through a common friend who is online).
-- **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
+- **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → a friend request in the other person's chat → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
 - **Borrowing tokens (`/borrow`):** when your tokens run out, ask a friend with `/borrow @alice 200k`. If they run `/borrow approve <id> [tokens]`, their swax runs your model requests on their account and counts the tokens. API keys are never shared, and your tools still run only on your PC.
   - Lenders set a daily limit for each friend (`/borrow limit 100k`) and can stop at any time (`/borrow revoke @bob`). Loans end after 24 hours.
   - The lender can see the borrower's whole conversation, and their model picks the agent's next steps. Borrowing is therefore off in `yolo` mode. Check that your AI provider allows sharing access.

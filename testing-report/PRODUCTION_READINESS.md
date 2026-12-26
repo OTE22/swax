@@ -12,7 +12,7 @@ No P0 or P1 problem that was found is still open. But the rules of this campaign
 | All VS Code functions | **not met**, see `BLOCKED_TESTS.md` |
 | Files, permissions, sign-in, streaming, cancelling, recovery | met on Windows |
 | Load and security | met on Windows, by one tester |
-| Linux and macOS | **not met** |
+| Linux and macOS | **partly**: automatic tests in CI only |
 | No unexplained failure | met |
 
 | Area | PASS | PARTIAL | FAIL | BLOCKED | NOT TESTED |
@@ -31,7 +31,7 @@ No P0 or P1 problem that was found is still open. But the rules of this campaign
 
 ## What would change the verdict
 
-1. A pull request, so that CI runs everything on Linux and macOS.
+1. Somebody who uses swax by hand on Linux and macOS. CI runs the automatic tests there.
 2. Real answers from the providers that people will pay for, first Anthropic, OpenAI and Google.
 3. The VS Code points that are left.
 4. Somebody else reads `swarm/security/trust.py` and `swarm/security/commands.py`: they decide what runs without a question.

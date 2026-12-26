@@ -14,3 +14,5 @@ Two tests for B-005 and B-017 were added after the last full run and pass on the
 
 **Skipped:** 19 tests need Linux, macOS, Docker or another program that is not here.
 **Line coverage:** not measured. The `coverage` package is not installed.
+
+**CI, after the campaign (pull request 1):** the first run failed on all three systems and found B-022 to B-025, plus tests that only fitted Windows or depended on speed. The current state of Windows, Linux and macOS with Python 3.11 and 3.14 is on the pull request.

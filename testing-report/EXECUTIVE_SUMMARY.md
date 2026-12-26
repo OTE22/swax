@@ -1,6 +1,6 @@
 # Summary
 
-**Verdict: NOT READY for production.** swax works well on this Windows computer. Linux, macOS, 14 providers and parts of VS Code are not verified.
+**Verdict: NOT READY for production.** swax works well on this Windows computer. On Linux and macOS only the automatic tests were run (in CI, after the campaign). 14 providers and parts of VS Code are not verified.
 
 - **23 problems found and fixed**, two of them critical: a project folder written by somebody else could run programs on the computer, as soon as swax started in it.
 - **Real models:** two free models did all coding tasks. The results were run, not believed. No money was spent.

@@ -79,12 +79,12 @@ def kinds(events):
 # ------------------------------------------------------- 1. busy or missing models ---
 
 def test_a_minute_limit_is_waited_out_and_the_same_request_is_sent_again(lab):
-    model = Flaky("a:free", [too_many(0.3)])
+    opens = time.time() + 1
+    model = Flaky("a:free", [too_many(1)])
     h, events = lab.make(model)
-    started = time.time()
     assert asyncio.run(h.turn("hi")) == "hello"
     assert kinds(events) == ["model_wait", "done"] and model.requests == 2
-    assert time.time() - started >= 0.25
+    assert time.time() >= opens - 0.02
 
 
 def test_a_daily_limit_is_not_waited_for_and_says_when_it_opens(lab):

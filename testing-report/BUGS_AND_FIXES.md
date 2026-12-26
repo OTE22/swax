@@ -28,6 +28,15 @@
 | M-001 | P1 | A hidden name appeared as `[[name-...]]` with some free models | empty pieces no longer end a text |
 | M-002 | P2 | A greeting made the agent explore the whole project | a rule in the prompt, tried with a real model |
 
+Found afterwards by CI on Linux and macOS (not in the ledger):
+
+| | | Problem | Now |
+|---|---|---|---|
+| B-022 | P1 | macOS: a deny rule on `.env` was walked around with `.ENV` | capitals never matter in deny and ask rules |
+| B-023 | P3 | Linux, macOS: paths written the Windows way did not ask first; `file:///` addresses did not on Windows either | they ask |
+| B-024 | P2 | Linux: a hidden sideways scroll bar stopped scrolling in a window | bars without a size are left out |
+| B-025 | P4 | `/agents` cut long folder names in a narrow chat | shown whole |
+
 ## Known and not fixed
 
 - Voice: the default speech model probably returns nothing, because the released library can't read its new format yet (P2, waits for `sherpa-onnx`).

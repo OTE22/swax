@@ -22,6 +22,6 @@ Resume from here. All results are in `test-results.json`, all bugs in `BUGS_AND_
 
 **Open bugs:** Voice with the default model (P2, waits for a library), two P4.
 
-**Next:** keys for the other providers; a pull request, so that CI runs on Linux and macOS; the VS Code points that are left; a second reviewer for `swarm/security`.
+**Next:** keys for the other providers; Linux and macOS by hand (CI runs the automatic tests there); the VS Code points that are left; a second reviewer for `swarm/security`.
 
 **To repeat:** each script in `scripts/` says at its top how to run it. `pty_*.py` and `workflow.py` need a Python with `pywinpty`. `build_report.py <results>` makes the tables again.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import socket
 import time
 
 import pytest
@@ -45,7 +46,8 @@ def test_a_big_message_does_not_keep_others_waiting():
     assert time.process_time() - began < 0.1                        # it was 0.4 s on a fast PC
 
 
-def test_a_friend_who_stops_reading_is_dropped_and_holds_up_nobody_for_long(monkeypatch):
+@pytest.mark.parametrize("small", [False, True])
+def test_a_friend_who_stops_reading_is_dropped_and_holds_up_nobody_for_long(monkeypatch, small):
     monkeypatch.setattr(relay_module, "SEND_TIMEOUT", 0.5)
 
     async def main():
@@ -53,9 +55,11 @@ def test_a_friend_who_stops_reading_is_dropped_and_holds_up_nobody_for_long(monk
         omar, stuck = Identity.generate("omar"), Identity.generate("stuck")
         deaf = await line(relay, stuck, [omar.address])             # never reads again
         ws = await line(relay, omar)
+        if small:                                                   # how much a system holds back for a reader differs
+            relay.peers[stuck.address].ws._writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
         began, answers = time.monotonic(), []
         for i in range(10):
-            await ws.send_json({"type": "direct", "req_id": str(i), "to": stuck.address, "envelope": "a" * 1_900_000})
+            await ws.send_json({"type": "direct", "req_id": str(i), "to": stuck.address, "envelope": "a" * (1_900_000 if i else 10)})
             answers.append((await ws.recv_json())["ok"])
         assert answers[0] and not answers[-1] and stuck.address not in relay.peers
         assert time.monotonic() - began < 8                         # one wait, not one for each message

@@ -804,6 +804,9 @@ class Runner:
     def _on_offloaded(self, d):
         ui.show_offloaded(d)
 
+    def _on_prompt_saved(self, d):
+        ui.info(d["text"])
+
     def _on_delivered(self, d):
         if d["kind"] == "steer":
             ui.show_injected([d["text"]], [])

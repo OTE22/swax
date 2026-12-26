@@ -71,6 +71,32 @@ def test_the_editor_gets_every_command_of_the_terminal(here):
     editor(go, here)
 
 
+def test_scratch_shows_the_files_of_this_chat_and_git_does_not(here):
+    from swarm import workspace
+    from swarm.context import scratch
+
+    async def go(c):
+        with workspace.use(c.srv.chats[c.sid].session.harness.workspace):
+            saved = scratch.save("your_message", "x" * 5000)
+        said = await c.type("/scratch")
+        assert "your_message" in said and "is empty" not in said, said
+        assert saved.rsplit("/", 2)[1] in said.replace("\n", "")
+        status = subprocess.run(["git", "-C", str(here), "status", "--short", "-uall"], check=True, capture_output=True, text=True).stdout
+        assert "scratch" not in status
+    editor(go, here)
+
+
+def test_a_replay_that_was_finished_is_not_listed_as_failed(here, monkeypatch):
+    from types import SimpleNamespace as Tape
+    tapes = [Tape(tape_id=f"tape-{o}", failed=f, outcome=o, failure_reason="", steps=[], prompt="p") for o, f in (("done", True), ("error", True), ("done", False))]
+    monkeypatch.setattr("swarm.evals.replay.ReplayStore.list", lambda self, **k: tapes)
+
+    async def go(c):
+        lines = [line for line in (await c.type("/replay list")).splitlines() if "tape-" in line]
+        assert "finished, with a problem" in lines[0] and "fail" in lines[1] and "ok" in lines[2], lines
+    editor(go, here)
+
+
 def test_commands_print_what_the_terminal_prints_with_its_colours(here):
     async def go(c):
         assert "Session Status" in await c.type("/status")

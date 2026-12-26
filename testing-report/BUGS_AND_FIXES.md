@@ -98,6 +98,13 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-080 | P2 | Terminal: `/find add <file>` ended with an error (`Path` was not imported) | works; the CI now looks for names that don't exist |
 | B-082 | P3 | VS Code: Stop pressed in the first moment of a command (`/subagent` for example) hid its output, but the command went on | it stops |
 | B-081 | P4 | A document that could not be read stayed open while the error was kept; the message that stops a borrowed model's answer could be dropped by Python; the public model list was read without a size limit; `allow_domains` could have applied to the user's own model service (not seen in a real turn) | closed; kept until sent; at most 30 MB; only for the agent's tools |
+| B-083 | P2 | `run_tests` could not import the project's own packages (`ModuleNotFoundError`), where `python -m pytest` can | the project folder is on the path; not in a container |
+| B-084 | P1 | A message bigger than the model can read (286,000 characters) was sent whole, then summarized away: the agent worked on the task before it and said nothing | saved in a file under `.agent/scratch`; the model gets the beginning, the end and the place of the rest; the chat says so |
+| B-085 | P1 | A second summary in the same turn lost the user's task word for word (any long job) | the task is taken over from summary to summary; `/btw` and `/steer` don't replace it |
+| B-086 | P3 | VS Code: `/scratch` showed an empty folder, not the one of the chat; `.agent/scratch` turned up in the user's git | commands run in the folder of their chat; the folder ignores itself |
+| B-087 | P4 | `/replay list` called a turn failed when one tool had failed on the way but the work was finished | `! finished, with a problem` |
+| B-088 | P3 | VS Code: Enter did nothing while swax was still starting (up to 20 s after a reload), without a word | the chat says that the message goes as soon as swax is ready, and sends it then |
+| B-089 | P4 | `/eval offline` failed 2 of 8 cases where swax's own Python has no pytest (every normal install) | these cases need no pytest |
 
 ## Known and not fixed
 

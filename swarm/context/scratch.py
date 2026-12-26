@@ -25,6 +25,8 @@ MAX_HARD_TOOL_CHARS = 100_000   # hard ceiling even for NEVER_OFFLOAD tools (rea
 PREVIEW_LINES = 15          # lines kept from the start and from the end
 PREVIEW_LINE_CHARS = 200    # long lines in the preview are cut
 PLAN_LINES = 20             # top of plan.md shown in every request
+PROMPT_HEAD, PROMPT_TAIL = 6_000, 3_000   # characters kept from a message too long for the model
+PROMPT_FILE_CHARS = 400_000 # a very long message goes to files of this size, all of them small enough for grep
 KEEP_SESSIONS = 5           # older session folders are deleted at startup
 
 # The model asked for these on purpose and needs them whole: never offload.
@@ -70,16 +72,19 @@ def save(name, text):
     ws = workspace.current()
     ws.counter += 1
     ws.scratch_dir.mkdir(parents=True, exist_ok=True)
+    ignore = ws.scratch_root / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")      # what is saved here must not end up in the user's commits
     safe = re.sub(r"[^a-z0-9_]+", "_", (name or "tool").lower())[:30]
     path = ws.scratch_dir / f"{ws.counter:03d}-{safe}.txt"
     raw = text.encode("utf-8", "replace")
     if len(raw) > MAX_SCRATCH_BYTES:
-        half = MAX_SCRATCH_BYTES // 2
+        half = MAX_SCRATCH_BYTES // 2 - 100         # the note counts too
         head = raw[:half].decode("utf-8", "ignore")
         tail = raw[-half:].decode("utf-8", "ignore")
         omitted = len(raw) - (half * 2)
         text = head + f"\n… [{omitted:,} bytes omitted: scratch file capped at {MAX_SCRATCH_BYTES // 1000} KB] …\n" + tail
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     return rel(path)
 
 
@@ -162,6 +167,25 @@ def offload(name, result, *, offload_bytes: int = OFFLOAD_BYTES, max_hard_chars:
             f"with offset/limit.]")
     info = {"path": rel(path), "bytes": size, "lines": len(lines)}
     return note + "\n" + preview_text, info
+
+
+def save_prompt(text):
+    """A message from the user that is too long for the model: (its beginning, its end and where the rest is, [files]).
+
+    Nothing is left out of the files, however long the message is."""
+    files, at = [], 0
+    while at < len(text):
+        end = at + PROMPT_FILE_CHARS
+        if end < len(text):
+            end = text.rfind("\n", at, end) + 1 or end      # whole lines, where there are any
+        files.append(save("your_message", text[at:end]))
+        at = end
+    where = " and ".join(files)
+    left = len(text) - PROMPT_HEAD - PROMPT_TAIL
+    note = (f"[… {left:,} characters are left out here, because this message from the user is very long ({len(text):,} characters, "
+            f"{text.count(chr(10)) + 1:,} lines). It is saved in full in {where}. Look up the rest there with grep, or with "
+            "read_file and offset/limit, before you answer: never guess what is in it. The end of the message follows. …]")
+    return f"{text[:PROMPT_HEAD]}\n\n{note}\n\n{text[-PROMPT_TAIL:]}", files      # the user's words first: they name the chat
 
 
 # ------------------------------------------------------------------ plan.md ---

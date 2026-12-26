@@ -28,6 +28,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from swarm import workspace
 from swarm.cli import app as _app
 from swarm.cli import gui as ui
 from swarm.cli.docs import COMMAND_DOCS
@@ -332,7 +333,8 @@ class Desk(Runner):
             _desk.set(self), ui.ELSEWHERE.set(screen), _command.set(id), _request.set(request)
             if not isinstance(_app.runner, _Here):
                 _app.runner = HERE                        # type: ignore[assignment]
-            _app.handle_command(line)
+            with workspace.use(self.harness.workspace):   # /scratch, /plan and `!` mean this chat's folder
+                _app.handle_command(line)
         try:
             await asyncio.to_thread(go)                   # in a copy of this context, so nothing leaks into the next command
         finally:

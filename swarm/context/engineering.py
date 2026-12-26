@@ -93,6 +93,12 @@ TRIM_ARG_CHARS = 1000       # write_file content / str_replace text longer than 
 MIN_SUMMARY_GAIN = 1500     # automatic: don't summarize fewer tokens than this (or 10% of a small budget)
 MIN_FORCED_GAIN = 200       # /compact: a smaller gain is still worth it
 STUB_PREFIX = "[Trimmed"
+LONG_PROMPT = 0.3           # a message from the user bigger than this part of the budget goes to a file
+MIN_LONG_PROMPT = 12_000    # characters; shorter ones always stay whole
+CURRENT_TASK = "\n\n## Current task (the user's prompt, word for word)\n"
+STEER_NOTE = ("[The user sent this while you were working. Tool calls that had "
+              "not run yet were skipped; run again only the ones still needed.]\n")
+BTW_NOTE = "[Extra information from the user while you were working. Use it and keep going with the task.]\n"
 SKIPPED = ("[Skipped: the user sent a new instruction before this tool ran. "
            "Read it and decide whether this call is still needed.]")
 _OFFLOAD_NOTE = re.compile(r"^\[Large output \(([\d.]+) KB, \d+ lines\) saved in full to (\S+?)\.")
@@ -986,13 +992,11 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def steer(self, text: str) -> bool:
         """Change direction now: the tools not yet run are skipped, then the model reads this."""
-        return self._enqueue("steer", text, "[The user sent this while you were working. Tool calls that had "
-                             "not run yet were skipped; run again only the ones still needed.]\n" + text, "asap")
+        return self._enqueue("steer", text, STEER_NOTE + text, "asap")
 
     def btw(self, text: str) -> bool:
         """Extra information: nothing is skipped, the model reads it at the next request."""
-        return self._enqueue("btw", text, "[Extra information from the user while you were working. "
-                             "Use it and keep going with the task.]\n" + text, "asap")
+        return self._enqueue("btw", text, BTW_NOTE + text, "asap")
 
     def followup(self, text: str) -> bool:
         """A new prompt for when the agent would otherwise give its final answer."""
@@ -1030,6 +1034,7 @@ class ContextEngineering(AbstractCapability[Any]):
         """Checkpoint 1, before every model call: measure, trim, and ask for a summary if still too big."""
         self._measure_fixed(ctx)
         self.meter.calibrate(messages)
+        messages = self._save_long_prompts(ctx, messages)
         before = self.meter.tokens(messages)
         if before >= self.trim_at * self.budget:
             messages, trimmed = trim(messages, self.keep_steps)
@@ -1040,6 +1045,36 @@ class ContextEngineering(AbstractCapability[Any]):
         if before >= self.summarize_at * self.budget:
             ctx.request_compaction(reason="threshold")
         return messages
+
+    def _save_long_prompts(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
+        """A message bigger than the model can read goes to a file, like a long tool output. Sent whole, it
+        would be cut by the provider or summarized away, and the agent would work on something else."""
+        params = getattr(ctx, "model_request_parameters", None)
+        if not any(tool.name == "read_file" for tool in getattr(params, "function_tools", None) or []):
+            return messages                      # an agent that could not look it up
+        limit = max(MIN_LONG_PROMPT, int(LONG_PROMPT * self.budget * self.meter.chars_per_token))
+
+        def shorter(item):
+            if not isinstance(item, str) or len(item) <= limit:
+                return item
+            text, files = scratch.save_prompt(item)
+            self._emit("prompt_saved", {"chars": len(item), "files": files, "text": (
+                f"Your message is very long ({len(item):,} characters), so it was saved in {' and '.join(files)}. "
+                "The model gets its beginning and its end, and looks up the rest there.")})
+            return text
+
+        out = []
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                parts = []
+                for p in m.parts:
+                    if isinstance(p, UserPromptPart) and len(part_text(p)) > limit:
+                        p = replace(p, content=shorter(p.content) if isinstance(p.content, str) else [shorter(i) for i in p.content])
+                    parts.append(p)
+                if any(a is not b for a, b in zip(parts, m.parts)):
+                    m = replace(m, parts=parts)
+            out.append(m)
+        return out
 
     def _measure_fixed(self, ctx: RunContext[Any]) -> None:
         params = getattr(ctx, "model_request_parameters", None)
@@ -1082,10 +1117,10 @@ class ContextEngineering(AbstractCapability[Any]):
         finally:                                 # also when the user stopped it
             self._emit("compacting", {"on": False})
 
-        if not any(isinstance(p, UserPromptPart) for m in tail for p in m.parts):
-            prompt = last_user_prompt(head)
+        if not current_task(tail):
+            prompt = current_task(head)
             if prompt:
-                summary += "\n\n## Current task (the user's prompt, word for word)\n" + prompt
+                summary += CURRENT_TASK + prompt
         lead = leading_system_parts(messages)
         part = CompactionPart(content=summary)
         result = [ModelRequest(parts=[*lead, part]), *tail]
@@ -1189,11 +1224,18 @@ def leading_system_parts(messages) -> list:
     return []
 
 
-def last_user_prompt(messages) -> str:
+def current_task(messages) -> str:
+    """The last prompt that gave the agent something to do, word for word: also out of an earlier summary, and
+    not what the user only added while it worked."""
     for m in reversed(messages):
         for p in reversed(m.parts):
-            if isinstance(p, UserPromptPart) and isinstance(p.content, str):
-                return p.content
+            if isinstance(p, UserPromptPart):
+                items = [p.content] if isinstance(p.content, str) else p.content
+                text = "\n".join(i for i in items if isinstance(i, str)).strip()
+                if text and not text.startswith((STEER_NOTE, BTW_NOTE)):
+                    return text
+            elif isinstance(p, CompactionPart) and CURRENT_TASK in (p.content or ""):
+                return p.content.split(CURRENT_TASK, 1)[1]
     return ""
 
 

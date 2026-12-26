@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import shlex
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -131,3 +133,18 @@ def test_a_timeout_ends_the_whole_tree(tmp_path, monkeypatch):
 def test_a_system_that_has_only_python3(tmp_path):
     for there, used in (({"python3"}, "python3"), ({"python", "python3"}, "python"), (set(), "python")):
         assert test_runner.detect_test_runner(tmp_path, which_fn=lambda n: n if n in there else None)[1] == [used, "-m", "pytest"]
+
+
+def test_tests_find_the_projects_own_package(tmp_path, monkeypatch):
+    """`pytest` alone does not look in the project's folder, `python -m pytest` does."""
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "__init__.py").write_text("PRICE = 4\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_shop.py").write_text("from shop import PRICE\nimport extra\n\n\ndef test_price():\n    assert PRICE == extra.PRICE\n")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "extra.py").write_text("PRICE = 4\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "lib"))              # what the user has set stays
+    program = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
+    monkeypatch.setattr(test_runner, "detect_test_runner", lambda root, **k: ("pytest", [str(program)]))
+    with workspace.use(workspace.Workspace(root=tmp_path)):
+        assert "1 passed" in test_runner.run_tests()

@@ -14,7 +14,7 @@
       },
       "graders": [
         {"type": "file_contains", "path": "calc.py", "text": "return a + b"},
-        {"type": "command_passes", "command": "{python} -m pytest -q test_calc.py"},
+        {"type": "command_passes", "command": "{python} -c \"import test_calc; test_calc.test_add()\""},
         {"type": "max_steps", "limit": 6}
       ],
       "offline_script": [

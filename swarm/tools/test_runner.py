@@ -229,6 +229,8 @@ def run_tests(
     # No .pyc: an edit made within the same second that keeps the file size would otherwise
     # be hidden behind the bytecode cached by the previous run.
     extra = {"PYTHONUTF8": os.environ.get("PYTHONUTF8", "1"), "PYTHONDONTWRITEBYTECODE": "1"}
+    if kind == "pytest" and not elsewhere:      # as `python -m pytest` does it: the tests find the project's own packages
+        extra["PYTHONPATH"] = os.pathsep.join(filter(None, [".", os.environ.get("PYTHONPATH")]))
     args: Any = cmd
     env = dict(os.environ) | extra
     if boxed:

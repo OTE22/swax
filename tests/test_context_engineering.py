@@ -591,6 +591,75 @@ async def test_compact_while_idle_keeps_the_current_task_word_for_word():
 
 
 @pytest.mark.anyio
+async def test_the_task_survives_several_summaries_word_for_word():
+    from swarm.context.engineering import BTW_NOTE, current_task
+    task = "Find the ERROR line and write notes/error.md. " + "It matters. " * 500      # more than a summary keeps
+    ce = ContextEngineering(summary_model=summarizer())
+    agent = Agent(fm(Script(text("x"))), capabilities=[ce])
+    history = _history(6, size=1500)
+    history[0] = ModelRequest(parts=[UserPromptPart(task)])
+    for _ in range(3):
+        history = await ce.compact_idle(agent, history)
+        assert parts(history, CompactionPart)[-1].content.count(task.strip()) == 1
+        history += _history(6, size=1500)[1:]
+        history.insert(-2, ModelRequest(parts=[UserPromptPart(BTW_NOTE + "the shop is in Tyre")]))   # adds to it only
+        assert current_task(history) == task.strip()
+    history += [ModelRequest(parts=[UserPromptPart("something new")]), *_history(6, size=1500)[1:]]
+    history = await ce.compact_idle(agent, history)
+    assert current_task(history) == "something new"
+
+
+def _long_message(lines=9000):
+    said = [f"[{i}] INFO order {i} paid" for i in range(lines)]
+    said[lines // 2] = "[x] ERROR order 7741 refused"
+    return "Find the ERROR line.\n" + "\n".join(said) + "\nNow say the order number."
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_a_message_too_long_for_the_model_goes_to_a_file(as_list):
+    from swarm.tools.toolbox import grep, read_file
+    message, events = _long_message(), []
+    ce = ContextEngineering(budget=20_000, listener=lambda k, d: events.append((k, d)))
+    script = Script(calls(("read_file", {"file_path": "pyproject.toml", "limit": 2})), text("7741"))
+    agent = Agent(fm(script), tools=[read_file], capabilities=[ce])
+    result = agent.run_sync([message, "short"] if as_list else message)
+    [saved] = [d for k, d in events if k == "prompt_saved"]            # once, not again at every step
+    assert "very long" in saved["text"] and saved["files"][0] in saved["text"]
+    for seen in (*script.seen, result.all_messages()):
+        prompt = parts(seen, UserPromptPart)[0]
+        content = prompt.content[0] if as_list else prompt.content
+        assert len(content) < 12_000 and saved["files"][0] in content
+        assert content.startswith("Find the ERROR line.") and content.endswith("Now say the order number.")
+        assert not as_list or prompt.content[1] == "short"
+    assert "order 7741 refused" in grep("ERROR", saved["files"][0])
+
+
+def test_a_message_stays_whole_when_it_fits_or_nothing_could_read_the_file():
+    from swarm.tools.toolbox import read_file
+    for budget, tools in ((1_000_000, [read_file]), (20_000, [])):
+        script = Script(text("ok"))
+        Agent(fm(script), tools=tools, capabilities=[ContextEngineering(budget=budget, summary_model=summarizer())]).run_sync(_long_message())
+        assert any(_long_message() in p.content for p in parts(script.seen[-1], object) if isinstance(getattr(p, "content", None), str))
+
+
+def test_nothing_of_a_huge_message_is_lost():
+    from swarm import workspace
+    from swarm.tools.toolbox import grep
+    message = _long_message(120_000) + "é" * 500_000                    # one line longer than a file, too
+    short, files = scratch.save_prompt(message)
+    assert len(files) > 3 and all(f in short for f in files) and len(short) < 12_000
+    paths = [workspace.current().path(f) for f in files]
+    assert "".join(p.read_text(encoding="utf-8") for p in paths) == message
+    assert any("order 7741 refused" in grep("ERROR", f) for f in files)
+
+
+def test_a_saved_output_at_the_limit_can_still_be_searched():
+    from swarm.tools.toolbox import grep
+    path = scratch.save("big", "NEEDLE at the start\n" + "x" * 100 + "\n" + "line\n" * 600_000)
+    assert "NEEDLE" in grep("NEEDLE", path)
+
+
+@pytest.mark.anyio
 async def test_a_stopped_summary_says_that_it_ended():
     import asyncio
     said, begun = [], asyncio.Event()

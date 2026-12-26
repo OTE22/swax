@@ -1903,7 +1903,8 @@ def cmd_replay(arg):
             ui.info("No matching session tapes recorded yet (tapes auto-save in ~/.swax/replays/ after each turn).")
             return
         for t in tapes[:15]:
-            badge = "[red]✗ fail[/]" if t.failed else "[green]✓ ok[/]"
+            # A tool that failed on the way is worth a look, but the turn itself was finished.
+            badge = "[green]✓ ok[/]" if not t.failed else "[yellow]! finished, with a problem[/]" if t.outcome == "done" else "[red]✗ fail[/]"
             why = f" · {t.failure_reason[:60]}" if t.failure_reason else ""
             ui.info(f"  [bold cyan]{t.tape_id}[/] {badge} · {len(t.steps)} steps · {' '.join(t.prompt.split())[:50]}{why}")
         return

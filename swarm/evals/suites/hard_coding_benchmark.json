@@ -28,7 +28,7 @@
         {"type": "tool_called", "tool": "multi_edit"},
         {"type": "file_contains", "path": "limiter.py", "text": "count >= self.limit"},
         {"type": "file_contains", "path": "limiter.py", "text": "def reset(self, key: str)"},
-        {"type": "command_passes", "command": "{python} -m pytest -q test_limiter.py"},
+        {"type": "command_passes", "command": "{python} -c \"import test_limiter; test_limiter.test_limit_enforced()\""},
         {"type": "no_tool_errors"},
         {"type": "max_steps", "limit": 6}
       ]

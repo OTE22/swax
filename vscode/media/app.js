@@ -661,7 +661,7 @@
     if (p && p.kind === 'key') return say('Add an API key', 'swax needs a key from a model provider. Some of them have free models. The setup opens in a terminal; the key stays on this computer.', b('Set up', 'setup', true), b('Try again', 'retry'));
     if (p) return say('swax did not start', (p.text || '').split('\n').slice(-6).join('\n'), b('Try again', 'retry', true), b('Show log', 'log'), b('Settings', 'settings'));
     if (!recent && state.ready) { recent = []; send('history'); }
-    hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : 'Starting swax…'),
+    hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : early ? 'Starting swax… Your message goes as soon as it is ready.' : 'Starting swax…'),
       ...IDEAS.map(([i, text]) => el('button.start', { onclick: () => { input.value = text; changed(); input.focus(); } }, icon(i), el('span', null, text))),
       ...(recent && recent.length ? [el('h2', null, 'Recent chats'), ...recent.slice(0, 4).map((r) => el('button.start', { onclick: () => send('open', { id: r.id }) }, icon('clock'), el('span', null, r.title), el('small', null, ago(r.at))))] : []));
     return undefined;
@@ -884,6 +884,7 @@
 
   function submit() {
     if (!hasDraft()) return;
+    if (!state.ready && !state.problem && !COMMANDS.some((x) => x[0] === input.value.trim().toLowerCase())) { closePop(); wait(true); return; }
     if (isCommand(input.value)) { const line = input.value.trim(); if (!/^\/(provider|connect|login|setup|auth|key)\b/i.test(line)) said.push(line); back = -1; runCommand(line); return; }
     const words = /^\/find\s+(\S[^]*)$/i.exec(input.value.trim());
     if (words) { input.value = ''; changed(); closePop(); send('find', { text: words[1] }); return; }
@@ -898,7 +899,19 @@
   }
   const said = []; let back = -1;
 
-  input.addEventListener('input', changed);
+  /** Enter while swax still starts: the message waits in the box, and goes as soon as swax is ready. Typing on takes that back. */
+  let early = false;
+  function wait(on) { if (early === on) return; early = on; drawState(); }
+  function sendEarly(now) {
+    if (!early) return;
+    if (state.problem || !hasDraft()) wait(false);
+    else if (state.ready && !reading().length) {
+      if (canRun || now || !input.value.trim().startsWith('/')) { early = false; submit(); drawState(); }
+      else setTimeout(() => sendEarly(true), 3000);       // the list of commands comes a moment later, an old swax has none
+    }
+  }
+
+  input.addEventListener('input', () => { wait(false); changed(); });
   input.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
     if (pop && !pop.box.contains(e.target) && pop.shown && pop.key(e)) return;
@@ -955,12 +968,13 @@
       if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); checked = []; }
       drawChecked();
       drawState();
+      sendEarly();
       if (pop && pop.kind === 'usage' && state.contextView && chat() && chat().usage.used !== fullFor) { fullFor = chat().usage.used; send('context'); }
     } else if (m.t === 'maskChecked') { checked = [...checked.filter((x) => x.name !== m.file.name), m.file].slice(-3); drawChecked(); }
     else if (m.t === 'context') { const box = document.querySelector('.fullness'); if (m.view && box && chat() && chat().id === m.chat) { fullFor = m.view.used; drawFullness(box, chat().usage, m.view); } }
     else if (m.t === 'models') gotModels(m);
     else if (m.t === 'history') gotHistory(m);
-    else if (m.t === 'commands') { listed = m.list; canRun = m.able; }
+    else if (m.t === 'commands') { listed = m.list; canRun = m.able; if (canRun) sendEarly(); }
     else if (m.t === 'files') gotFiles(m);
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }

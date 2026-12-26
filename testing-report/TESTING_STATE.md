@@ -56,4 +56,6 @@ After B-066 to B-078: full suite on Windows 1,541 passed, 26 skipped, 0 failed; 
 
 After B-079 to B-082: full suite on Windows 1546 passed, 26 skipped, 0 failed; extension 70 passed; /compact tried in a real VS Code window.
 
+After B-083 to B-089: full suite on Windows 1555 passed, 26 skipped, 0 failed; extension 70 passed; a small, a big (17,000 characters) and a very big prompt (286,000 characters) and about 75 commands tried in a real VS Code window with a free model.
+
 The waits with 500 and more also contain the work of all the simulated people on the same PC. Not measured: hours of use, slow real networks, many people over iroh (at most 100 at once by design).

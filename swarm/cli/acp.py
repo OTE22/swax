@@ -632,6 +632,8 @@ class ACPServer:
             self._notify_swax(chat.id, "compacting", on=bool(d.get("on")))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
+        elif kind == "prompt_saved":
+            self._notify_swax(chat.id, "note", text=str(d.get("text") or ""))
         elif kind == "cache":
             self._notify_swax(chat.id, "cache", **d)
         elif kind == "masked":

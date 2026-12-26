@@ -4,7 +4,7 @@ Resume from here. All results are in `test-results.json`, all bugs in `BUGS_AND_
 
 - **Current phase:** 14, waiting for what is blocked
 - **Limits:** free models only; destructive tests only in throwaway folders; no secrets in reports; PASS only for what was run
-- **Environment:** Windows 11, swax 0.3.0, extension 0.1.13 (installed), key for OpenRouter only
+- **Environment:** Windows 11, swax 0.3.0, extension 0.1.14 (installed), key for OpenRouter only
 
 | Phase | State |
 |---|---|

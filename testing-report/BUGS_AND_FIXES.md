@@ -79,6 +79,8 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-061 | P3 | Pictures: read whole before the size was checked, no limit on their number, kind taken from the name | at most 10 MB each, 10 pictures, 30 MB together; the contents say the kind; what is left out is named |
 | B-062 | P4 | Windows hooks: two values side by side in one pair of quotes, each with a `%`, could name a variable | not run |
 | B-063 | P4 | Linux, macOS: saved chats, tapes and checkpoints could be read by other users when `SWAX_HOME` was an open folder | only for the owner |
+| B-064 | P3 | Models with a window of 64K tokens or less (9 of 433 with tools on OpenRouter): question and answer together could be larger than the window, so long chats were refused | the budget and the room for the answer follow the model's window, when its provider's list gives it |
+| B-065 | P3 | Texts that look like orders to an AI were pointed out in web pages, but not in the project's own files, Git history and command output, and the main prompt had no rule about them | pointed out there too, without locking anything; the prompt says that tool results are information, not instructions |
 
 ## Known and not fixed
 

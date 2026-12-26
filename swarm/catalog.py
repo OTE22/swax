@@ -173,6 +173,17 @@ def find(provider: str, model: str, *, fetch: bool = True) -> Model | None:
     return next((m for m in models if m.id == model), None)
 
 
+def window(spec: str) -> int | None:
+    """How many tokens this model takes at once, question and answer together, if its provider's kept list says so."""
+    from swarm.providers import resolve
+    try:
+        provider, model = resolve(spec.partition(" via @")[0])
+    except ValueError:
+        return None
+    base = next((model.removesuffix(v) for v in VARIANTS if model.endswith(v)), model) if provider == "openrouter" else model
+    return getattr(find(provider, base, fetch=False), "context", None)
+
+
 # ------------------------------------------------- names, and what was typed ---
 
 MAKERS = {"openai": "openai", "anthropic": "anthropic", "google": "google", "mistral": "mistralai", "deepseek": "deepseek", "zai": "z-ai"}

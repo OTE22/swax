@@ -241,7 +241,9 @@ def test_esc_twice_stops_every_chat_that_uses_the_computer(escape):
     escape(), escape()
     assert len(calls) == 2
     watch.end("a"), watch.end("b")
-    time.sleep(0.06)
+    until = time.monotonic() + 5                            # it ends by itself; how fast depends on the computer
+    while any(t.name == "swax-escape" for t in threading.enumerate()) and time.monotonic() < until:
+        time.sleep(0.01)
     assert not [t for t in threading.enumerate() if t.name == "swax-escape" and t.is_alive()]
 
 

@@ -136,6 +136,7 @@ def test_project_memory_swax_md_and_remember_injected_into_prompt(tmp_path, monk
 
 
 def test_lifecycle_hooks_pre_tool_block_and_post_edit_trigger(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_TRUST", "1")
     """PreToolUse hook blocks protected file edits; PostEdit hook runs automatically after allowed edits."""
     monkeypatch.setenv("SWAX_HOME", str(tmp_path / "swax_home"))
     proj = tmp_path / "hook_proj"

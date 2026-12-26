@@ -437,6 +437,9 @@ class GuardrailEngine:
     def load(self) -> None:
         """Merge optional overrides from `~/.swax/guardrails.json` and `<root>/.agent/guardrails.json`."""
         sources = [_paths.swax_home() / "guardrails.json", self.root / ".agent" / "guardrails.json"]
+        from swarm.security import trust
+        if not trust.trusted(self.root):
+            sources.pop()
         seen: set[Path] = set()
         for p in sources:
             rp = p.resolve()

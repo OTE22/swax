@@ -141,6 +141,7 @@ class Swax {
       folder: this.root() ? path.basename(this.root()) : '',
       computer: { able: this.computes, on: this.computing }, find: this.find.state(), voice: this.voice.state(),
       cache: { able: this.caches, keep: this.keep() },
+      contextView: this.contextView,
       mask: { able: this.masks, view: this.maskViews, on: this.masking, count: s ? s.masked : 0 },
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
@@ -203,6 +204,7 @@ class Swax {
         this.old = !(caps._meta && caps._meta.swax);
         this.masks = Boolean(!this.old && caps._meta.swax.mask);
         this.documents = Boolean(!this.old && caps._meta.swax.documents);
+        this.contextView = Boolean(!this.old && caps._meta.swax.context);
         this.maskViews = Boolean(!this.old && caps._meta.swax.maskView);
         this.computes = Boolean(!this.old && caps._meta.swax.computer); this.computing = false;
         if (!await this.applyMask()) return;
@@ -687,6 +689,13 @@ class Swax {
       case 'mode': await this.setMode(m.id); return;
       case 'network': await this.network.act(m, reply); return;
       case 'mask': await this.toggleMask(m.on); return;
+      case 'context': {
+        if (!s || !s.id || !this.client || !this.contextView) return;
+        const view = await this.client.request('_swax/context', { sessionId: s.id }).catch((e) => { this.log.appendLine(`Context: ${e.message}`); return null; });
+        if (view) { s.usage.used = view.used; s.usage.size = view.size; }
+        reply({ t: 'context', chat: s.id, view }); if (view) this.refresh();
+        return;
+      }
       case 'maskView': if (s && s.id && this.client) reply({ t: 'maskView', view: await this.client.request('_swax/mask_view', { sessionId: s.id }) }); return;
       case 'maskFile': await this.checkMask(reply); return;
       case 'maskWords': await vscode.commands.executeCommand('workbench.action.openSettings', 'swax.maskWords'); return;

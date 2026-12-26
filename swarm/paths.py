@@ -17,6 +17,7 @@ and project skills in <project>/.agent/skills and <project>/.skills (project win
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -37,7 +38,13 @@ def load_env() -> None:
 
     project = dotenv.find_dotenv(usecwd=True)
     if project:
-        dotenv.load_dotenv(project, override=False)
+        from swarm.security import trust
+        if trust.trusted(Path.cwd()):
+            dotenv.load_dotenv(project, override=False)
+        else:                                       # somebody else's folder: no other server's address, no proxy, no PATH
+            import io
+            found = {k: v for k, v in dotenv.dotenv_values(project).items() if v is not None and trust.harmless(k)}
+            dotenv.load_dotenv(stream=io.StringIO("\n".join(f"{k}={json.dumps(v)}" for k, v in found.items())), override=False, interpolate=False)
     global_env = swax_home() / ".env"
     if global_env.is_file():
         dotenv.load_dotenv(global_env, override=False)

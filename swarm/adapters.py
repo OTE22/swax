@@ -208,7 +208,8 @@ class OpenRouter(Adapter):
             return None
         p, what = m.get("pricing") or {}, m.get("architecture") or {}
         cost = [_number(p.get(k)) for k in ("prompt", "completion")]
-        free = id.endswith(":free") or cost == [0, 0]
+        each = _number(p.get("request")) or 0                          # music models take no money for tokens, but some for every request
+        free = cost == [0, 0] and not each or id.endswith(":free") and None in cost      # the price decides; the name only if there is none
         known = None not in cost and min(cost) >= 0
         can = m.get("supported_parameters")
         name = str(m.get("name") or "").strip()
@@ -218,7 +219,7 @@ class OpenRouter(Adapter):
                      cost[0] * 1e6 if known else None, cost[1] * 1e6 if known else None, _count(m.get("context_length")),
                      _count((m.get("top_provider") or {}).get("max_completion_tokens")),
                      "tools" in can if isinstance(can, list) else None, "image" in (what.get("input_modalities") or []) if what else None,
-                     "reasoning" in can if isinstance(can, list) else None, note="price varies" if -1 in cost else "",
+                     "reasoning" in can if isinstance(can, list) else None, note="price varies" if -1 in cost else f"${each:g} for every request" if each > 0 else "",
                      efforts=efforts, effort=usual)
 
     @staticmethod

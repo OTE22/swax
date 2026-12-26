@@ -837,6 +837,10 @@ class Runner:
     def _on_stopped(self, d):
         ui.show_stopped()
 
+    def _on_cut(self, d):
+        from swarm.cli.oneshot import CUT
+        ui.warn(CUT + " Type `continue` for the rest.")
+
     def _on_step_limit(self, d):
         ui.show_step_limit(d["max_steps"])
 

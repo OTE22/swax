@@ -131,6 +131,9 @@ def _key(provider: str, *names: str) -> str:
     from swarm.auth import key_for
     if value := key_for(provider, *names):
         return value
+    from swarm.updater import repair_hint
+    if hint := repair_hint():                       # a saved key that can't be read looks like no key
+        raise ValueError(hint)
     raise ValueError(f"{provider} needs {' or '.join(names)} in the environment or .env, or a key given to /provider connect {provider}")
 
 
@@ -167,6 +170,9 @@ def make_model(spec: str):
         options = {"api_key": _key(provider, e.env_var, *e.alt_env_vars)}
         found = catalog.find(provider, model)
         if found is None:
+            models, why = catalog.provider_models(provider)
+            if not models and why:                  # a wrong key, no internet: not the fault of the name
+                raise ValueError(why)
             raise ValueError(f"{e.name} has no model {model!r} that swax can use, or its list could not be loaded. /list {provider} shows them.")
         api, options["base_url"] = found.api, found.base.removesuffix("/v1") if found.api == "messages" else found.base
     elif provider == "compat":

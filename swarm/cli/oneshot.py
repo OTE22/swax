@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -197,11 +198,16 @@ async def run_oneshot(
                        "`swax -c -p \"continue\"`, or allow more with --max-steps N.")
         elif kind == "stopped":
             status, problem = "stopped", "the run was stopped"
+    if status == "done" and h.last_cut:
+        status, problem = "cut", CUT + " Ask for a shorter answer, or go on with `swax -c -p \"continue\"`."
+    # The one that answered: a free model that is down is replaced by another free one.
+    answered = next((d["model"] for kind, d in reversed(events) if kind == "done" and d.get("model")), h.model_name)
     return {
         "status": status,
         "problem": problem,
         "answer": clean_answer,
-        "model": h.model_name,
+        "model": answered,
+        **({"model_asked": h.model_name} if answered != h.model_name else {}),
         "steps": h.last_steps,
         "tokens": h.ce.tokens(h.history),
         "seconds": seconds,
@@ -213,7 +219,11 @@ async def run_oneshot(
 
 
 def _read_piped_stdin(has_prompt: bool) -> str:
-    """Read piped stdin safely without hanging in non-TTY CI/IDE shells when a prompt is already given."""
+    """The text piped to swax. With a question, too: `npm test | swax -p "why?"` waits for the tests to finish.
+
+    An editor or a CI job may leave stdin open and never write to it. So the first text must come within STDIN_WAIT seconds;
+    after it, everything is read. When nothing comes, that is said: an answer without the piped text must not look complete.
+    """
     if sys.stdin.isatty():
         return ""
     if not has_prompt:
@@ -221,21 +231,47 @@ def _read_piped_stdin(has_prompt: bool) -> str:
             return sys.stdin.read()
         except Exception:
             return ""
-    # When a prompt arg is already supplied, only consume stdin if data/EOF arrives promptly.
     import threading
 
-    buf: list[str] = []
+    got: list[str] = []
+    begun, over = threading.Event(), threading.Event()
 
     def _reader() -> None:
         try:
-            buf.append(sys.stdin.read())
+            while text := sys.stdin.read(1):        # comes back with the first character
+                got.append(text)
+                begun.set()
+                got.append(sys.stdin.read())
         except Exception:
             pass
+        finally:
+            begun.set()
+            over.set()
 
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-    t.join(timeout=0.15)
-    return buf[0] if buf else ""
+    threading.Thread(target=_reader, daemon=True).start()
+    if not begun.wait(0.15) and _is_pipe(sys.stdin):
+        try:
+            most = float(os.environ.get("SWAX_STDIN_WAIT") or STDIN_WAIT)
+        except ValueError:
+            most = STDIN_WAIT
+        if not begun.wait(most):
+            print(f"swax: nothing was piped in within {most:.0f} seconds, so the answer is without it. For a slow command set "
+                  "SWAX_STDIN_WAIT to more seconds; without a pipe, add < /dev/null.", file=sys.stderr)
+    if begun.is_set():
+        over.wait()
+    return "".join(got)
+
+
+STDIN_WAIT = 3.0
+CUT = "The answer is not complete: it reached the most that this model writes at once."
+
+
+def _is_pipe(stream: Any) -> bool:
+    import stat
+    try:
+        return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def main(

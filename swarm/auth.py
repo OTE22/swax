@@ -370,6 +370,18 @@ def provider_is_configured(provider_id: str) -> bool:
     return False
 
 
+def unknown_provider(spec: str) -> str:
+    """What is wrong with a model such as `nosuch:x`, or "". Without this it looks as if only a key were missing."""
+    from swarm.providers import resolve
+    try:
+        provider, _ = resolve(spec)
+    except ValueError:
+        return "The model name is empty."
+    if provider == "test" or provider in PROVIDER_BY_ID:
+        return ""
+    return f"There is no provider {provider!r}. The providers are: {', '.join(PROVIDER_BY_ID)}."
+
+
 def has_credentials_for(spec: str) -> bool:
     """Return True if `make_model(spec)` has the required API key/config available."""
     from swarm.paths import load_env

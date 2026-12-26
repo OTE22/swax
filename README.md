@@ -291,6 +291,8 @@ tests/                         25 offline test suites (198 tests)
   ```
 
 ### 6. Execution Sandboxing, 4-Mode Permissions & 6-Layer AI Guardrails
+
+**Folders from other people.** A project can bring its own hooks, MCP servers, permission rules, guardrails, sandbox programs and server addresses in `.env`. swax uses them only after you say yes, and asks again when they change. Without a yes it works as usual, only without them; deny rules always count. `swax --trust` says yes for one run, `SWAX_TRUST=1` does it for CI.
 - **Sandbox backends (`--sandbox` / `/sandbox`):**
   Probes workspace-local binaries (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
   - `auto` (default): `gvisor` or `microvm` (Kata / `SWAX_MICROVM_CMD`) if you set one up → `docker` if you chose an image (`SWAX_DOCKER_IMAGE` or `/sandbox image`) → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.

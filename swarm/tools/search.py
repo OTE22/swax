@@ -245,6 +245,7 @@ def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = Fals
     if rg_res is None:
         rg_res = _grep_python(regex, root, patterns, files_only, max_results)
     by_file, counts, total, shown = rg_res
+    from swarm.security.commands import is_secret
 
     where = f" in {glob}" if glob else ""
     under = "" if path in (".", "./", "") else f" under {path}"
@@ -260,6 +261,9 @@ def grep(pattern: str, path: str = ".", glob: str = "", ignore_case: bool = Fals
         head += f" (showing first {shown}; narrow it with path or glob, or use files_only)"
     lines = [head]
     for name, hits in by_file.items():
+        if is_secret(name) and not root.is_file():      # reading such a file needs the user's yes, and this is reading it
+            lines.append(f"{name}  ({_n(len(hits), 'match')}, not shown: this file holds secrets. read_file asks the user for it.)")
+            continue
         lines.append(name)
         lines += [f"  {number}: {text}" for number, text in hits]
     return "\n".join(lines)

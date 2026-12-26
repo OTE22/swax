@@ -80,7 +80,7 @@ def test_ask_secret_reads_a_masked_line():
 
 def test_parse_openrouter_tiers_and_context():
     data = {"data": [
-        {"id": "x/free-one:free", "name": "Free One", "pricing": {"prompt": "0.5", "completion": "1"}},
+        {"id": "x/free-one:free", "name": "Free One", "pricing": {"prompt": "0", "completion": "0"}},
         {"id": "x/zero", "name": "Zero", "pricing": {"prompt": "0", "completion": "0"}, "context_length": 131072},
         {"id": "x/paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
         {"name": "no id"},

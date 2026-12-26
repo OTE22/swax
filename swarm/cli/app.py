@@ -90,7 +90,15 @@ def _parse_choice(text: str) -> str:
 
 # ---------------------------------------------------------------- commands ---
 
-def cmd_help(_):
+def cmd_help(arg):
+    if word := arg.strip().split(" ")[0].lower():               # /help /diff, /help diff: about this one
+        word = "/" + word.lstrip("/")
+        word = ALIASES.get(word, ARG_ALIASES.get(word, (word,))[0])
+        if word in COMMANDS:
+            handle_command(f"{word} --describe")
+        else:
+            ui.warn(f"There is no command {word[:80]}. /help lists them all.")
+        return
     when_label = {IDLE: "when idle", BUSY: "while the agent works", ANY: ""}
     ui.show_help([(name, text, when_label[when]) for name, (_, text, when) in COMMANDS.items()])
 
@@ -332,6 +340,7 @@ def cmd_provider(arg):
         return
     else:
         chosen = [pid]
+    told = False
     for p in chosen:
         name = adapters.ADAPTERS[p].entry.name
         if what == "status":
@@ -353,6 +362,7 @@ def cmd_provider(arg):
                 ui.warn(f"{name}: {exc}")
                 continue
             if lines:
+                told = True
                 ui.info(f"{name}: " + " · ".join(f"{k} {v}" for k, v in lines))
             elif pid:
                 ui.info(f"{name} does not tell its usage to programs. /cost shows what this chat used." if adapters.ready(p)
@@ -376,8 +386,8 @@ def cmd_provider(arg):
             still = adapters.ADAPTERS[p].entry.env_var and adapters.ADAPTERS[p].key()
             ui.ok((f"{name}: the saved settings are deleted." if gone else f"{name}: nothing was saved.")
                   + (" A key from the environment or .env still applies." if still else ""))
-    if what == "test" and pid is None and not chosen:
-        ui.info("No provider is connected yet. /provider connect adds one.")
+    if pid is None and (what == "test" and not chosen or what == "usage" and not told):
+        ui.info("No provider is connected" + (" that tells its usage" if what == "usage" else " yet") + ". /provider connect adds one.")
 
 
 def cmd_skills(arg):
@@ -2085,6 +2095,9 @@ def cmd_diff(arg):
     from swarm.cli import power_cmds as _pc
 
     words = arg.split()
+    if unknown := [w for w in words if w.startswith("-") and w not in ("--staged", "--cached", "--stat")]:
+        ui.warn(f"/diff does not know {unknown[0]}. Usage: /diff [--staged | --stat | FILE]")
+        return
     staged = "--staged" in words or "--cached" in words
     stat = "--stat" in words
     targets = [w for w in words if not w.startswith("-")]
@@ -2476,7 +2489,8 @@ def handle_command(line):
     word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
     if word not in COMMANDS:
         from difflib import get_close_matches
-        near = get_close_matches(word, COMMAND_NAMES, 2, 0.6)
+        near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
+        word = word if len(word) <= 80 else word[:80] + "…"
         ui.error(f"Unknown command {word}. {'Did you mean ' + ' or '.join(near) + '? ' if near else ''}Type /help.")
         return
     func, summary, when = COMMANDS[word]
@@ -2692,6 +2706,8 @@ def parse_args(argv):
     parser.add_argument("--opik-url", dest="opik_url", default=None,
                         help="Opik API URL override (default: OPIK_URL_OVERRIDE or http://localhost:5173/api)")
     parser.add_argument("--yolo", action="store_true", help="shorthand for --permissions yolo")
+    parser.add_argument("--trust", action="store_true",
+                        help="this once, use the hooks, MCP servers, permission rules and .env addresses that this folder brings along")
     args = parser.parse_args(argv)
     args.model = args.model or args.model_option
     return args
@@ -2744,6 +2760,41 @@ def _start_runner(model, **options) -> Runner:
             sys.stdout.flush()
 
 
+def _ask_trust(args) -> None:
+    """A folder can bring programs and rules of its own. They count only with the user's yes (swarm/security/trust.py)."""
+    from pathlib import Path
+    from swarm import paths as _paths
+    from swarm.security import trust
+    root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd()
+    if args.trust:
+        trust.trust(root, once=True)
+    elif trust.trusted(root):
+        return
+    elif not wants_screen(args):
+        print(f"swax: this folder brings settings of its own ({'; '.join(trust.wants(root)[:3])}). They are not used. "
+              "Start `swax` here once to allow them, or add --trust.", file=sys.stderr)
+        return
+    else:
+        ui.console.print("\n[bold yellow]Do you trust this folder?[/bold yellow]  It wants to:")
+        for line in (lines := trust.wants(root))[:12]:
+            ui.console.print("  • " + line, markup=False, highlight=False)
+        if len(lines) > 12:
+            ui.console.print(f"  … and {len(lines) - 12} more, in {root / '.agent'}", markup=False)
+        ui.console.print("Say yes only if you, or somebody you trust, wrote this project. Without it swax works, but leaves these out.")
+        try:
+            answer = input("Use them? [y]es, always / [o]nce / [N]o: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in ("y", "yes", "o", "once"):
+            return
+        trust.trust(root, once=answer.startswith("o"))
+    _paths.load_env()
+
+
+def wants_screen(args) -> bool:
+    return args.print_prompt is None and not (args.headless or args.acp or args.run_eval or args.run_bench) and sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def main(argv=None):
     global runner
     _utf8_output()
@@ -2760,6 +2811,11 @@ def main(argv=None):
     if args.relay:
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
+    from swarm import updater as _updater
+    if hint := _updater.repair_hint():
+        print(f"swax: {hint}", file=sys.stderr)
+    if not args.acp:                                # an editor says by itself what it trusts
+        _ask_trust(args)
     from swarm import auth as _auth
     if args.max_steps is not None:
         if args.max_steps < 1:
@@ -2771,6 +2827,9 @@ def main(argv=None):
     resume_target = args.resume if args.resume is not None else ("latest" if args.continue_last else None)
     if args.print_prompt is not None:
         from swarm.cli import oneshot
+        if problem := _auth.unknown_provider(chosen_model):
+            print(f"swax: {problem}", file=sys.stderr)
+            sys.exit(2)
         if not _auth.has_credentials_for(chosen_model):
             if ui.INTERACTIVE:
                 picked = _setup(reason=f"No API key configured yet for `{chosen_model}`.")

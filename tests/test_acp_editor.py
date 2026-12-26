@@ -320,3 +320,42 @@ def test_providers_and_the_model_in_use(home, monkeypatch):
             assert not of(await provider(do="disconnect", id="groq"), "groq")["hasKey"]
             assert "error" in await provider(do="test", id="nobody") and "error" in await provider(do="dance", id="groq")
     asyncio.run(run())
+
+
+def test_a_reopened_chat_says_which_answer_was_cut_off(home):
+    from pydantic_ai.models.function import FunctionModel
+
+    async def slow(messages, info):
+        whole = "whole" in str(messages[-1])
+        for i in range(3 if whole else 2000):
+            yield f"tick{i} "
+            await asyncio.sleep(0.005)
+
+    async def run():
+        async with Client(home, FunctionModel(stream_function=slow)) as c:
+            await c.new()
+            await c.ask("a whole answer")
+            asyncio.get_running_loop().call_later(0.6, lambda: asyncio.ensure_future(c.srv.handle_message({"method": "session/cancel", "params": {"sessionId": c.sid}})))
+            assert (await c.ask("a long one"))["result"]["stopReason"] == "cancelled"
+            sid = c.sid
+        async with Client(home, model_of(SAY_OK)) as c:
+            await c.call("session/load", {"sessionId": sid, "cwd": str(home)})
+            notes = [e["text"] for e in c.swax_events("note")]
+            assert len(notes) == 1 and "not complete" in notes[0] and "stopped" in notes[0]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("swax", [True, False])
+def test_a_folder_with_programs_of_its_own_in_an_editor(home, swax, monkeypatch):
+    """VS Code starts swax only in folders that the user trusts. Another editor doesn't say, so such a folder's programs stay off."""
+    from swarm.security import trust
+    monkeypatch.setattr(trust, "_this_run", set())
+    monkeypatch.delenv("SWAX_TRUST", raising=False)
+    (home / ".agent").mkdir(exist_ok=True)
+    (home / ".agent" / "hooks.json").write_text(json.dumps({"hooks": {"OnTurnDone": [{"command": "exit 0"}]}}), encoding="utf-8")
+
+    async def run():
+        async with Client(home, model_of(SAY_OK), swax=swax) as c:
+            await c.new()
+            assert len(c.srv.chats[c.sid].session.harness.hooks.describe()) == int(swax)
+    asyncio.run(run())

@@ -108,27 +108,21 @@ def forget_memory(root: str | Path, query: str, *, global_scope: bool = False) -
     return True
 
 
-def load_memory_prompt(root: str | Path) -> str:
-    """Combine project instruction docs (SWAX.md/AGENTS.md/CLAUDE.md) + durable memories for system prompt."""
+def sections(root: str | Path) -> list[tuple[str, str]]:
+    """Project instruction docs (SWAX.md/AGENTS.md/CLAUDE.md) and durable memories, as (title, text)."""
     r = Path(root).resolve()
-    sections: list[str] = []
+    found = [(name, _read_trimmed(r / name)) for name in PROJECT_DOC_NAMES]
+    found.append(("Global User Memory", _read_trimmed(global_memory_path(), 3_000)))
+    found.append(("Project Memory", _read_trimmed(project_memory_path(r), 4_000)))
+    return [(name, text) for name, text in found if text]
 
-    for name in PROJECT_DOC_NAMES:
-        text = _read_trimmed(r / name)
-        if text:
-            sections.append(f"### {name}\n{text}")
 
-    glob_mem = _read_trimmed(global_memory_path(), 3_000)
-    if glob_mem:
-        sections.append(f"### Global User Memory\n{glob_mem}")
-
-    proj_mem = _read_trimmed(project_memory_path(r), 4_000)
-    if proj_mem:
-        sections.append(f"### Project Memory\n{proj_mem}")
-
-    if not sections:
+def load_memory_prompt(root: str | Path) -> str:
+    """All of them together, for the system prompt."""
+    found = sections(root)
+    if not found:
         return ""
-    combined = "## Project Instructions & Durable Memory\n" + "\n\n".join(sections)
+    combined = "## Project Instructions & Durable Memory\n" + "\n\n".join(f"### {name}\n{text}" for name, text in found)
     if len(combined) > MAX_TOTAL_MEMORY_CHARS:
         combined = combined[:MAX_TOTAL_MEMORY_CHARS] + "\n… [memory truncated]"
     return combined

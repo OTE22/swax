@@ -409,9 +409,10 @@
     const parts = [e.reason === 'cancelled' ? 'Stopped' : '', L.duration(e.ms)];
     if (u.totalTokens) parts.push(`${L.short(u.inputTokens)} in`, `${L.short(u.outputTokens)} out`);
     if (u.thoughtTokens) parts.push(`${L.short(u.thoughtTokens)} thinking`);
-    if (e.reason === 'max_turn_requests') {
-      put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, 'Paused after many steps'), el('span', null, 'The work so far is kept. Check it, or let swax go on.')),
-        el('button.btn.main', { onclick: (ev) => { ev.target.disabled = true; send('send', { text: 'Continue where you stopped.', images: [], files: [], selection: false }); } }, 'Continue')));
+    if (e.reason === 'max_turn_requests' || e.reason === 'max_tokens') {
+      const cut = e.reason === 'max_tokens';
+      put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, cut ? 'The answer is not complete' : 'Paused after many steps'), el('span', null, cut ? 'It reached the most that this model writes at once.' : 'The work so far is kept. Check it, or let swax go on.')),
+        el('button.btn.main', { onclick: (ev) => { ev.target.disabled = true; send('send', { text: cut ? 'Continue exactly where your answer was cut off.' : 'Continue where you stopped.', images: [], files: [], selection: false }); } }, 'Continue')));
     }
     put(el('div.foot.num', null, said && copyButton(said), el('span', null, parts.filter(Boolean).join(' · '))));
     lastText = '';
@@ -792,13 +793,35 @@
       { group, title: 'See what the model got', note: k.count ? `${k.count} ${k.count === 1 ? 'value' : 'values'} hidden in this chat, and how they come back` : 'Your data, the placeholders, the answer, and how the values come back', icon: 'list', run: () => window.SwaxUI.masking('chat') },
       { group, title: 'Check a file: Word, Excel, CSV, PDF, JSON, database', note: 'Shows it next to what the model would get. Nothing is sent', icon: 'files', run: () => send('maskFile') }] }); input.focus();
   }
+  let fullFor = -1;                                   // the total that the open view shows
   function usageMenu() {
     const c = chat(); if (!c) return;
     if (pop && pop.kind === 'usage') { closePop(true); return; }
-    const u = c.usage, bar = el('i'), line = (k, v) => [el('dt', null, k), el('dd.num', null, v)]; bar.style.width = `${u.size ? Math.min(100, (100 * u.used) / u.size) : 0}%`;
-    openPop({ kind: 'usage', head: el('div.stats', null, el('div', null, 'Context ', el('b.num', null, L.short(u.used)), el('span.dim.num', null, ` of ${L.short(u.size)} tokens`)), el('div.meter', null, bar),
+    const u = c.usage, line = (k, v) => [el('dt', null, k), el('dd.num', null, v)], full = el('div.fullness');
+    drawFullness(full, u, null); if (state.contextView) send('context');
+    openPop({ kind: 'usage', head: el('div.stats', null, full, el('h4', null, 'This chat so far'),
       el('dl', null, line('Read by the model', L.short(u.input)), u.cached > 0 && line('of which cached', L.short(u.cached)), line('Written', L.short(u.output)), u.thinking > 0 && line('of which thinking', L.short(u.thinking)), (u.cost > 0 || u.unpriced) && line('Estimated cost', u.cost > 0 ? `${u.unpriced ? 'More than ' : ''}$${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}` : 'Price unknown')),
       feed.childElementCount > 0 && el('button.btn', { title: 'Replaces older messages by a summary', onclick: () => { closePop(true); send('compact'); } }, icon('fold'), 'Summarize older messages')) });
+  }
+
+  /** What fills the context window. `view` comes a moment later; without it (an older swax) there is only the total. */
+  function drawFullness(box, u, view) {
+    const size = view ? view.size : u.size, used = view ? view.used : u.used, open = new Set([...box.querySelectorAll('details[open]')].map((d) => d.dataset.part));
+    const say = (p) => `${p.title}: ${L.short(p.tokens)} tokens, ${L.percent(p.tokens, size)}`;
+    const parts = view ? view.parts : [{ id: 'messages', title: 'In use', tokens: used }], filled = parts.filter((p) => p.tokens > 0);
+    const bar = el('div.parts', { role: 'img', 'aria-label': [...filled, { title: 'Free space', tokens: Math.max(0, size - used) }].map(say).join('. ') },
+      filled.map((p) => { const i = el(`i.p-${p.id}`, { title: `${p.title}\n${L.short(p.tokens)} tokens, ${L.percent(p.tokens, size)}` }); i.style.flexGrow = String(p.tokens); return i; }));
+    const rest = el('i.p-free', { title: `Free space\n${L.short(Math.max(0, size - used))} tokens, ${L.percent(Math.max(0, size - used), size)}` }); rest.style.flexGrow = String(Math.max(0, size - used)); bar.append(rest);
+    const row = (p) => [el(`i.dot.p-${p.id}`), el('span.name', null, p.title, p.note && el('small', null, p.note)), el('span.num.dim', null, L.short(p.tokens)), el('b.num', null, L.percent(p.tokens, size))];
+    const inside = (items) => {
+      let group = '';
+      return items.flatMap((x) => { const h = x.group && x.group !== group ? el('div.sub.of', null, x.group) : null; group = x.group || ''; return [h, el('div.sub', null, el('span.name', null, x.title), el('span.num.dim', null, L.short(x.tokens)), el('span.num.dim', null, L.percent(x.tokens, size)))]; });
+    };
+    box.replaceChildren(el('div.total', null, 'Context ', el('b.num', null, L.short(used)), el('span.dim.num', null, ` of ${L.short(size)} tokens`), el('b.num.share', null, `${L.percent(used, size)} full`)), bar,
+      ...(view ? [el('div.fills', null, view.parts.map((p) => (p.items && p.items.length
+        ? el('details', { 'data-part': p.id, open: open.has(p.id) }, el('summary.fill', { title: `${p.title}\nShow what is in it` }, icon('down', 'i turn'), row(p)), inside(p.items))
+        : el('div.fill', null, el('span.turn'), row(p)))), el('div.fill.free', null, el('span.turn'), row({ id: 'free', title: 'Free space', tokens: view.free }))),
+      el('small.dim', null, `At ${L.percent(view.trim_at, 1)} swax shortens old tool results, at ${L.percent(view.summarize_at, 1)} it summarizes older messages.`)] : []));
   }
 
   const COMMANDS = [
@@ -931,7 +954,9 @@
       if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); checked = []; }
       drawChecked();
       drawState();
+      if (pop && pop.kind === 'usage' && state.contextView && chat() && chat().usage.used !== fullFor) { fullFor = chat().usage.used; send('context'); }
     } else if (m.t === 'maskChecked') { checked = [...checked.filter((x) => x.name !== m.file.name), m.file].slice(-3); drawChecked(); }
+    else if (m.t === 'context') { const box = document.querySelector('.fullness'); if (m.view && box && chat() && chat().id === m.chat) { fullFor = m.view.used; drawFullness(box, chat().usage, m.view); } }
     else if (m.t === 'models') gotModels(m);
     else if (m.t === 'history') gotHistory(m);
     else if (m.t === 'commands') { listed = m.list; canRun = m.able; }

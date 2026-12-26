@@ -1340,9 +1340,11 @@ def show_context(parts, budget, trim_at, summarize_at, measured, messages, live)
     table = Table(box=None, show_header=False, padding=(0, 2))
     table.add_column()
     table.add_column(justify="right")
+    table.add_column(justify="right")
     for name, tokens in parts.items():
         if tokens:
-            table.add_row(Text.assemble(("■ ", colours[name]), name), f"{tokens:,}")
+            table.add_row(Text.assemble(("■ ", colours[name]), name), f"{tokens:,}", f"{100 * tokens / budget:.1f}%")
+    table.add_row(Text("· free space", style="dim"), f"{max(0, budget - used):,}", f"{100 * max(0, budget - used) / budget:.1f}%")
     console.print(table)
     note = f"  {messages} messages in history · estimate calibrated on the last call"
     if measured:

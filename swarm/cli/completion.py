@@ -74,5 +74,7 @@ class CommandCompleter(Completer):
         self.commands = commands
 
     def get_completions(self, document, complete_event):
+        if len(document.text) > 400:             # a pasted text, not a name: nothing to complete, and every key would search again
+            return
         for word, typed, what in suggestions(document.text_before_cursor, self.commands):
             yield Completion(word, -typed, display_meta=what if len(what) < 90 else what[:87] + "...")

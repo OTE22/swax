@@ -1043,10 +1043,11 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def _measure_fixed(self, ctx: RunContext[Any]) -> None:
         params = getattr(ctx, "model_request_parameters", None)
-        tool_chars = 0
-        for tool in getattr(params, "function_tools", None) or []:
-            tool_chars += len(tool.name) + len(tool.description or "") + len(json.dumps(tool.parameters_json_schema))
-        self.meter.prompt_chars = len(self.system_prompt())
+        from swarm.context.window import tool_chars as size
+
+        tool_chars = sum(size(tool) for tool in getattr(params, "function_tools", None) or [])
+        # Some tools bring rules of their own (ask_user, the computer), so the prompt is more than system_prompt().
+        self.meter.prompt_chars = sum(len(p.content) for p in getattr(params, "instruction_parts", None) or []) or len(self.system_prompt())
         self.meter.tool_chars = tool_chars
         self.meter.fixed_chars = self.meter.prompt_chars + tool_chars
 

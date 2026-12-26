@@ -321,6 +321,11 @@
 
   // ----------------------------------------------------------------- words ---
 
+  /** A share of the context window: 14%, 3.1%, <0.1%, 0%. */
+  function percent(n, of) {
+    const p = of ? (100 * n) / of : 0;
+    return !p ? '0%' : p < 0.1 ? '<0.1%' : p < 9.95 ? `${p.toFixed(1)}%` : `${Math.round(p)}%`;
+  }
   function short(n) {
     n = Number(n) || 0;
     if (n < 1000) return String(Math.round(n));
@@ -395,6 +400,6 @@
   /** {name: 2, email: 1} -> "2 names, 1 e-mail" */
   const maskKinds = (kinds) => Object.entries(kinds || {}).sort((a, b) => b[1] - a[1]).map(([kind, n]) => `${n} ${maskKind(kind, n)}`).join(', ');
 
-  const api = { ansi, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, duration, plainOutput, rank };
+  const api = { ansi, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

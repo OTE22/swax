@@ -12,7 +12,7 @@ import time
 
 import pytest
 from pydantic_ai.messages import ToolReturnPart
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall, FunctionModel
 
 from swarm.context import documents
 from swarm.harness import Harness
@@ -224,3 +224,30 @@ def test_a_csv_in_the_old_arabic_letters(tmp_path):
     (tmp_path / "a.csv").write_bytes("name,phone\r\nسامر خوري,03456789\r\n".encode("cp1256"))
     (tmp_path / "b.csv").write_bytes("Prénom,Tél\r\nRené,03456789\r\n".encode("cp1252"))
     assert "سامر خوري" in mask_view._text(tmp_path / "a.csv") and "René" in mask_view._text(tmp_path / "b.csv")
+
+
+@pytest.mark.parametrize("between", ["", None])
+def test_an_answer_in_pieces_with_empty_thinking_between_them(tmp_path, between):
+    """Free models at OpenRouter send an empty piece of thinking with every piece of text. "[[", "name-k7q2", "-1]]" must still be put together."""
+    masking.configure(True)
+    seen: list[str] = []
+
+    async def model(messages, info):
+        token = re.search(r"\[\[(name-\w+)-(\d+)\]\]", str(messages))
+        yield {0: DeltaThinkingPart(content="A greeting.")}
+        for piece in ("Hello ", "[[", token[1], f"-{token[2]}]]!", " Nice", " to meet", " you."):
+            yield piece
+            yield {0: DeltaThinkingPart(content=between, signature=None if between == "" else "s")}
+
+    async def run():
+        h = Harness(FunctionModel(stream_function=model), workspace=Workspace(tmp_path), stand_ins=False,
+                    listener=lambda kind, data: seen.append(data.get("delta", "")) if kind == "text_delta" else None)
+        return await h.turn("hi i am karim haddad")
+    answer = asyncio.run(run())
+    assert "".join(seen) == "Hello karim haddad! Nice to meet you." == answer
+
+
+def test_the_prompt_says_that_a_greeting_needs_no_tools():
+    from swarm.harness import base_prompt
+    rules = base_prompt("x")
+    assert rules.index("Use no tools") < rules.index("## Tools & Best Practices") and "Explore first" not in rules

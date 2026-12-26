@@ -883,6 +883,14 @@ class MaskedStream(StreamedResponse):
                     yield first
                     while (more := await following()) is not None:
                         next_words = words(more)
+                        if next_words and not next_words[2] and isinstance(more, PartDeltaEvent):
+                            # An empty piece, also of another part: OpenRouter sends empty thinking with every piece of text.
+                            # It must not end this text, or a placeholder in pieces would never be put together.
+                            d = more.delta
+                            if isinstance(d, ThinkingPartDelta) and (d.signature_delta or d.provider_details) and manager.get_part_by_vendor_id(more.index):
+                                list(manager.handle_thinking_delta(vendor_part_id=more.index, signature=d.signature_delta,
+                                                                   provider_name=d.provider_name, provider_details=d.provider_details))
+                            continue
                         if next_words is None or next_words[:2] != (index, kind):
                             held.append(more)
                             return

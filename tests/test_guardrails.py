@@ -185,7 +185,8 @@ def test_layer4_ssrf_blocks_cloud_metadata_and_enforces_domains():
 # ------------------------------------ 5 & 6. Code Safety, Profiles & Config
 
 
-def test_layer5_and_layer6_code_safety_warn_vs_block_and_config_override(tmp_path):
+def test_layer5_and_layer6_code_safety_warn_vs_block_and_config_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_TRUST", "1")
     risky_code = "import yaml\ndata = yaml.load(raw)\neval(user_cmd)\n"
     risks = StaticCodeSafetyScanner.scan("app.py", risky_code)
     assert "unsafe_yaml_load" in risks and "dynamic_eval_exec" in risks

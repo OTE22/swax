@@ -77,6 +77,7 @@ def test_gvisor_auto_and_explicit_mode(tmp_path):
 
 def test_microvm_kata_lima_wsl_custom_and_workspace_firecracker(tmp_path, monkeypatch):
     """microVM supports Kata runtime, Lima, WSL2, custom SWAX_MICROVM_CMD, and workspace Firecracker detection."""
+    monkeypatch.setenv("SWAX_TRUST", "1")        # its own programs and rules count only with a yes: tests/test_trust.py
     # 1. Kata runtime via Docker -> auto selects microvm
     def kata_run(cmd, **kw):
         if "{{json .Runtimes}}" in cmd:
@@ -137,8 +138,9 @@ def test_microvm_kata_lima_wsl_custom_and_workspace_firecracker(tmp_path, monkey
     assert sb_cust.prepare("pytest", tmp_path).args[0] == "fc-runner"
 
 
-def test_workspace_local_bubblewrap_and_seatbelt_modes(tmp_path):
+def test_workspace_local_bubblewrap_and_seatbelt_modes(tmp_path, monkeypatch):
     """Bubblewrap and Seatbelt are selectable explicitly and detect binaries inside the user's workspace."""
+    monkeypatch.setenv("SWAX_TRUST", "1")        # its own programs and rules count only with a yes: tests/test_trust.py
     bw_bin = tmp_path / ".agent" / "bin" / ("bwrap.exe" if os.name == "nt" else "bwrap")
     bw_bin.parent.mkdir(parents=True, exist_ok=True)
     bw_bin.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -175,6 +177,7 @@ def test_workspace_local_bubblewrap_and_seatbelt_modes(tmp_path):
 
 def test_global_pc_skills_mcp_and_permissions_work_from_any_folder(tmp_path, monkeypatch):
     """Global skills (~/.swax/skills, ~/.agent/skills, ~/.skills), MCP, and permissions work from any folder."""
+    monkeypatch.setenv("SWAX_TRUST", "1")        # its own programs and rules count only with a yes: tests/test_trust.py
     fake_user_home = tmp_path / "pc_user"
     fake_swax_home = fake_user_home / ".swax"
     monkeypatch.setenv("SWAX_USER_HOME", str(fake_user_home))

@@ -12,6 +12,7 @@ Only a request that has not started answering is sent again, so no text is shown
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import re
 import sys
@@ -60,6 +61,36 @@ def seconds_until_reset(exc: BaseException) -> float | None:
 def is_down(exc: BaseException) -> bool:
     """The model itself can't answer now; another one could."""
     return isinstance(exc, ModelHTTPError) and exc.status_code in (404, 500, 502, 503, 504, 529)
+
+
+def without_keys(exc: BaseException) -> BaseException:
+    """The same error without API keys in it: some servers repeat the key that they refuse, and errors go to screens and logs."""
+    from swarm.auth import load_auth
+    from swarm.security.guardrails import DLPScanner
+    keys = {v for k, v in os.environ.items() if re.search(r"(?i)key|token|secret|password", k) and len(v) >= 8}
+    try:
+        keys |= {str(v.get("api_key")) for v in load_auth().values() if isinstance(v, dict) and len(str(v.get("api_key") or "")) >= 8}
+    except Exception:                               # no key store here
+        pass
+
+    def clean(x: Any, depth: int = 0) -> Any:
+        if isinstance(x, str):
+            for key in keys:
+                x = x.replace(key, "[your key]")
+            return DLPScanner.redact(re.sub(r"\b(?:sk|pk|key)-[\w*.-]{6,}", "[key]", x))[0]
+        if depth < 6 and isinstance(x, dict):
+            return {k: clean(v, depth + 1) for k, v in x.items()}
+        if depth < 6 and isinstance(x, (list, tuple)):
+            return type(x)(clean(v, depth + 1) for v in x)
+        return x
+    try:
+        for name, value in list(vars(exc).items()):
+            if isinstance(value, (str, dict, list)):
+                setattr(exc, name, clean(value))
+        exc.args = clean(exc.args)
+    except (AttributeError, TypeError):
+        pass
+    return exc
 
 
 def explain(exc: BaseException) -> str:
@@ -139,6 +170,8 @@ class PatientModel(WrapperModel):
                 wait = BUSY_WAITS[len(waits)] if len(waits) < len(BUSY_WAITS) else None
             else:
                 wait = asked + random.uniform(0.5, 2.0)         # agents that wait together don't return together
+                if len(waits) >= 3:                 # it says "in a second" again and again: believe it less each time
+                    wait = max(wait, 2.0 ** len(waits))
             if wait is not None and wait <= MAX_WAIT and sum(waits) + wait <= MAX_TOTAL_WAIT:
                 waits.append(wait)
                 self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})

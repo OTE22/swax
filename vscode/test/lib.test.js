@@ -114,3 +114,7 @@ test('hidden values are named in plain words', () => {
   assert.equal(L.maskKinds({ email: 1, name: 3, card: 2 }), '3 names, 2 bank cards, 1 e-mail');
   assert.equal(L.maskKinds({ new_kind: 2 }), '2 new_kind'); assert.equal(L.maskKinds(undefined), '');
 });
+
+test('shares of the context window', () => {
+  assert.deepEqual([[0, 100], [1, 64000], [2000, 64000], [6380, 64000], [58000, 64000], [5, 0]].map(([n, of]) => L.percent(n, of)), ['0%', '<0.1%', '3.1%', '10%', '91%', '0%']);
+});

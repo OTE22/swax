@@ -14,6 +14,9 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
+import importlib.util
+import re
 import urllib.request
 from importlib import metadata as _metadata
 from pathlib import Path
@@ -30,12 +33,64 @@ def _package_root() -> Path:
 
 
 def package_version() -> str:
+    # Run from its own folder (`uv tool install -e`), the installed metadata still has the version of the day it was installed.
+    try:
+        with open(_package_root() / "pyproject.toml", "rb") as f:
+            project = tomllib.load(f).get("project") or {}
+        if project.get("name") == "swax" and project.get("version"):
+            return str(project["version"])
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
     for name in ("swax", "swarm-of-agent"):          # the distribution was renamed to swax
         try:
             return _metadata.version(name)
         except Exception:
             continue
     return "0.1.0"
+
+
+def missing_packages() -> list[str]:
+    """Packages that this version needs and that are not installed: swax was installed from its folder, and its code is newer than that.
+    Then saved keys can't be read, or whole providers don't work, and nothing else says why."""
+    try:
+        with open(_package_root() / "pyproject.toml", "rb") as f:
+            project = tomllib.load(f).get("project") or {}
+    except (OSError, tomllib.TOMLDecodeError):
+        return []                                               # a normal installation: the installer has seen to it
+    if project.get("name") != "swax":
+        return []
+    needed = [*project.get("dependencies", ())]
+    extras = {"anthropic": "anthropic", "google": "google.genai", "groq": "groq", "mistral": "mistralai", "openai": "openai"}
+    out = []
+    for line in needed:
+        name, _, marker = line.partition(";")
+        found = re.match(r"([\w.-]+)(?:\[([^\]]*)\])?", name.strip())
+        if marker and (m := re.search(r"sys_platform == '(\w+)'", marker)) and m[1] != sys.platform:
+            continue
+        try:
+            _metadata.version(found[1])
+        except _metadata.PackageNotFoundError:
+            out.append(found[1])
+        for extra in filter(None, (found[2] or "").split(",")):
+            try:
+                there = extra not in extras or importlib.util.find_spec(extras[extra]) is not None
+            except ImportError:                                 # not even its first part
+                there = False
+            if not there:
+                out.append(extras[extra].partition(".")[0] if extra != "google" else "google-genai")
+    return out
+
+
+def repair_command() -> list[str]:
+    """Installs what this version needs into the environment that it runs in."""
+    return ["uv", "pip", "install", "--python", sys.executable, "-e", str(_package_root())]
+
+
+def repair_hint() -> str:
+    """One sentence for the user when packages are missing, or ""."""
+    if not (missing := missing_packages()):
+        return ""
+    return f"This installation of swax is older than its code: {', '.join(missing)} {'is' if len(missing) == 1 else 'are'} missing. Run `swax --update`, or: {subprocess.list2cmdline(repair_command())}"
 
 
 def detect_install_method(repo_root: Path | None = None, *, which_fn=shutil.which) -> str:
@@ -213,6 +268,8 @@ def run_update(
     chosen = detect_install_method(root, which_fn=which_fn) if norm == "auto" else norm
     cmds = build_update_commands(chosen, which_fn=which_fn)
     cwd = root if chosen == "git" else None
+    if chosen == "git" and repo_root is None and Path(sys.prefix).resolve() != (root / ".venv").resolve() and which_fn("uv"):
+        cmds.append(repair_command())                           # installed as a tool: it has an environment of its own
 
     outputs: list[str] = []
     for cmd in cmds:

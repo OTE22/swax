@@ -28,6 +28,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import sys
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +41,7 @@ from swarm.tools import local as _local
 from swarm.tools import repo_map as _repo_map
 from swarm.tools import search
 from swarm.tools import web_tools as _web_tools
-from swarm.tools.mcp_client import (
+from swarm.tools.mcp_client import (_may_use,
     DEFAULT_CALL_TIMEOUT,
     DEFAULT_CONNECT_TIMEOUT,
     MCPManager,
@@ -389,10 +390,17 @@ class Toolbox:
             if load_global_mcp:
                 for gpath in _paths.global_mcp_paths():
                     if gpath.is_file() and gpath.resolve() != Path(mcp_config).resolve():
-                        self.mcp.load_config(gpath, replace=True)
+                        self._load(gpath)
                 self.mcp.config_path = Path(mcp_config)
-            if Path(mcp_config).is_file():
-                self.mcp.load_config(mcp_config, replace=True)
+            if Path(mcp_config).is_file() and _may_use(Path(mcp_config)):
+                self._load(Path(mcp_config))
+
+    def _load(self, path: Path) -> None:
+        """A damaged list of servers must not keep swax from starting: it is left out, and said which file it is."""
+        try:
+            self.mcp.load_config(path, replace=True)
+        except ValueError as exc:
+            print(f"swax: its MCP servers are left out: {exc}", file=sys.stderr)
 
     # -- adding MCP servers (managed by self.mcp for fault isolation & hot-reload) --
 

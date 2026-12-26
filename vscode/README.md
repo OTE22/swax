@@ -5,7 +5,8 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 - **Diffs** in the chat as swax edits, with line numbers and colours. Open any of them in VS Code's own diff editor, or undo a file.
 - **Permissions**: see the exact edit or command, then press `1` to allow, `2` to allow for the chat, `3` to deny.
 - **Thinking** shown live, then folded away.
-- **Tokens**: how full the context is, what was read, written and thought, and the estimated cost where the price is known.
+- **Context**: click the ring next to the send button to see what fills the model's memory, each with its percentage: messages, system tools, skills, MCP tools, system prompt, memory files and free space. Open a row to see what is in it. Instructions that MCP servers write themselves are not sent to the model.
+- **Tokens**: in the same place, what was read, written and thought, and the estimated cost where the price is known.
 - **Plan**, live command output, and a list of the files changed in the chat.
 - **Any model** swax supports, with a searchable list and the free ones marked.
 - **Search by meaning** over code, texts, chats, pictures, voice and video, on your own computer (optional download).

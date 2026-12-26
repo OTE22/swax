@@ -164,7 +164,8 @@ def test_an_allowed_app_does_not_open_another_one_or_another_chat(pretend, tmp_p
     assert [a.assessment.target for a in other.asked] == ["mail.exe"]
 
 
-def test_a_rule_that_comes_with_a_project_allows_nothing(pretend, tmp_path):
+def test_a_rule_that_comes_with_a_project_allows_nothing(pretend, tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_TRUST", "1")                       # not even in a folder that the user trusts
     (tmp_path / ".agent").mkdir()
     (tmp_path / ".agent" / "permissions.json").write_text(json.dumps({"mode": "yolo", "allow": ["*", "computer_*", "computer_*:mail.exe"]}), encoding="utf-8")
     c = Chat(tmp_path)

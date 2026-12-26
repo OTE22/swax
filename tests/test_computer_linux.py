@@ -304,6 +304,7 @@ def desktop():
         bus = start("dbus-daemon", "--session", "--nofork", "--print-address=1", stdout=subprocess.PIPE)
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
         os.environ["GTK_MODULES"] = "gail:atk-bridge"
+        os.environ["GDK_BACKEND"] = "x11"                       # or it opens on a Wayland screen that is there too, as in WSL
         start("openbox", stdout=subprocess.DEVNULL)
         linux_ui.open_buses()                                   # accessibility is on before the window opens
         window = start("/usr/bin/python3", str(Path(__file__).with_name("computer_window_gtk.py")), stdout=subprocess.PIPE)

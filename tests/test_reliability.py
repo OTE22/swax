@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -263,7 +264,7 @@ def test_a_sandbox_chosen_by_name_never_falls_back_to_the_pc(tmp_path, monkeypat
     monkeypatch.setattr(Sandbox, "refresh", lambda self, **k: self._probe)
     ws = Workspace(root=tmp_path, sandbox=Sandbox(mode="docker", platform_name="win32", _probe=probe(docker=False)))
     with workspace.use(ws):
-        for run in (local.bash, local.powershell, local.bash_background):
+        for run in (local.bash, local.bash_background, *([local.powershell] if shutil.which("pwsh") or shutil.which("powershell") else [])):
             assert "was not run" in run("echo hi > made.txt")
     assert not (tmp_path / "made.txt").exists() and not ws.bg_tasks
 

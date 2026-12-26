@@ -4,7 +4,7 @@ Resume from here. All results are in `test-results.json`, all bugs in `BUGS_AND_
 
 - **Current phase:** 14, waiting for what is blocked
 - **Limits:** free models only; destructive tests only in throwaway folders; no secrets in reports; PASS only for what was run
-- **Environment:** Windows 11, swax 0.3.0, extension 0.1.12 (built, not installed), key for OpenRouter only
+- **Environment:** Windows 11, swax 0.3.0, extension 0.1.13 (installed), key for OpenRouter only
 
 | Phase | State |
 |---|---|
@@ -20,8 +20,22 @@ Resume from here. All results are in `test-results.json`, all bugs in `BUGS_AND_
 | 11 Regression | see `REGRESSION_RESULTS.md` |
 | 12 to 14 Evidence, fixes, verdict | done |
 
-**Open bugs:** Voice with the default model (P2, waits for a library), two P4.
+**Open bugs:** two P4.
 
 **Next:** keys for the other providers; Linux and macOS by hand (CI runs the automatic tests there); the VS Code points that are left; a second reviewer for `swarm/security`.
 
 **To repeat:** each script in `scripts/` says at its top how to run it. `pty_*.py` and `workflow.py` need a Python with `pywinpty`. `build_report.py <results>` makes the tables again.
+
+## Swax Network, 26 December (extension 0.1.13)
+
+New: a network can be opened for friends in other networks over iroh, and the Network page has new start and friends screens.
+
+| Way | Tried | Result |
+|---|---|---|
+| Own relay, same network, no iroh | network tests; two swax programs with two real pages in Chrome: invite, join, accept, chat, host restarts, friend returns | passed |
+| iroh | `tests/test_iroh_line.py` (24, one over the internet with `SWAX_TEST_INTERNET=1`); the same two pages over iroh's public servers, also a renewed code | passed, on one PC |
+| iroh not installed | hosting for the own network works; "anywhere" says what is missing | passed |
+
+Full suite on Windows: 1,253 passed, 23 skipped, 0 failed. The terminal test of iroh was added after it and passed. Extension: 62 passed.
+
+**Not tested, so the network is not ready for production:** two PCs in two different networks; the new code on Linux and macOS; many people on one relay; a security review by a second person.

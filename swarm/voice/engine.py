@@ -7,6 +7,7 @@ instead of the microphone, which is how the tests run it.
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -15,7 +16,8 @@ RATE = 16000
 LONGEST = 600                   # seconds; more is not a message
 IDLE = 900                      # then the memory is given back
 PIECE = 28                      # seconds the models take well at once
-SILENT = 0.003                  # below this nobody spoke: the wrong microphone, or one that is turned off
+QUIET = 0.003                   # below this it is a quiet voice, or nobody spoke: the wrong microphone, or one that is turned off
+SILENT = 0.0005                 # below this it is nobody
 
 
 class Microphone:
@@ -54,6 +56,16 @@ class SoundFile:
         return miniaudio.decode_file(self.path, miniaudio.SampleFormat.SIGNED16, 1, RATE).samples.tobytes()
 
 
+def spoken(sound, np):
+    """Whether there is a voice in it. Models invent words for silence. A quiet voice goes up and down, the noise of a microphone does not."""
+    frames = sound[:len(sound) // 800 * 800].reshape(-1, 800)
+    if not len(frames):
+        return False
+    loud = np.sqrt(np.square(frames).mean(axis=1))
+    low, high = np.percentile(loud, (10, 90))
+    return bool(loud.max() >= QUIET or loud.max() >= SILENT and high > 4 * low)
+
+
 def cuts(sound, np):
     """Splits a long recording where it is quietest, so that no word is cut in two."""
     out, start = [], 0
@@ -68,24 +80,92 @@ def cuts(sound, np):
     return [*out, sound[start:]]
 
 
+class Cohere:
+    """Cohere Transcribe 2.0 Nano. Run here because no released sherpa-onnx (2.0.4 is the newest) can read this version of it.
+    Follows the reference of those who converted it: k2-fsa/sherpa-onnx, scripts/cohere_transcribe/v2/test_onnx.py."""
+    END = 3                     # <|endoftext|>
+
+    def __init__(self, folder, threads):
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            raise RuntimeError("Cohere Transcribe can't run on this computer. Choose Whisper Base instead") from None
+        options = ort.SessionOptions()
+        options.intra_op_num_threads, options.log_severity_level = threads, 3
+        self.encoder, self.decoder = (ort.InferenceSession(os.path.join(folder, f"cohere-{part}.int8.onnx"), options, providers=["CPUExecutionProvider"])
+                                      for part in ("encoder", "decoder"))
+        with open(os.path.join(folder, "tokens.txt"), encoding="utf-8") as f:
+            self.ids = {token: int(number) for token, number in (line.rstrip("\n").rsplit(" ", 1) for line in f)}
+        self.tokens = {number: token for token, number in self.ids.items()}
+
+    def features(self, sound):
+        import kaldi_native_fbank as knf
+        options = knf.NemoFbankOptions()
+        options.samp_freq, options.num_mel_bins, options.high_freq = RATE, 128, 8000
+        bank = knf.OnlineNemoFbank(options)
+        bank.accept_waveform(RATE, sound.tolist())
+        bank.input_finished()
+        if bank.num_frames_ready < 2:
+            return None
+        x, _ = bank.get_frames(0, bank.num_frames_ready, is_final=True)
+        x = x - x[0]                                    # keeps bands without any sound at exactly zero
+        x = x - x.mean(axis=0)
+        return (x / (x.std(axis=0, ddof=1) + 1e-5)).T[None].astype("float32")
+
+    def text(self, sound, language=""):
+        import numpy as np
+        mel = self.features(sound)
+        if mel is None:
+            return ""
+        spoken = self.ids.get(f"<|{language}|>", self.ids["<|unklang|>"])       # without one it finds out by itself
+        prompt = [self.ids[t] for t in ("\u2581", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|verbatim|>")] + [spoken]
+        cross = dict(zip(("n_layer_cross_k", "n_layer_cross_v"), self.encoder.run(None, {self.encoder.get_inputs()[0].name: mel})))
+        shape = [n if isinstance(n, int) else 1 for n in self.decoder.get_inputs()[1].shape]
+        keys = values = np.zeros(shape, np.float32)
+        said, step, at = [], prompt, 0
+        most = min(max(32, mel.shape[2] * 12 // 100), shape[3] - len(prompt))   # nobody says more than 12 tokens a second
+        while len(said) < most:
+            scores, keys, values = self.decoder.run(None, {"tokens": np.array([step], np.int64), "in_n_layer_self_k_cache": keys,
+                                                           "in_n_layer_self_v_cache": values, "offset": np.array(at, np.int64), **cross})
+            at += len(step)
+            step = [int(scores[0, -1].argmax())]
+            if step[0] == self.END:
+                break
+            said += step
+        return self.words(said)
+
+    def words(self, said):
+        text = "".join(t for t in map(self.tokens.__getitem__, said) if not (t.startswith("<|") and t.endswith("|>")))
+        raw = re.sub(rb"<0x([0-9A-Fa-f]{2})>", lambda m: bytes([int(m[1], 16)]), text.encode())      # rare letters come byte by byte
+        return raw.decode("utf-8", "replace").replace("\u2581", " ").strip()
+
+
+class Whisper:
+    def __init__(self, folder, threads, language):
+        import sherpa_onnx
+        at = lambda name: os.path.join(folder, name)
+        self.model = sherpa_onnx.OfflineRecognizer.from_whisper(encoder=at("base-encoder.int8.onnx"), decoder=at("base-decoder.int8.onnx"),
+                                                                tokens=at("base-tokens.txt"), language=language, num_threads=threads)
+
+    def text(self, sound, language=""):
+        stream = self.model.create_stream()
+        stream.accept_waveform(RATE, sound)
+        self.model.decode_stream(stream)
+        return stream.result.text.strip()
+
+
 class Engine:
     def __init__(self, kind, folder, source=""):
         self.kind, self.folder, self.source = kind, folder, source
         self.recording, self.models, self.lock = None, {}, threading.Lock()
 
     def model(self, language=""):
-        import sherpa_onnx
         with self.lock:
-            if language not in self.models:
-                at, threads = (lambda n: os.path.join(self.folder, n)), min(4, max(1, (os.cpu_count() or 2) // 2))
-                make = sherpa_onnx.OfflineRecognizer
-                if self.kind == "whisper":
-                    self.models = {language: make.from_whisper(encoder=at("base-encoder.int8.onnx"), decoder=at("base-decoder.int8.onnx"), tokens=at("base-tokens.txt"),
-                                                               language=language, num_threads=threads)}
-                else:
-                    self.models = {language: make.from_cohere_transcribe(encoder=at("cohere-encoder.int8.onnx"), decoder=at("cohere-decoder.int8.onnx"),
-                                                                         tokens=at("tokens.txt"), language=language, num_threads=threads)}
-            return self.models[language]
+            key = language if self.kind == "whisper" else ""        # only Whisper is loaded for one language
+            if key not in self.models:
+                threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+                self.models = {key: Whisper(self.folder, threads, language) if self.kind == "whisper" else Cohere(self.folder, threads)}
+            return self.models[key]
 
     def record(self, request):
         if self.recording is not None:
@@ -112,15 +192,11 @@ class Engine:
         recording, self.recording = self.recording, None
         sound = np.frombuffer(recording.stop(), dtype=np.int16).astype(np.float32) / 32768
         seconds = len(sound) / RATE
-        frames = sound[:len(sound) // 800 * 800].reshape(-1, 800)
-        if not len(frames) or float(np.sqrt(np.square(frames).mean(axis=1)).max()) < SILENT:
+        if not spoken(sound, np):
             return {"text": "", "seconds": round(seconds, 1), "heard": False, "full": recording.full}
-        model, said = self.model(request.get("language", "")), []
-        for piece in cuts(sound, np):
-            stream = model.create_stream()
-            stream.accept_waveform(RATE, piece)
-            model.decode_stream(stream)
-            said.append(stream.result.text.strip())
+        language = request.get("language", "")
+        model = self.model(language)
+        said = [model.text(piece, language) for piece in cuts(sound, np)]
         return {"text": " ".join(filter(None, said)), "seconds": round(seconds, 1), "heard": True, "full": recording.full}
 
     def cancel(self, request):

@@ -78,7 +78,7 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = Tr
     # Default fallback to pytest
     if which_fn("pytest"):
         return "pytest", ["pytest"]
-    return "pytest", ["python", "-m", "pytest"]
+    return "pytest", ["python3" if which_fn("python3") and not which_fn("python") else "python", "-m", "pytest"]     # Ubuntu has only python3
 
 
 def parse_pytest_failures(output: str, *, max_failures: int = 10) -> dict[str, Any]:

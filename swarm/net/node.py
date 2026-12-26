@@ -39,6 +39,7 @@ from swarm.net.identity import (
     verify_signature,
 )
 from swarm.net.borrow import ANSWER_SECONDS, LoanBook, LoanDecision, LoanOffer
+from swarm.net.iroh_line import Refused, relay_name
 from swarm.net.social import (
     VALID_VERDICTS,
     VALID_VISIBILITIES,
@@ -75,6 +76,10 @@ def normalize_relay_url(url: str) -> str:
     text = url.strip().rstrip("/")
     if not text:
         raise ValueError("The relay address is empty.")
+    if text.lower().startswith("iroh://"):
+        from swarm.net.iroh_line import split
+        split(text)
+        return text
     for web, ws in (("https://", "wss://"), ("http://", "ws://")):
         if text.lower().startswith(web):
             return ws + text[len(web):]
@@ -431,6 +436,7 @@ class SwaxNode:
         self._reconnect_task: asyncio.Task | None = None
         self._last_seen = 0.0
         self.replaced = False       # the same identity joined from somewhere else
+        self.refused = ""           # why the network doesn't let us in any more
         self._rpc_waiters: dict[str, asyncio.Future] = {}
         self._ask_waiters: dict[str, asyncio.Future] = {}
         self._claim_waiters: dict[str, asyncio.Future] = {}
@@ -456,12 +462,17 @@ class SwaxNode:
         return self._ws is not None and not self._ws.closed
 
     @property
+    def path(self) -> str:
+        """Over iroh: "direct", or "relay" when one of iroh's servers passes the line on. Else ""."""
+        return self._ws.path() if self._ws is not None and self.connected else ""
+
+    @property
     def reconnecting(self) -> bool:
         return self._reconnect_task is not None and not self._reconnect_task.done()
 
     def _info(self) -> dict:
         return {
-            "address": self.identity.address, "relay": self.relay_url,
+            "address": self.identity.address, "relay": relay_name(self.relay_url),
             "peers_online": self.peers_online, "visibility": self.visibility,
             "inbox_count": self.inbox_count,
         }
@@ -475,6 +486,7 @@ class SwaxNode:
         await self._cancel(self._reconnect_task)
         self._reconnect_task = None
         self.replaced = False
+        self.refused = ""
         await self._open()
         return self._info()
 
@@ -483,6 +495,8 @@ class SwaxNode:
         try:
             await self.connect()
             return True
+        except Refused:
+            raise
         except (OSError, asyncio.TimeoutError):
             self.hub.network = self
             self._reconnect_task = asyncio.create_task(
@@ -549,6 +563,11 @@ class SwaxNode:
             try:
                 await self._open()
                 return
+            except Refused as exc:
+                self.refused, self._reconnect_task = str(exc), None
+                self.hub.events.publish("network", "net_disconnected", {
+                    "address": self.identity.address, "replaced": False, "refused": self.refused})
+                return
             except Exception:
                 continue
 
@@ -601,6 +620,8 @@ class SwaxNode:
     def offline_reason(self) -> str:
         if self.reconnecting:
             return "No connection to the relay right now. Still trying; try again in a moment."
+        if self.refused:
+            return self.refused
         if self.replaced:
             return "This identity joined from another swax, so this one was signed out. Use /net on <handle> to take over."
         return "Not connected to the Swax Network. Use /net on <handle>."
@@ -1477,6 +1498,8 @@ class SwaxNode:
                 "accepted": decision.accepted, "note": decision.note,
                 "timestamp": r_ts, "nonce": r_nonce, "sig": r_sig,
             })
+        if decision.accepted:                       # only now does the relay tell us whether they are online
+            self.hub.events.publish("network", "net_new_friend", {"from": sender})
 
     async def _handle_incoming_verify(self, msg: dict) -> None:
         """Audit another peer's SignedClaim inside our read-only verifier sandbox and return a SignedAttestation."""

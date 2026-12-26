@@ -214,38 +214,54 @@ def tool_output(line):
 
 
 _stream_active = False
+_unfinished = ""        # the line of the answer that is being written, shown above the status line until it is complete
 
 
-def stream_delta(delta: str) -> None:
-    """Write a live model token delta straight to stdout for instant TTFT."""
-    global _stream_active
-    if not delta:
-        return
-    if not _stream_active:
-        _stream_active = True
-        try:
-            sys.stdout.write("\n")
-        except Exception:
-            pass
+def _write(text: str) -> None:
     try:
-        sys.stdout.write(delta)
+        sys.stdout.write(text)
         sys.stdout.flush()
     except Exception:
         pass
+
+
+def stream_delta(delta: str) -> None:
+    """Show a piece of the answer at once. Above an input line only whole lines can be printed: the next time
+    that line is drawn, it goes over whatever has no line break yet."""
+    global _stream_active, _unfinished
+    if not delta:
+        return
+    if not _stream_active:
+        _stream_active, _unfinished = True, ""
+        _write("\n")
+    if not INTERACTIVE:
+        _write(delta)
+        return
+    done, line_break, _unfinished = (_unfinished + delta).rpartition("\n")
+    if line_break:
+        _write(done + line_break)
 
 
 def stream_end() -> bool:
     """Finish a live-streamed block. Returns True if any tokens were streamed."""
-    global _stream_active
+    global _stream_active, _unfinished
     if not _stream_active:
         return False
-    _stream_active = False
-    try:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-    except Exception:
-        pass
+    rest, _stream_active, _unfinished = _unfinished, False, ""
+    _write(rest + "\n")
     return True
+
+
+def _writing() -> str:
+    """The end of the unfinished line, as much as fits in one row."""
+    from rich.cells import cell_len
+    text, room = _unfinished.replace("\t", "    "), max(20, shutil.get_terminal_size((100, 20)).columns - 3)
+    if cell_len(text) <= room:
+        return text
+    text = text[-room:]
+    while cell_len(text) > room - 1:
+        text = text[1:]
+    return "…" + text
 
 
 def tool_finished():
@@ -319,6 +335,8 @@ def _toolbar(pending, hud_info=None):
     if _status:
         frame = _SPIN[int(time.time() * 10) % len(_SPIN)]
         parts = _live_panel() if _live is not None else []
+        if _unfinished:
+            parts.append(("", f" {_writing()}\n"))
         parts += [("bold ansimagenta", f" {frame} {_status} "),
                   ("ansigray", f"{time.time() - _status_since:.0f}s ")]
         parts += _pills()

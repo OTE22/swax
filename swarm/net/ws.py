@@ -54,6 +54,7 @@ class WebSocket:
         self._send_lock = asyncio.Lock()
         self.closed = False
         self._pongs: dict[bytes, asyncio.Future[bool]] = {}
+        self.path: Callable[[], str] = lambda: ""       # over iroh: whether the line is direct
 
     def _mark_closed(self) -> None:
         self.closed = True
@@ -216,7 +217,17 @@ async def _read_http_headers(reader: asyncio.StreamReader) -> tuple[str, dict[st
 
 
 async def ws_connect(url: str, *, timeout: float = 15.0, ssl_context: ssl.SSLContext | None = None) -> WebSocket:
-    """Open an outbound RFC 6455 WebSocket connection to ws:// or wss://."""
+    """Open an outbound RFC 6455 WebSocket connection to ws:// or wss://, or to a relay behind iroh://."""
+    if url.startswith("iroh://"):
+        from swarm.net import iroh_line
+        reader, writer, path = await asyncio.wait_for(iroh_line.dial(url), timeout=timeout)
+        try:
+            ws = await _greet(reader, writer, "/", "swax", timeout)          # type: ignore[arg-type]
+        except BaseException:
+            writer.close()
+            raise
+        ws.path = path
+        return ws
     parsed = urlparse(url)
     if parsed.scheme not in ("ws", "wss"):
         raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}; use ws:// or wss://")
@@ -231,8 +242,11 @@ async def ws_connect(url: str, *, timeout: float = 15.0, ssl_context: ssl.SSLCon
     ctx = (ssl_context or ssl.create_default_context()) if secure else None
 
     reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ctx), timeout=timeout)
+    return await _greet(reader, writer, path, f"{host}:{port}" if parsed.port else host, timeout)
+
+
+async def _greet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, path: str, host_header: str, timeout: float) -> WebSocket:
     key = base64.b64encode(os.urandom(16)).decode("ascii")
-    host_header = f"{host}:{port}" if parsed.port else host
     req = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"

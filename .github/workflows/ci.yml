@@ -43,8 +43,8 @@ jobs:
           INCLUDE_HOME_SKILLS: "0"
         run: uv run pytest -q
 
-      - name: Test the search engine without its model
-        run: uv run --with numpy --with pillow --with av pytest -q tests/test_meaning_engine.py
+      - name: Test the search engine and the voice recorder without their models
+        run: uv run --with numpy --with pillow --with av pytest -q tests/test_meaning_engine.py tests/test_voice.py
 
       - name: Install the built wheel and run it outside the repo
         shell: bash

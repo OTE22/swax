@@ -118,3 +118,13 @@ test('hidden values are named in plain words', () => {
 test('shares of the context window', () => {
   assert.deepEqual([[0, 100], [1, 64000], [2000, 64000], [6380, 64000], [58000, 64000], [5, 0]].map(([n, of]) => L.percent(n, of)), ['0%', '<0.1%', '3.1%', '10%', '91%', '0%']);
 });
+
+test('an invitation is found in a whole message, and a cut-off one is noticed', () => {
+  const far = `/net join iroh://${'ab'.repeat(32)}/${'x'.repeat(22)} @omar#1a2b3c`;
+  assert.deepEqual(L.invitation(`Hi!\n\n${far}\n\nSee you`), { friend: '@omar', reach: 'anywhere', broken: false });
+  assert.deepEqual(L.invitation('/net join ws://192.168.1.5:8765 @omar#1a2b3c --as lina'), { friend: '@omar', reach: 'here', broken: false });
+  assert.deepEqual(L.invitation('ws://192.168.1.5:8765 @omar#1a2b3c').friend, '@omar');
+  assert.equal(L.invitation('/net join wss://relay.example.com @omar#1a2b3c').reach, 'anywhere');
+  for (const cut of [20, 60, 90, far.length - 13]) assert.equal(L.invitation(far.slice(0, cut)).broken, true, String(cut));
+  for (const none of ['', 'hello', '/net join', 'mail me at omar@example.com']) assert.equal(L.invitation(none), null, none);
+});

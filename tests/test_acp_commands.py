@@ -136,13 +136,19 @@ def test_a_command_that_needs_the_model_comes_back_as_the_next_turn(here):
 
 
 def test_while_swax_works_notes_reach_it_and_the_rest_waits(here):
+    class Gate(asyncio.Event):
+        reached = False
+
+        async def wait(self):
+            self.reached = True
+            return await super().wait()
+
     gate = None
 
     async def go(c):
-        nonlocal gate
         turn = asyncio.create_task(c.srv.handle_message(
             {"id": 900, "method": "session/prompt", "params": {"sessionId": c.sid, "prompt": [{"type": "text", "text": "go"}]}}))
-        await until(lambda: c.srv.chats[c.sid].desk.busy)
+        await until(lambda: gate.reached)                       # a note that comes earlier goes out with the first request
         assert "queued" in await c.type("/btw use tabs")
         assert "queued" in await c.type("/followup then test")
         pending = await c.type("/pending")
@@ -154,7 +160,7 @@ def test_while_swax_works_notes_reach_it_and_the_rest_waits(here):
 
     async def main():
         nonlocal gate
-        gate = asyncio.Event()
+        gate = Gate()
         async with Editor(here, model_of(SAY_OK, SAY_OK, SAY_OK, gate=gate), mode="default") as c:
             await c.new()
             await go(c)

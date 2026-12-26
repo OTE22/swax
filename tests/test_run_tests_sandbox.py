@@ -126,3 +126,8 @@ def test_a_timeout_ends_the_whole_tree(tmp_path, monkeypatch):
     assert (tmp_path / "up").exists()
     time.sleep(max(0, 10.5 - (time.time() - began)))
     assert not (tmp_path / "survived").exists()
+
+
+def test_a_system_that_has_only_python3(tmp_path):
+    for there, used in (({"python3"}, "python3"), ({"python", "python3"}, "python"), (set(), "python")):
+        assert test_runner.detect_test_runner(tmp_path, which_fn=lambda n: n if n in there else None)[1] == [used, "-m", "pytest"]

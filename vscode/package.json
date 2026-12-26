@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,

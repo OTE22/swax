@@ -25,6 +25,8 @@ class NetPrefs:
     popup: bool = True
     auto: bool = False              # connect when swax starts
     host_port: int = 0              # run a relay when swax starts (0: no)
+    host_anywhere: bool = False     # that relay can also be reached from other networks, over iroh
+    hosted: str = ""                # the editor ran the network here last time: "here" or "anywhere"
 
 
 def _path() -> Path:
@@ -45,6 +47,8 @@ def load() -> NetPrefs:
     prefs.tags = [str(t) for t in prefs.tags]
     if prefs.visibility not in VALID_VISIBILITIES:
         prefs.visibility = "private"
+    if prefs.hosted not in ("here", "anywhere"):
+        prefs.hosted = ""
     if not 0 <= prefs.host_port <= 65535:
         prefs.host_port = 0
     return prefs

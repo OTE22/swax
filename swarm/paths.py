@@ -73,9 +73,15 @@ def user_home() -> Path:
 def ensure_home_dirs() -> Path:
     """Ensure the standard ~/.swax directory skeleton exists (best-effort; never crashes)."""
     home = swax_home()
+    new = not home.exists()
     for sub in ("skills", "sessions", "bin"):
         try:
             (home / sub).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    if os.name != "nt" and (new or home == default_home()):     # chats and keys: not for the other users of this computer
+        try:
+            home.chmod(0o700)
         except OSError:
             pass
     return home

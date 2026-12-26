@@ -445,11 +445,12 @@ def cmd_agents(_):
             "coordinator": "agents" in s.harness.toolbox.sources,
             "worktree": ".agent" in s.workspace.root.parts and "worktrees" in s.workspace.root.parts,
         })
+    from swarm.net.iroh_line import relay_name
     net_info, peers = None, []
     node = runner.network
     if node is not None and node.connected:
         net_info = {"connected": True, "address": node.identity.address, "role": node.role,
-                    "status": node.status, "relay": node.relay_url, "tags": node.tags}
+                    "status": node.status, "relay": relay_name(node.relay_url), "tags": node.tags}
         try:
             peers = runner.net_peers()
         except Exception:
@@ -1066,26 +1067,42 @@ def _net_host(rest):
         else:
             ui.info("Swax won't start a relay any more." if remembered else "You aren't running a relay.")
         return
+    anywhere = word == "anywhere"
+    if anywhere:
+        word = rest[1].lower() if len(rest) > 1 else ""
     if word and not (word.isdigit() and 0 < int(word) < 65536):
-        ui.warn("Usage: /net host [port] | /net host off")
+        ui.warn("Usage: /net host [port] | /net host anywhere | /net host off")
         return
     try:
-        port = runner.net_host(int(word) if word else prefs.load().host_port or 8765)
+        port = runner.net_host(int(word) if word else prefs.load().host_port or 8765, anywhere)
     except Exception as exc:
         ui.error(f"Your relay didn't start: {_exc_text(exc)}.")
         ui.info("If it is your own relay, just use /net on <name>. Otherwise pick another port, e.g. /net host 9000.")
         return
     if runner.screen:                       # an editor doesn't start a relay by itself, so the terminal shouldn't either
-        prefs.update(host_port=port)
+        prefs.update(host_port=port, host_anywhere=anywhere)
+    if anywhere:
+        ui.ok("Your network is open for friends anywhere who have your invitation. It starts and stops with swax. /net host off ends it.")
+        if not runner.door.online:
+            ui.warn("The servers that help friends to find this PC don't answer. Is the internet connected?")
+        ui.info("iroh's public servers help both PCs to find each other. They see your IP addresses, never your messages.")
+        _net_host_next()
+        return
     ui.ok(f"Your relay is running on port {port}. It starts and stops with swax. /net host off ends it.")
     where = lan_addresses()
     ui.info(f"People on your network can reach it at ws://{where[0]}:{port}. If Windows Firewall asks, allow private networks."
             if where else "This PC has no network address, so only this PC can reach it.")
     ui.info("It has no password: anyone on your network can join it. They can't read your messages.")
+    _net_host_next()
+
+
+def _net_host_next():
+    """After /net host: join the network that runs here now, or say how."""
+    from swarm.net.iroh_line import relay_name
     node = runner.network
     if node is not None and node.connected:
         if node.relay_url != runner.relay.url:
-            ui.info(f"You are still connected to {node.relay_url}. To move here: /net on {node.identity.handle} --relay {runner.relay.url}")
+            ui.info(f"You are still connected to {relay_name(node.relay_url)}. To move here: /net on {node.identity.handle} --relay {runner.relay.url}")
             return
     elif not _net_known():
         ui.info("Now choose your name: /net on <name>. Then /net invite shows the line to send a friend.")
@@ -1101,6 +1118,10 @@ def _net_invite():
     node = runner.network
     if node is None or not node.connected:
         ui.warn("Connect first: /net on <name>, or /net host to run the relay here too.")
+        return
+    if runner.door is not None and node.relay_url == runner.relay.url:
+        ui.info("Send this line to your friend, privately. It works from any network while your swax is open:")
+        ui.console.print(f"  /net join {runner.door.address} {node.identity.address}", markup=False, soft_wrap=True)
         return
     url = urlsplit(node.relay_url)
     relays = [node.relay_url]
@@ -1171,8 +1192,12 @@ def _net_greet(target, intro):
         ui.error(_exc_text(exc))
 
 
+PATHS = {"direct": ", directly", "relay": ", through a public iroh server (sealed)"}
+
+
 def cmd_net(arg):
     from swarm.net.identity import list_shared_skills
+    from swarm.net.iroh_line import relay_name
 
     words = arg.split()
     sub = words[0].lower() if words else "status"
@@ -1250,7 +1275,7 @@ def cmd_net(arg):
         try:
             peers = runner.net_peers(tag)
             node = runner.network
-            ui.show_net_peers(node.identity.address, node.relay_url, node.status, peers)
+            ui.show_net_peers(node.identity.address, relay_name(node.relay_url), node.status, peers)
         except Exception as exc:
             ui.error(str(exc))
         return
@@ -1271,7 +1296,7 @@ def cmd_net(arg):
                 ui.error(str(exc))
             return
         ui.info(f"Swax Network: [green]online[/] as [bold]{node.identity.address}[/] "
-                f"({node.role}, status={node.status}, tags={', '.join(node.tags) or 'general'}) -> {node.relay_url}")
+                f"({node.role}, status={node.status}, tags={', '.join(node.tags) or 'general'}) -> {relay_name(node.relay_url)}{PATHS.get(node.path, '')}")
         return
 
     if sub == "ask":
@@ -1317,7 +1342,7 @@ def cmd_net(arg):
         try:
             peers = runner.net_discover(tag)
             node = runner.network
-            ui.show_net_peers(node.identity.address, node.relay_url, f"{node.status} · {node.visibility}", peers)
+            ui.show_net_peers(node.identity.address, relay_name(node.relay_url), f"{node.status} · {node.visibility}", peers)
         except Exception as exc:
             ui.error(str(exc))
         return

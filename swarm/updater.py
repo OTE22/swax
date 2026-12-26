@@ -11,6 +11,7 @@ Supports all installation methods cleanly:
 from __future__ import annotations
 
 import json
+import platform
 import shutil
 import subprocess
 import sys
@@ -66,6 +67,8 @@ def missing_packages() -> list[str]:
         name, _, marker = line.partition(";")
         found = re.match(r"([\w.-]+)(?:\[([^\]]*)\])?", name.strip())
         if marker and (m := re.search(r"sys_platform == '(\w+)'", marker)) and m[1] != sys.platform:
+            continue
+        if "platform_machine" in marker and platform.machine() not in marker:
             continue
         try:
             _metadata.version(found[1])

@@ -400,6 +400,14 @@
   /** {name: 2, email: 1} -> "2 names, 1 e-mail" */
   const maskKinds = (kinds) => Object.entries(kinds || {}).sort((a, b) => b[1] - a[1]).map(([kind, n]) => `${n} ${maskKind(kind, n)}`).join(', ');
 
-  const api = { ansi, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
+  /** The invitation in a pasted text: who it is from and how it connects, or null. `broken`: something is missing. */
+  function invitation(text) {
+    const m = /\/net\s+join\s+(\S+)(?:\s+(@[a-z0-9_-]+#[0-9a-f]+))?/i.exec(text) || /^\s*(\S+:\/\/\S+)\s+(@[a-z0-9_-]+#[0-9a-f]+)\s*$/i.exec(text);
+    if (!m) return null;
+    const far = /^iroh:/i.test(m[1]);
+    return { friend: (m[2] || '').split('#')[0], reach: far || /^wss:/i.test(m[1]) ? 'anywhere' : 'here', broken: !m[2] || (far && !/^iroh:\/\/[0-9a-f]{64}\/[\w-]{22}$/.test(m[1])) };
+  }
+
+  const api = { ansi, invitation, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

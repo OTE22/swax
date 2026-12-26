@@ -37,8 +37,22 @@ Found afterwards by CI on Linux and macOS (not in the ledger):
 | B-024 | P2 | Linux: a hidden sideways scroll bar stopped scrolling in a window | bars without a size are left out |
 | B-025 | P4 | `/agents` cut long folder names in a narrow chat | shown whole |
 
+Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by trying the speech models with real recordings (not in the ledger):
+
+| | | Problem | Now |
+|---|---|---|---|
+| B-026 | P1 | Terminal: most of an answer that came in slowly disappeared, because the input line was drawn over every unfinished line | whole lines are printed; the unfinished one is shown above the input |
+| B-027 | P2 | Voice: no released `sherpa-onnx` (2.0.4) can read the default model | swax runs it itself with `onnxruntime` |
+| B-028 | P2 | Voice: Whisper could not be installed, the stored checksum of one file was wrong | corrected; the file matches its Git hash at the fixed version |
+| B-029 | P2 | Voice: a quiet speaker counted as silence | noise is told from a quiet voice by how it goes up and down |
+| B-030 | P2 | Linux, macOS: other users of the computer could read chats and history in `~/.swax` | the folder is private |
+| B-031 | P2 | Ubuntu: `run_tests` called `python`, which is `python3` there | uses the one that exists |
+| B-032 | P4 | `/doctor` said "not a git repository" when there was no commit yet | names the branch |
+| B-033 | P3 | Network page: a friend you had just accepted was shown as offline for up to 20 seconds | their status is asked for at once |
+| B-034 | P4 | Network page: punctuation and emoji of Arabic messages stood on the wrong side | the direction follows the text |
+
 ## Known and not fixed
 
-- Voice: the default speech model probably returns nothing, because the released library can't read its new format yet (P2, waits for `sherpa-onnx`).
+- Voice was tried with recordings, not with a microphone.
 - `--headless` checks the key before the folder, so a wrong folder is reported as a missing key (P4).
 - `/skills` finds nothing for Arabic words (P4).

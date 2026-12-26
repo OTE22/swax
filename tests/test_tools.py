@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import http.server
 import json
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -20,6 +22,8 @@ from swarm.context.engineering import ContextEngineering, OutsideChangesPart
 from swarm.hub import Hub
 from swarm.tools import git_http, local
 from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
+
+needs_powershell = pytest.mark.skipif(not (shutil.which("pwsh") or shutil.which("powershell")), reason="PowerShell is not installed")
 
 
 def _wait_for(predicate, timeout=5.0, interval=0.05):
@@ -74,6 +78,7 @@ def test_hub_close_auto_kills_session_background_processes(tmp_path):
 
 # ------------------------------------------- 2. powershell & env_check ---
 
+@needs_powershell
 def test_powershell_runs_utf8_and_env_check_lists_binaries(tmp_path):
     ws = workspace.Workspace(tmp_path, "pstest")
     with workspace.use(ws):
@@ -86,6 +91,7 @@ def test_powershell_runs_utf8_and_env_check_lists_binaries(tmp_path):
         assert "definitely_not_a_real_binary_xyz: (not found)" in env_out
 
 
+@needs_powershell
 def test_powershell_edits_are_absorbed_by_freshness(tmp_path):
     target = tmp_path / "note.txt"
     target.write_text("v1\n", encoding="utf-8")

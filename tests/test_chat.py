@@ -59,7 +59,8 @@ def me(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(workspace, "_default", workspace.Workspace())     # it remembers the folder it first saw
     runner = Runner("test", sandbox_mode="off")
     monkeypatch.setattr(cli_app, "runner", runner)
-    monkeypatch.setattr(runner, "net_host", lambda port=0, real=runner.net_host: real(0 if port == 8765 else port))
+    real = runner.net_host
+    monkeypatch.setattr(runner, "net_host", lambda port=0, anywhere=False: real(0 if port == 8765 else port, anywhere))
     runner.prompts = []
     monkeypatch.setattr(cli_app, "start_task", runner.prompts.append)
     yield runner

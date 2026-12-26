@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -117,8 +118,9 @@ def test_windows_posix_bash_and_powershell_command_alias(tmp_path):
         assert "is not recognized" not in out_pwd
         assert tmp_path.name.lower() in out_pwd.lower()
 
-        out_ps = _local.powershell(command="Write-Output 'alias_ok'")
-        assert "alias_ok" in out_ps
+        if shutil.which("pwsh") or shutil.which("powershell"):
+            out_ps = _local.powershell(command="Write-Output 'alias_ok'")
+            assert "alias_ok" in out_ps
 
 
 def test_workspace_normalizes_msys2_posix_paths_on_windows(tmp_path):

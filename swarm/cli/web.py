@@ -220,6 +220,7 @@ class WebCockpit:
             }
             for s in self.hub.sessions.values()
         ]
+        from swarm.net.iroh_line import relay_name
         net = self.hub.network
         net_info = (
             {
@@ -228,7 +229,7 @@ class WebCockpit:
                 "role": net.role,
                 "status": net.status,
                 "visibility": getattr(net, "visibility", "public"),
-                "relay": net.relay_url,
+                "relay": relay_name(net.relay_url),
             }
             if net is not None and net.connected else None
         )

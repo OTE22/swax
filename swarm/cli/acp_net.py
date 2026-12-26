@@ -9,6 +9,7 @@ the agent, and chats are not saved.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
 import time
@@ -16,6 +17,7 @@ import uuid
 from collections import Counter, deque
 from typing import Any, Callable
 
+from swarm.net import iroh_line
 from swarm.net import prefs as _prefs
 from swarm.net.identity import whole_text
 from swarm.net.social import FriendStore
@@ -24,7 +26,9 @@ MAX_CHARS = 10_000
 KEEP = 50                           # messages remembered per friend, for this session
 ANSWER_SECONDS = 900.0              # people read, draft and review before they answer
 DECIDE_SECONDS = 600.0
-INVITE = re.compile(r"(?:/net\s+join\s+)?(\S+)\s+(@[a-z0-9_-]+#[0-9a-f]+)(?:\s+--as\s+(\S+))?", re.IGNORECASE)
+_LINE = r"(\S+)\s+(@[a-z0-9_-]+#[0-9a-f]+)(?:\s+--as\s+(\S+))?"
+INVITE = re.compile(_LINE, re.IGNORECASE)
+INVITE_INSIDE = re.compile(r"/net\s+join\s+" + _LINE, re.IGNORECASE)         # in the middle of a whole message
 
 # What each button means at each stage. `answer` is the text the person wrote or changed.
 DECISIONS: dict[str, dict[str, dict[str, Any]]] = {
@@ -34,18 +38,34 @@ DECISIONS: dict[str, dict[str, dict[str, Any]]] = {
     "greet": {"accept": {"accepted": True}, "decline": {"accepted": False}, "block": {"accepted": False, "block": True}},
     "loan": {"accept": {"approved": True}, "decline": {"approved": False}},
 }
-TEXTS = ("to", "id", "text", "relay", "handle", "invite", "presence", "visibility", "topic", "tag", "choice", "intro")
-ONE_AT_A_TIME = ("connect", "host", "join", "disconnect")      # they replace the connection
+TEXTS = ("to", "id", "text", "relay", "handle", "invite", "presence", "visibility", "topic", "tag", "choice", "intro", "reach")
+ONE_AT_A_TIME = ("connect", "host", "join", "disconnect", "renew")      # they replace the connection
 
 
 def _why(exc: BaseException) -> str:
     return str(exc) or ("no answer in time" if isinstance(exc, TimeoutError) else type(exc).__name__)
 
 
+class PortTaken(OSError):
+    pass
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _private(host: str | None) -> bool:
+    try:
+        return ipaddress.ip_address(host or "").is_private
+    except ValueError:
+        return False
+
+
 class NetDesk:
     def __init__(self, hub, send: Callable[[dict[str, Any]], None]):
         self.hub, self.send = hub, send
         self.relay: Any = None                                  # a relay run by this process
+        self.door: Any = None                                   # lets friends from other networks in to it
         self.lock = _prefs.WindowLock()
         self.log: dict[str, deque[dict[str, Any]]] = {}         # friend's address -> messages
         self.unread: Counter[str] = Counter()
@@ -93,7 +113,9 @@ class NetDesk:
         return {
             "status": status, "handle": node.identity.handle if node else saved.handle,
             "address": node.identity.address if node else "", "relay": node.relay_url if node else saved.relay,
-            "hosting": self.relay.port if self.relay else 0,
+            "hosting": self.relay.port if self.relay else 0, "hosted": saved.hosted, "internet": iroh_line.available(),
+            "reach": ("anywhere" if self.door else "here") if self.relay else "", "door": bool(self.door and self.door.online),
+            "path": node.path if node else "", "friendly": iroh_line.relay_name(node.relay_url if node else saved.relay),
             "presence": node.status if node else "online", "visibility": node.visibility if node else saved.visibility,
             "friends": friends, "requests": self._requests(), "group": list(self.group),
             "drafting": [{"id": i, "from": self.short(who)} for i, who in self.drafting.items()],
@@ -140,6 +162,8 @@ class NetDesk:
             {"id": uuid.uuid4().hex[:8], "mine": False, "by": by, "answer": answer, "text": text, "at": time.time()})
         self.unread[sender] += 1
         self.changed(kind="message", address=sender, name=self.short(sender))
+        if sender not in self.online:               # they came after the last look
+            self._spawn(self._look_again())
 
     def _on_event(self, e) -> None:
         d, kind = e.data, e.kind
@@ -149,6 +173,9 @@ class NetDesk:
             if d.get("replaced"):
                 self.lock.release()
             self.changed()
+        elif kind == "net_disconnected" and d.get("refused"):
+            self.lock.release()
+            self._note(d["refused"], bad=True)
         elif kind == "net_note":
             self._receive(d["from"], d["text"])
         elif kind.startswith("net_confirm_"):
@@ -162,6 +189,9 @@ class NetDesk:
             self._note(f"Your agent couldn't write an answer for {self.short(d['from'])}: {d['reason']}", bad=True)
         elif kind == "net_friend_added":
             self._note(f"{self.short(d['from'])} accepted your friend request.")
+            self._spawn(self._look_again())
+        elif kind == "net_new_friend":
+            self._spawn(self._look_again())
         elif kind == "net_reply_sent":
             self._note(f"Your answer was sent to {self.short(d['to'])}.")
         elif kind == "net_reply_failed":
@@ -195,6 +225,13 @@ class NetDesk:
 
     async def _look(self) -> None:
         self.online = {p["address"]: p for p in await self._on().list_peers()}
+
+    async def _look_again(self) -> None:
+        try:
+            await self._look()
+        except (OSError, asyncio.TimeoutError):
+            return
+        self.changed()
 
     def _on(self):
         node = self.node
@@ -238,7 +275,18 @@ class NetDesk:
 
         saved = _prefs.load()
         handle = normalize_handle(str(p.get("handle") or saved.handle))
-        relay = str(p.get("relay") or (self.relay.url if self.relay else "") or os.environ.get("SWAX_RELAY") or saved.relay).strip()
+        relay = str(p.get("relay") or (self.relay.url if self.relay else "") or os.environ.get("SWAX_RELAY") or "").strip()
+        if not relay and saved.hosted:                          # last time the network ran here, so nothing would answer now
+            if not self.lock.acquire() and not p.get("force"):
+                return {"elsewhere": True}
+            try:
+                return await self.do_host({**p, "reach": saved.hosted})
+            except PortTaken:                                   # it still runs, in another window
+                pass
+            except BaseException:
+                self.lock.release()
+                raise
+        relay = relay or saved.relay
         if not relay:
             raise ValueError("Start a network here, or join one with an invitation.")
         if not self.lock.acquire() and not p.get("force"):
@@ -251,15 +299,35 @@ class NetDesk:
             await asyncio.wait_for(node.connect(), 20)
         except (OSError, asyncio.TimeoutError) as exc:
             self.lock.release()
+            if node.relay_url.startswith(iroh_line.SCHEME):
+                raise ConnectionError(_sentence(_why(exc)) if not isinstance(exc, TimeoutError) else
+                                      "Your friend's PC can't be reached. Is their swax open and their network started?") from None
             raise ConnectionError(f"Nothing answers at {node.relay_url} ({_why(exc)}). "
                                   "Check the address, and that the PC that runs the network is on.") from None
         # `auto` stays as it is: it makes the terminal connect by itself, which nobody asked for here.
-        _prefs.update(handle=node.identity.handle, relay=node.relay_url)
+        _prefs.update(handle=node.identity.handle, relay=node.relay_url,
+                      hosted=("anywhere" if self.door else "here") if self.relay and node.relay_url == self.relay.url else "")
         return None
 
     async def do_host(self, p) -> dict[str, Any] | None:
-        await self.open_relay(p.get("port") or _prefs.load().host_port or 8765)
+        """Runs the network on this PC. `reach`: "here", for this local network, or "anywhere", over the internet too."""
+        reach = p.get("reach") or "here"
+        if reach not in ("here", "anywhere"):
+            raise ValueError('`reach` must be "here" or "anywhere"')
+        if reach == "anywhere" and not iroh_line.available():
+            raise ValueError(iroh_line.MISSING)
+        if self.relay is not None and reach != ("anywhere" if self.door else "here"):
+            await self._unhost()
+        await self.open_relay(p.get("port") or _prefs.load().host_port or 8765, reach == "anywhere")
         try:
+            if reach == "anywhere" and self.door is None:
+                door = iroh_line.Door(self.relay.port)
+                try:
+                    await door.open()
+                except BaseException:
+                    await door.close()
+                    raise
+                self.door = door
             res = await self.do_connect({**p, "relay": self.relay.url})
         except BaseException:
             await self._unhost()
@@ -268,7 +336,8 @@ class NetDesk:
             await self._unhost()
         return res
 
-    async def open_relay(self, port: Any) -> None:
+    async def open_relay(self, port: Any, only_door: bool = False) -> None:
+        """`only_door`: other PCs come in over iroh, with its code, and not through the port, which has no password."""
         from swarm.net.relay import Relay
         if self.relay is None:
             try:
@@ -277,16 +346,18 @@ class NetDesk:
                 port = 0
             if not 0 < port < 65536:
                 raise ValueError("The port must be a number from 1 to 65535.")
-            relay = Relay("0.0.0.0", port)
+            relay = Relay("127.0.0.1" if only_door else "0.0.0.0", port)
             try:
                 await relay.start()
             except OSError as exc:
-                raise OSError(f"Port {port} can't be used ({exc.strerror or exc}). A network may already be running on "
+                raise PortTaken(f"Port {port} can't be used ({exc.strerror or exc}). A network may already be running on "
                               "this PC: connect to 127.0.0.1 instead, or choose another port.") from None
             self.relay = relay
 
     async def _unhost(self) -> None:
-        relay, self.relay = self.relay, None
+        relay, self.relay, door, self.door = self.relay, None, self.door, None
+        if door is not None:
+            await door.close()
         if relay is not None:
             await asyncio.wait_for(relay.close(), 5)
 
@@ -306,20 +377,31 @@ class NetDesk:
 
         from swarm.net.relay import lan_addresses
         node = self._on()
+        if self.door is not None:
+            return {"invite": f"/net join {self.door.address} {node.identity.address}", "local": False, "others": [], "reach": "anywhere"}
         url, relays = urlsplit(node.relay_url), [node.relay_url]
         local = url.hostname in ("127.0.0.1", "localhost", "::1")
         if local:
             relays = [f"{url.scheme}://{a}:{url.port or 80}" for a in lan_addresses()]
             if not relays:
                 raise ConnectionError("This PC is not on a network that others could reach.")
-        return {"invite": f"/net join {relays[0]} {node.identity.address}", "local": local, "others": relays[1:]}
+        return {"invite": f"/net join {relays[0]} {node.identity.address}", "local": local, "others": relays[1:],
+                "reach": "here" if local or _private(url.hostname) else "anywhere"}
+
+    async def do_renew(self, p) -> dict[str, Any]:
+        """A new code: invitations that were sent before stop working."""
+        if self.door is None:
+            raise ValueError("Only a network that can be reached from anywhere has a code to renew.")
+        self.door.renew()
+        return await self.do_invite(p)
 
     async def do_join(self, p) -> dict[str, Any] | None:
         """Take an invitation: connect to its relay and ask its sender to be friends."""
         from swarm.net.node import normalize_relay_url
-        m = INVITE.fullmatch(str(p.get("invite") or "").strip())
+        text = str(p.get("invite") or "").strip()
+        m = INVITE_INSIDE.search(text) or INVITE.fullmatch(text)
         if m is None:
-            raise ValueError("That is not an invitation. It looks like: /net join ws://192.168.1.5:8765 @omar#1a2b3c")
+            raise ValueError("That is not a whole invitation. It starts with /net join and ends with your friend's name, like @omar#1a2b3c. Copy the line again.")
         relay, friend, node = normalize_relay_url(m[1]), m[2].lower(), self.node
         if node is None or not node.connected or node.relay_url != relay:
             if res := await self.do_connect({**p, "relay": relay, "handle": p.get("handle") or m[3]}):

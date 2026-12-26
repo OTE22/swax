@@ -62,6 +62,7 @@ class Runner:
         self.opik_tracer: Any = None
         self.chat = Chat(self)
         self.relay: Any = None                            # a relay run by this window (/net host)
+        self.door: Any = None                             # lets friends from other networks in to it (/net host anywhere)
         self._say_lock = asyncio.Lock()                   # chat messages leave in the order they were typed
         self._net_lock = WindowLock()
         self._tasks: set[asyncio.Task] = set()
@@ -268,6 +269,7 @@ class Runner:
     def net_autostart(self):
         """Join the network the way it was joined last time, in the background. Returns the thread, if any."""
         from swarm.net import prefs
+        from swarm.net.iroh_line import relay_name
 
         saved = prefs.load()
         wants_net = saved.auto and saved.handle
@@ -280,8 +282,9 @@ class Runner:
         def go():
             if saved.host_port:
                 try:
-                    self.net_host(saved.host_port)
-                    ui.info(f"Your relay is running on port {saved.host_port}, for people on your network. /net host off stops it.")
+                    self.net_host(saved.host_port, saved.host_anywhere)
+                    ui.info("Your network is open for friends anywhere who have your invitation. /net host off stops it." if saved.host_anywhere else
+                            f"Your relay is running on port {saved.host_port}, for people on your network. /net host off stops it.")
                 except Exception as exc:
                     ui.warn(f"Your relay didn't start: {exc}")
             if wants_net:
@@ -289,31 +292,46 @@ class Runner:
                     self.net_connect(saved.handle, relay_url=saved.relay or None, tags=saved.tags, role=saved.role,
                                      visibility=saved.visibility, popup=saved.popup, keep_trying=True)
                     if not self.network.connected:
-                        ui.info(f"The relay at {self.network.relay_url} doesn't answer yet. Swax keeps trying. /net off stops that.")
+                        ui.info(f"No answer yet from {relay_name(self.network.relay_url)}. Swax keeps trying. /net off stops that.")
                 except Exception as exc:
                     ui.warn(f"Could not join the Swax Network: {exc}. Type /net on to try again.")
         thread = threading.Thread(target=go, daemon=True, name="net-autostart")
         thread.start()
         return thread
 
-    def net_host(self, port: int = 8765) -> int:
-        """Run a relay in this window. Returns its port."""
+    def net_host(self, port: int = 8765, anywhere: bool = False) -> int:
+        """Run a relay in this window. Returns its port. `anywhere`: friends in other networks reach it too, over iroh and with
+        the code of the invitation. The port itself, which has no password, is then only for this PC."""
+        from swarm.net.iroh_line import Door
         from swarm.net.relay import Relay
 
+        if self.relay is not None and anywhere != (self.door is not None):
+            self.net_host_stop()
         if self.relay is None:
-            relay = Relay("0.0.0.0", port)
+            relay = Relay("127.0.0.1" if anywhere else "0.0.0.0", port)
             try:
                 self.call(relay.start(), timeout=10)
             except OSError as exc:
                 raise OSError(f"port {port} can't be used ({exc.strerror or exc}). A relay may already be running there") from None
+            if anywhere:
+                door = Door(relay.port)
+                try:
+                    self.call(door.open(), timeout=30)
+                except BaseException:
+                    self.call(door.close(), timeout=10)
+                    self.call(relay.close(), timeout=5)
+                    raise
+                self.door = door
             self.relay = relay
         return self.relay.port
 
     def net_host_stop(self) -> bool:
-        relay, self.relay = self.relay, None
+        relay, self.relay, door, self.door = self.relay, None, self.door, None
         if relay is None:
             return False
         try:
+            if door is not None:
+                self.call(door.close(), timeout=10)
             self.call(relay.close(), timeout=5)
         except Exception:
             pass
@@ -595,6 +613,9 @@ class Runner:
                 task = self.loop.create_task(self._collect_waiting(self.hub.network))
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
+        elif e.kind == "net_disconnected" and d.get("refused"):
+            self._net_lock.release()
+            ui.warn(f"Swax Network: {d['refused']}")
         elif e.kind == "net_disconnected":
             ui.show_agent_line("swax-net", "○", f"disconnected ({d['address']})", dim=True)
         elif e.kind == "net_connection_lost":

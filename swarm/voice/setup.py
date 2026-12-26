@@ -19,9 +19,11 @@ from swarm import paths
 from swarm.meaning import setup as base
 from swarm.meaning.setup import SetupError, remember
 
-PACKAGES = ["sherpa-onnx==2.0.4", "sherpa-onnx-core==2.0.4", "miniaudio==1.73", "cffi==2.1.1", "pycparser==3.0",
+PACKAGES = ["sherpa-onnx==2.0.4", "sherpa-onnx-core==2.0.4", "kaldi-native-fbank==1.24.0",
+            "onnxruntime==1.32.0 ; sys_platform != 'darwin' or platform_machine == 'arm64'",         # there is none for Macs with Intel
+            "miniaudio==1.73", "cffi==2.1.1", "pycparser==3.0",
             "numpy==2.5.5 ; python_version >= '3.12'", "numpy==2.3.5 ; python_version < '3.12'"]
-PACKAGES_SIZE = 130_000_000                             # unpacked
+PACKAGES_SIZE = 160_000_000                             # unpacked
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ MODELS = {m.name: m for m in (
                "cohere-encoder.int8.onnx": (754558826, "7625f9d004119645e2060e4838ac89eeece62b7908d69b210a4d33af56723104"),
                "cohere-decoder.int8.onnx": (199935724, "2cf352c3c11f894d5bee528a5adbaa66751dd541655996085e3fb0d7a52ed706")}),
     Speech("whisper", "Whisper Base", "99 languages, small", "csukuangfj/sherpa-onnx-whisper-base", "bb53ee204431c90d314c1cc08d28d23e5b7927cc", {
-               "base-tokens.txt": (816730, "5dc103e8fdcaf8538964f38cba2c52e8dfba240af1e6b5287c59ee601541a2fa"),
+               "base-tokens.txt": (816730, "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"),
                "base-encoder.int8.onnx": (29120534, "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11"),
                "base-decoder.int8.onnx": (130672026, "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d")}),
 )}
@@ -110,8 +112,8 @@ def setup(name: str, folder: str = "", say: base.Say = lambda text, part: None, 
     lock = base._alone(place)
     try:
         if not base.env_ready(place, PACKAGES):
-            say("Downloading the program parts (about 40 MB)", 0.0)
-            base.make_env(place, PACKAGES, "sherpa_onnx, miniaudio, numpy")
+            say("Downloading the program parts (about 60 MB)", 0.0)
+            base.make_env(place, PACKAGES, "sherpa_onnx, kaldi_native_fbank, miniaudio, numpy")
         _files(model, place / model.name, say, stopped)
     finally:
         lock.close()

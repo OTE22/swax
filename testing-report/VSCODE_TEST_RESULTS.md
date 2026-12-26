@@ -30,4 +30,4 @@ A real VS Code window (portable copy) with the extension 0.1.12 and a stand-in f
 | VS -022 | fresh installation on a clean computer | NOT TESTED |  |  |
 | VS -023 | large workspace, 50 open tabs | NOT TESTED |  |  |
 | VS -024 | activation time | NOT TESTED |  | not measured alone |
-| VS -025 | Voice with a microphone | NOT TESTED |  | the default model probably returns nothing: sherpa-onnx 2.0.4 can't read it yet |
+| VS -025 | Voice with a microphone | NOT TESTED |  | both models understand recordings (26 December); no microphone was used |

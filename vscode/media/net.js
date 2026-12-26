@@ -61,7 +61,7 @@
     const talk = screen === 'talk' && online;
     title.textContent = talk ? friend.name : 'Swax Network';
     back.title = talk ? 'All friends' : 'Back to the chat';
-    status.className = `status ${talk ? friend.status : state.status}`; status.disabled = talk || !online;
+    status.className = `status ${talk && state.status === 'online' ? friend.status : state.status}`; status.disabled = talk || !online;
     status.replaceChildren(el('i'), el('span', null, talk ? statusOf(friend) : state.status === 'online' ? `@${state.handle}` : SAY[state.status]), ...(status.disabled ? [] : [icon('down')]));
     status.title = status.disabled ? '' : `Your status and connection\n${state.address}`;
     if (!online) more.hidden = true;
@@ -79,17 +79,28 @@
   function drawMenu() {
     const pick = (list, now, key) => Object.entries(list).map(([id, [name, tip]]) => el('button.row', { role: 'menuitemradio', 'aria-checked': id === now, onclick: () => { more.hidden = true; act('status', { [key]: id }); } }, el('div.t', null, el('div', null, name), el('small', null, tip)), id === now && icon('check')));
     more.replaceChildren(el('h4', null, 'Your status'), ...pick(PRESENCE, state.presence, 'presence'), el('h4', null, 'Who can find you'), ...pick(SEEN, state.visibility, 'visibility'), el('h4', null, 'Connection'),
-      el('button.row', { role: 'menuitemcheckbox', 'aria-checked': state.auto, onclick: () => act('auto', { on: !state.auto }) }, el('div.t', null, el('div', null, 'Connect when VS Code starts'), el('small', null, state.hosting ? `This PC runs the network on port ${state.hosting}` : state.relay)), state.auto && icon('check')),
+      el('button.row', { role: 'menuitemcheckbox', 'aria-checked': state.auto, onclick: () => act('auto', { on: !state.auto }) }, el('div.t', null, el('div', null, 'Connect when VS Code starts'), el('small', null, state.hosting ? `This PC runs the network, port ${state.hosting}` : state.friendly || state.relay)), state.auto && icon('check')),
       el('button.row', { onclick: () => { more.hidden = true; act('disconnect', {}, 'Disconnecting'); } }, el('div.t', null, el('div', null, state.hosting ? 'Disconnect and stop the network' : 'Disconnect'), state.hosting > 0 && el('small', null, 'Everyone who uses it is disconnected too')), icon('off')));
   }
   status.addEventListener('click', () => { more.hidden = !more.hidden; if (!more.hidden) more.querySelector('button').focus(); });
+
+  /** Where this swax is connected, in words, with an icon. */
+  function place() {
+    if (state.status === 'connecting') return ['clock', state.hosting ? 'Starting again…' : 'The connection broke. Trying again…'];
+    if (state.reach === 'anywhere') return state.door ? ['fetch', 'Your network is open for invited friends anywhere'] : ['warn', 'Friends outside can’t reach you yet. Is this PC on the internet?'];
+    if (state.hosting) return ['net', 'Your network is open on this Wi-Fi or office network'];
+    if (state.path === 'direct') return ['bolt', 'Connected directly to your friend’s network'];
+    if (state.path === 'relay') return ['fetch', 'Connected through a public server. It can’t read messages'];
+    return ['net', `Connected to ${state.friendly || state.relay}`];
+  }
+  const when = (at) => { const d = new Date(at * 1000), now = new Date(); return d.toDateString() === now.toDateString() ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString([], { day: 'numeric', month: 'short' }); };
 
   // ------------------------------------------------- what needs an answer ---
 
   function card(r) {
     const done = (choice, extra) => act('decide', { id: r.id, choice, ...extra });
     const b = (text, tip, choice, main, extra) => el('button.btn' + (main ? '.main' : ''), { title: tip, onclick: () => done(choice, extra ? extra() : {}) }, text);
-    const quote = (text) => el('blockquote', null, text), who = r.friend ? r.name : `${r.from || ''}`;
+    const quote = (text) => el('blockquote', { dir: 'auto' }, text), who = r.friend ? r.name : `${r.from || ''}`;
     const box = (text, label) => el('textarea', { value: text, rows: 4, 'aria-label': label, placeholder: label });
     if (r.stage === 'greet') return el('div.ask', null, el('h3', null, `${r.from} wants to be your friend`), r.intro && quote(r.intro), el('p.dim', null, 'Friends can send you messages and ask your agent. You approve every answer.'),
       el('div.acts', null, b('Accept', '', 'accept', true), b('Decline', '', 'decline'), b('Block', 'Decline, and never hear from them again', 'block')));
@@ -131,56 +142,121 @@
 
   const build = {
     join() {
-      const [nameBox, name] = field('Your name', { value: state.handle, placeholder: 'omar', maxLength: 24 }, 'Letters, digits, - and _. Others see it.');
-      const [inviteBox, paste] = field('Invitation', { placeholder: '/net join ws://… @friend#…' });
-      const [addressBox, address] = field('Address', { value: state.relay, placeholder: 'ws://192.168.1.5:8765' });
-      (state.handle ? paste : name).dataset.first = '1';
-      let last = null;
+      const known = Boolean(state.handle && state.relay), modern = 'hosted' in state;            // an older swax only knows the local network
+      const [nameBox, name] = field('Your name', { value: state.handle, placeholder: 'omar', maxLength: 24 }, 'Letters, digits, - and _. Friends see it.');
+      const [addressBox, address] = field('Address', { value: /^wss?:/.test(state.relay) && !state.hosted ? state.relay : '', placeholder: 'ws://192.168.1.5:8765' });
+      const [portBox, port] = field('Port on this PC', { value: '', placeholder: '8765', inputMode: 'numeric' });
+      const paste = el('textarea', { rows: 4, spellcheck: false, placeholder: 'Paste the message you got', 'aria-label': 'Invitation' }), read = el('p.read', { role: 'status' });
+      let last = null, reach = state.internet ? 'anywhere' : 'here';
       const run = async (action, more, label) => {
-        if (!name.value.trim()) { say('Choose your name first.', true); name.focus(); return; }
+        if (!name.value.trim()) { say('Choose your name first.', true); name.focus(); return null; }
         last = [action, { handle: name.value.trim(), ...more }, label];
-        const r = await act(...last);
-        if (r && r.elsewhere) { move.hidden = false; move.querySelector('button').focus(); }
+        return after(await act(...last));
       };
-      const move = el('div.ask', { hidden: true }, el('h3', null, 'Another swax is connected as you'), el('p.dim', null, 'Only one swax at a time can use your name. Connecting here signs the other one out.'),
-        el('div.acts', null, el('button.btn.main', { onclick: () => { move.hidden = true; act(last[0], { ...last[1], force: true }, last[2]); } }, 'Connect here'), el('button.btn', { onclick: () => { move.hidden = true; } }, 'Cancel')));
-      const again = state.handle && state.relay && el('button.btn.main', { onclick: () => run('connect', { relay: state.relay }, 'Connecting') }, 'Connect again');
+      const after = async (r) => {
+        if (r && r.elsewhere) { move.hidden = false; move.querySelector('button').focus(); return null; }
+        if (r && last[0] === 'host') { invite = await act('invite'); drawn = ''; draw(); }          // that is what they came for
+        return r;
+      };
       const button = (text, tip, f, main) => el('button.btn' + (main ? '.main' : ''), { title: tip, onclick: f }, text);
-      const join = () => run('join', { invite: paste.value.trim() }, 'Joining');
-      paste.addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
+      const move = el('div.ask', { hidden: true }, el('h3', null, 'Another swax is connected as you'), el('p.dim', null, 'Only one swax at a time can use your name. Connecting here signs the other one out.'),
+        el('div.acts', null, button('Connect here', '', async () => { move.hidden = true; after(await act(last[0], { ...last[1], force: true }, last[2])); }, true), button('Cancel', '', () => { move.hidden = true; })));
+
+      const host = () => run('host', { ...(modern && { reach }), ...(port.value.trim() && { port: port.value.trim() }) }, reach === 'anywhere' ? 'Opening your network to the internet' : 'Starting your network');
+      const ways = modern ? [state.internet && ['anywhere', 'Friends anywhere', 'Any network, any country. Only people with your invitation get in.'], ['here', 'Only my Wi-Fi or office network', 'Nothing leaves this network. It has no password: everyone on it can join.']].filter(Boolean).map(([id, text, tip]) =>
+        el('button.reach', { role: 'radio', 'data-way': id, onclick: () => { reach = id; pick(); } }, el('i'), el('div', null, el('div', null, text), el('small', null, tip)))) : [];
+      const about = el('p.dim');
+      const pick = () => { for (const w of ways) { const on = w.dataset.way === reach; w.setAttribute('aria-checked', on); w.tabIndex = on ? 0 : -1; }
+        about.textContent = reach === 'anywhere' ? 'Public servers of iroh help both PCs to find each other. They can see IP addresses, but never your messages.' : state.internet || !modern ? 'Messages between friends are encrypted.' : 'Messages between friends are encrypted. Friends in other networks need a newer swax on this PC, or a relay with a public address.'; };
+      const group = el('div.ways', { role: 'radiogroup', 'aria-label': 'Who can join', onkeydown: (e) => { if (!/^Arrow/.test(e.key) || ways.length < 2) return; e.preventDefault(); reach = reach === 'here' ? 'anywhere' : 'here'; pick(); ways.find((w) => w.tabIndex === 0).focus(); } }, ways);
+      pick();
+
+      const go2 = button('Join', 'Connect, and ask the sender to be friends', () => join(), true);
+      const join = () => { if (!go2.disabled) run('join', { invite: paste.value.trim() }, 'Joining'); };
+      const check = () => {
+        const i = window.SwaxLib.invitation(paste.value), bad = i && (i.broken || (i.reach === 'anywhere' && !state.internet));
+        go2.disabled = Boolean(busy) || !state.running || !i || Boolean(bad); read.className = 'read' + (bad ? ' minus' : ''); read.hidden = !paste.value.trim();
+        read.replaceChildren(...(!i ? ['No invitation found in this text yet. It has a line that starts with /net join.'] : i.broken ? ['The invitation is cut off. Copy the whole message again.']
+          : bad ? ['This invitation goes over the internet. Update swax to use it.'] : [icon('check'), `From ${i.friend}, ${i.reach === 'anywhere' ? 'over the internet' : 'on your local network'}`]));
+      };
+      paste.addEventListener('input', check);
+      paste.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); join(); } });
       address.addEventListener('keydown', (e) => { if (e.key === 'Enter') run('connect', { relay: address.value.trim() }, 'Connecting'); });
+
+      const steps = {
+        invite: el('div.step2', { hidden: true }, group, about, el('div', null, button('Create my invitation', 'Starts the network on this PC', host, true))),
+        paste: el('div.step2', { hidden: true }, paste, read, el('div', null, go2)),
+      };
+      const names = el('div', { hidden: true }, nameBox);
+      const choose = (id, quiet) => {
+        for (const [k, box] of Object.entries(steps)) { box.hidden = k !== id; doors[k].setAttribute('aria-expanded', k === id); }
+        names.hidden = false; steps[id].prepend(names);
+        if (!quiet) (name.value ? (id === 'paste' ? paste : ways.find((w) => w.tabIndex === 0) || name) : name).focus();
+      };
+      const door = (id, mark, text, tip) => el('button.door', { 'aria-expanded': false, onclick: () => choose(id) }, icon(mark), el('div.t', null, el('div', null, text), el('small', null, tip)), icon('chev'));
+      const doors = { invite: door('invite', 'plus', 'Invite someone', 'Get a message to send to a friend'), paste: door('paste', 'insert', 'I have an invitation', 'Paste the message a friend sent you') };
+      const again = known && el('div.again', null, el('div.t', null, el('b', null, `@${state.handle}`), el('small', null,
+        state.hosted === 'anywhere' ? 'Your own network, for friends anywhere' : state.hosted === 'here' ? 'Your own network, for this Wi-Fi or office' : `In ${state.friendly || state.relay}`)),
+      button(state.hosted ? 'Start again' : 'Connect', '', () => run('connect', modern ? {} : { relay: state.relay }, 'Connecting'), true));
+      if (again) again.querySelector('button').dataset.first = '1'; else doors.invite.dataset.first = '1';
+
       const wait = el('div.working', { hidden: true, role: 'status' });
-      const form = el('div.netform', null, nameBox, again && el('div', null, again, el('small', null, `To ${state.relay}`)),
-        el('h4', null, 'You have an invitation'), inviteBox, el('div', null, button('Join', 'Connect, and ask the sender to be friends', join, !again)),
-        el('h4', null, 'You are the first'), el('p.dim', null, 'Run the network on this PC. People on your Wi-Fi or local network can join it while VS Code is open. It has no password, but messages between friends are encrypted.'),
-        el('div', null, button('Start a network', 'Runs on port 8765 of this PC', () => run('host', {}, 'Starting the network'))),
-        el('details', null, el('summary', null, 'Connect to an address'), addressBox, button('Connect', '', () => run('connect', { relay: address.value.trim() }, 'Connecting'))));
+      const form = el('div.netform', null, again, again && el('h4', null, 'Or'), doors.invite, steps.invite, doors.paste, steps.paste,
+        el('details', null, el('summary', null, 'Advanced'), portBox, el('small', null, 'Used when this PC runs the network.'), addressBox,
+          button('Connect to this address', 'For a relay that runs on a server or another PC', () => run('connect', { relay: address.value.trim() }, 'Connecting'))));
       const old = state.able ? null : el('p', null, 'This swax is too old for the network page. Update it: npm install -g @ote22/swax');
-      body.replaceChildren(el('div.netintro', null, icon('net', 'i mark'), el('h1', null, 'Talk to other swax'), el('p', null, 'Chat with friends, ask their agents, and get answers that a person has checked. Your agent sees a question only when you let it answer.')), move, old || form, wait);
-      foot.replaceChildren();
+      body.replaceChildren(el('div.netintro', null, icon('net', 'i mark'), el('h1', null, known ? 'Welcome back' : 'Talk to friends in swax'), el('p', null, 'Chat with people, or ask their agent and get an answer they have checked. Your agent sees a question only when you let it answer.')), move, old || form);
+      foot.replaceChildren(wait);
       update = () => {
         wait.hidden = !busy; wait.textContent = busy ? `${busy}…` : '';
         for (const b of form.querySelectorAll('button')) b.disabled = Boolean(busy) || !state.running;
+        check();
       };
     },
 
     friends() {
-      const list = el('div.rows'), inviting = el('div');
-      body.replaceChildren(list, inviting); foot.replaceChildren();
+      const list = el('div.rows'), inviting = el('div'), line = el('div.where'), find = el('input', { type: 'text', placeholder: 'Find a friend', 'aria-label': 'Find a friend' }), search = el('div.search', { hidden: true }, icon('search'), find);
+      let sure = false;
+      find.addEventListener('input', () => update());
+      const get = async () => { invite = await act('invite'); drawn = ''; draw(); };
+      const words = () => `Let's talk in swax. Open its Network page in VS Code, choose "I have an invitation", and paste this message. In a terminal, paste only the line below into swax.\n\n${invite.invite}`;
+      const drawInvite = () => {
+        const far = invite.reach === 'anywhere', own = state.hosting > 0, copy = el('button.btn.main', { onclick: () => { send('copy', { text: words() }); copy.replaceChildren(icon('check'), 'Copied'); setTimeout(() => copy.replaceChildren(icon('copy'), 'Copy invitation'), 1500); } }, icon('copy'), 'Copy invitation');
+        return el('div.invite', null, el('div.top', null, el('h4', null, 'Invite a friend'), iconButton('x', 'Hide the invitation', () => { invite = null; sure = false; drawn = ''; draw(); })),
+          el('ol', null, el('li', null, 'Copy the invitation and send it to one friend, privately.'), el('li', null, 'They paste it on their Network page. Their request appears here, and you accept it.'),
+            own && el('li', null, 'Keep VS Code open while you talk. The network runs on this PC.')),
+          el('div.acts', null, copy, own && far && !sure && el('button.btn', { title: 'If an invitation reached the wrong person', onclick: () => { sure = true; update(true); } }, 'Make a new code')),
+          sure && el('div.sure', null, el('p', null, 'Invitations you sent before stop working. Friends who joined with one need the new one the next time they connect.'),
+            el('div.acts', null, el('button.btn.main', { onclick: async () => { const r = await act('renew'); if (r) { invite = r; say('New code made. Send the new invitation.'); } sure = false; drawn = ''; draw(); } }, 'Replace the code'), el('button.btn', { onclick: () => { sure = false; update(true); } }, 'Keep it'))),
+          invite.local && el('p.dim', null, 'It works for PCs on the same network as yours. If Windows Firewall asks, allow private networks.'),
+          !own && far && el('p.dim', null, 'It also lets them in to the network you are using. Ask the person who runs it first.'),
+          el('details', null, el('summary', null, 'Only the line, for a terminal'), el('div.line', null, el('code', null, invite.invite), copyButton(invite.invite)),
+            invite.others.length > 0 && el('p.dim', null, `If it can't connect, replace the address with ${invite.others.join(' or ')}.`)));
+      };
+      body.replaceChildren(line, inviting, search, list); foot.replaceChildren();
+      let had = '';
+      const at = (f) => (f.log.length ? f.log[f.log.length - 1].at : 0);
       update = () => {
-        list.replaceChildren(...state.friends.map((f) => { const last = f.log[f.log.length - 1];
-          const p = person(f); if (last) p[1].lastChild.textContent = (last.mine ? 'You: ' : '') + last.text.split('\n')[0];
-          return row(p, f.unread > 0 && el('b.count', { title: `${f.unread} new` }, String(f.unread)), () => go('talk', f.address), `Talk to ${f.name}\n${statusOf(f)}`); }));
-        if (!state.friends.length) list.replaceChildren(el('p.none', null, 'No friends here yet. Send someone an invitation, or look under “Find people”.'));
-        inviting.replaceChildren(invite ? el('div.invite', null, el('h4', null, 'Send this line to your friend'), el('div.line', null, el('code', null, invite.invite), copyButton(invite.invite)),
-          el('p.dim', null, 'They paste it on this page, or into swax in a terminal.' + (invite.local ? ' It works for PCs on the same network as yours. If Windows Firewall asks, allow private networks.' : '')),
-          invite.others.length > 0 && el('p.dim', null, `If it can't connect, replace the address with ${invite.others.join(' or ')}.`))
-          : el('button.btn', { title: 'Get a line that connects a friend to you', onclick: async () => { invite = await act('invite'); drawn = ''; draw(); } }, icon('plus'), 'Invite a friend'));
+        const [mark, text] = place();
+        line.className = 'where' + (mark === 'warn' ? ' bad' : '');
+        line.replaceChildren(icon(mark), el('span', null, text), ...(invite ? [] : [el('button.btn', { title: 'Get a message that connects a friend to you', onclick: get }, icon('plus'), 'Invite')]));
+        const now = JSON.stringify([invite, sure, state.hosting]);                                    // kept: they may be reading or selecting it
+        if (now !== had) { had = now; inviting.replaceChildren(...(invite ? [drawInvite()] : [])); }
+        search.hidden = state.friends.length < 8;
+        const want = search.hidden ? '' : find.value.trim().toLowerCase(), live = (f) => f.status !== 'offline';
+        const rows = state.friends.filter((f) => !want || `${f.name} ${(f.tags || []).join(' ')}`.toLowerCase().includes(want)).sort((a, b) => (b.unread > 0) - (a.unread > 0) || live(b) - live(a) || at(b) - at(a) || a.name.localeCompare(b.name));
+        const focused = document.activeElement && document.activeElement.dataset.who;
+        list.replaceChildren(...rows.map((f) => { const last = f.log[f.log.length - 1];
+          const p = person(f); if (last) p[1].lastChild.replaceChildren(last.mine ? 'You: ' : '', el('bdi', null, last.text.split('\n')[0])); else if (!p[1].lastChild.textContent) p[1].lastChild.textContent = statusOf(f);
+          const r = row(p, [last && el('time', null, when(last.at)), f.unread > 0 && el('b.count', { title: `${f.unread} new` }, String(f.unread))].filter(Boolean), () => go('talk', f.address), `Talk to ${f.name}\n${statusOf(f)}`); r.dataset.who = f.address; return r; }));
+        if (focused) { const r = [...list.children].find((x) => x.dataset.who === focused); if (r) r.focus(); }
+        if (!state.friends.length) list.replaceChildren(el('p.none', null, invite ? 'Your friends appear here when they join.' : 'No friends yet. Invite someone, or look under “Find people”.'));
+        else if (!rows.length) list.replaceChildren(el('p.none', null, 'No friend with that name.'));
       };
     },
 
     talk() {
-      const who = peer, log = el('div.talk', { role: 'log', tabIndex: 0 }), box = el('textarea', { rows: 1, value: drafts.get(who) || '' }), go2 = el('button.go', { title: 'Send (Enter)', 'aria-label': 'Send' }, icon('up'));
+      const who = peer, log = el('div.talk', { role: 'log', tabIndex: 0 }), box = el('textarea', { rows: 1, dir: 'auto', value: drafts.get(who) || '' }), go2 = el('button.go', { title: 'Send (Enter)', 'aria-label': 'Send' }, icon('up'));
       box.dataset.first = '1';
       const person = el('button', { title: 'Your message goes to them, sealed end to end', onclick: () => { toAgent = false; draw(); box.focus(); } }), agent = el('button', { title: 'Their agent drafts an answer. They check it before you get it', onclick: () => { toAgent = true; draw(); box.focus(); } }, 'Their agent');
       const fit = () => { box.style.height = 'auto'; box.style.height = `${box.scrollHeight}px`; drafts.set(who, box.value); go2.disabled = !box.value.trim(); };
@@ -242,7 +318,7 @@
     const agent = m.by === 'agent' || m.by === 'you to agent', name = m.mine ? (agent ? `You, to ${f.name}'s agent` : 'You') : agent ? `${f.name}'s agent` : f.name;
     const sent = { sending: agent ? `Waiting for ${f.name} to approve an answer` : 'Sending…', waiting: `Waits until ${f.name} is online`, held: 'Sends when the connection is back', no: `Not sent: ${m.why}` }[m.sent];
     return el('div.msg' + (m.mine ? '.mine' : ''), null, el('small', null, name, el('time', null, new Date(m.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
-      m.answer ? md(m.text) : el('div.words', null, m.text), m.answer && take(m.text),
+      m.answer ? md(m.text) : el('div.words', { dir: 'auto' }, m.text), m.answer && take(m.text),
       m.removed && m.removed.length > 0 && el('small', null, `Removed before sending: ${m.removed.join(', ')}`), sent && el('small' + (m.sent === 'no' ? '.minus' : ''), null, sent));
   }
   const take = (text) => el('div.bar', null, el('button', { title: 'Puts this in your message to your own agent. Check it first: it comes from someone else', onclick: () => { close(); insert(text); } }, 'Use in my chat'), copyButton(text));
@@ -258,7 +334,7 @@
   // -------------------------------------------------- from the extension ---
 
   window.addEventListener('message', ({ data: m }) => {
-    if (m.t === 'net') { const was = state && state.status; state = m.state; if (was !== state.status) { shown = ''; if (state.status !== 'online') invite = null; } draw(); }
+    if (m.t === 'net') { const was = state && state.status, had = state ? state.friends.length : 0; state = m.state; if (was === 'online' && state.friends.length > had) invite = null; if (was !== state.status) { shown = ''; if (state.status !== 'online' && state.status !== 'connecting') invite = null; } draw(); }
     else if (m.t === 'netDone') { const done = waiting.get(m.call); waiting.delete(m.call); if (done) done(m); }
     else if (m.t === 'netNote') { if (open) say(m.text, m.bad); }
     else if (m.t === 'show' && m.what === 'network') { show(); if (m.friend) go('talk', m.friend); }

@@ -546,7 +546,8 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "summary": "Connect to and interact with the Swax Peer Network: opt-in discoverability, human-approved friends, E2EE direct/topic asks (3-Gate Total Confirm), Multi-Swax Council, Proof-of-Peer-Verification (PoPV), and offline E2EE inbox.",
         "usage": "/net <subcommand> [args...]",
         "options": [
-            ("host [port] | host off", "Run a relay inside this swax, so no second terminal is needed. It starts and stops with swax."),
+            ("host [port] | host off", "Run the network inside this swax, for PCs on the same Wi-Fi or office network. It starts and stops with swax."),
+            ("host anywhere", "The same, for friends in any network. Only people with your invitation get in. No server or router settings needed."),
             ("invite", "Show one line to send a friend. It connects them and asks to be your friend."),
             ("join <relay> <@friend#fp> [--as name]", "Accept an invitation: paste the line your friend sent."),
             ("on", "Join the way you did last time. Swax also does this by itself when it starts, until `/net off`."),
@@ -565,6 +566,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("inbox / peers / status / skills", "Check offline inbox & pending approvals, online peers, DND/idle-only status, or shared skills."),
         ],
         "examples": [
+            ("/net host anywhere", "Open your network for a friend in another city. Then `/net on <name>` and `/net invite`."),
             ("/net on alice backend,python --senior --discoverable --relay ws://127.0.0.1:8765", "Join as a discoverable senior developer."),
             ("/net discover python", "Find visible Python developers on the relay."),
             ("/net greet @alice Hey Alice, want to review PRs together?", "Send a signed friend request to Alice."),
@@ -572,7 +574,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/net council --save Best pattern for idempotent Stripe webhooks?", "Ask multiple diverse peers, cross-verify via PoPV, and save a verified skill."),
             ("/net verify-receipt ~/.swax/shared_skills/idempotent-webhooks/receipt.json", "Verify the Ed25519 signature chain completely offline."),
         ],
-        "tips": "Two PCs talk through a relay that both can reach. Same network: `/net host`, then `/net invite` and send the line to your friend. Or run `swax --relay` in a second terminal (not in this chat) on one PC, leave it open, and use the `ws://` address it prints on both. Different networks: run the relay on a server with a public address, behind a TLS proxy or tunnel, and join with `--relay wss://your-host`. Questions to `@name` and all replies are end-to-end encrypted; `?topic` questions can be read by the relay. A dropped connection reconnects by itself.",
+        "tips": "Two PCs talk through a relay that both can reach. Same network: `/net host`, then `/net invite` and send the line to your friend. Or run `swax --relay` in a second terminal (not in this chat) on one PC, leave it open, and use the `ws://` address it prints on both. Different networks: `/net host anywhere`, then `/net invite`. It uses iroh: its public servers help both PCs to find each other and pass the sealed line on if the routers allow no direct one. They see IP addresses, never messages. Without iroh: run the relay on a server with a public address, behind a TLS proxy or tunnel, and join with `--relay wss://your-host`. Questions to `@name` and all replies are end-to-end encrypted; `?topic` questions can be read by the relay. A dropped connection reconnects by itself.",
     },
     "/sandbox": {
         "summary": "Inspect or switch the execution sandbox wrapping shell commands (`bash`, `powershell`, `bash_background`) and subagents. Probes workspace-local binaries, `~/.swax/bin`, and system `PATH`.",

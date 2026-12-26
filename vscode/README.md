@@ -30,7 +30,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | Select code | it is sent along with your message |
 | `+` | add files (texts, code, CSV, JSON, Word `.docx`, Excel `.xlsx`, PowerPoint `.pptx`, PDF, SQLite databases), pictures, voice or video, or search everything. Pasting and dropping work too (hold `Shift` when you drop from the Explorer) |
 | `Enter` while swax works | the message waits its turn. **Steer** tells swax now, **Edit** puts it back in the box, **Delete** drops it |
-| Network icon | talk to friends' swax, ask their agents, or ask a group |
+| Network icon | talk to friends' swax, ask their agents, or ask a group. *Invite someone* gives you a message to send; your friend pastes it under *I have an invitation*. It works over the internet or only on your own network |
 | Screen icon or `/computer` | let swax use your apps, on or off |
 | Model name or `/list` | choose a model, with class and price |
 | Gauge icon or `/effort` | choose how hard the model thinks, for models that offer it |
@@ -113,7 +113,7 @@ The Mac and Linux parts are new. They have been tested against a simulated syste
 
 ## Privacy
 
-The extension itself sends nothing anywhere and has no telemetry. The Swax Network is off until you connect on its page; you approve every answer that leaves, and messages between friends are encrypted. It talks only to the swax program on your computer, which sends your messages and the code it reads to the model provider you chose. API keys stay in swax and never pass through the extension.
+The extension itself sends nothing anywhere and has no telemetry. The Swax Network is off until you connect on its page; you approve every answer that leaves, and messages between friends are encrypted. If you open your network for friends anywhere, public servers of iroh help both PCs to find each other: they see IP addresses, not messages. It talks only to the swax program on your computer, which sends your messages and the code it reads to the model provider you chose. API keys stay in swax and never pass through the extension.
 
 ### Hide personal data from the model
 

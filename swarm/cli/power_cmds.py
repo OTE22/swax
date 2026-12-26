@@ -151,6 +151,8 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
 
     # 3. Git repository
     rc, branch = _git(ws_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
+    if rc:                                                      # a new repository has no commit yet
+        rc, branch = _git(ws_root, "symbolic-ref", "--short", "HEAD", timeout=5)
     from swarm import updater as _updater
     missing = _updater.missing_packages()
     checks.append({

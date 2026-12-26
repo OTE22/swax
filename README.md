@@ -351,7 +351,7 @@ tests/                         25 offline test suites (198 tests)
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (`BinaryContent`). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
-- **Quick start with a friend on the same network:**
+- **Quick start with a friend** (in another network: `/net host anywhere` instead of `/net host`):
   ```text
   you:     /net host            run the relay inside your swax
            /net on omar         choose your name (once)
@@ -362,9 +362,10 @@ tests/                         25 offline test suites (198 tests)
   Swax remembers this in `~/.swax/net.json` and joins by itself next time (`/net off` stops that). Chat messages are end-to-end encrypted, wait up to 24 hours for a friend who is offline, go out by themselves after a short loss of connection if swax stays open, are never shown to your agent, and are not saved. In a chat, `@me <request>` lets your agent draft a message for you to check and send, and `@agent <question>` asks your friend's agent, whose answer your friend approves first. That agent sees no files unless your friend allows it for that one question (`/net draft --files`): then it can list, search and read the project, but not `.env`, keys, ignored files or anything outside the folder, and your friend sees which files it read.
 - **Connecting two PCs:** both join the same relay (`swax --relay`), a small server that passes messages along.
   - *Same network:* run `swax --relay` on one PC. It prints the address to use: `/net on alice --relay ws://192.168.1.5:8765`.
-  - *Different networks:* the relay needs an address both PCs can reach: a server with a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.
+  - *Different networks, no server:* `/net host anywhere` opens your network over [iroh](https://iroh.computer), and `/net invite` shows the line for your friend. The line holds a secret code: without it nobody gets in. Send it privately. The PCs connect directly if their routers allow it, otherwise a public iroh server passes the encrypted line on. Those servers see IP addresses and times, not messages. Available on Windows (x64), macOS (Apple silicon) and Linux (x64, ARM).
+  - *Different networks, your own server:* the relay needs an address both PCs can reach: a public IP, a tunnel, or a forwarded port. Put TLS in front and join with `--relay wss://your-host`.
   - Set `SWAX_RELAY` to make an address the default. A dropped connection reconnects by itself.
-  - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join.
+  - The relay can't read `@name` questions, replies or notes, but it can read `?topic` questions, handles and tags. It has no password: anyone who can reach it can join. With `/net host anywhere` it can be reached only from your PC and with the code of your invitation.
 - **Opt-in discoverability:** Private by default on CLI; opt in with `--discoverable` (`public`) or `--visibility friends-of-friends`.
 - **Human-controlled friends (`~/.swax/friends.json`):** Ed25519-signed `/net greet @handle` → desktop Friend Request popup → mutual TOFU key pinning, `/net block` / `unblock` / `unfriend`, `/net note @friend <text>`, local Web-of-Trust scoring, bilateral reciprocity, replay protection (`ReplayGuard`), and `~/.swax/net_audit.jsonl`.
 - **Borrowing tokens (`/borrow`):** when your tokens run out, ask a friend with `/borrow @alice 200k`. If they run `/borrow approve <id> [tokens]`, their swax runs your model requests on their account and counts the tokens. API keys are never shared, and your tools still run only on your PC.

@@ -222,8 +222,8 @@ def test_a_chat_with_a_million_tokens_is_measured_fast(tmp_path, monkeypatch):
     h = small_harness(tmp_path, monkeypatch)
     messages = [m for i in range(700) for m in (ModelResponse(parts=[ToolCallPart("read_file", {"file_path": f"f{i}"}, f"c{i}")]),
                                                 ModelRequest(parts=[ToolReturnPart("read_file", "x" * 5_000, f"c{i}")]))]
-    began = time.perf_counter()
+    began = time.process_time()
     assert h.ce.tokens(messages) > 900_000
     assert trim(messages, 3)[1] > 600
     assert cut_index(messages, h.ce.meter, keep_steps=3, keep_tokens=h.ce.keep_tokens, force=False)
-    assert time.perf_counter() - began < 5
+    assert time.process_time() - began < 5

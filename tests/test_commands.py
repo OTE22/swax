@@ -11,7 +11,7 @@ import pytest
 
 from swarm import workspace
 from swarm.security import commands
-from swarm.security.permissions import PermissionPolicy
+from swarm.security.permissions import PermissionPolicy, assess_tool
 from swarm.tools import search
 
 
@@ -113,7 +113,8 @@ def test_a_search_says_that_secret_files_match_but_not_what_is_in_them(tmp_path)
 def test_long_commands_are_read_quickly():
     import time
     t = time.process_time()
-    for text in ("a;" * 20000, "'" * 40001, "$(" * 20000, "curl " * 8000, "git -C . " * 5000, "x=1 " * 10000 + "y"):
+    for text in ("a;" * 20000, "'" * 40001, "$(" * 20000, "curl " * 8000, "git -C . " * 5000, "x=1 " * 10000 + "y",
+                 "curl a;" * 6000, "curl " + "|a" * 20000, "dd " * 13000):
         commands.destroys(text), list(commands.everything(text)), commands.names_secret(text), commands.allowed(text, ["a*"], lambda p: True)
     assert time.process_time() - t < 6
 
@@ -132,3 +133,18 @@ def test_a_deny_rule_does_not_care_about_capitals_on_any_system(tmp_path, monkey
     policy = PermissionPolicy(root=tmp_path, mode="yolo")
     policy.add_deny(rule)
     assert policy.evaluate(tool, args, tmp_path)[0] == "deny"
+
+
+@pytest.mark.parametrize("command, rule", [
+    ("uv run pytest -q", "bash:uv run*"), ("cd sub && uv run pytest -x -q 2>&1 | tail -20", "bash:uv run*"), ("cd sub && ls | wc -l", "bash:ls*"), ("cd sub", "bash:cd*"),
+    ("cd sub && uv run x && del a", "bash:cd sub && uv run x && del a"), ("cd /etc && uv run x", "bash:cd /etc && uv run x"), ("uv run x > out.txt", "bash:uv run x > out.txt")])
+def test_allow_for_this_chat_covers_the_command_it_was_asked_for(tmp_path, command, rule):
+    """Seen in a real job: `cd x && uv run pytest | tail` offered `cd*`, which covers nothing, so every test run asked again."""
+    assert assess_tool("bash", {"command": command}, tmp_path).suggested_rule == rule
+    assert command == "cd sub" or _verdict(tmp_path, command, rule) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "uv run x | tail .env", "uv run x | tail -20 ../x", "uv run x | tail -f a", "uv run x | head -5 a", "uv run x | tee y", "uv run x | wc a", "tail -5", "uv run x | xargs del", "cd .. && uv run x | tail -5"])
+def test_only_a_plain_tail_is_free(tmp_path, command):
+    assert _verdict(tmp_path, command, "bash:uv run*") == "ask"

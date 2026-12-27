@@ -25,18 +25,20 @@ AgentRun.enqueue / request_compaction / cancel are safe to call from there.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, RunContext
+from pydantic_ai import Agent, ModelRequestNode, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.exceptions import ModelRetry, OutputTokenLimitExceeded
 from pydantic_ai.framing import neutralize_tags, register_tag, render_history_as_data, second_model_prompt
 from pydantic_ai.messages import (
     CompactionPart,
@@ -46,6 +48,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     OperatorSource,
+    RetryFeedbackPart,
+    RetryInfo,
     RetryPromptPart,
     SystemPromptPart,
     ThinkingPart,
@@ -56,9 +60,16 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
+from pydantic_graph import End
+
 from swarm import machine, workspace
 from swarm.context import scratch, skills
+from swarm.context import own_data, own_files
+from swarm.context.edits import Edits
+from swarm.context.proof import Proof
+from swarm.context.review import Review
 from swarm.context.todos import Todo, TodoList
+from swarm.security.permissions import WRITE_TOOLS
 from swarm.tools import computer as _computer
 from swarm.tools.ask import FAILED, TOO_MANY, TOOL as ASK_USER, Circles
 
@@ -66,7 +77,7 @@ FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace"
 LOCAL_TOOLS = {
     "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
     "list_dir", "repo_map", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-    "grep", "glob", "search_meaning", "git_status", "git_diff", "git_log", "http_request", "web_search", "web_fetch", "run_tests",
+    "grep", "glob", "search_meaning", "git_status", "git_diff", "git_log", "http_request", "open_page", "web_search", "web_fetch", "run_tests",
     "read_skill", "search_skills", "write_todos", "send_message", "list_peers", "task",
     "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent", "swarm_run", "merge_agent",
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
@@ -259,6 +270,23 @@ class Meter:
         return int((chars(messages) + (self.fixed_chars if with_fixed else 0)) / self.chars_per_token)
 
 
+LONG_THOUGHT = 12_000                    # characters, about a minute
+
+
+def long_thoughts(messages: list[ModelMessage]) -> int:
+    """How many long thoughts there were since the last edit, question to the user, or message of the user."""
+    n = 0
+    for msg in reversed(messages):
+        if not isinstance(msg, ModelResponse):
+            if any(isinstance(p, UserPromptPart) for p in msg.parts):
+                break
+            continue
+        if any(isinstance(p, ToolCallPart) and p.tool_name in (*WRITE_TOOLS, ASK_USER) for p in msg.parts):
+            break
+        n += sum(len(p.content or "") for p in msg.parts if isinstance(p, ThinkingPart)) >= LONG_THOUGHT
+    return n
+
+
 @dataclass
 class Freshness:
     """Files the agent has seen, and what changed in the work tree without the agent.
@@ -291,6 +319,26 @@ class Freshness:
             self.copies.pop(str(full), None)
         else:
             self.copies[str(full)] = text
+
+    def folders(self, args: dict) -> list[str]:
+        """The known new folders around the files of a tool call that nobody has changed: what the tool makes there is no outside change."""
+        if not self.known:
+            return []
+        out = []
+        for key in ("file_path", "path", "src", "dst"):
+            if not isinstance(name := args.get(key), str) or not name:
+                continue
+            try:
+                full = workspace.current().path(name).resolve()
+            except (OSError, ValueError):
+                continue
+            out += [p for p in map(str, full.parents) if p in self.known and self.known[p] == _mtime(p)]
+        return out
+
+    def note_folders(self, folders: list[str]) -> None:
+        for path in folders:
+            if self.known is not None and path in self.known:
+                self.known[path] = _mtime(path)
 
     def note_new(self, path: str) -> None:
         """The agent saw part of this file (a grep match): track it, but never hide an older change."""
@@ -421,6 +469,9 @@ class Freshness:
                 now = _mtime(path)
                 if path in self.seen or now == self.known.get(path, "unset"):
                     continue
+                if path not in self.known and self._own_folder(path):
+                    self.known[path] = now                    # its own write_file has made it
+                    continue
                 candidates.append(path)
             for path in list(self.known):                         # dirty before, clean now (reverted)
                 if entries is not None and path not in entries and path not in self.seen:
@@ -438,6 +489,13 @@ class Freshness:
         if not lines:
             return ""
         return "[Changed outside the agent since the last step]\n" + "\n".join(lines)
+
+    def _own_folder(self, path: str) -> bool:
+        """Is every file in it one that the agent knows?"""
+        if not Path(path).is_dir():
+            return False
+        files = [p for p in itertools.islice(Path(path).rglob("*"), 200) if p.is_file()]
+        return bool(files) and all(str(p.resolve()) in self.seen for p in files)
 
     def _describe(self, path: str, code: str, budget: list[int]) -> str:
         import difflib
@@ -476,7 +534,8 @@ class Freshness:
             return f"{rel} (changed {when}): read it again before editing"
         if code == "??" and Path(path).is_dir():
             count = sum(1 for p in Path(path).rglob("*") if p.is_file())
-            return f"{rel}/: new folder, {count} file{'s' if count != 1 else ''}"
+            what = "something was added or removed in it, now" if path in (self.known or {}) else "new folder,"
+            return f"{rel}/: {what} {count} file{'s' if count != 1 else ''}"
         if code == "??":
             try:
                 count = len(Path(path).read_text(encoding="utf-8", errors="replace").splitlines())
@@ -532,6 +591,13 @@ def _step_name(call: Any, args: dict[str, Any]) -> str:
     return f"{call.tool_name.replace('_', ' ')} “{' '.join(said.split())[:160]}”" if said else call.tool_name.replace("_", " ")
 
 
+CUT_AT_MOST = 2             # answers in a row that were all thinking, before the turn ends
+ALL_THINKING = ("Your last answer reached the most you can write at once while you were still thinking, so nothing of it was done. "
+                "Don't plan everything again. Decide on the first small step now and do it with one tool call.")
+CUT_CALL = ("This call was not run: your answer reached the most you can write at once before the call was complete. "
+            "Do it in smaller parts: write the first part of the file, then add the rest with more calls.")
+
+
 @dataclass
 class ContextEngineering(AbstractCapability[Any]):
     """Owns everything that decides what the model sees. See the module docstring for the map."""
@@ -560,12 +626,22 @@ class ContextEngineering(AbstractCapability[Any]):
     inbox: Inbox = field(default_factory=Inbox)
     todos: TodoList = field(default_factory=TodoList)
     last_report: dict = field(default_factory=dict)
+    more_room: Callable[[], None] | None = None     # the next answer may be longer, if the model can
+    proof: Proof = field(default_factory=Proof)     # what was changed and not tried yet
+    own_data: own_data.OwnData = field(default_factory=own_data.OwnData)     # databases of the project, as they were before the turn
+    review: Review = field(default_factory=Review)          # somebody else reads the change
+    own_files: own_files.OwnFiles = field(default_factory=own_files.OwnFiles)       # papers and notes of the user, which must not get lost
+    can_use: frozenset[str] = frozenset()     # the built-in tools of this agent; none: it is never asked to try
+    _cut: tuple[int, int] = (0, 0)            # (step, how many in a row) of answers that were all thinking
     _explore_streak: int = 0
+    _long_thoughts: int = 0
+    _fitting: list[str] = field(default_factory=list)      # skills for what the user asked last
     _last_tokens: int = 0
     _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
+    _left_out: dict[str, str] = field(default_factory=dict)         # arguments a reading tool does not have
     circles: Circles | None = None            # only where a person can be asked
-    problems: Callable[[str, float], Awaitable[str]] | None = None   # what the editor finds wrong in a file just edited
+    edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def _serial_lock(self) -> asyncio.Lock:
@@ -608,6 +684,13 @@ class ContextEngineering(AbstractCapability[Any]):
             mem_block,
             "## Task & Todo Management (`write_todos`)\n"
             "- For any multi-step, multi-file, debugging, or feature task (3+ steps), call `write_todos` FIRST to lay out the complete plan before making edits. Skip it only for trivial 1-step answers.\n"
+            "- With several points to do, don't work out all of them in your head first: that takes minutes in which nothing gets done. After a first look, take one point, think about that one only, change the code, run its test, then take the next.\n"
+            "- Trying it for real is part of the plan: make it the last todo of every task that builds or changes something. Tests alone are not enough. "
+            "A web page: start the app with `bash_background` on a free port with test data, never the user's own data, and use it with `open_page`: press each new button, fill in each new form, "
+            "also with wrong values, look at it at width 390 too, and stop the server after that. A program: run it once the way its user would. "
+            "Repair what you find, and tell the user what you tried and what you could not try.\n"
+            "- When two things you were told contradict each other (a wish of the user and an old test, two rules), thinking longer does not solve it: ask the user at once if you can. "
+            "If you can't, follow the user's newest words. Never drop a wish silently: name it in your answer.\n"
             "- Always pass the FULL ordered list on every `write_todos` call (it replaces the entire list).\n"
             "- Keep EXACTLY ONE item `in_progress` at a time with a clear present-continuous `activeForm` (e.g. 'Fixing auth middleware') — the user sees it live in their status bar.\n"
             "- Mark each item `done` immediately once completed and verified, advancing the next item to `in_progress` in the same call; never batch updates at the end.\n"
@@ -680,8 +763,14 @@ class ContextEngineering(AbstractCapability[Any]):
                     f"subagent hint: {self._explore_streak} consecutive search/read steps — consider delegating "
                     "the rest of the search to task(description) so only findings enter this history."
                 )
+        if self._long_thoughts >= 2:
+            ask = f"ask the user now with {ASK_USER}, one short question" if self.circles is not None else "take what the user said last, and say so in your answer"
+            lines.append(f"you have thought for a long time {self._long_thoughts} times now without changing anything. Don't think it all through again. If two things you were told "
+                         f"contradict each other (the task and an old test, for example), {ask}. Otherwise do the next small step now: one edit, or one test that shows what is true.")
         if stale := self.freshness.stale():
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
+        if self._fitting:
+            lines.append("skills that may fit this task (read_skill first if one does): " + ", ".join(self._fitting))
         if self.todos:
             done = sum(1 for t in self.todos.items if t.status == "done")
             total = len(self.todos.items)
@@ -731,6 +820,9 @@ class ContextEngineering(AbstractCapability[Any]):
                 self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
         self._last_tokens = tokens
+        self._long_thoughts = long_thoughts(request_context.messages)
+        if self.include_todos and not self.sandboxed:
+            self._fitting = await asyncio.to_thread(skills.suggest, last_words_of_user(request_context.messages))
         ctx.enqueue(LiveContextPart(content=self.live_block(self.usage_line(tokens)),
                                     source=OperatorSource(), scope="request"))
         self._emit("usage", {"tokens": tokens, "budget": self.budget})
@@ -825,16 +917,21 @@ class ContextEngineering(AbstractCapability[Any]):
                 self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
-        if self.problems is not None and call.tool_name in ("write_file", "str_replace", "multi_edit") and isinstance(result, str) and not result.startswith(("[", *FAILED)):
-            file = workspace.current().path(str(args.get(FILE_TOOLS[call.tool_name], ""))).resolve()
-            try:
-                result += await self.problems(str(file), file.stat().st_mtime)
-            except OSError:
-                pass
+        if self.edits is not None and isinstance(result, str) and not result.startswith(("[", *FAILED)):
+            result = await self.edits.look(call.tool_name, args, result, workspace.current().root)
         if self.guardrails is not None:
             pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
             result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
+        if (left_out := self._left_out.pop(call.tool_call_id, "")) and isinstance(result, str):
+            result += f"\n[{left_out}]"
+        self.proof.saw(call.tool_name, args, result, workspace.current().root)
         out = self.process_tool_result(call.tool_name, args, result, call.tool_call_id)
+        if isinstance(out, str):
+            out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again()
+            if self.can_use and call.tool_name in own_files.LOOKS:
+                out += await asyncio.to_thread(self.own_files.changed, workspace.current().root, "\n".join(self.review.wishes))
+            if self.can_use and call.tool_name in own_data.LOOKS:
+                out += await asyncio.to_thread(self.own_data.changed, workspace.current().root)
         if self.hooks is not None:
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
             payload = {"tool": call.tool_name, "path": path_arg, "args": _plain_args(args)}
@@ -851,6 +948,13 @@ class ContextEngineering(AbstractCapability[Any]):
         if call.tool_name in PARALLEL_SAFE_TOOLS:
             return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
         async with self._serial_lock():
+            self.review.keep(call.tool_name, args, workspace.current().root)
+            if self.edits is not None:
+                self.edits.keep(call.tool_name, args, workspace.current().root)
+            if self.can_use and call.tool_name in own_files.STARTS:
+                await asyncio.to_thread(self.own_files.keep, workspace.current().root, Path(scratch.session_dir()))
+            if self.can_use and call.tool_name in own_data.STARTS:
+                await asyncio.to_thread(self.own_data.keep, workspace.current().root, Path(scratch.session_dir()))
             return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
 
     async def _out_of_circles(self, ctx, *, call, **how):
@@ -877,7 +981,69 @@ class ContextEngineering(AbstractCapability[Any]):
             return f"{result}\n{told}" if told else result
         return result
 
+    async def on_node_run_error(self, ctx, *, node, error):
+        """An answer that was used up by thinking: the model is told, and goes on."""
+        response = getattr(node, "model_response", None)
+        if not isinstance(error, OutputTokenLimitExceeded) or response is None:
+            raise error
+        step, times = self._cut
+        times = times + 1 if ctx.run_step == step + 1 else 1
+        if times > CUT_AT_MOST:
+            raise error
+        self._cut = (ctx.run_step, times)
+        self._longer("The model used its whole answer for thinking. It goes on.")
+        return ModelRequestNode(ModelRequest(parts=[RetryFeedbackPart(ALL_THINKING, retry=RetryInfo(cause="model_retry"))]))
+
+    async def after_node_run(self, ctx, *, node, result):
+        """The model wants to finish: once a turn it is asked to try what it changed and did not try."""
+        if not isinstance(result, End) or self.circles is not None and self.circles.stopped:
+            return result
+        tried = self.proof.asked
+        text = self.proof.question(self.can_use | {ASK_USER} if self.can_use and self.circles is not None else self.can_use)
+        say = "Not finished yet: swax now tries what it changed." if tried != self.proof.asked or self.proof.asked_wrong else "Not finished yet: swax now compares its work with what you asked for."
+        if not text and self.can_use and (text := self.proof.open_ends(self.todos.left())):
+            say = "Not finished yet: a test still fails, or a point of the plan is open."
+        if not text and self.can_use and (text := self.review.expectations(workspace.current().root)):
+            say = "Not finished yet: an older test was changed. swax looks whether you asked for that."
+        if not text and (change := await asyncio.to_thread(self.review.wanted, workspace.current().root)):
+            self._emit("went_on", {"text": "swax reads its change again with fresh eyes before it answers."})
+            if text := await self.review.look(change):
+                self.proof.reviewed()
+                say = "The second look found something. swax checks it."
+        if not text and self.can_use and (text := await asyncio.to_thread(self.own_files.question, workspace.current().root, "\n".join(self.review.wishes))):
+            say = "Not finished yet: files that may be yours are gone. swax looks whether that was meant to be."
+        if not text:
+            if not (self.can_use and (text := self.own_data.question(workspace.current().root))):
+                self.proof.finished = self.own_data.finished = self.own_files.finished = True
+                return result
+            say = "Not finished yet: a database of this project has changed. swax now looks whether that was meant to be."
+        self._emit("went_on", {"text": say})
+        return ModelRequestNode(ModelRequest(parts=[RetryFeedbackPart(text, retry=RetryInfo(cause="model_retry"))]))
+
+    async def before_tool_validate(self, ctx, *, call, tool_def, args):
+        last = ctx.messages[-1] if ctx.messages else None
+        if (isinstance(last, ModelResponse) and last.finish_reason == "length" and last.parts
+                and getattr(last.parts[-1], "tool_call_id", None) == call.tool_call_id and _cut_off(call.args)):
+            call.args = {"cut_off": True}       # half a JSON text is refused by some providers when it is sent back
+            self._longer(f"The model's answer was too long and ended inside a call of {call.tool_name}. It tries again in smaller parts.")
+            error = ModelRetry(CUT_CALL)
+            self._tool_failed(call, call.args, error)
+            raise error
+        if call.tool_name in PARALLEL_SAFE_TOOLS and (extra := _unknown_args(tool_def, args)):
+            # a tool that only looks: without the invented argument it does what was meant, a refusal costs a step
+            self._left_out[call.tool_call_id] = _takes(tool_def, extra) + " swax left that out."
+            given = args if isinstance(args, dict) else json.loads(args)
+            return {k: v for k, v in given.items() if k not in extra}
+        return args
+
+    def _longer(self, text: str) -> None:
+        if self.more_room is not None:
+            self.more_room()
+        self._emit("went_on", {"text": text})
+
     async def on_tool_validate_error(self, ctx, *, call, tool_def, args, error):
+        if extra := _unknown_args(tool_def, args):
+            error = ModelRetry(f"{_takes(tool_def, extra)} Nothing was run. Call it again with these arguments only.")
         self._tool_failed(call, args, error)
         if self.circles is not None:
             self.circles.failed(ctx.run_step)
@@ -908,6 +1074,9 @@ class ContextEngineering(AbstractCapability[Any]):
             if elsewhere:                       # before the user is asked about a command that can't work
                 self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
                 return f"Error: nothing was run. {elsewhere}"
+        if self.edits is not None and (known := self.edits.hold(call.tool_name, args)):
+            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+            return known
         reason = ""
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
@@ -935,8 +1104,12 @@ class ContextEngineering(AbstractCapability[Any]):
         if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
-        if call.tool_name not in ("bash", "powershell"):
-            return await run_tool(args)
+        if call.tool_name not in ("bash", "powershell", "run_tests"):
+            around = await asyncio.to_thread(self.freshness.folders, args) if call.tool_name in WRITE_TOOLS else []
+            try:
+                return await run_tool(args)
+            finally:
+                self.freshness.note_folders(around)
         before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
         try:
             return await run_tool(args)
@@ -949,6 +1122,11 @@ class ContextEngineering(AbstractCapability[Any]):
     def begin_turn(self) -> None:
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
         self._instructions = None
+        self._cut = (0, 0)
+        self.proof.new_turn()
+        self.review.new_turn()
+        self.own_data.new_turn()
+        self.own_files.new_turn()
         if self.circles is not None:
             self.circles.new_turn()
         with self.inbox.lock:
@@ -1004,10 +1182,12 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def steer(self, text: str) -> bool:
         """Change direction now: the tools not yet run are skipped, then the model reads this."""
+        self.review.asked(text, new=False)
         return self._enqueue("steer", text, STEER_NOTE + text, "asap")
 
     def btw(self, text: str) -> bool:
         """Extra information: nothing is skipped, the model reads it at the next request."""
+        self.review.asked(text, new=False)
         return self._enqueue("btw", text, BTW_NOTE + text, "asap")
 
     def followup(self, text: str) -> bool:
@@ -1244,6 +1424,44 @@ def read_skill(name: str) -> str:
 
 
 # ------------------------------------------------------- history helpers ---
+
+def _unknown_args(tool_def, args) -> list[str]:
+    """Arguments the model made up, for a tool that takes only its own."""
+    schema = getattr(tool_def, "parameters_json_schema", None) or {}
+    if schema.get("additionalProperties", True) is not False:
+        return []
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            return []
+    return [k for k in args if k not in schema.get("properties", {})] if isinstance(args, dict) else []
+
+
+def _takes(tool_def, extra: list[str]) -> str:
+    own = ", ".join(tool_def.parameters_json_schema.get("properties", {})) or "nothing"
+    return f"{tool_def.name} has no argument {', '.join(f'`{str(k)[:40]}`' for k in extra[:5])}. It takes: {own}."
+
+
+def _cut_off(args: Any) -> bool:
+    if isinstance(args, str) and args.strip():
+        try:
+            json.loads(args)
+        except ValueError:
+            return True
+        return False
+    return not args
+
+
+def last_words_of_user(messages) -> str:
+    """What the person typed last, or "" ."""
+    for m in reversed(messages):
+        for part in reversed(m.parts) if isinstance(m, ModelRequest) else ():
+            if type(part) is UserPromptPart:
+                c = part.content
+                return c if isinstance(c, str) else "\n".join(x for x in c if isinstance(x, str))
+    return ""
+
 
 def leading_system_parts(messages) -> list:
     if messages and isinstance(messages[0], ModelRequest):

@@ -4,6 +4,8 @@ from pathlib import Path
 
 os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
 os.environ["PYDANTIC_AI_NO_VERSION_CHECK"] = "1"
+os.environ["SWAX_REVIEW"] = "off"            # tests/test_review.py turns it on: elsewhere the scripted models have no answer for it
+os.environ["SWAX_LSP"] = "off"               # tests/test_lsp.py and test_edits.py turn it on: which servers there are differs from computer to computer
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest  # noqa: E402

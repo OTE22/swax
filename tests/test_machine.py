@@ -298,3 +298,13 @@ def test_image_names_and_the_tip(screen, monkeypatch, tmp_path):
     with workspace.use(Workspace(root=tmp_path, sandbox=box)):
         hint = local._container_hint(box, "git: not found\n[exit code 127]")
         assert "/sandbox image node:22" in hint and hint.endswith("\n[exit code 127]")
+
+
+def test_a_program_in_the_folder_is_not_called_missing(tmp_path):
+    from swarm import workspace
+    (tmp_path / "words.exe").write_bytes(b"x")
+    with workspace.use(workspace.Workspace(root=tmp_path)):
+        assert "./words.exe" in machine.wrong_shell_hint("bash", "bash: line 1: words.exe: command not found")
+        said = machine.wrong_shell_hint("cmd", "'words.exe' is not recognized as an internal or external command,")
+        assert "lies in this folder" in said and ".\\words.exe" in said or machine.os.name != "nt"
+        assert "is not installed" in machine.wrong_shell_hint("bash", "bash: line 1: worms: command not found")

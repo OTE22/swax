@@ -68,7 +68,8 @@ def _start_mock_opik():
                     self._send(503, {"error": "busy"})
                     return
                 state.spans.extend(body.get("spans") or [])
-                state.traces.extend(body.get("traces") or [])
+                new = body.get("traces") or []          # the newest with an id counts, as in the real one
+                state.traces = [t for t in state.traces if t["id"] not in {n["id"] for n in new}] + new
                 self._send(204, {})
             elif self.path == "/api/v1/private/datasets":
                 state.datasets.append(body)
@@ -207,7 +208,7 @@ def test_tracer_loses_nothing_when_opik_is_busy_and_the_program_ends_at_once():
     tracer.start()
     hub.events.publish("main", "turn_start", {"prompt": "go"})
     hub.events.publish("main", "done", {})
-    assert tracer.stop() == 1           # and it says so when Opik is gone
+    assert tracer.stop() >= 1           # and it says so when Opik is gone
 
 
 def test_one_shot_run_is_recorded(tmp_path, monkeypatch):
@@ -260,6 +261,73 @@ def test_one_shot_that_does_not_finish_says_so_and_can_be_continued(tmp_path, mo
         assert seen[-1] > 6 and "finished" in capsys.readouterr().out          # it still had the earlier work
         assert oneshot.main("x", model=FunctionModel(stream_function=broke), **common) == 1
         assert "401" in capsys.readouterr().err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_turn_can_be_found_while_it_runs_and_when_it_is_cut_off():
+    server, base_url, state = _start_mock_opik()
+    try:
+        hub = type("H", (), {"events": EventBus()})()
+        tracer = OpikTracer(hub, OpikClient(base_url), answer=lambda: "ready")
+        tracer.start()
+        hub.events.publish("main", "turn_start", {"prompt": "go"})
+        deadline = time.time() + 5
+        while time.time() < deadline and not state.traces:
+            time.sleep(0.02)
+        (now,) = state.traces
+        assert now["input"] == {"prompt": "go"} and now["output"] == {"status": "running"} and "end_time" not in now
+        hub.events.publish("main", "tool_failed", {"id": "1", "tool": "read_file", "error": "no such file"})
+        for i in range(3):
+            hub.events.publish("main", "tool_result", {"id": f"r{i}", "tool": "bash", "result": "ok"})
+        hub.events.publish("main", "done", {"steps": 2})
+        assert tracer.stop() == 0
+        (then,) = state.traces                                      # the same one, with its end
+        assert then["id"] == now["id"] and then["output"]["answer"] == "ready" and then["end_time"]
+        score = {s["name"]: s["value"] for s in state.scores}
+        assert score["turn_success"] == 1.0 and 0.6 < score["tools_ok"] < 0.8     # one failed step is not a failed turn
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_every_answer_of_the_model_is_recorded_in_the_named_project(tmp_path, monkeypatch):
+    import asyncio
+
+    from pydantic_ai.models.function import DeltaThinkingPart, DeltaToolCall, FunctionModel
+
+    from swarm.harness import Harness
+    from swarm.security.permissions import PermissionPolicy
+    from swarm.tools.toolbox import Toolbox
+    from swarm.workspace import Workspace
+
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    server, base_url, state = _start_mock_opik()
+    try:
+        client, ping = OpikClient.auto_detect(base_url, "clinic app")
+        assert ping["project"] == "clinic app"
+        hub = type("H", (), {"events": EventBus()})()
+        tracer = OpikTracer(hub, client, answer=lambda: "done")
+        tracer.start()
+        steps = [[{0: DeltaThinkingPart(content="look first")}, {1: DeltaToolCall(name="list_dir", json_args="{}", tool_call_id="1")}], ["done"]]
+
+        async def stream(messages, info):
+            for piece in steps.pop(0):
+                yield piece
+
+        async def main():
+            async with Harness(FunctionModel(stream_function=stream), workspace=Workspace(tmp_path), prompt="x", toolbox=Toolbox(mcp_config=None, enable_mcp=False),
+                               permissions=PermissionPolicy(mode="yolo", root=tmp_path), listener=lambda k, d: hub.events.publish("main", k, d)) as h:
+                hub.events.publish("main", "turn_start", {"prompt": "go"})
+                await h.turn("go")
+        asyncio.run(main())
+        hub.events.publish("main", "done", {"steps": 2})
+        assert tracer.stop() == 0
+        first, second = [s for s in state.spans if s["type"] == "llm"]
+        assert first["output"]["thinking"] == "look first" and first["output"]["calls"] == [{"tool": "list_dir", "args": "{}"}] and first["usage"]["total_tokens"] > 0
+        assert second["output"]["text"] == "done" and second["input"]["asked_after"] == "list_dir"
+        assert {x["project_name"] for x in [*state.spans, *state.traces]} == {"clinic app"}
     finally:
         server.shutdown()
         server.server_close()

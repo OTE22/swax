@@ -50,14 +50,23 @@ WITHHELD = frozenset({
     "task", "write_todos",
     "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
     "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list",
-    "http_request", "send_message", "list_peers",
+    "http_request", "open_page", "send_message", "list_peers",
     "spawn_agent", "message_agent", "wait_for_agents", "list_agents", "close_agent", "swarm_run", "merge_agent",
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 })
 
 
-def subagent_prompt(root, mode: Literal["explore", "verify"] = "explore") -> str:
-    if mode == "verify":
+Mode = Literal["explore", "verify", "review"]
+REVIEW_TURNS = 24
+
+
+def subagent_prompt(root, mode: Mode = "explore") -> str:
+    if mode == "review":
+        role = "You are a reviewer. You read a change somebody else made for a user, and find out whether it does what the user asked for."
+        how = ("- Read the changed functions whole, and who calls them, with read_file and grep.\n"
+               "- If you can run commands: run the tests once, and small commands for what you doubt. If you can't, work it out from the code.\n"
+               "- You never change a file of the project, its data or its settings.")
+    elif mode == "verify":
         role = (
             "You are a verification subagent. You were given a self-contained check/test task "
             "by a lead agent. Run the requested checks, inspect failures, and report concise findings."
@@ -91,9 +100,9 @@ def subagent_prompt(root, mode: Literal["explore", "verify"] = "explore") -> str
     )
 
 
-def build_subagent_toolbox(mode: Literal["explore", "verify"] = "explore") -> Toolbox:
+def build_subagent_toolbox(mode: Mode = "explore", commands: bool = True) -> Toolbox:
     """Build a structurally restricted Toolbox holding ONLY allowed read-only (or verify) tools."""
-    allowed = VERIFY_TOOL_NAMES if mode == "verify" else EXPLORE_TOOL_NAMES
+    allowed = EXPLORE_TOOL_NAMES if mode == "explore" or not commands else VERIFY_TOOL_NAMES
     assert not (allowed & WITHHELD), "Subagent allowed set must remain disjoint from WITHHELD"
     selected = [fn for fn in LOCAL_TOOLS if fn.__name__ in allowed]
     tb = Toolbox(local=False, mcp_config=None, enable_mcp=False)
@@ -114,6 +123,7 @@ class SubagentResult:
     partial: bool = False
     cancelled: bool = False
     timed_out: bool = False
+    error: str = ""                 # why it broke off
 
 
 def _cap_report(text: str) -> str:
@@ -127,7 +137,7 @@ async def run_subagent(
     parent: "Harness",
     description: str,
     *,
-    mode: Literal["explore", "verify"] = "explore",
+    mode: Mode = "explore",
     model: str | object | None = None,
     max_turns: int = MAX_TURNS,
     timeout: float = DEFAULT_TIMEOUT,
@@ -148,12 +158,19 @@ async def run_subagent(
 
     # Inherits parent's root & OS/Docker sandbox, with an isolated disposable scratch folder
     sub_ws = Workspace(root=parent.workspace.root, name=sub_id, sandbox=parent.workspace.sandbox)
-    tb = build_subagent_toolbox(mode)
+    # nobody asked for the review, so it must not ask the user for each of its commands: there it only reads
+    free = getattr(parent.ce.permissions, "mode", "yolo") == "yolo"
+    tb = build_subagent_toolbox(mode, commands=mode != "review" or free)
 
     limit: asyncio.Timeout | None = None
     loop, end = asyncio.get_running_loop(), 0.0
 
+    broke = ""
+
     def _on_child_event(kind: str, data: dict) -> None:
+        nonlocal broke
+        if kind == "error":
+            broke = f"{type(data.get('exc')).__name__}: {data.get('exc')}"[:300]
         if limit is not None and not limit.expired():
             try:                                        # it lives: the time starts again, up to the end
                 limit.reschedule(min(loop.time() + quiet, end))
@@ -183,7 +200,8 @@ async def run_subagent(
     if resolved_model is parent.model:
         child.model_name = parent.model_name            # with its provider, so it gets the same effort
     parent._emit("subagent_start", {
-        "id": sub_id, "mode": mode, "model": child.model_name, "description": description})
+        "id": sub_id, "mode": mode, "model": child.model_name,
+        "description": "Read the change with fresh eyes, and try it" if mode == "review" else description})
     parent._child_subagents.add(child)
 
     timed_out = False
@@ -228,6 +246,9 @@ async def run_subagent(
                       f"narrow the question and ask again.)\n\n{child.last_partial_text}")
         else:
             report = f"(stopped after {max_turns} turns with nothing to report.)"
+    elif broke:
+        partial = bool(child.last_partial_text)
+        report = f"(the subagent broke off: {broke})" + (f"\n\nWhat it had so far:\n\n{child.last_partial_text}" if partial else "")
     else:
         report = (output or child.last_partial_text or "(the subagent came back with nothing)").strip()
 
@@ -235,7 +256,7 @@ async def run_subagent(
     result = SubagentResult(
         sub_id=sub_id, mode=mode, model_name=child.model_name, report=report,
         steps=child.last_steps, seconds=seconds, usage=child.last_usage,
-        partial=partial, cancelled=cancelled, timed_out=timed_out,
+        partial=partial, cancelled=cancelled, timed_out=timed_out, error=broke,
     )
     parent._emit("subagent_done", {
         "id": sub_id, "mode": mode, "model": child.model_name,
@@ -243,6 +264,21 @@ async def run_subagent(
         "partial": partial, "cancelled": cancelled, "timed_out": timed_out,
     })
     return result
+
+
+def reviewer(parent: "Harness") -> Callable[[str], Any]:
+    """Who looks at a change before the turn ends (swarm/context/review.py). It never breaks the turn."""
+    async def read(question: str) -> str:
+        try:
+            result = await run_subagent(parent, question, mode="review", max_turns=REVIEW_TURNS)
+            broke = result.error or ("it took too long" if result.timed_out and "PROBLEMS" not in result.report else "")
+        except Exception as exc:
+            broke = type(exc).__name__
+        if broke:                               # no model, no memory, a broken tool: the work itself is done
+            parent._emit("went_on", {"text": f"The change could not be read again ({broke[:120]}). The answer comes without it."})
+            return ""
+        return "" if result.cancelled else result.report
+    return read
 
 
 def subagent_toolset(get_parent: Callable[[], "Harness"]) -> FunctionToolset:

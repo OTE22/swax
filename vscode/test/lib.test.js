@@ -128,3 +128,22 @@ test('an invitation is found in a whole message, and a cut-off one is noticed', 
   for (const cut of [20, 60, 90, far.length - 13]) assert.equal(L.invitation(far.slice(0, cut)).broken, true, String(cut));
   for (const none of ['', 'hello', '/net join', 'mail me at omar@example.com']) assert.equal(L.invitation(none), null, none);
 });
+
+test('where commands run is said plainly, and Docker is offered only when it is there', () => {
+  const v = { active: 'win-job', container: false, wants_docker: false, network: 'not blocked', allow_network: false, image: 'alpine', suggested: 'python:3.12', docker: { installed: true, ready: false } };
+  assert.match(L.sandboxSay(v), /on this computer.*can reach your files and the network/);
+  const items = L.sandboxItems(v);
+  assert.deepEqual(items.map((x) => x.change), [{ where: 'auto' }, { where: 'docker' }]);
+  assert.match(items[1].title, /python:3.12/); assert.match(items[1].note, /does not answer now/); assert.ok(items[0].current);
+  assert.equal(L.sandboxItems({ ...v, docker: { installed: false } }).length, 1);
+  assert.match(L.sandboxSay({ ...v, wants_docker: true }), /Docker does not answer.*runs nothing outside/);
+  const inside = { ...v, container: true, wants_docker: true, network: 'blocked', image: 'python:3.12' };
+  assert.match(L.sandboxSay(inside), /in the image python:3.12, without the network/);
+  assert.deepEqual(L.sandboxItems(inside)[2].change, { network: true });
+});
+
+test('the steps in a page can be read, and a password is not shown', () => {
+  assert.equal(L.pageSteps({ url: 'http://127.0.0.1:8000', steps: ['type "Username" = admin', 'type "Password" = secret=1', 'click "Log in"'], width: 390 }),
+    'http://127.0.0.1:8000\n1. type "Username" = admin\n2. type "Password" = ••••\n3. click "Log in"\nWindow: 390 px wide');
+  assert.equal(L.pageSteps({ url: 'index.html' }), 'index.html');
+});

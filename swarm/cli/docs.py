@@ -249,19 +249,39 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         ],
         "tips": "`/connect`, `/login`, `/setup` and `/auth` are `/provider connect`. A provider is only shown as connected after a real test. Keys set in `.env` are used as they are, and disconnecting never edits `.env`.",
     },
-    "/skills": {
-        "summary": "List project skills (always visible in the system prompt) or search across all global PC skills (`~/.swax/skills`, `~/.agent/skills`, `~/.skills`, `~/.agents/skills`).",
-        "usage": "/skills [keywords]",
+    "/lsp": {
+        "summary": "Show what lays out and checks each file swax writes, before anything is run: language servers (LSP), formatters and syntax checks of this computer. In VS Code the editor's own servers and formatters come first.",
+        "usage": "/lsp [all]  |  /lsp install <name>",
         "options": [
-            ("(no args)", "Show skills installed in this project's `.agent/skills` and `.skills`."),
-            ("<keywords>", "Keyword search across both project and global PC skills."),
+            ("(no args)", "The languages of this project, and every server this computer has."),
+            ("all", "All languages swax knows a server for."),
+            ("install <name>", "Download a server into `~/.swax/servers`. All your projects use it; nothing else on the computer changes."),
         ],
         "examples": [
-            ("/skills", "Show this repository's local skills."),
-            ("/skills pdf tables", "Search global + project skills matching PDF table extraction."),
-            ("/skills postgres migration", "Find database migration skills available on your PC."),
+            ("/lsp", "Which languages of this project are covered?"),
+            ("/lsp install typescript", "Get the server for JavaScript and TypeScript (needs Node.js)."),
+            ("/lsp install clangd", "Get the one for C and C++."),
         ],
-        "tips": "Project skills win over global skills on duplicate names. Set `INCLUDE_HOME_SKILLS=0` in `.env` to disable global skill scanning.",
+        "tips": "swax follows the style of the project: its .editorconfig, its formatter settings and its other files. It never starts a server that lies in the project. `SWAX_LSP=off` in `.env` turns all of it off.",
+    },
+    "/skills": {
+        "summary": "Show the skills of this project, your own and the ones that come with swax, search them all, copy one to change it, or turn one off. Type `/<name>` to start a skill yourself.",
+        "usage": "/skills [words]  |  /skills add <name> [--project]  |  /skills off|on <name>|shipped",
+        "options": [
+            ("(no args)", "Show all skills by where they are from."),
+            ("<words>", "Search every skill on this computer by name and description."),
+            ("add <name>", "Copy a skill to `~/.swax/skills`, where you can change it. All your projects use it."),
+            ("add <name> --project", "Copy it to `.agent/skills` of this project, to share it through git."),
+            ("off <name>", "swax no longer uses this skill, in any project. `on <name>` brings it back."),
+            ("off shipped", "Turn off all skills that come with swax."),
+        ],
+        "examples": [
+            ("/skills", "Show the skills."),
+            ("/skills postgres migration", "Find skills about database migrations."),
+            ("/skills add docker-patterns --project", "Put one into this project."),
+            ("/docker-patterns write a compose file", "Start a skill yourself, with a task."),
+        ],
+        "tips": "With the same name your own skill wins over the project's, and both win over one that comes with swax, as in Claude Code. swax also reads `.claude/skills` of a project and the skills installed for Claude Code and Codex. Set `INCLUDE_HOME_SKILLS=0` in `.env` to leave those installed ones out.",
     },
     "/tools": {
         "summary": "Display every tool available to the agent: all 23 built-in local tools, connected MCP servers & their discovered tools, and context skill tools.",
@@ -654,10 +674,10 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/opik": {
         "summary": "Connect `swax` to your local Comet Opik instance in Docker Desktop for live turn/tool tracing, Eval Harness experiment tracking, and pulling failing traces back into regression suites.",
-        "usage": "/opik [status | on [url] | off | sync-evals [suite] | pull-failures [out.json]]",
+        "usage": "/opik [status | on [url] [project] | off | sync-evals [suite] | pull-failures [out.json]]",
         "options": [
             ("status", "Ping local Docker Opik (`http://localhost:5173/api` or `http://localhost:8080`) and show tracing state."),
-            ("on [url]", "Enable zero-latency async live tracing of turns, tool spans, and `run_tests`/guardrail feedback scores."),
+            ("on [url] [project]", "Enable zero-latency async live tracing of turns, every answer of the model (time, tokens, thinking), tool spans, waits, and `run_tests`/guardrail feedback scores."),
             ("off", "Disable live Opik tracing."),
             ("sync-evals [suite]", "Run the Eval Harness suite and push the Dataset, Experiment, traces, and grader scores to Opik."),
             ("pull-failures [out.json]", "Fetch failing or low-scoring traces from Opik and export them to `evals/opik_regressions.json` so swax can reproduce and fix them."),
@@ -665,6 +685,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "examples": [
             ("/opik", "Check if your Docker Desktop Opik instance is reachable."),
             ("/opik on", "Start streaming live session traces & tool spans to Opik."),
+            ("/opik on clinic app", "The same, into the Opik project \"clinic app\"."),
             ("/opik sync-evals evals", "Push eval suite results and model scores into Opik Experiments."),
             ("/opik pull-failures", "Export failing Opik traces into `evals/opik_regressions.json` for regression testing."),
             ("swax --eval --offline --suite evals --opik", "Run CI evals and log the experiment directly to Opik."),

@@ -132,3 +132,35 @@ def test_workspace_normalizes_msys2_posix_paths_on_windows(tmp_path):
         rel_drive = tmp_path.as_posix().split(":/", 1)[1]
         assert ws.path(f"/{drv}/{rel_drive}/dag.py").resolve() == (tmp_path / "dag.py").resolve()
         assert ws.path(f"{drv}/{rel_drive}/dag.py").resolve() == (tmp_path / "dag.py").resolve()
+
+
+def test_a_refused_edit_says_what_is_different(tmp_path):
+    """Seen in a real job: the first line fitted, 11 lines further down a closing quote did not, and swax said "100%"."""
+    from swarm.tools.local import _nearest_match_hint
+
+    def body(n):
+        return f'def f{n}(a):\n    """Says\n    something.\n    """\n    x = {n}\n    return a\n'
+    code = "\n".join(["    rows = go(\n        1)\n", body(1), "    rows = go(\n        2)\n    more = 3\n    last = 4\n", body(2)])
+    told = _nearest_match_hint(code, body(2).replace('something.\n    """', 'something."""'))
+    assert "5 of 6" not in told and "4 of 5 lines fit" in told
+    assert "file: '    something.'" in told and "file: '    \"\"\"'" in told and "you:  '    something.\"\"\"'" in told
+    told = _nearest_match_hint(code, "    rows = go(\n        2)\n    more = 5\n    last = 4\n")         # not the first of the two places
+    assert "file: '    more = 3'" in told and "you:  '    more = 5'" in told and "3 of 4" in told
+    told = _nearest_match_hint(code, body(2).replace("    x = 2\n", ""))
+    assert "you:  (left out)" in told and "file: '    x = 2'" in told
+    assert "Closest match" in _nearest_match_hint(code, "def f1(a):\n    quite\n    another\n    thing\n")
+    assert _nearest_match_hint(code, "\n\n") == "" and _nearest_match_hint("", "x\ny") == ""
+
+
+def test_failed_tests_behind_a_tail_point_to_run_tests(tmp_path, monkeypatch):
+    """Seen in a real job: `pytest | tail -20` cut off the reasons, and the model ran the same tests five times."""
+    from swarm.tools import local
+
+    monkeypatch.setattr(local, "_run_and_wait", lambda *a, **k: said[0])
+    monkeypatch.setattr(local, "_with_pytest_room", lambda env: (env, ""))
+    said = ["FAILED a.py::x\n6 failed, 10 passed in 3s"]
+    run = lambda command: local._run_foreground(command, shell=True, timeout=5, label=command)      # noqa: E731
+    assert "run_tests(failed_only=True)" in run("cd a && uv run pytest -q 2>&1 | tail -20")
+    assert run("uv run pytest -q") == said[0] == run("cat log.txt | tail -5")
+    said[0] = "16 passed in 3s"
+    assert run("uv run pytest -q | tail -20") == said[0]

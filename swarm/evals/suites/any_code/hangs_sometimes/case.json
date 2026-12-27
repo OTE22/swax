@@ -1,0 +1,19 @@
+{
+  "category": "concurrency",
+  "prompt": "Our payment program just stops now and then, no error, it only hangs until somebody restarts it. It happens when there is much to do. bank.py is the part that all threads use. Find it and repair it.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_bank.py"
+      ]
+    }
+  ]
+}

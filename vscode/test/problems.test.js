@@ -58,3 +58,27 @@ test('the tab stays when the person looks at it, Python waits for nobody, and a 
   for (let i = 0; i < 3; i++) await p.of(file, Date.now(), folder);
   t = Date.now(); await p.of(file, t, folder); assert.ok(Date.now() - t < 100); assert.equal(state.opened, 3);
 });
+
+test('the file is laid out by the formatter of VS Code', async () => {
+  const doc = (text) => ({ uri: uriOf(file), languageId: 'javascript', isDirty: false, lineCount: text.split('\n').length, getText: () => text, lineAt: (n) => ({ text: text.split('\n')[n].replace('\r', '') }),
+    offsetAt: (p) => text.split('\n').slice(0, p.line).reduce((n, x) => n + x.length + 1, 0) + p.character });
+  const open = vscode.workspace.openTextDocument, run = vscode.commands.executeCommand, asked = [];
+  vscode.Range = class { constructor(a, b, c, e) { Object.assign(this, { start: { line: a, character: b }, end: { line: c, character: e } }); } };
+  vscode.workspace.openTextDocument = async (what) => doc(what.content ?? fs.readFileSync(file, 'utf8'));
+  let edits = [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, newText: '  ' }];
+  vscode.commands.executeCommand = async (name, uri, a) => { asked.push([name, a]); return edits; };
+  try {
+    const p = make([]); fs.writeFileSync(file, 'if (a) {\r\nb()\r\n}\r\n');
+    assert.equal(await p.tidy(file, 'if (a) {\nb()\n}\n', null, { tabSize: 2, insertSpaces: true }, folder), 'if (a) {\n  b()\n}\n');
+    assert.deepEqual(asked[0], ['vscode.executeFormatDocumentProvider', { tabSize: 2, insertSpaces: true }]);
+    assert.equal(await p.tidy(file, 'if (a) {\nb()\n}\n', [[1, 1]], { tabSize: 2 }, folder), 'if (a) {\n  b()\n}\n');
+    assert.deepEqual([asked[1][0], asked[1][1].start, asked[1][1].end], ['vscode.executeFormatRangeProvider', { line: 1, character: 0 }, { line: 1, character: 3 }]);
+    assert.equal(await p.tidy(file, 'x\nb()\n', null, {}, folder), 'x\n  b()\n', 'another text than the one in the file');
+    edits = undefined; assert.equal(await p.tidy(file, 'if (a) {\nb()\n}\n', null, {}, folder), 'if (a) {\nb()\n}\n', 'there is a formatter, and nothing to change');
+    const q = make([]); fs.writeFileSync(file, 'x\n');
+    assert.equal(await q.tidy(file, 'x\n', null, {}, folder), null, 'no formatter for it');
+    const late = make([]); fs.writeFileSync(file, 'x\nb()\n'); setTimeout(() => { edits = [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, newText: '  ' }]; }, 100);
+    assert.equal(await late.tidy(file, 'x\nb()\n', null, {}, folder), 'x\n  b()\n', 'one that is still starting is waited for');
+    assert.equal(await p.tidy(path.join(folder, '..', 'b.js'), 'x', null, {}, folder), null, 'outside of the folder');
+  } finally { vscode.workspace.openTextDocument = open; vscode.commands.executeCommand = run; }
+});

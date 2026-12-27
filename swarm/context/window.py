@@ -71,14 +71,14 @@ async def view(h: Harness) -> dict[str, Any]:
 
     said = ce.breakdown(h.history)
     messages = [{"title": title, "tokens": said[key]} for key, title in _MESSAGES.items() if said[key]]
-    project = skills.catalog().project if skill_chars else []
+    listed_skills = skills.listed_lines() if skill_chars else []
     servers = [c for c in h.toolbox.mcp.clients.values() if c.connected]
     parts = [
         {"id": "messages", "title": "Messages", "tokens": sum(m["tokens"] for m in messages), "items": messages},
         {"id": "tools", "title": "System tools", "tokens": tokens(sum(size for name, size in tools.items() if name not in mcp)),
          "items": items([(name, size, "") for name, size in tools.items() if name not in mcp])},
         {"id": "skills", "title": "Skills", "tokens": tokens(skill_chars), "note": "" if skill_chars else "None listed",
-         "items": items([(name, len(f"- {name}: {skills.catalog().skills[name].get('description', '')}"), "") for name in project])},
+         "items": items([(name, len(line), "") for name, line in listed_skills])},
         {"id": "mcp", "title": "MCP tools", "tokens": tokens(sum(tools[name] for name in mcp)),
          "note": "" if mcp else "The connected servers have none" if servers else "No server connected",
          "items": items([(name.removeprefix(server + "_"), tools[name], server) for name, server in mcp.items()])},

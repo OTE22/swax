@@ -268,12 +268,12 @@ def test_http_request_against_local_server():
 
 # ------------------------------------------- 6. Toolbox registration ---
 
-def test_all_26_local_tools_are_registered_in_toolbox():
+def test_all_27_local_tools_are_registered_in_toolbox():
     expected = {
         "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
         "list_dir", "repo_map", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-        "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "web_search", "web_fetch", "run_tests",
+        "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "open_page", "web_search", "web_fetch", "run_tests",
     }
     tb = Toolbox(mcp_config=None)
     actual = set(tb.sources["local"].tool_names)
-    assert actual == expected and len(LOCAL_TOOLS) == 26
+    assert actual == expected and len(LOCAL_TOOLS) == 27

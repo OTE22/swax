@@ -43,6 +43,32 @@ def test_foreground_bash_timeout_promotes_to_background_and_completes(tmp_path):
         _local.kill_all_background(ws)
 
 
+def test_slow_tests_are_waited_for_and_nobody_is_asked(tmp_path, monkeypatch):
+    """Seen in the clinic app: slow tests, four quick looks in a row, and the user was asked "I seem to be stuck, what should I do?"."""
+    import asyncio
+
+    from swarm.security.guardrails import GuardrailEngine
+    from swarm.tools import toolbox
+
+    ws = workspace.Workspace(root=tmp_path, name="bg-wait")
+    monkeypatch.setattr(_local, "QUIET_WAIT", 0.6)
+    look = lambda tid, **kw: asyncio.run(toolbox.bash_status(tid, **kw))      # noqa: E731
+    with workspace.use(ws):
+        _local.bash_background(f'"{sys.executable}" -u -c "import time; time.sleep(3); print(77)"', "tests")
+        tid = next(iter(ws.bg_tasks))
+        began = time.monotonic()
+        assert "running" in look(tid) and time.monotonic() - began < 0.5            # the first look is quick
+        assert "running" in look(tid) and time.monotonic() - began >= 0.6           # nothing new: it waits by itself
+        out = look(tid, wait=60)
+        assert "exited (code 0)" in out and "77" in out and time.monotonic() - began < 30
+        assert "77" in _local.bash_kill(tid)                                        # it had ended before: its result is shown
+        assert "Error" in look("nothing", wait=60)
+        assert _local._whose_code("uv run pytest 2>&1 | tail -5") and not _local._whose_code("uv run pytest") and not _local._whose_code("a | b && c")
+        _local.kill_all_background(ws)
+    guard = GuardrailEngine(root=tmp_path)
+    assert all(guard.check_pre_tool("bash_status", {"task_id": "bg-1"}).allowed for _ in range(7))
+
+
 def test_session_policy_approved_always_ask_deny_and_reset(tmp_path):
     pm = PermissionPolicy(mode="default", root=tmp_path)
 

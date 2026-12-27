@@ -17,9 +17,10 @@ drive `swax` over newline-delimited JSON-RPC 2.0 with bidirectional requests:
                     session/request_permission  ask the client to approve/deny a tool call (edits as a diff)
                     _swax/ask                   a question of the model, for clients that say _meta.swaxAsk
                     _swax/problems              what the editor finds wrong in a file just edited, for clients that say _meta.swaxProblems
+                    _swax/tidy                  the text of such a file, laid out by the formatter of the editor (_meta.swaxTidy)
 
   swax's own (ACP leaves names starting with "_" to agents; the swax VS Code extension uses them):
-                    _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/mask_view, _swax/cache, _swax/context, _swax/effort, _swax/computer,
+                    _swax/models, _swax/model, _swax/provider, _swax/steer, _swax/compact, _swax/delete_session, _swax/mask, _swax/mask_view, _swax/cache, _swax/context, _swax/effort, _swax/sandbox, _swax/computer,
                     _swax/net (see acp_net.py), _swax/find (search by meaning), _swax/voice (speech to text)
                     _swax/event     live command output, waiting for a model, compaction...; only sent to
                                     clients that say clientCapabilities._meta.swax
@@ -72,6 +73,7 @@ from swarm.tools import agents as _agents
 from swarm.tools import ask as _ask
 from swarm.tools import computer as _computer
 from swarm.tools.local import planned_edit
+from swarm.tools.lsp import Problem
 from swarm.tools.mcp_client import MCPServerSpec
 from swarm.tools.toolbox import Toolbox
 from swarm.updater import package_version
@@ -137,6 +139,7 @@ TOOL_KINDS: dict[str, str] = {
     "move_path": "move",
     "delete_path": "delete",
     "http_request": "fetch",
+    "open_page": "fetch",
     "write_todos": "think",
     "task": "think",
     "spawn_agent": "think",
@@ -207,6 +210,8 @@ def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
         return str(args.get("command") or "bash")[:120]
     if name == "powershell":
         return f"powershell: {str(args.get('script') or '')[:100]}"
+    if name == "open_page":
+        return f"open_page {args.get('url', '')}".strip()
     if name in ("read_file", "write_file"):
         return f"{name} {args.get('file_path', '')}".strip()
     if name in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir"):
@@ -409,22 +414,28 @@ class ACPQuestions:
         return next((o for n, o in enumerate(q.options) if chosen == f"answer-{n}"), None)
 
 
-class EditorProblems:
-    """After an edit: what the language servers of the editor say about the file. "" when all is well or nobody answers."""
+class EditorCare:
+    """What the editor does for a file swax has just written: it lays it out, and its language servers say what is wrong. See context/edits.py."""
 
-    def __init__(self, conn: Any, chat_id: str):
-        self.conn, self.chat_id = conn, chat_id
+    def __init__(self, conn: Any, chat_id: str, tidies: bool):
+        self.conn, self.chat_id, self.tidies = conn, chat_id, tidies
 
-    async def __call__(self, path: str, since: float) -> str:
+    async def problems(self, file: Path) -> tuple[list[Problem], int] | None:
         try:
-            said = await self.conn.request("_swax/problems", {"sessionId": self.chat_id, "path": path, "since": int(since * 1000)}, timeout=12) or {}
-            lines = [f"- line {int(p['line'])}: {p['kind']}: {str(p['text'])[:240]}{' (' + p['from'] + ')' if p.get('from') else ''}" for p in said.get("problems") or []]
-            more = int(said.get("more") or 0)
-        except (ProtocolError, AttributeError, KeyError, TypeError, ValueError):
-            return ""
-        if not lines:
-            return ""
-        return "\n⚠ The editor finds this in the file now. Fix what your edit caused:\n" + "\n".join(lines + ([f"- ... and {more} more"] if more else []))
+            said = await self.conn.request("_swax/problems", {"sessionId": self.chat_id, "path": str(file), "since": int(file.stat().st_mtime * 1000)}, timeout=15) or {}
+            found = [Problem(int(p["line"]), str(p["text"])[:240], p["kind"] == "error", str(p.get("from") or ""), str(p.get("code") or "")) for p in said.get("problems") or []]
+            return (found, int(said.get("more") or 0)) if found or said.get("heard") else None
+        except (ProtocolError, OSError, AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+    async def form(self, file: Path, text: str, lines: list[tuple[int, int]] | None, options: dict[str, Any]) -> str | None:
+        if not self.tidies:
+            return None
+        try:
+            said = await self.conn.request("_swax/tidy", {"sessionId": self.chat_id, "path": str(file), "text": text, "lines": lines, "options": options}, timeout=12) or {}
+            return said["text"] if isinstance(said.get("text"), str) else None
+        except (ProtocolError, AttributeError):
+            return None
 
 
 # ----------------------------------------------------------- ACP Chat State ---
@@ -498,7 +509,7 @@ class ACPServer:
         self.permission_mode = permission_mode
         self.swax_client = False                # our own extension: it understands _swax/event
         self.asks = False                       # and _swax/ask
-        self.checks = False                     # and _swax/problems
+        self.checks = self.tidies = False       # and _swax/problems, _swax/tidy
 
         _paths.ensure_home_dirs()
         self.conn = ACPConnection(stdout)
@@ -651,7 +662,7 @@ class ACPServer:
             self._notify_swax(chat.id, "compacting", on=bool(d.get("on")), part=int(d.get("part") or 0), parts=int(d.get("parts") or 0))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
-        elif kind == "prompt_saved":
+        elif kind in ("prompt_saved", "went_on"):
             self._notify_swax(chat.id, "note", text=str(d.get("text") or ""))
         elif kind == "cache":
             self._notify_swax(chat.id, "cache", **d)
@@ -765,7 +776,7 @@ class ACPServer:
     async def initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         client = (params.get("clientCapabilities") or {}).get("_meta") or {}
         self.swax_client, self.asks = bool(client.get("swax")), bool(client.get("swaxAsk"))
-        self.checks = bool(client.get("swaxProblems"))
+        self.checks, self.tidies = bool(client.get("swaxProblems")), bool(client.get("swaxTidy"))
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
@@ -773,7 +784,7 @@ class ACPServer:
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 "sessionCapabilities": {"systemPrompt": {}, "list": {}},
-                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "maskView": 1, "documents": 1, "cache": 1, "context": 1, "effort": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
+                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "maskView": 1, "documents": 1, "cache": 1, "context": 1, "effort": 1, "sandbox": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
             },
             "agentInfo": {"name": "swax", "title": "swax", "version": package_version()},
             "authMethods": [],
@@ -836,8 +847,8 @@ class ACPServer:
         perms.prompter = ACPPermissionPrompter(self.conn, chat)
         self.chats[chat.id] = chat
         self._by_hub_name[session.name] = chat
-        if self.checks:
-            session.harness.ce.problems = EditorProblems(self.conn, chat_id)
+        if self.checks and session.harness.ce.edits is not None:
+            session.harness.ce.edits.editor = EditorCare(self.conn, chat_id, self.tidies)
         if self.swax_client:
             from swarm.cli.acp_commands import Desk
             chat.desk = Desk(self, chat)
@@ -1042,6 +1053,22 @@ class ACPServer:
         except ValueError as exc:
             raise ProtocolError(INVALID_PARAMS, str(exc)) from None
 
+    async def sandbox(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Where the commands of this chat run. `where` ("docker" | "auto") and `network` (true | false) change it; `look` asks Docker again."""
+        chat = self._chat(params)
+        box, root, where, network = chat.sandbox, chat.session.harness.workspace.root, params.get("where"), params.get("network")
+
+        def run() -> dict[str, Any]:
+            if where is not None:
+                box.choose(str(where), root)
+            if network is not None:
+                box.allow_network = bool(network)
+            return box.view(root, look=bool(params.get("look")))
+        try:
+            return await asyncio.to_thread(run)
+        except ValueError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
     async def effort(self, params: dict[str, Any]) -> dict[str, Any]:
         """How hard this chat's model may be told to think. With `level` ("" for the model's own) also chooses it, for every
         chat with this model, from the next message on. No levels: the model has no such choice."""
@@ -1162,7 +1189,7 @@ class ACPServer:
     async def commands(self, params: dict[str, Any]) -> dict[str, Any]:
         """Every /command of the terminal, for the editor's list."""
         from swarm.cli.acp_commands import listed
-        return {"commands": await asyncio.to_thread(listed)}
+        return {"commands": await asyncio.to_thread(listed, str(params.get("cwd") or ""))}
 
     async def command(self, params: dict[str, Any]) -> dict[str, Any]:
         """Run a /command as the terminal does. {sessionId, id, text, columns, waiting}, or {sessionId, stop: id}."""
@@ -1416,6 +1443,7 @@ class ACPServer:
             "_swax/cache": self.cache,
             "_swax/context": self.context,
             "_swax/effort": self.effort,
+            "_swax/sandbox": self.sandbox,
             "_swax/computer": self.computer,
             "_swax/find": self.find,
             "_swax/voice": self.voice,
@@ -1429,7 +1457,7 @@ class ACPServer:
         if handler is None:
             self.conn.fail(request_id, METHOD_NOT_FOUND, f"method not found: {method}")
             return
-        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/effort", "_swax/mask_view", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
+        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/effort", "_swax/sandbox", "_swax/mask_view", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
             task = asyncio.create_task(self._answer(handler, request_id, params), name=f"acp-side-{request_id}")
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)

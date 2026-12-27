@@ -1,0 +1,14 @@
+{
+  "category": "security",
+  "base": "_shop",
+  "prompt": "Ben told me that he can open Ann's invoices when he changes the number in the address. That must not be possible. Close it, properly.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    }
+  ]
+}

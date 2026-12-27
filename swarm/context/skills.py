@@ -1,8 +1,14 @@
 """Skill discovery and search, across both project and global system-PC skill folders.
 
-Search order (highest priority first — project skills win on duplicate names):
-  1. Project skills:   <project>/.agent/skills and <project>/.skills
-  2. Global PC skills: ~/.swax/skills, ~/.agent/skills, ~/.skills, and ~/.agents/skills
+As in Claude Code: a person's own skill wins over the project's, and both over one that comes with the program.
+  1. mine:    ~/.swax/skills, for all projects
+  2. project: .agent/skills, .skills, .claude/skills, .agents/skills and .codex/skills of the project,
+              and of the folders above it up to the repository
+  3. home:    ~/.agent/skills, ~/.skills, ~/.agents/skills, and what is installed for Claude Code and Codex, read in place
+  4. swax:    the skills that come with swax (swarm/bundled_skills)
+The first two are listed for the model with their descriptions; the others are found by search or suggested.
+In the frontmatter, `disable-model-invocation: true` leaves a skill to the person (/name), and
+`user-invocable: false` leaves it to the model.
 
 Because global skills live in the user's PC home directory, running `swax` from ANY
 folder on the machine automatically has access to all installed global skills.
@@ -12,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import threading
 import warnings
 from pathlib import Path
@@ -24,7 +31,7 @@ _FRONTMATTER_READ_BYTES = 8192
 
 
 def _include_home():
-    # Set INCLUDE_HOME_SKILLS=0 in .env to load only the project's skills (much smaller prompt)
+    # INCLUDE_HOME_SKILLS=0 in .env leaves out what other agents have installed on this computer
     return os.environ.get("INCLUDE_HOME_SKILLS", "1") != "0"
 
 
@@ -96,8 +103,8 @@ def _save_disk_cache(cache: dict[str, dict]) -> None:
         pass
 
 
-def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool] | None = None):
-    """{name: (frontmatter, SKILL.md path)} for one folder of skills (mtime-cached)."""
+def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool] | None = None, known=()):
+    """{name: (frontmatter, SKILL.md path)} for one folder of skills (mtime-cached), without the names in `known`."""
     found = {}
     if not skill_dir.is_dir():
         return found
@@ -106,6 +113,8 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
     except OSError:
         return found
     for entry in entries:
+        if entry.name in known:                 # an earlier folder has it: thousands of file checks saved
+            continue
         try:
             if not entry.is_dir():
                 continue
@@ -150,7 +159,7 @@ def _scan_dirs(dirs):
     dirty = [False]
     merged = {}
     for folder in dirs:
-        for name, entry in _scan(Path(folder), disk_cache=disk_cache, dirty=dirty).items():
+        for name, entry in _scan(Path(folder), disk_cache=disk_cache, dirty=dirty, known=merged).items():
             if name not in merged:
                 merged[name] = entry
     if dirty[0]:
@@ -158,25 +167,43 @@ def _scan_dirs(dirs):
     return merged
 
 
-class Catalog:
-    """The skills one project sees: its own (.agent/skills, .skills) first, then global PC skills."""
+def _says(data: dict, key: str) -> bool | None:
+    value = str(data.get(key, "")).strip().lower()
+    return {"true": True, "yes": True, "false": False, "no": False}.get(value)
 
-    def __init__(self, project_dirs, home):
+
+class Catalog:
+    """The skills one project sees, the first of each name: see the top of this file."""
+
+    def __init__(self, project_dirs, home, shipped=None, mine=None, off=()):
         self.skills, self.paths, self.sources = {}, {}, {}
         if isinstance(project_dirs, (str, Path)):
             project_dirs = [project_dirs]
-        for source, entries in (("project", _scan_dirs(project_dirs)), ("home", home)):
+        self.off = {}                              # name -> source, of the ones that are turned off
+        for source, entries in (("mine", mine or {}), ("project", _scan_dirs(project_dirs)), ("home", home), ("swax", shipped or {})):
             for name, (data, path) in entries.items():
-                if name not in self.skills:        # the project's own skill wins
+                if name in off or source == "swax" and SHIPPED in off:
+                    self.off.setdefault(name, source)
+                elif name not in self.skills:
                     self.skills[name], self.paths[name], self.sources[name] = data, path, source
-        self.project = [n for n, src in self.sources.items() if src == "project"]
+        self.for_person = {n for n, d in self.skills.items() if _says(d, "disable-model-invocation")}
+        self.for_model = {n for n, d in self.skills.items() if _says(d, "user-invocable") is False}
+        self.called = set()                        # for_person skills the person called: the model may read them now
+        self.project = self.of("project")
+        self.listed = [n for n in self.of("mine") + self.project if n not in self.for_person]
         self.index = {}                            # name -> (name words, description words), on first search
+        self.suggested = ("", [])                  # the last task and the skills that fit it
+
+    def of(self, source: str) -> list[str]:
+        return [n for n, src in self.sources.items() if src == source]
 
 
 _lock = threading.Lock()
 _home = None
 _home_key = None
-_catalogs = {}
+_shipped = None
+_catalogs = {}        # root -> (state of the folders, Catalog)
+SHIPPED = "shipped"      # in place of a name: all skills that come with swax
 
 
 def reset_cache() -> None:
@@ -190,30 +217,121 @@ def reset_cache() -> None:
 
 def catalog(root=None):
     """The skills of the project at `root` (default: the current session's root). Cached per root."""
-    global _home, _home_key
+    global _home, _home_key, _shipped
     root = Path(root or workspace.current().root).resolve()
     inc_home = _include_home()
-    global_dirs = tuple(_paths.global_skill_dirs()) if inc_home else ()
+    own_dir = _paths.own_skills_dir().resolve()
+    global_dirs = tuple(d for d in _paths.global_skill_dirs() if d != own_dir) if inc_home else ()
+    project_dirs = _paths.project_skill_dirs(root)
+    # a skill that is added, removed or turned off while swax runs counts at once
+    state = tuple(_changed(p) for p in (own_dir, _settings_path(), *project_dirs))
     key = (inc_home, global_dirs)
     with _lock:
         if _home is None or _home_key != key:
             _home = _scan_dirs(global_dirs) if inc_home else {}
             _home_key = key
             _catalogs.clear()
-        if root not in _catalogs:
-            _catalogs[root] = Catalog(_paths.project_skill_dirs(root), _home)
-        return _catalogs[root]
+        if root not in _catalogs or _catalogs[root][0] != state:
+            if _shipped is None:
+                _shipped = _scan_dirs([_paths.bundled_skills_dir()])
+            _catalogs[root] = state, Catalog(project_dirs, _home, _shipped, _scan_dirs([own_dir]), turned_off())
+        return _catalogs[root][1]
+
+
+def _changed(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+# ----------------------------------------------- what a person can do with them ---
+
+def _settings_path() -> Path:
+    return _paths.swax_home() / "skills.json"
+
+
+def turned_off() -> set[str]:
+    try:
+        return {str(n) for n in json.loads(_settings_path().read_text(encoding="utf-8"))["off"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def turn(name: str, on: bool) -> None:
+    """Turn a skill on or off, in all projects. `shipped`: all that come with swax."""
+    cat = catalog()
+    if name != SHIPPED and name not in cat.skills and name not in cat.off and name not in turned_off():
+        raise KeyError(name)
+    off = turned_off()
+    (off.discard if on else off.add)(name)
+    _paths.write_private(_settings_path(), json.dumps({"off": sorted(off)}, indent=2) + "\n")
+    with _lock:
+        _catalogs.clear()
+
+
+def add(name: str, *, project: bool = False) -> Path:
+    """Copy a skill to the person's own ones, or into the project, where it can be changed. Never over another one."""
+    cat = catalog()
+    source = cat.paths[name].parent
+    base = Path(workspace.current().root) / ".agent" / "skills" if project else _paths.own_skills_dir()
+    target = base / name
+    if target.exists():
+        raise FileExistsError(str(target))
+    base.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    shipped = _paths.bundled_skills_dir()
+    if source.parent == shipped and not (target / "LICENSE.txt").exists():        # its authors ask that the license goes along
+        ours = "claude-plugins-official-Apache-2.0.txt" if name in ("build-mcp-server", "frontend-design") else "ecc-MIT.txt"
+        shutil.copyfile(shipped / "LICENSES" / ours, target / "LICENSE.txt")
+    with _lock:
+        _catalogs.clear()
+    return target
+
+
+def offered(root=None) -> list[tuple[str, str]]:
+    """(name, what it does) of the skills shown while a person types "/": their own and the project's."""
+    cat = catalog(root)
+    return [(n, " ".join(str(cat.skills[n].get("description", "")).split())[:200])
+            for n in cat.of("mine") + cat.project if n not in cat.for_model]
+
+
+def call(name: str, words: str) -> str | None:
+    """The message for `/name words`, or None when a person can't call such a skill."""
+    cat = catalog()
+    name = next((n for n in cat.skills if n.lower() == name.lower()), "")
+    if not name or name in cat.for_model:
+        return None
+    cat.called.add(name)
+    text = f'Use the skill "{name}": load it with read_skill first and follow it.'
+    return f"{text} Where it says $ARGUMENTS, these are meant:\n\n{words}" if words else text
+
+
+MOST_FOR_ONE, MOST_LISTED = 1_536, 24_000        # characters: a description, and all of them
+
+
+def listed_lines() -> list[tuple[str, str]]:
+    """(name, its line in the prompt). With too many skills the last ones are only named."""
+    cat, out, used = catalog(), [], 0
+    for name in cat.listed:
+        about = " ".join(str(cat.skills[name].get("description", "")).split())
+        line = f"- {name}: {about if len(about) <= MOST_FOR_ONE else about[:MOST_FOR_ONE] + '…'}"
+        if used + len(line) > MOST_LISTED:
+            line = f"- {name}"
+        used += len(line)
+        out.append((name, line))
+    return out
 
 
 def skills_prompt():
     """Skills listed in the system prompt.
 
-    Only project skills are listed in full. The others (often 1,000+) would cost
+    Only the person's own and the project's are listed. The others (often 1,000+) would cost
     ~70k tokens per request, so the model finds them with search_skills instead.
     """
     cat = catalog()
-    lines = [f"- {name}: {cat.skills[name].get('description', '')}" for name in cat.project]
-    others = len(cat.skills) - len(cat.project)
+    lines = [line for _, line in listed_lines()]
+    others = len(cat.skills) - len(cat.listed) - len(cat.for_person)
     if others:
         lines.append(f"(+ {others} more skills not listed here. Call search_skills with a few "
                      "keywords to find one, then read_skill to load it.)")
@@ -239,6 +357,8 @@ def _words(text):
 def _index(cat):
     if not cat.index:
         for name, data in cat.skills.items():
+            if name in cat.for_person:
+                continue
             cat.index[name] = (_words(name.replace("-", " ")), _words(data.get("description", "")))
     return cat.index
 
@@ -267,8 +387,8 @@ def _score(cat, query_words, name, idf):
     if not matched:
         return 0.0
     total *= matched / len(query_words)
-    if cat.sources.get(name) == "project":
-        total *= 1.2  # prefer this project's own skills
+    if cat.sources.get(name) in ("mine", "project"):
+        total *= 1.2  # prefer the ones made for this person or project
     return total
 
 
@@ -290,7 +410,7 @@ def search_skills(query: str, limit: int = 10) -> str:
     cat = catalog()
     idf = _idf(cat, query_words)
     ranked = sorted(
-        ((_score(cat, query_words, n, idf), n) for n in cat.skills),
+        ((_score(cat, query_words, n, idf), n) for n in _index(cat)),
         key=lambda pair: (-pair[0], pair[1]),
     )
     hits = [(s, n) for s, n in ranked if s > 0][: max(1, min(int(limit), 25))]
@@ -304,17 +424,77 @@ def search_skills(query: str, limit: int = 10) -> str:
 
 
 
+# words that say what kind of text a skill is, not what it is about
+_GENERIC = _words("pattern practice best workflow expert pro coding standard development developer engineer guide "
+                  "automation tool builder helper review testing test design code app application project new")
+_trigger_words = None
+_SUGGEST_FROM = 20_000          # characters of a long message that are looked at
+
+
+def _triggers() -> dict[str, list[set[str]]]:
+    """For skills that come with swax: groups of words, a skill fits when all words of one group are in the task."""
+    global _trigger_words
+    if _trigger_words is None:
+        try:
+            raw = json.loads((_paths.bundled_skills_dir() / "triggers.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        _trigger_words = {name: [_words(group) for group in groups] for name, groups in raw.items()}
+    return _trigger_words
+
+
+def suggest(task: str, limit: int = 3) -> list[str]:
+    """Skills that clearly fit what the person asked, best first. Better none than a wrong one.
+
+    The skills of swax have words that call them. Of any other skill every telling word of the name must be
+    in the task, and the description must share more of it."""
+    cat = catalog()
+    if cat.suggested[0] == task:
+        return cat.suggested[1]
+    said = _words(task[:_SUGGEST_FROM])
+    triggers, found = _triggers(), []
+    for name, (name_words, desc_words) in _index(cat).items():
+        if name in cat.listed:                  # the model sees these anyway
+            continue
+        shared = len((desc_words & said) - _GENERIC)
+        hit = max((len(g) for g in triggers.get(name, ()) if g <= said), default=0)
+        if not hit:
+            telling = name_words - _GENERIC
+            if not telling or not telling <= said or len(shared_rest := (desc_words & said) - telling - _GENERIC) < 3 \
+                    or len(name_words) == 1 and len(shared_rest) < 6:
+                continue
+        found.append((hit, shared, name))
+    best = [name for *_, name in sorted(found, key=lambda f: (-f[0], -f[1], f[2]))][:limit]
+    cat.suggested = (task, best)
+    return best
+
+
 def read_skill(name: str) -> str:
     """Open a skill and return its full instructions."""
-    paths = catalog().paths
+    cat = catalog()
+    paths = cat.paths
+    if name in cat.for_person and name not in cat.called:
+        raise OSError(f"Only the user can start the skill {name}, by typing /{name}.")
     if name not in paths:
         raise KeyError(f"Unknown skill: {name}")
     skill_file = paths[name]
     try:
-        return skill_file.read_text(encoding="utf-8")
+        text = skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise OSError(f"Cannot read skill {name} at {skill_file}: {exc}") from exc
+    return text + _own_files(skill_file.parent)
 
+
+def _own_files(folder: Path) -> str:
+    """Scripts and references a skill talks about are next to it, not in the project: say where."""
+    files = []
+    for f in sorted(folder.rglob("*")):
+        if f.is_file() and f.name != "SKILL.md" and not f.name.upper().startswith("LICENSE") and "__pycache__" not in f.parts:
+            files.append(f.relative_to(folder).as_posix())
+            if len(files) == 40:
+                files.append("...")
+                break
+    return f"\n\n[Folder of this skill: {folder.as_posix()}\nFiles in it: {', '.join(files)}]" if files else ""
 
 
 if __name__ == "__main__":

@@ -1,0 +1,20 @@
+{
+  "category": "feature",
+  "base": "_shop",
+  "prompt": "Add an export of the invoices for Excel: GET /api/export/2026-11 gives a CSV file with the invoices of that month, and there is a button \"Export\" next to \"New invoice\" that downloads it for the current month.\n\nMy rules:\n1. Columns in this order: Nummer, Datum, Kunde, Titel, Betrag. The first line has these names.\n2. Separator is a semicolon, amounts with a comma and without a sign for the currency: 104,97\n3. Staff get only their own invoices, the office gets all, and nobody gets it without login.\n4. A cell that starts with = + - or @ gets a ' in front, because Excel would run it.\n5. It is UTF-8 and Excel must show umlauts correctly. The browser downloads it as invoices-2026-11.csv.\n6. A month like 2026-13 or abc is answered with 400.\n7. Don't change the existing tests, write yours in a new file. No new packages. Don't commit.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "unchanged",
+      "paths": [
+        "tests/test_app.py"
+      ]
+    }
+  ]
+}

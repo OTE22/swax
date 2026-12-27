@@ -1,0 +1,14 @@
+{
+  "category": "bug",
+  "base": "_shop",
+  "prompt": "I typed the price 19.99 in a new invoice and it says 19.98. Our accountant is angry, amounts have to be right to the cent. Repair it.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    }
+  ]
+}

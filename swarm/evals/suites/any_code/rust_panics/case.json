@@ -1,0 +1,16 @@
+{
+  "category": "bug",
+  "prompt": "The agenda from our office in Lyon makes the program panic: `cargo run --offline -- lyon.txt`. Ours always worked. Make it so that no agenda file can make it panic.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 1200,
+  "needs": [
+    "cargo"
+  ],
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    }
+  ]
+}

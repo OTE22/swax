@@ -234,16 +234,18 @@ def test_global_pc_skills_mcp_and_permissions_work_from_any_folder(tmp_path, mon
 
     # Now create a second project with project-local .skills/ and .agent/mcp.json overrides
     proj2 = tmp_path / "project_with_overrides"
-    write_skill(proj2 / ".skills", "shared-name", "project override wins")
+    write_skill(proj2 / ".skills", "shared-name", "the project's version")
+    write_skill(proj2 / ".skills", "global-dot-skill", "the project's version")
     (proj2 / ".agent").mkdir(parents=True, exist_ok=True)
     (proj2 / ".agent" / "mcp.json").write_text(json.dumps({
         "mcpServers": {"shared_srv": {"url": "https://project-override.example/mcp"}}
     }), encoding="utf-8")
 
     cat_proj2 = skills.catalog(proj2)
-    assert cat_proj2.skills["shared-name"]["description"] == "project override wins"
-    assert cat_proj2.sources["shared-name"] == "project"
-    assert "global-dot-skill" in cat_proj2.skills
+    # as in Claude Code: the person's own (~/.swax/skills), then the project's, then the rest of the computer
+    assert cat_proj2.skills["shared-name"]["description"] == "global version"
+    assert cat_proj2.sources["shared-name"] == "mine"
+    assert cat_proj2.sources["global-dot-skill"] == "project"
 
     tb_proj2 = Toolbox(local=False, mcp_config=proj2 / ".agent" / "mcp.json", enable_mcp=True)
     assert tb_proj2.mcp.clients["shared_srv"].spec.url == "https://project-override.example/mcp"

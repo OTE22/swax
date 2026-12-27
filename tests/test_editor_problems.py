@@ -9,6 +9,13 @@ from test_acp_editor import SAY_OK, Client, home, model_of  # noqa: F401  (home 
 from swarm.tools.local import _post_edit_syntax_check
 
 
+@pytest.fixture(autouse=True)
+def only_the_editor(monkeypatch):
+    from swarm.tools import lsp
+    monkeypatch.setenv("SWAX_LSP", "on")
+    monkeypatch.setattr(lsp, "find", lambda program: None)
+
+
 class Editor(Client):
     problems: list = []
     more = 0
@@ -68,6 +75,30 @@ def test_nothing_is_added_when_all_is_well_or_the_editor_fails(home):  # noqa: F
     for kind in (Editor, Fails, Odd):
         _, [result] = run(home, kind, write("a.js", "let x = 1\n"))
         assert "editor finds" not in result, (kind, result)
+
+
+def test_the_editor_lays_out_the_file(home):  # noqa: F811
+    class Tidies(Editor):
+        async def __aenter__(self):
+            self.asked = []
+            await self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"_meta": {"swax": True, "swaxProblems": True, "swaxTidy": True}}})
+            return self
+
+        async def call(self, method, params=None):
+            self.n += 1
+            mine = self.n
+            await self.srv.handle_message({"id": mine, "method": method, "params": params or {}})
+            while True:
+                m = await self.wire.recv_until(lambda m: m.get("id") == mine or m.get("method") in ("_swax/problems", "_swax/tidy"), 30)
+                if not m.get("method"):
+                    return m
+                self.wire.messages.remove(m) if m in self.wire.messages else None
+                self.asked.append(m)
+                await self.srv.handle_message({"id": m["id"], "result": {"text": "if (a) {\n  b()\n}\n"} if m["method"] == "_swax/tidy" else {"problems": [], "heard": True}})
+    asked, [result] = run(home, Tidies, write("a.js", "if (a) {\nb()\n}\n"))
+    assert [m["method"] for m in asked] == ["_swax/tidy", "_swax/problems"] and asked[0]["params"]["lines"] is None and asked[0]["params"]["options"]["tabSize"] == 2
+    assert "laid out the file with the formatter of the editor: the indentation of 1 line is right now" in result
+    assert next(home.rglob("a.js")).read_text() == "if (a) {\n  b()\n}\n"
 
 
 def test_a_refused_edit_is_not_looked_at(home):  # noqa: F811

@@ -59,5 +59,8 @@ class TodoList:
         return {"todos": self.to_dicts(), "active": self.active_form(),
                 "done": sum(1 for t in self.items if t.status == "done"), "total": len(self.items)}
 
+    def left(self) -> list[str]:
+        return [t.content for t in self.items if t.status != "done"]
+
     def __bool__(self) -> bool:
         return bool(self.items)

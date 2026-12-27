@@ -34,6 +34,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from swarm import paths as _paths
 from swarm.security import commands as _commands
 from swarm.tools import computer as _computer
 from swarm.tools.ask import TOOL as ASK_USER
@@ -57,7 +58,7 @@ READ_TOOLS = {
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 }
 WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
-EXEC_TOOLS = {"bash", "powershell", "bash_background", "bash_input", "bash_kill", "http_request"}
+EXEC_TOOLS = {"bash", "powershell", "bash_background", "bash_input", "bash_kill", "http_request", "open_page"}
 SWARM_TOOLS = {"spawn_agent", "message_agent", "close_agent", "send_message", "swarm_run", "merge_agent"}
 _OTHER_NAMES = (            # what people and other agents call our tools
     ({"shell", "run_shell", "run_command", "terminal", "sh", "exec", "cmd"}, "bash"),
@@ -132,7 +133,21 @@ def _secret(path: str, root: Path) -> bool:
     return any(_commands.is_secret(name) for name in _commands.names_of(path, root)) if path else False
 
 
-def _command_prefix_rule(tool: str, command: str) -> str:
+def _command_prefix_rule(tool: str, command: str, root: Path) -> str:
+    """The rule that "Allow for this chat" adds: for the command that does the work, or for this very command if that is not all of it."""
+    def inside(path: str) -> bool:
+        return _is_inside(path, root)
+
+    work = _commands.doing(command or "", inside)
+    if work and re.match(r"\s*\w+=", work[0]):         # NAME=value program: a rule from the first word would let every program through
+        return f"{tool}:{command.strip()}"
+    rule = _first_words(tool, work[0] if work else command)
+    if work and rule != tool and not _commands.allowed(command, [rule.partition(":")[2]], inside):
+        return f"{tool}:{command.strip()}"
+    return rule
+
+
+def _first_words(tool: str, command: str) -> str:
     words = (command or "").strip().split()
     if not words:
         return tool
@@ -167,12 +182,12 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         target = str(args.get("command", "")).strip()
         dangerous = detect_dangerous_command(target)
         sensitive = bool(_commands.names_secret(target))
-        suggested = _command_prefix_rule(tool, target)
+        suggested = _command_prefix_rule(tool, target, root)
     elif tool == "powershell":
         target = str(args.get("script") or args.get("command") or "").strip()      # the tool takes either name
         dangerous = detect_dangerous_command(target)
         sensitive = bool(_commands.names_secret(target))
-        suggested = _command_prefix_rule(tool, target)
+        suggested = _command_prefix_rule(tool, target, root)
     elif tool == "bash_input":                  # what is typed can be a command for a running shell
         target = f"{args.get('task_id', '')} <- {args.get('text', '')}".strip()
         dangerous = detect_dangerous_command(str(args.get("text", "")))
@@ -181,9 +196,14 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     elif tool == "http_request":
         target = f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}".strip()
         suggested = f"http_request:{args.get('url', '')[:40]}*"
+    elif tool == "open_page":
+        steps = args.get("steps") or []
+        target = "\n".join([str(args.get("url", "")).strip(), *map(str, steps if isinstance(steps, (list, tuple)) else [steps])])
+        page = re.match(r"(?:https?://)?[^/\s]+", str(args.get("url", "")).strip())
+        suggested = f"open_page:{page[0] if page else ''}*"
     elif tool in ("read_file", "write_file"):
         target = str(args.get("file_path", "")).strip()
-        outside = not _is_inside(target, root)
+        outside = not _is_inside(target, root) and not (tool == "read_file" and _paths.is_bundled_skill_file(target))
         sensitive = _secret(target, root)
         suggested = tool
     elif tool in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "grep", "glob"):

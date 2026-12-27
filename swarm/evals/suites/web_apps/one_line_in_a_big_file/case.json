@@ -1,0 +1,21 @@
+{
+  "category": "edit",
+  "base": "_shop",
+  "prompt": "In static/rates.js the price of zone 1742 is now 12.80, not 11.80. And roundRate has to round to 5 cents, not to 10 cents. Change nothing else in that file, others work on it too.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "setup": "{python} make_big.py && {python} -c \"import os; os.remove('make_big.py')\"",
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_app.py"
+      ]
+    }
+  ]
+}

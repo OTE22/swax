@@ -1,0 +1,19 @@
+{
+  "category": "performance",
+  "prompt": "python dedupe.py is fine with 1,000 addresses, but with our 60,000 it runs for ages. It must be done in a few seconds. The result must stay exactly the same, other programs read it.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_dedupe.py"
+      ]
+    }
+  ]
+}

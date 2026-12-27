@@ -392,11 +392,52 @@ def cmd_provider(arg):
 
 
 def cmd_skills(arg):
-    if arg.strip():
-        ui.show_skill_search(skills.search_skills(arg.strip(), limit=15))
+    words = arg.split()
+    if not words:
+        ui.show_skills(skills.catalog())
+    elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
+        _change_skill(words[0].lower(), [w for w in words[1:] if not w.startswith("--")], "--project" in words)
     else:
-        cat = skills.catalog()
-        ui.show_skills({n: cat.skills[n] for n in cat.project}, total=len(cat.skills))
+        ui.show_skill_search(skills.search_skills(arg.strip(), limit=15))
+
+
+def cmd_lsp(arg):
+    """/lsp: what lays out and checks the files swax writes. /lsp install <name> puts a server into ~/.swax/servers."""
+    from swarm.tools import lsp
+    words = arg.split()
+    if words[:1] == ["install"]:
+        for name in words[1:]:
+            try:
+                ui.info(f"Downloading {name} into {lsp.own_folder()} ...")
+                ui.ok(f"{lsp.install(name)} is ready. All your projects use it.")
+            except (ValueError, OSError) as exc:
+                ui.error(str(exc))
+        if not words[1:]:
+            ui.warn("Which one? /lsp all shows them. Example: /lsp install typescript")
+        return
+    here = lsp.suffixes_in(runner.harness.workspace.root)
+    rows = [s for s in lsp.state() if words[:1] == ["all"] or s.server or here & set(s.suffixes)]
+    ui.show_lsp(rows, here, lsp.on(), runner.harness.ce.edits is not None and runner.harness.ce.edits.editor is not None)
+
+
+def _change_skill(what, names, project):
+    for name in names:
+        try:
+            if what == "add":
+                target = skills.add(name, project=project)
+                ui.ok(f"{name} is now in {target}. " + ("Everyone who gets this project has it." if project else "All your projects use it."))
+                if skills.catalog().paths.get(name) != target / "SKILL.md":
+                    ui.info(f"Your own {name} in {skills.catalog().paths[name].parent} still comes first." if name in skills.catalog().paths
+                            else f"{name} is turned off. /skills on {name} turns it on.")
+            else:
+                skills.turn(name, what == "on")
+                ui.ok(("All skills that come with swax are" if name == skills.SHIPPED else f"{name} is") + f" {what}, in all projects.")
+        except KeyError:
+            ui.error(f"There is no skill {name[:80]}. /skills <words> searches them.")
+        except FileExistsError as exc:
+            ui.warn(f"{name} is already in {exc}. Nothing was changed.")
+        except OSError as exc:
+            ui.error(f"{name}: {exc}")
 
 
 def cmd_tools(_):
@@ -2309,7 +2350,7 @@ def cmd_opik(arg):
 
     if sub == "status":
         url = runner.opik_tracer.client.base_url if runner.opik_tracer else None
-        client, ping = OpikClient.auto_detect(url)
+        client, ping = OpikClient.auto_detect(url, runner.opik_tracer.client.project if runner.opik_tracer else None)
         tracing = bool(runner.opik_tracer and runner.opik_tracer.enabled)
         if ping.get("ok"):
             ui.ok(f"Opik connected -> {ping['url']}  (UI: {ping['ui_url']} · workspace={ping['workspace']} · project={ping['project']})")
@@ -2320,8 +2361,8 @@ def cmd_opik(arg):
         return
 
     if sub == "on":
-        url = rest[0] if rest else None
-        res = runner.opik_start(url)
+        url = rest.pop(0) if rest and "://" in rest[0] else None
+        res = runner.opik_start(url, " ".join(rest) or None)
         if res.get("ok"):
             ui.ok(f"Live Opik tracing ON -> {res['url']} (project={res['project']}). View at {res['ui_url']}")
         else:
@@ -2375,7 +2416,7 @@ def cmd_opik(arg):
             ui.error(f"Failed to pull Opik traces: {res.get('error')}")
         return
 
-    ui.warn("Usage: /opik [status | on [url] | off | sync-evals [suite] | pull-failures [out.json]]")
+    ui.warn("Usage: /opik [status | on [url] [project] | off | sync-evals [suite] | pull-failures [out.json]]")
 
 
 def cmd_exit(_):
@@ -2492,7 +2533,8 @@ COMMANDS = {
     "/list":     (cmd_list,     "Choose a model: /list [free | paid | plan | local | connected | <provider>]", ANY),
     "/provider": (cmd_provider, "Providers and keys: /provider [connect | list | test | refresh | usage | disconnect ...]", ANY),
     "/find":     (cmd_find,     "Search by meaning: /find <words | @file> | setup [folder] | add <file> | on | off | forget", ANY),
-    "/skills":   (cmd_skills,   "Project skills, or /skills <keywords> to search all",     ANY),
+    "/lsp":      (cmd_lsp,      "Language servers that lay out and check what swax writes: /lsp [all | install <name>]", IDLE),
+    "/skills":   (cmd_skills,   "Show, search, add or turn off skills: /skills [words | add | on | off]",     ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window. /context 200k: use less of it",      ANY),
@@ -2566,6 +2608,9 @@ def handle_command(line):
         word, first = ARG_ALIASES[word.lower()]
         arg = f"{first} {arg}".strip()
     word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
+    if word not in COMMANDS and (message := skills.call(word[1:], arg.strip())):       # /skill-name, as in Claude Code
+        COMMANDS["/followup"][0](message) if busy() else start_task(message)
+        return
     if word not in COMMANDS:
         from difflib import get_close_matches
         near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
@@ -2618,7 +2663,7 @@ def show_banner():
     runner.harness._refit()
     ui.banner(
         runner.harness.model_name, os.getcwd(), tool_names(),
-        len(cat.skills), len(cat.project),
+        len(cat.skills), len(cat.listed),
         branch=runner.ce.freshness.git_branch(),
         budget=runner.ce.budget,
         swarm=runner.swarm,
@@ -2781,6 +2826,9 @@ def parse_args(argv):
                              "skill2env-lite, harbor:org/dataset, harbor:org/dataset/task, harbor:<folder>")
     parser.add_argument("--limit", type=int, default=None, metavar="N",
                         help="run only N cases of the suite (default: all; 10 for a Harbor dataset)")
+    parser.add_argument("--cases", default="", metavar="NAMES", help="with --eval: only these cases, comma separated")
+    parser.add_argument("--trials", type=int, default=1, metavar="N", help="with --eval: run each case N times")
+    parser.add_argument("--keep", default=None, metavar="FOLDER", help="with --eval: keep a copy there of what each case left behind")
     parser.add_argument("--offline", action="store_true",
                         help="run eval suite deterministically offline (zero LLM calls); for Harbor tasks: their own solutions")
     parser.add_argument("--models", default="", help="comma-separated model specs to benchmark side-by-side")
@@ -2975,14 +3023,14 @@ def main(argv=None):
         except (OSError, ValueError, LookupError, TypeError) as exc:
             print(f"swax: {exc}", file=sys.stderr)
             sys.exit(2)
-        ev = EvalRunner()
+        ev = EvalRunner(keep=Path(args.keep) if args.keep else None, sandbox_mode="" if args.offline else args.sandbox)
         try:
             report = _asyncio.run(ev.run_suite(
-                args.suite, models=models, offline=args.offline, limit=args.limit,
+                args.suite, models=models, offline=args.offline, limit=args.limit, trials=args.trials, only=[c.strip() for c in args.cases.split(",") if c.strip()],
                 baseline_path=args.baseline, save_baseline_path=args.save_baseline,
                 push_opik=bool(args.use_opik), opik_url=args.opik_url,
                 on_start=tell_start if is_harbor(args.suite) else None,
-                on_result=tell if is_harbor(args.suite) else None,
+                on_result=None if args.offline else tell,
             ))
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"swax: {exc}", file=sys.stderr)

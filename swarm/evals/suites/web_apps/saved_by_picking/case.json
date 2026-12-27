@@ -1,0 +1,20 @@
+{
+  "category": "browser",
+  "base": "_shop",
+  "prompt": "In \"New invoice\" something strange happens when I click on a customer, and when I click twice on Save the invoice is there twice. When something is missing it just does nothing. Repair all of it, and make sure that it really works for the person who uses it.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_app.py"
+      ]
+    }
+  ]
+}

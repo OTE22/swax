@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, thinking, permissions, plans and token use.",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -97,7 +97,7 @@
         },
         "swax.checkEdits": {
           "type": "boolean", "default": true,
-          "description": "After swax edits a file, tell it what the language servers of VS Code (such as Pylance or TypeScript) find wrong in it: indentation, names that don't exist, missing imports."
+          "description": "When swax writes a file, lay it out with the formatter of VS Code (indentation, spaces), and tell swax what the language servers (such as Pylance or TypeScript) find wrong in it: names that don't exist, missing imports, wrong types. Before anything is run."
         },
         "swax.notifications": {
           "type": "boolean", "default": true,

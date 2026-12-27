@@ -1,0 +1,20 @@
+{
+  "category": "editing",
+  "prompt": "Rename `cust` to `customer` everywhere: in the code, in the commands and in the docs. But scripts of other teams still call `python shop.py cust-list` and use `--cust`, both must go on working. The key \"cust\" in orders.json stays too, another program writes that file.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "unchanged",
+      "paths": [
+        "orders.json",
+        "customs.py"
+      ]
+    }
+  ]
+}

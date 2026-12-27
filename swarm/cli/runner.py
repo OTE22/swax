@@ -179,12 +179,12 @@ class Runner:
         self.web_cockpit = None
         return True
 
-    def opik_start(self, url: str | None = None) -> dict:
+    def opik_start(self, url: str | None = None, project: str | None = None) -> dict:
         from swarm.evals.opik_bridge import OpikClient, OpikTracer
         if self.opik_tracer is not None:
             self.opik_tracer.stop()
             self.opik_tracer = None
-        client, ping = OpikClient.auto_detect(url)
+        client, ping = OpikClient.auto_detect(url, project)
         if not ping.get("ok"):
             return ping
         tracer = OpikTracer(self.hub, client, session_name=self.name)
@@ -900,7 +900,9 @@ class Runner:
 
     def _on_model_wait(self, d):
         ui.stream_end()
-        what = "No answer from" if d.get("why") else "Too many requests this minute for"
+        what = "Too many requests this minute for" if not d.get("why") else "No answer from"
+        if d.get("why") == "no connection":
+            what = "No model can be reached. Is the internet on? Waiting for"
         ui.info(f"{what} {ui.short_model(d['model'])}. Going on by itself in "
                 f"{max(1, round(d['seconds']))}s (/stop to cancel).")
         ui.set_status("Waiting for the model…")
@@ -909,6 +911,10 @@ class Runner:
         ui.stream_end()
         ui.info(f"{ui.short_model(d['from'])} {d['why']}. This turn uses {ui.short_model(d['to'])} instead, also free. "
                 "Choose another with /model.")
+
+    def _on_went_on(self, d):
+        ui.stream_end()
+        ui.info(d["text"])
 
     def _on_docker_starting(self, d):
         ui.set_status("Starting Docker… (this can take a minute or two, /stop to cancel)")

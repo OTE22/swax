@@ -48,10 +48,11 @@ from pydantic_ai.usage import UsageLimits
 from swarm import catalog, effort, late_model, prompt_cache
 from swarm import workspace as _workspace
 from swarm.context import size
+from swarm.context.edits import Edits
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
 from swarm.hooks import HookManager
-from swarm.providers import ALIASES, display_name, fast_model_spec, make_model
+from swarm.providers import ALIASES, display_name, fast_model_spec, make_model, resolve
 from swarm.resilience import PatientModel, without_keys
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.masking import Mask, MaskedModel
@@ -97,6 +98,19 @@ def base_prompt(root) -> str:
 - Ephemeral subagent (`task`): call `task(description, mode="explore")` to offload multi-file codebase exploration (3+ files, tracing flows, unfamiliar modules) to a fresh throwaway agent (`MAX_TURNS=12`) so only a ~150-word findings report enters your context; use `mode="verify"` to offload noisy test/build runs. Skip `task` if you already know the single file to read (`read_file` directly) or when editing code (subagents never edit).
 - MCP servers: tools prefixed `<server>_<tool>` come from connected MCP servers. If an MCP tool reports the server is offline, tell the user (they can run `/mcp reconnect <name>`).
 
+## Finding faults
+- See the fault first: the smallest request, command or test that shows it, before you change anything. If you can't make it happen, say so and say what you tried.
+- Follow the way from what the user sees to the line where it first goes wrong, and know the cause as `file:line` before you edit. An error text tells where it broke, often not why.
+- Repair the cause, not the place where it was seen. Then search for the same mistake in every other function, route, page and caller, and repair those too: the user saw one of them.
+- A repair gives the right result, it does not hide the wrong one. Cutting a value to fit, skipping the odd line, catching the error and going on, a made-up default, a longer wait, a retry: then the user gets a wrong answer without noticing. An error text that named the wrong cause is a fault of its own: let each cause say what it is. When something really can't be handled, say so where the user of the program sees it.
+- One fault can hide the next. After a repair start again from the beginning, the way the user does it, until the whole way works.
+- Before you write the repair, think of what else can come in: empty, missing, wrong type, very long, twice at the same moment, somebody else's data, data from before your change, a service that is slow, down or answers nonsense. Write a test for the ones that can happen; it must fail without your repair.
+- A program that never ends: give it a time limit, find the one test or call that hangs, and read what it waits for. Never wait without a limit in code you write.
+- When an edit or a command fails twice in the same way, don't send it a third time: read the file or the message again and take another way.
+- If the user is wrong (it works, or it is written down that it has to be so), show them what you found and ask. Don't change something only to have changed it.
+- Never delete, overwrite or move out of reach what nobody can make again: papers, lists, notes, data, exports, backups, pictures, settings, keys, work that is not committed. "Tidy up" or "clean" does not name them. Take away only what a program makes anew (caches, logs, build output, empty files), move the rest into a folder or leave it, and ask.
+- Rules of the user ("don't ...", "only ...", names, formats) are points of the plan like all others: write them down, and check each one at the end.
+
 ## Security, Sandbox & Permissions
 - Shell commands run inside the active OS/Docker sandbox shown in `<live_context>` (secret env vars are scrubbed; network may be isolated).
 - Every tool call is checked by the active permission mode (`default`, `auto-edit`, `plan`, or `yolo`).
@@ -106,6 +120,15 @@ def base_prompt(root) -> str:
 ## Peer Agents & Swax Network (`send_message`, `list_peers`)
 - Local peers: use `send_message(to="<agent>", text=..., wait=True|False)` to coordinate with sibling sessions in this Hub (`list_peers` shows who is running).
 - Swax Network: use `send_message(to="@handle#fp" | "?system-design,python", text=...)` when genuinely stuck on architecture, planning, or hard system-design trade-offs and the Swax Network is connected. Keep questions concise, self-contained, and free of secrets (both developers explicitly confirm before anything leaves either machine)."""
+
+
+def _answer(response, model: str, began: float) -> dict[str, Any]:
+    """One answer of the model, for who records the run (Opik)."""
+    usage, parts = response.usage, response.parts
+    return {"model": response.model_name or model, "began": began, "ended": time.time(), "finish": str(response.finish_reason or ""),
+            "thinking": "".join(p.content for p in parts if isinstance(p, ThinkingPart)), "text": "".join(p.content for p in parts if isinstance(p, TextPart)),
+            "calls": [{"tool": p.tool_name, "args": p.args} for p in parts if getattr(p, "part_kind", "") == "tool-call"],
+            "input_tokens": usage.input_tokens or 0, "output_tokens": usage.output_tokens or 0, "cached_tokens": usage.cache_read_tokens or 0}
 
 
 class Harness:
@@ -155,6 +178,12 @@ class Harness:
         # A number asked for stays the most there is; without one the budget follows the model, see _fit.
         # Not for a stranger's question: a full window of a paid model is for the owner only.
         self._budget = self.ce.budget if budget or os.environ.get("CONTEXT_BUDGET") or sandboxed else None
+        if (own := self.toolbox.sources.get("local")) is not None and not sandboxed:
+            self.ce.can_use = frozenset(own.tool_names)
+            self.ce.edits = Edits(may_run=lambda: (box := self.workspace.sandbox) is None or not box.in_container, tell=lambda text: self._emit("went_on", {"text": text}))
+            if include_todos:                   # not a helper: its lead looks at what it brings
+                from swarm.tools.subagent import reviewer
+                self.ce.review.reader = reviewer(self)
         if (asks := self.toolbox.sources.get("ask")) is not None:
             self.ce.circles = Circles(asks.toolset.ask_one, self.ce._emit)
         # Main defaults to 1 so /steer skips queued tools cleanly; read-only explore subagents pass 4 for parallel reads.
@@ -219,6 +248,18 @@ class Harness:
         """Another model: its budget is shown at once, not only after the next message."""
         self._fit(int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS") or ROOM), catalog.window(self.model_name))
 
+    def _more_room(self, model: PatientModel, usual: int) -> None:
+        """An answer was cut off: twice as long from now on in this turn, if the model that answers is known to allow it."""
+        try:
+            provider, id = resolve(self.model_name)
+            most = getattr(catalog.find(provider, model.model_name if model.wrapped is not self.model else id, fetch=False),
+                           "max_output", None)
+        except ValueError:
+            most = None
+        room = min(2 * (model.room or usual), most or 0, (self.ce.budget or 0) // 6)      # the chat may fill 80 % of the budget
+        if room > (model.room or usual):
+            model.room = room
+
     def _fit(self, room: int, window: int | None) -> int:
         """The room for an answer. Question and answer share the model's window: the budget is all that is left of it, and
         trimming and summarizing are parts of the budget. So a chat with a large model remembers more, by itself."""
@@ -272,6 +313,7 @@ class Harness:
         if self.guardrails is not None:
             self.guardrails.reset_turn()
         self.ce.begin_turn()
+        self.ce.review.asked(prompt, new=True)
         run_ref, counted = None, False
         try:
             prompt_payload, attached_imgs = prompt, []
@@ -292,6 +334,7 @@ class Harness:
                 thinks["max_tokens"] = self._fit(more, window)
             model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks,
                                  too_big=self._too_big)
+            self.ce.more_room = None if fixed else lambda: self._more_room(model, thinks.get("max_tokens") or max_out)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
                                        model_settings={"max_tokens": max_out, **cache},
@@ -320,6 +363,7 @@ class Harness:
                                     self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
                     elif Agent.is_call_tools_node(node):
                         self._emit("cache", prompt_cache.report(model, cache, node.model_response.usage, began))
+                        self._emit("model_answer", _answer(node.model_response, model.model_name, began))
                         txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
                         if txt:
                             self.last_partial_text = txt

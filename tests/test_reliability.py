@@ -140,6 +140,34 @@ def test_a_dropped_connection_is_tried_again(lab, monkeypatch):
     assert "did not answer" in lab.resilience.explain(dict(events)["error"]["exc"])
 
 
+def test_without_internet_swax_waits_and_then_stops_instead_of_switching_for_ever(lab, monkeypatch):
+    """Seen on a PC that went offline at night: two free models, 2581 switches in six hours."""
+    from pydantic_ai.exceptions import ModelConnectionError
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    monkeypatch.setattr(lab.resilience, "OFFLINE_WAITS", (0.0, 0.0, 0.0))
+    lost = lambda name, n: Flaky(name, [ModelConnectionError(name, "Connection error.")] * n)      # noqa: E731
+
+    def run(back_after):
+        a, b = lost("a:free", back_after), lost("b:free", 999)
+        monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [a, b])
+        h, events = lab.make(a)
+        answer = asyncio.run(h.turn("hi"))
+        return answer, a, b, events, h
+
+    answer, a, b, events, h = run(999)
+    assert answer is None and kinds(events)[-1] == "error"
+    assert a.requests == 6 and b.requests == 3                  # three tries each, then the chosen one after each longer wait
+    assert [d["to"] for k, d in events if k == "model_switched"] == ["b:free", "a:free"]
+    assert [d["why"] for k, d in events if k == "model_wait"][-3:] == ["no connection"] * 3
+    assert "internet" in lab.resilience.explain(dict(events)["error"]["exc"])
+    assert not lab.resilience._down_until                       # the network was off, not the models
+    a.errors.clear()
+    assert asyncio.run(h.turn("continue")) == "hello" and dict(events)["done"]["model"] == "a:free"
+
+    answer, a, b, events, _ = run(4)                            # the internet comes back while it waits
+    assert answer == "hello" and dict(events)["done"]["model"] == "a:free" and kinds(events)[-1] == "done"
+
+
 def test_a_silent_free_model_is_not_waited_for_ten_minutes(lab, monkeypatch):
     monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
     monkeypatch.setattr(lab.resilience, "SILENCE", 0.2)
@@ -179,6 +207,38 @@ def test_an_overloaded_free_model_gets_two_more_tries_then_another_one_answers(l
     h, events = lab.make(busy)
     assert asyncio.run(h.turn("hi")) == "hello"
     assert kinds(events) == ["model_wait", "model_wait", "model_switched", "done"] and busy.requests == 3
+
+
+def upstream_busy(name="busy:free", after="0.02"):
+    """The provider names a time again and again, but it is the model that is full, not our account."""
+    return ModelHTTPError(429, name, {"message": "Provider returned error", "metadata": {
+        "limit_source": "upstream_provider_shared_pool", "headers": {"Retry-After": after}}})
+
+
+def test_an_overloaded_model_that_always_says_try_again_soon_is_replaced(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "PATIENCE", 0.03)
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    busy = Flaky("busy:free", [upstream_busy() for _ in range(50)])
+    h, events = lab.make(busy)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_wait", "model_wait", "model_switched", "done"] and busy.requests == 3
+
+
+def test_a_paid_model_that_is_overloaded_is_never_replaced(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "PATIENCE", 0.03)
+    monkeypatch.setattr(lab.resilience, "MAX_TOTAL_WAIT", 0.05)
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    h, events = lab.make(Flaky("vendor/paid", [upstream_busy("vendor/paid") for _ in range(50)]))
+    asyncio.run(h.turn("hi"))
+    assert "model_switched" not in kinds(events) and kinds(events)[-1] == "error"
+
+
+def test_our_own_used_up_limit_does_not_change_the_model(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "PATIENCE", 0.0)
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
+    h, events = lab.make(Flaky("a:free", [too_many(5000)]))
+    asyncio.run(h.turn("hi"))
+    assert kinds(events) == ["error"]
 
 
 def test_no_credit_is_not_retried(lab):
@@ -287,9 +347,9 @@ def test_stopping_a_command_stops_its_container(monkeypatch, tmp_path):
 def test_each_command_goes_to_the_shell_it_was_written_for(tmp_path):
     from swarm import workspace
     from swarm.tools import local
-    unix = ["for i in 1 2; do echo $i; done", "git commit -m 'fix the bug'", "python -c 'print(1)'", "find . -type f",
+    unix = ["gcc -o a a.c && ./a x", "./run.sh", "for i in 1 2; do echo $i; done", "git commit -m 'fix the bug'", "python -c 'print(1)'", "find . -type f",
             "grep -rn type src", "ls | grep copy", "x=5; echo $x", "echo $(date)", "[ -f a ] && echo y", "sleep 2; echo done", "cd src; python app.py", "cat <<EOF\nhi\nEOF"]
-    dos = ["dir /b", "type a.txt", "echo %OS%", "echo it's ok", "python -c \"print('x')\"", "npm test", "pytest -q && echo ok",
+    dos = ["python a.py ./x", "node ./cli.js", "dir /b", "type a.txt", "echo %OS%", "echo it's ok", "python -c \"print('x')\"", "npm test", "pytest -q && echo ok",
            "powershell -Command \"$x=3; $x\"", "cd src && copy a b", "python src\\app.py"]
     assert [c for c in unix if not local._wants_git_bash(c)] == []
     assert [c for c in dos if local._wants_git_bash(c)] == []

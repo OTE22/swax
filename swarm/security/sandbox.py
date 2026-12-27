@@ -376,6 +376,14 @@ def _seatbelt_profile(root: Path, allow_network: bool) -> str:
     )
 
 
+def no_nul_file(command: str) -> str:
+    """`2>nul` is cmd.exe. In bash it makes a real file named nul, which Windows can't copy, open or delete normally."""
+    if "<<" in command or "nul" not in command.lower():
+        return command
+    return re.sub(r"""("(?:\\.|[^"\\])*"|'[^']*')|(>>?\s*)nul\b(?![./\\:-])""",
+                  lambda m: m[1] or m[2] + "/dev/null", command, flags=re.IGNORECASE)
+
+
 class SandboxUnavailable(RuntimeError):
     """The isolation the user chose by name can't be used, so nothing may run."""
 
@@ -564,9 +572,38 @@ class Sandbox:
             "backends": self._probe["backends"],
         }
 
+    def view(self, root: Path | str, *, look: bool = False) -> dict[str, Any]:
+        """Where commands run, for a person. `look`: ask Docker again now."""
+        from swarm import machine
+
+        self.refresh() if look else self._ensure_docker_probed()
+        docker = self._probe["backends"].get("docker", {})
+        image, why = machine.suggest_image(root)
+        return {
+            "mode": self.mode, "active": self.active_backend, "container": self.in_container, "wants_docker": self.mode == "docker" or self.in_container,
+            "network": self.network, "allow_network": self.allow_network, "image": self.docker_image, "suggested": image, "why": why,
+            "docker": {"installed": self.docker_installed, "ready": self.docker_ready, "detail": str(docker.get("detail", ""))},
+        }
+
+    def choose(self, where: str, root: Path | str) -> None:
+        """"docker" or "auto", chosen in a menu. Docker may be off: the first command then asks to start it, and never runs outside of it."""
+        if where not in ("docker", "auto"):
+            raise ValueError("choose docker or auto")
+        if where == "docker":
+            from swarm import machine
+            self._ensure_docker_probed()
+            if not self.docker_installed:
+                raise ValueError("Docker is not installed on this computer.")
+            if not self.image_chosen and (image := machine.suggest_image(root)[0]):
+                self.docker_image, self.image_chosen = image, True
+            self.mode = "docker"
+        else:
+            self.mode, self.image_chosen = "auto", False
+        self.docker_refused = False
+
     def _docker_container_args(
         self, command: str, resolved_root: Path, *, kind: Literal["bash", "powershell"],
-        runtime: str | None = None,
+        runtime: str | None = None, ports: tuple[int, ...] = (),
     ) -> list[str]:
         # the name lets us stop the container itself: killing `docker run` leaves it going
         docker_args = ["docker", "run", "--rm", "-i", "--name", f"swax-{uuid.uuid4().hex[:12]}"]
@@ -584,6 +621,9 @@ class Sandbox:
         ])
         if not self.allow_network:
             docker_args.extend(["--network", "none"])
+        else:                                   # a server in the container, for this computer only
+            for port in ports:
+                docker_args.extend(["-p", f"127.0.0.1:{port}:{port}"])
         docker_args.append(self.docker_image)
         if kind == "powershell":
             docker_args.extend(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command])
@@ -592,8 +632,8 @@ class Sandbox:
         return docker_args
 
     def prepare(self, command: str, root: Path, *, kind: Literal["bash", "powershell"] = "bash",
-                ps_exe: str | None = None) -> PreparedCommand:
-        """Wrap a shell command for the active sandbox backend."""
+                ps_exe: str | None = None, ports: tuple[int, ...] = ()) -> PreparedCommand:
+        """Wrap a shell command for the active sandbox backend. `ports`: of a server that this computer should reach."""
         self._ensure_docker_probed()
         self._require_chosen_backend()
         backend = self.active_backend
@@ -610,7 +650,7 @@ class Sandbox:
 
         if backend == "gvisor":
             rt = backends.get("gvisor", {}).get("runtime") or "runsc"
-            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt)
+            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt, ports=ports)
             return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="gvisor")
 
         if backend == "microvm":
@@ -618,7 +658,7 @@ class Sandbox:
             engine = mv.get("engine", "")
             if engine == "kata":
                 rt = mv.get("runtime") or "kata"
-                args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt)
+                args = self._docker_container_args(command, resolved_root, kind=kind, runtime=rt, ports=ports)
                 return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="microvm")
             if engine == "custom":
                 tmpl = mv.get("path", "")
@@ -629,7 +669,7 @@ class Sandbox:
             if engine == "lima":
                 exe = mv["path"] if mv.get("source") in ("workspace", "home") else "limactl"
                 inst = os.environ.get("SWAX_LIMA_INSTANCE", "default")
-                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", no_nul_file(command)]
                 return PreparedCommand(
                     args=[exe, "shell", "--workdir", str(resolved_root), inst, "--", *inner],
                     shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
@@ -637,21 +677,21 @@ class Sandbox:
             if engine == "multipass":
                 exe = mv["path"] if mv.get("source") in ("workspace", "home") else "multipass"
                 inst = os.environ.get("SWAX_MULTIPASS_INSTANCE", "primary")
-                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", no_nul_file(command)]
                 return PreparedCommand(
                     args=[exe, "exec", inst, "--", *inner],
                     shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
                 )
             if engine == "wsl":
                 exe = mv["path"] if mv.get("source") in ("workspace", "home") else "wsl"
-                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", command]
+                inner = ["pwsh", "-NoProfile", "-Command", command] if kind == "powershell" else ["sh", "-c", no_nul_file(command)]
                 return PreparedCommand(
                     args=[exe, "--cd", str(resolved_root), "--", *inner],
                     shell=False, cwd=resolved_root, env=clean_env, backend="microvm",
                 )
 
         if backend == "docker":
-            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=None)
+            args = self._docker_container_args(command, resolved_root, kind=kind, runtime=None, ports=ports)
             return PreparedCommand(args=args, shell=False, cwd=resolved_root, env=clean_env, backend="docker")
 
         if backend == "sandbox-exec":

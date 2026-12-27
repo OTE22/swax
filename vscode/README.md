@@ -3,8 +3,10 @@
 The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 
 - **Diffs** in the chat as swax edits, with line numbers and colours. Open any of them in VS Code's own diff editor, or undo a file.
+- **Tidy and checked before it runs**: each file swax writes goes through the formatter and the language servers of VS Code first (about 30 more languages through `/lsp`). What they find, swax repairs before it runs anything. Setting: `swax.checkEdits`.
 - **Permissions**: see the exact edit or command, then press `1` to allow, `2` to allow for the chat, `3` to deny.
 - **Thinking** shown live, then folded away.
+- **Skills**: 81 come with swax (Python, FastAPI, React, databases, Docker, tests, CI, web app design, web performance, API security, pen tests of your own app, PDF and more), and it also finds the ones you installed for Claude Code or Codex. When one fits your task, swax uses it by itself. `/skills docker` searches them.
 - **Context**: click the ring next to the send button to see what fills the model's memory, each with its percentage: messages, system tools, skills, MCP tools, system prompt, memory files and free space. Open a row to see what is in it. Instructions that MCP servers write themselves are not sent to the model.
 - **Tokens**: in the same place, what was read, written and thought, and the estimated cost where the price is known.
 - **Plan**, live command output, and a list of the files changed in the chat.
@@ -33,6 +35,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | Network icon | talk to friends' swax, ask their agents, or ask a group. *Invite someone* gives you a message to send; your friend pastes it under *I have an invitation*. It works over the internet or only on your own network |
 | Screen icon or `/computer` | let swax use your apps, on or off |
 | Model name or `/list` | choose a model, with class and price |
+| `/sandbox`, or the last line of the access menu | choose where commands run: on this computer or in Docker |
 | Gauge icon or `/effort` | choose how hard the model thinks, for models that offer it |
 | `/model` | see the full name of the model in use |
 | `/provider` | connect, test or remove a model provider; keys go to the computer's key store |
@@ -55,7 +58,7 @@ swax runs a command in the chat with the same code as in the terminal, so both d
 - **The square** in a command's title stops it. The other button copies its output.
 - **Helpers** (`/spawn`, `/to`, `/swarm`) each write in a block of their own.
 - **`/rewind`** brings files and chat back to a checkpoint. One is saved before every message.
-- **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net`, `/effort` and `/cache` open lists and pages instead of printing text. With more words, such as `/net status`, they print.
+- **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net`, `/effort`, `/sandbox` and `/cache` open lists and pages instead of printing text. With more words, such as `/net status`, they print.
 - **`/provider connect`** asks for the key in a hidden field. A key typed after the command is not shown, sent or kept.
 - **`/exit`** closes swax. **Start swax** opens it again, with your chats.
 

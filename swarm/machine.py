@@ -159,6 +159,11 @@ def right_terminal(tool: str, command: str, shell: str = "auto") -> str:
     return f"`{why}` does not work in this PowerShell. Send this to the `bash` tool, or write it in PowerShell." if why else ""
 
 
+def _root() -> Path:
+    from swarm import workspace
+    return Path(workspace.current().root)
+
+
 def wrong_shell_hint(ran: str, output: str) -> str:
     """`ran` is "cmd", "bash" or "powershell". "" when nothing about the terminal went wrong.
 
@@ -178,6 +183,8 @@ def wrong_shell_hint(ran: str, output: str) -> str:
         return f"{name} is a Unix command: use the `bash` tool" + (' with shell="bash".' if os.name == "nt" else ".")
     if os.name == "nt" and name.lower() in _CMD and ran != "cmd":
         return f'{name} is a cmd.exe command: use the `bash` tool with shell="cmd".'
+    if re.fullmatch(r"[\w.+-]+", name) and any((_root() / (name + end)).is_file() for end in ("", ".exe", ".bat", ".cmd", ".sh")):
+        return f"{name} lies in this folder, and is only started with its path: " + (f".\\{name}" if ran in ("cmd", "powershell") and os.name == "nt" else f"./{name}")
     if re.fullmatch(r"[\w.+-]+", name) and not find_program(name):
         return f"{name} is not installed on this PC, or not on its PATH. Another terminal won't have it either."
     return ""

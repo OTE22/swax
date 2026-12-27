@@ -148,7 +148,7 @@ class Swax {
       others: [...this.sessions.values()].filter((o) => o !== s && (o.busy || o.questions.size)).map((o) => ({ id: o.id, title: o.title, asks: o.questions.size > 0 })),
       chat: s && {
         id: s.id, title: s.title, busy: s.busy, since: s.since, summarizing: s.summarizing, summary: s.summary, queue: s.queue.map((q) => ({ id: q.id, text: q.text, chips: q.chips.map((c) => c.name) })), mode: s.mode, modes: s.modes,
-        model: s.model, models: s.models, usage: s.usage, cache: s.cache, effort: s.effort, changes: s.changed(),
+        model: s.model, models: s.models, usage: s.usage, cache: s.cache, effort: s.effort, sandbox: this.sandboxes, changes: s.changed(),
       },
     };
   }
@@ -200,7 +200,7 @@ class Swax {
       try {
         const hello = await client.request('initialize', {
           protocolVersion: 1, clientInfo: { name: 'swax-vscode', version: this.context.extension.packageJSON.version },
-          clientCapabilities: { _meta: { swax: true, swaxAsk: true, swaxProblems: true } },
+          clientCapabilities: { _meta: { swax: true, swaxAsk: true, swaxProblems: true, swaxTidy: true } },
         });
         const caps = hello.agentCapabilities || {};
         this.old = !(caps._meta && caps._meta.swax);
@@ -213,6 +213,7 @@ class Swax {
         this.caches = Boolean(!this.old && caps._meta.swax.cache);
         await this.applyCache();
         this.efforts = Boolean(!this.old && caps._meta.swax.effort);
+        this.sandboxes = Boolean(!this.old && caps._meta.swax.sandbox);
         this.network.begin(Boolean(!this.old && caps._meta.swax.network)).catch((e) => this.log.appendLine(`Swax Network: ${e.message}`));
         this.find.begin(Boolean(!this.old && caps._meta.swax.find)).catch((e) => this.log.appendLine(`Search: ${e.message}`));
         this.voice.begin(Boolean(!this.old && caps._meta.swax.voice)).catch((e) => this.log.appendLine(`Voice: ${e.message}`));
@@ -263,6 +264,12 @@ class Swax {
     const model = s.model, r = await this.client.request('_swax/effort', { sessionId: s.id, ...(level !== undefined && { level }) });
     for (const o of this.sessions.values()) if (o.model === model) o.effort = r;       // swax remembers it for the model
     this.refresh();
+  }
+  /** Where the commands of this chat run: shows it, or changes it (`change`: {where} or {network}). */
+  async showSandbox(s, change, reply = (m) => this.post(m)) {
+    if (!this.client || !s || !s.id) return;
+    if (!this.sandboxes) { vscode.window.showInformationMessage('This swax is too old for it. Update it: npm install -g @ote22/swax'); return; }
+    reply({ t: 'sandbox', chat: s.id, view: await this.client.request('_swax/sandbox', { sessionId: s.id, look: true, ...change }) });
   }
   askEffort(s) { this.applyEffort(s).catch((e) => this.log.appendLine(`Effort: ${e.message}`)); }
 
@@ -366,7 +373,7 @@ class Swax {
       if (['usage_update', 'current_mode_update', 'tool_call_update'].includes((p.update || {}).sessionUpdate)) this.refresh();
     } else if (method === '_swax/event') {
       if (p.kind === 'output') s.add({ k: 'out', id: p.toolCallId, d: p.line.replace(/\r?\n$/, '') + '\n' });
-      else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
+      else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why === 'no connection' ? 'No model can be reached. Is the internet on?' : p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
@@ -379,7 +386,7 @@ class Swax {
       else if (p.kind === 'settings') { s.setup(p); this.refresh(); this.askEffort(s); }
       else if (p.kind === 'replay') s.replay();
       else if (p.kind === 'replayed') { s.replayed(); if (s === this.active) this.post({ t: 'log', log: s.log }); this.refresh(); }
-      else if (p.kind === 'turn') { s.busy = true; s.since = Date.now(); if (!s.title) s.title = titleOf(p.text); s.add({ k: 'user', text: p.text, chips: [] }); this.refresh(); }
+      else if (p.kind === 'turn') { s.busy = true; s.since = Date.now(); if (!s.title || s.title.startsWith('/')) s.title = titleOf(p.text); s.add({ k: 'user', text: p.text, chips: [] }); this.refresh(); }
       else if (p.kind === 'turn_end') {
         if (p.error) s.add({ k: 'error', text: inEditorWords(p.error) });
         s.dropQuestions(); s.busy = false; s.summarizing = 0; s.add({ k: 'end', reason: p.error ? 'error' : p.cancelled ? 'cancelled' : 'end_turn', ms: Date.now() - s.since }); this.refresh();
@@ -394,6 +401,11 @@ class Swax {
       const none = { problems: [], more: 0 };
       if (!s || !config('checkEdits')) { answer(none); return; }
       this.problems.of(String(p.path), Number(p.since) || 0, this.folder).then(answer, () => answer(none));
+      return;
+    }
+    if (method === '_swax/tidy') {
+      if (!s || !config('checkEdits')) { answer({ text: null }); return; }
+      this.problems.tidy(String(p.path), String(p.text), p.lines, p.options || {}, this.folder).then((text) => answer({ text }), () => answer({ text: null }));
       return;
     }
     if (method === '_swax/ask') {
@@ -517,7 +529,7 @@ class Swax {
 
   async run(s, message) {
     s.busy = true; s.since = Date.now(); s.cancelled = false;
-    if (!s.title) s.title = titleOf(message.text || (message.chips[0] || { name: 'Image' }).name);
+    if (!s.title || s.title.startsWith('/')) s.title = titleOf(message.text || (message.chips[0] || { name: 'Image' }).name);
     if (!message.hidden) s.add({ k: 'user', text: message.text, chips: message.chips });        // hidden: the command above says it
     this.refresh();
     const end = { k: 'end', reason: 'end_turn' };
@@ -721,6 +733,7 @@ class Swax {
       case 'maskWords': await vscode.commands.executeCommand('workbench.action.openSettings', 'swax.maskWords'); return;
       case 'cache': await this.setCache(m.keep); return;
       case 'effort': await this.applyEffort(s, m.level); return;
+      case 'sandbox': await this.showSandbox(s, { ...(m.where && { where: m.where }), ...(m.network !== undefined && { network: m.network }) }, reply); return;
       case 'computer': await this.toggleComputer(); return;
       case 'add': await this.find.pick(m.what); return;
       case 'voice': await this.voice.act(m.what); return;

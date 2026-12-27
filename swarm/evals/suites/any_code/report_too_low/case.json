@@ -1,0 +1,20 @@
+{
+  "category": "data",
+  "prompt": "The report for November is much too low. By the bank it is 2,494.50 EUR, not counting the one line where the bank wrote \"unklar\" as the amount. Run it with `python report.py export.csv 2026-11`. Find out why and repair it. If a line can't be read, we want to be told which one, it must never just be missing.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "setup": "{python} make_export.py && {python} -c \"import os; os.remove('make_export.py')\"",
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_report.py"
+      ]
+    }
+  ]
+}

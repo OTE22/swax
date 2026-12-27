@@ -237,7 +237,7 @@
     multi_edit: ['Edited', 'Editing', (i) => base(i.path)], delete_path: ['Deleted', 'Deleting', (i) => base(i.path)], move_path: ['Moved', 'Moving', (i) => `${base(i.src)} → ${i.dst}`],
     bash: ['Ran', 'Running', (i) => i.command], powershell: ['Ran', 'Running', (i) => i.script], bash_background: ['Started', 'Starting', (i) => i.command], run_tests: ['Ran tests', 'Running tests', (i) => i.target],
     list_dir: ['Listed', 'Listing', (i) => (i.path && i.path !== '.' ? i.path : 'this folder')], glob: ['Found files', 'Finding files', (i) => i.pattern], grep: ['Searched', 'Searching', (i) => i.pattern], file_info: ['Checked', 'Checking', (i) => base(i.path)],
-    ask_user: ['Asked you:', 'Asking you:', (i) => i.question], task: ['Asked a helper', 'A helper is working', (i) => i.description], http_request: ['Fetched', 'Fetching', (i) => i.url], web_search: ['Searched the web', 'Searching the web', (i) => i.query], web_fetch: ['Fetched', 'Fetching', (i) => i.url],
+    ask_user: ['Asked you:', 'Asking you:', (i) => i.question], task: ['Asked a helper', 'A helper is working', (i) => i.description], http_request: ['Fetched', 'Fetching', (i) => i.url], open_page: ['Tried the page', 'Trying the page', (i) => i.url + ((i.steps || []).length ? `, ${i.steps.length} ${i.steps.length === 1 ? 'step' : 'steps'}` : '')], web_search: ['Searched the web', 'Searching the web', (i) => i.query], web_fetch: ['Fetched', 'Fetching', (i) => i.url],
     git_status: ['Checked git status', 'Checking git status', () => ''], git_diff: ['Looked at the changes', 'Looking at the changes', () => ''], git_log: ['Read the git log', 'Reading the git log', () => ''], read_skill: ['Read a skill', 'Reading a skill', (i) => i.name],
   };
   // a step in one of the user's apps comes in plain words: Click “Send” in Mail
@@ -447,7 +447,7 @@
     if (q.ask) { askBox.append(questionCard(q)); return; }
     const command = commandOf(q.input), d = q.diffs[0], name = d ? d.name : label(q)[2];
     const more = q.tool === 'more_files', computer = /^computer_/.test(q.tool);
-    const question = q.question || (more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`);
+    const question = q.question || (more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.tool === 'open_page' ? 'Try this page in a hidden browser?' : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`);
     const answer = (o) => { send('answer', { key: q.key, option: o.id }); input.focus(); };
     const names = { allow_once: 'Allow', allow_always: 'Allow for this chat', reject_once: 'Deny', reject_always: 'Always deny', ...(more ? { allow_once: 'Go on', allow_always: 'No limit in this chat', reject_once: 'Stop here' } : {}) };
     const options = q.options.filter((o) => o.kind !== 'reject_always');
@@ -455,7 +455,7 @@
       names.allow_once = 'Only this step';
       options.sort((a, b) => (b.kind === 'allow_always') - (a.kind === 'allow_always'));
     }
-    const rest = !command && !d && !computer && Object.keys(q.input).length ? JSON.stringify(q.input, null, 2) : '';
+    const rest = q.tool === 'open_page' ? L.pageSteps(q.input) : !command && !d && !computer && Object.keys(q.input).length ? JSON.stringify(q.input, null, 2) : '';
     const card = el('div.ask', { tabIndex: -1, role: 'alertdialog', 'aria-label': question },
       el('h3', null, el('span', null, question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
       (more || q.note) && el('p', null, more ? q.reason : q.note),
@@ -720,7 +720,7 @@
   function modesMenu() {
     const c = chat(); if (!c) return;
     if (pop && pop.kind === 'modes') { closePop(true); return; }
-    const p = openPop({ kind: 'modes', items: c.modes.map((m) => ({ group: 'What may swax do by itself?', title: m.name, note: m.description, icon: MODE_ICONS[m.id] || 'shield', current: m.id === c.mode, run: () => send('mode', { id: m.id }) })) });
+    const p = openPop({ kind: 'modes', items: c.modes.map((m) => ({ group: 'What may swax do by itself?', title: m.name, note: m.description, icon: MODE_ICONS[m.id] || 'shield', current: m.id === c.mode, run: () => send('mode', { id: m.id }) })).concat(c.sandbox ? [{ group: 'Where do commands run?', title: 'On this computer, or in Docker', note: 'See it and change it for this chat', icon: 'computer', run: () => sandboxMenu() }] : []) });
     p.index = Math.max(0, c.modes.findIndex((m) => m.id === c.mode)); p.draw(); input.focus();
   }
   const MODEL_TABS = [['Ready', (x) => x.ready], ['Free', (x) => x.tier === 'free'], ['Paid', (x) => x.tier === 'paid'], ['Plan', (x) => x.tier === 'plan'], ['Local', (x) => x.tier === 'local'], ['All', null]];
@@ -784,6 +784,15 @@
       ...e.levels.map((x) => ({ group, title: x.name, note: x.note, icon: 'effort', current: x.id === e.now, run: () => send('effort', { level: x.id }) }))] });
     p.index = 1 + e.levels.findIndex((x) => x.id === e.now); p.draw(); input.focus();
   }
+  function sandboxMenu(change) {
+    const c = chat(); if (!c) return;
+    if (!change && pop && pop.kind === 'sandbox') { closePop(true); return; }
+    const p = openPop({ kind: 'sandbox' }); p.items.wait = 'Asking Docker…'; p.draw(); send('sandbox', change); input.focus();
+  }
+  function gotSandbox(m) {
+    const c = chat(); if (!c || c.id !== m.chat || !pop || pop.kind !== 'sandbox') return;
+    openPop({ kind: 'sandbox', head: el('div.cachesay', { role: 'status' }, L.sandboxSay(m.view)), items: L.sandboxItems(m.view).map((x) => ({ ...x, run: () => sandboxMenu(x.change) })) }); input.focus();
+  }
   function maskMenu() {
     const c = chat(), k = state.mask || {}; if (!c) return;
     if (!k.view) { send('mask'); return; }
@@ -833,6 +842,7 @@
     ['/clear', 'Start again with an empty chat', 'delete', () => send('new')],
     ['/mode', 'Choose what swax may do without asking', 'shield', () => modesMenu()], ['/usage', 'Show context and tokens', 'circle', () => usageMenu()], ['/compact', 'Summarize older messages to make room', 'fold', () => send('compact')],
     ['/effort', 'Choose how hard the model thinks', 'effort', () => effortMenu()],
+    ['/sandbox', 'Choose where commands run: on this computer or in Docker', 'shield', () => sandboxMenu()],
     ['/cache', 'Choose how long the provider keeps the prompt', 'clock', () => cacheMenu()],
     ['/add', 'Add files, pictures, voice or video', 'plus', () => send('add')], ['/voice', 'Speak a message instead of typing it', 'mic', () => send('voice', { what: 'start' })], ['/find', 'Search everything by meaning', 'search', () => send('find')],
     ['/help', 'Show all commands', 'search', () => showCommands()], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/mask', 'Hide personal data from the model, and see what it gets', 'masked', () => maskMenu()], ['/computer', 'Let swax use your Windows apps, or stop it', 'computer', () => send('computer')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],
@@ -840,7 +850,7 @@
 
   // The rest comes from swax: all the commands of its terminal.
   let listed = [], canRun = false;
-  const isCommand = (text) => canRun && /^\/[a-z?][\w?-]*(\s|$)/i.test(text.trim());
+  const COMMAND = /^\/[a-z?][\w?-]*(\s|$)/i, isCommand = (text) => canRun && COMMAND.test(text.trim());
   const showCommands = () => { input.value = '/'; changed(); input.focus(); };
   function runCommand(line) { closePop(); input.value = ''; changed(); stick = true; send('command', { line, columns: columns() }); }
   function complete(name) { input.value = `${name} `; changed(); input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
@@ -884,9 +894,10 @@
     openPop({ kind: 'files', items: m.names.map((n) => ({ title: base(n), icon: 'read', side: el('small', null, n.includes('/') ? n.slice(0, n.lastIndexOf('/')) : ''), run: () => insertText(`@${quote(n)} `, input.selectionStart - at[1].length - 1) })) });
   }
 
-  function submit() {
+  function submit(now) {
     if (!hasDraft()) return;
     if (!state.ready && !state.problem && !COMMANDS.some((x) => x[0] === input.value.trim().toLowerCase())) { closePop(); wait(true); return; }
+    if (!now && !canRun && state.ready && COMMAND.test(input.value.trim())) { closePop(); wait(true); sendEarly(); return; }    // never to the model
     if (isCommand(input.value)) { const line = input.value.trim(); if (!/^\/(provider|connect|login|setup|auth|key)\b/i.test(line)) said.push(line); back = -1; runCommand(line); return; }
     const words = /^\/find\s+(\S[^]*)$/i.exec(input.value.trim());
     if (words) { input.value = ''; changed(); closePop(); send('find', { text: words[1] }); return; }
@@ -908,7 +919,7 @@
     if (!early) return;
     if (state.problem || !hasDraft()) wait(false);
     else if (state.ready && !reading().length) {
-      if (canRun || now || !input.value.trim().startsWith('/')) { early = false; submit(); drawState(); }
+      if (canRun || now || !input.value.trim().startsWith('/')) { early = false; submit(now); drawState(); }
       else setTimeout(() => sendEarly(true), 3000);       // the list of commands comes a moment later, an old swax has none
     }
   }
@@ -976,12 +987,13 @@
     else if (m.t === 'context') { const box = document.querySelector('.fullness'); if (m.view && box && chat() && chat().id === m.chat) { fullFor = m.view.used; drawFullness(box, chat().usage, m.view); } }
     else if (m.t === 'models') gotModels(m);
     else if (m.t === 'history') gotHistory(m);
+    else if (m.t === 'sandbox') gotSandbox(m);
     else if (m.t === 'commands') { listed = m.list; canRun = m.able; if (canRun) sendEarly(); }
     else if (m.t === 'files') gotFiles(m);
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }
     else if (m.t === 'insert') { input.value = [m.text, input.value].filter(Boolean).join('\n\n'); images = [...(m.images || []), ...images].slice(0, 8); files = [...(m.files || []), ...files]; changed(); if (m.focus) { input.focus(); input.setSelectionRange(m.text.length, m.text.length); } }
-    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
+    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'sandbox') sandboxMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
   });
 
   // ------------------------------------------------------------ tooltips ---

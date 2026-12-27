@@ -3,6 +3,7 @@
     too many requests a minute   wait until the provider's own reset time, then send the same request again
     no answer, or no connection  send the same request again, once or twice
     a free model is down         carry on with another free model for this turn, and say so
+    no free model can be reached the network is off: try the chosen one again a few times, then stop and say so
     anything else                raise it, as before
 
 A paid model is never swapped for another one, and nothing free is ever swapped for something paid.
@@ -33,9 +34,11 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 MAX_WAIT = 75.0                 # longer than a one-minute limit needs; a daily limit is not worth waiting for
 MAX_TOTAL_WAIT = 240.0          # per request
+PATIENCE = 30.0                 # an overloaded free model gets this long, then another free one goes on
 BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
 SILENCE = 180.0                 # a free model that says nothing for this long won't; a paid one gets the client's 10 minutes
 RESEND_WAIT = 2.0
+OFFLINE_WAITS = (10.0, 20.0, 40.0, 60.0, 60.0, 60.0)     # no model can be reached: a dropped Wi-Fi is often back by then
 FREE_MODELS = ("super-vl", "ultra", "free")
 DOWN_FOR = 600.0                # don't ask a model that was gone again for this long
 
@@ -117,7 +120,8 @@ def explain(exc: BaseException) -> str:
             return f"You have used up a limit of this provider. It opens again at {at}. Or choose another model with /model."
         return f"{name} is getting too many requests. Try again in a minute, or choose another model with /model."
     if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
-        return f"{name} did not answer, also not when asked again. Check your internet connection, or choose another model with /model."
+        return f"{name} did not answer, also not when asked again. Check your internet connection, or choose another model with /model. " \
+               "The work so far is kept: say \"continue\" to go on."
     if is_down(exc):
         return f"{name} is not available right now. Choose another model with /model, or try again later."
     return ""
@@ -126,15 +130,23 @@ def explain(exc: BaseException) -> str:
 class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
+    room = 0                                    # tokens for an answer, if one was cut off: more than usual
+
     def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
                  own_settings: dict[str, Any] | None = None, too_big: Callable[[str], None] | None = None):
         super().__init__(wrapped)
         self._for, self._own_settings = wrapped, own_settings or {}     # for this model only: a stand-in may not know them
-        self._resent = 0                        # for the request being sent now
+        self._fresh()
         self._too_big = too_big                 # told what the provider said about a request that does not fit
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
             self._switch("did not answer a moment ago")
+
+    def _fresh(self) -> None:
+        """A new request: nothing was tried for it yet."""
+        self._resent = 0
+        self._unreached: set[str] = set()       # models that could not be reached
+        self._offline = 0                       # waits because none could
 
     def _free_models(self) -> list:
         from swarm.providers import make_model
@@ -172,12 +184,18 @@ class PatientModel(WrapperModel):
                 self._emit("model_wait", {"seconds": RESEND_WAIT, "model": self.wrapped.model_name, "why": "no answer"})
                 await asyncio.sleep(RESEND_WAIT)
                 return True
-            self._resent = 0
-            return free and self._switch("does not answer")
+            return free and await self._not_reached()
         if isinstance(exc, ModelQuotaExceededError) or not isinstance(exc, ModelHTTPError):
             return False
         if exc.status_code == 429:
             asked = seconds_until_reset(exc)
+            only_here = "upstream" in f"{exc} {getattr(exc, 'body', '')}"      # this model is overloaded, not our account used up
+            if only_here and is_free(self.wrapped.model_name) and sum(waits) >= PATIENCE:
+                name = self.wrapped.model_name
+                if self._switch("is overloaded"):
+                    _down_until[name] = time.time() + 120
+                    waits.clear()
+                    return True
             if asked is None:
                 wait = BUSY_WAITS[len(waits)] if len(waits) < len(BUSY_WAITS) else None
             else:
@@ -189,7 +207,7 @@ class PatientModel(WrapperModel):
                 self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})
                 await asyncio.sleep(wait)
                 return True
-            if asked is None and self._switch("is overloaded"):
+            if (asked is None or only_here) and self._switch("is overloaded"):
                 waits.clear()
                 return True
             return False
@@ -198,12 +216,37 @@ class PatientModel(WrapperModel):
             return self._switch("is not available right now")
         return False
 
+    async def _not_reached(self) -> bool:
+        """This free model can't be reached. Each of the others gets one chance. When all are out of reach it is the network,
+        not the models: go back to the chosen one, wait longer each time, and give up in the end."""
+        name = self.wrapped.model_name
+        if not self._offline:
+            self._unreached.add(name)
+            _down_until[name] = time.time() + 60
+            if self._switch("does not answer"):
+                self._resent = 0
+                return True
+            for tried in self._unreached:           # nothing is known against these models
+                _down_until.pop(tried, None)
+            if len(self._unreached) > 1 and self.wrapped is not self._for:
+                self.wrapped = self._for
+                self._emit("model_switched", {"from": name, "to": self._for.model_name, "why": "does not answer either"})
+        if len(self._unreached) < min(2, 1 + len(self._stand_ins())) or self._offline >= len(OFFLINE_WAITS):
+            return False
+        wait = OFFLINE_WAITS[self._offline]
+        self._offline += 1
+        self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "no connection"})
+        await asyncio.sleep(wait)
+        return True
+
     def _with_own(self, given: Any) -> Any:
-        return {**(given or {}), **self._own_settings} if self._own_settings and self.wrapped is self._for else given
+        own = self._own_settings if self.wrapped is self._for else {}
+        room = {"max_tokens": self.room} if self.room else {}
+        return {**(given or {}), **own, **room} if own or room else given
 
     async def request(self, messages, model_settings, model_request_parameters):
         waits: list[float] = []
-        self._resent = 0
+        self._fresh()
         while True:
             try:
                 return await self.wrapped.request(messages, self._with_own(model_settings), model_request_parameters)
@@ -227,7 +270,7 @@ class PatientModel(WrapperModel):
     @asynccontextmanager
     async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
         waits: list[float] = []
-        self._resent = 0
+        self._fresh()
         while True:
             opened = self.wrapped.request_stream(messages, self._with_own(model_settings), model_request_parameters, run_context)
             try:

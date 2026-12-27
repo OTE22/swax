@@ -393,6 +393,29 @@
     return { clock, low: left > 0 && left <= 60, say, chosen: KEEP[keep] || KEEP[''] };
   }
 
+  /** What swax wants to do in a page, line by line. A typed password is not shown. */
+  function pageSteps(i) {
+    const steps = Array.isArray(i.steps) ? i.steps : i.steps ? String(i.steps).split(/\s+\|\s+|\n/) : [];
+    return [i.url, ...steps.map((s, n) => `${n + 1}. ${/^\s*type\b.*pass(word|code)?.*=/i.test(s) ? String(s).replace(/=.*$/s, '= ••••') : s}`), i.width && i.width !== 1280 ? `Window: ${i.width} px wide` : ''].filter(Boolean).join('\n');
+  }
+
+  /** Where commands run, in one or two sentences, and what can be chosen instead. */
+  function sandboxSay(v) {
+    const net = v.network === 'blocked' ? 'without the network' : 'with the network';
+    if (v.container) return `Commands run in Docker, in the image ${v.image}, ${net}. They see only this project, not your other files.`;
+    if (v.wants_docker) return `You chose Docker (${v.image}), but Docker does not answer. swax asks to start it at the next command, and runs nothing outside of it.`;
+    if (v.active === 'off') return 'Commands run on this computer without any sandbox.';
+    if (['win-job', 'workspace'].includes(v.active)) return 'Commands run on this computer. swax hides your keys from them and can stop all they start, but they can reach your files and the network.';
+    return `Commands run on this computer in the sandbox ${v.active}, ${net}.`;
+  }
+  function sandboxItems(v) {
+    const where = 'Where commands of this chat run', docker = v.container || v.wants_docker, image = docker ? v.image : v.suggested || v.image;
+    const items = [{ group: where, title: 'On this computer', note: 'With the programs you have here', icon: 'computer', current: !docker, change: { where: 'auto' } }];
+    if (v.docker.installed) items.push({ group: where, title: `In Docker: ${image}`, note: `${v.docker.ready ? 'Docker is running' : 'Docker does not answer now'}. Your programs and packages are not in it: swax installs them there, which needs the network. The first use may download over 1 GB`, icon: 'shield', current: docker, change: { where: 'docker' } });
+    if (docker) items.push({ group: 'Network for these commands', title: v.allow_network ? 'On' : 'Off', note: v.allow_network ? 'Click to turn it off' : 'Click to turn it on. A web app in Docker needs it, so that a browser can open it', icon: 'net', current: v.allow_network, change: { network: !v.allow_network } });
+    return items;
+  }
+
   /** What kind of value a placeholder stands for, in words. */
   const HIDDEN = { email: ['e-mail', 'e-mails'], name: ['name', 'names'], phone: ['phone number', 'phone numbers'], card: ['bank card', 'bank cards'], iban: ['bank account', 'bank accounts'], ssn: ['social security number', 'social security numbers'],
     id: ['ID number', 'ID numbers'], address: ['address', 'addresses'], born: ['birth date', 'birth dates'], secret: ['key or password', 'keys or passwords'], ip: ['IP address', 'IP addresses'], money: ['salary or amount', 'salaries or amounts'] };
@@ -408,6 +431,6 @@
     return { friend: (m[2] || '').split('#')[0], reach: far || /^wss:/i.test(m[1]) ? 'anywhere' : 'here', broken: !m[2] || (far && !/^iroh:\/\/[0-9a-f]{64}\/[\w-]{22}$/.test(m[1])) };
   }
 
-  const api = { ansi, invitation, cacheView, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
+  const api = { ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

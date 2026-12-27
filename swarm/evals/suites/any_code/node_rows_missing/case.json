@@ -1,0 +1,22 @@
+{
+  "category": "bug",
+  "prompt": "Our stock import says \"50 rows imported\", but afterwards only some of the rows are in stock.json, and each time it is a different number. Once the whole stock was gone. Repair it so that we can rely on it.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "needs": [
+    "node"
+  ],
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "test/import.test.js"
+      ]
+    }
+  ]
+}

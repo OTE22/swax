@@ -25,16 +25,19 @@ to every tool call, local or MCP, through its tool hooks.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import sys
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 
+from pydantic import BeforeValidator
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
+from swarm.tools import browser as _browser
 from swarm.tools import git_http
 from swarm.tools import local as _local
 from swarm.tools import repo_map as _repo_map
@@ -92,13 +95,15 @@ def bash_background(command: str, name: str = "") -> str:
     return _local.bash_background(command, name)
 
 
-def bash_status(task_id: str, tail_lines: int = 40) -> str:
+async def bash_status(task_id: str, tail_lines: int = 40, wait: int = 0) -> str:
     """Check if a background task is running or exited and read its latest output lines.
 
     Args:
         task_id: Task ID returned by bash_background (e.g. "bg-1-api").
         tail_lines: Number of recent output lines to show (default 40).
+        wait: Seconds to wait for it to end, at most 300. For tests and builds: one call with wait=120 instead of asking again and again.
     """
+    await _local.wait_for_news(task_id, wait)
     return _local.bash_status(task_id, tail_lines)
 
 
@@ -257,9 +262,9 @@ def glob(pattern: str, path: str = ".", max_results: int = 100) -> str:
     return search.glob(pattern, path, max_results)
 
 
-def git_status() -> str:
+def git_status(path: str = "") -> str:
     """Show git branch, ahead/behind, and concise modified/untracked file status."""
-    return git_http.git_status()
+    return git_http.git_status(path)
 
 
 def git_diff(path: str = "", staged: bool = False, base: str = "", max_lines: int = 300) -> str:
@@ -296,6 +301,36 @@ def http_request(url: str, method: str = "GET", headers: dict[str, str] | None =
         timeout: Timeout in seconds (default 15).
     """
     return git_http.http_request(url, method, headers, body, timeout)
+
+
+def _as_list(steps: Any) -> Any:
+    """Some models write the steps as one text: click "A" | type "B" = x, or [wait 500, click "A"]. The user is asked about the list, so it is taken apart here."""
+    if not isinstance(steps, str):
+        return steps
+    text = steps.strip()
+    if text.startswith("["):
+        try:
+            return json.loads(text)
+        except ValueError:
+            text = text.removeprefix("[").removesuffix("]")
+    parts = re.split(r"""\s+\|\s+|\n|,\s*(?=["']?(?:click|type|press|wait|expect|goto)\b)""", text)
+    return [_browser.bare(s) for s in (p.strip().rstrip(",") for p in parts) if s]
+
+
+def open_page(url: str, steps: Annotated[list[str] | None, BeforeValidator(_as_list)] = None, width: int = 1280) -> str:
+    """Open a page of the app you are building in a real, hidden browser and use it like a person: click, type, read.
+
+    Use it to try what you built, before you say it works. It returns what the page shows, errors in the page, requests that failed,
+    what each click changed and sent, and clicks that did nothing (a dead button). The steps of one call follow each other in the same page, so a login stays;
+    the next call begins again without it. A line with ⚠ or FAILED is a finding about the app: look for its cause in the code.
+
+    Args:
+        url: http://127.0.0.1:PORT/... of the running app (start it with bash_background first), or an .html file of the project.
+        steps: What to do, in order: click "Save" | type "Username" = admin | press Enter | expect "Saved" | expect not "Error" | goto /users | wait 500.
+            Things are named by the text or label that a person sees, or by a selector such as #save.
+        width: Width of the window. 390 shows it as on a phone.
+    """
+    return _browser.open_page(url, steps, width)
 
 
 def web_search(query: str, max_results: int = 5) -> str:
@@ -354,7 +389,7 @@ def _safe(fn):
 LOCAL_TOOLS = [_safe(f) for f in (
     bash, powershell, bash_background, bash_status, bash_input, bash_kill, bash_list, env_check,
     list_dir, repo_map, file_info, read_file, write_file, str_replace, multi_edit, move_path, delete_path,
-    grep, glob, git_status, git_diff, git_log, http_request, web_search, web_fetch, run_tests,
+    grep, glob, git_status, git_diff, git_log, http_request, open_page, web_search, web_fetch, run_tests,
 )]
 
 

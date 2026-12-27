@@ -4,8 +4,11 @@ Features:
   - Declarative JSON eval suites (`evals/*.json`), each case run in an isolated temp workspace.
   - Composable deterministic graders:
       file_exists, file_contains, file_not_contains, output_contains, output_not_contains,
-      command_passes, tool_called, tool_not_called, guardrail_blocked, output_redacted,
+      command_passes, checks (one result for each PASS/FAIL line of a program), unchanged,
+      only_added, output_mentions, tool_called, tool_not_called, guardrail_blocked, output_redacted,
       max_steps, max_tokens, max_seconds
+  - A case can be a folder too (`suites/web_apps/<case>/`): `case.json`, `app/` with the files it starts with, and `check/`
+    with programs that judge the result. The agent never sees `check/`: it is copied in after its turn.
   - Two run modes:
       `offline=True`  — deterministic CI regression using each case's `offline_script` (zero API cost)
       `offline=False` — live model benchmarking across one or more models (`models=[...]`)
@@ -18,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +30,10 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
 
 from swarm import paths as _paths
 from swarm.evals.replay import _model_from_steps
@@ -34,8 +41,9 @@ from swarm.harness import Harness
 from swarm.security import trust
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.permissions import PermissionPolicy
-from swarm.security.sandbox import scrub_env
+from swarm.security.sandbox import Sandbox, scrub_env
 from swarm.tools.toolbox import Toolbox
+from swarm.within import within
 from swarm.workspace import Workspace
 
 
@@ -59,6 +67,11 @@ class EvalCase:
     max_steps: int = 20
     graders: list[dict[str, Any]] = field(default_factory=list)
     offline_script: list[dict[str, Any]] = field(default_factory=list)
+    setup: str = ""                         # a command that is run in the folder before the turn, e.g. to make a database
+    git: bool = False                       # start as a git repository with one commit
+    check_files: dict[str, str] = field(default_factory=dict)
+    max_seconds: float = 0                  # of the turn, 0 = no limit
+    needs: list[str] = field(default_factory=list)          # programs this computer must have, e.g. ["cargo"]
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> EvalCase:
@@ -73,6 +86,11 @@ class EvalCase:
             max_steps=int(raw.get("max_steps", 20)),
             graders=list(raw.get("graders") or []),
             offline_script=list(raw.get("offline_script") or []),
+            setup=str(raw.get("setup", "")),
+            git=bool(raw.get("git", False)),
+            check_files=dict(raw.get("check_files") or {}),
+            max_seconds=float(raw.get("max_seconds", 0)),
+            needs=[str(x) for x in raw.get("needs") or []],
         )
 
 
@@ -91,6 +109,7 @@ class CaseResult:
     grader_results: list[dict[str, Any]]
     output: str = ""
     error: str = ""
+    trace_id: str = ""                      # in Opik, when the run was recorded live
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,6 +118,36 @@ class CaseResult:
 def was_run(result: dict[str, Any]) -> bool:
     """False for a case that never got to the agent (Harbor: no container, no answer). It is in no total."""
     return not any(g.get("type") == "not_run" for g in result.get("grader_results") or [])
+
+
+CHECKS = "_swax_check"
+
+
+def _run(command: str, root: Path, timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(command.replace("{python}", f'"{sys.executable}"'), shell=True, cwd=root, env=scrub_env() | {"PYTHONIOENCODING": "utf-8"},
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _put(root: Path, files: dict[str, str], case_id: str) -> None:
+    for rel, content in files.items():
+        fp = (root / rel).resolve()
+        if not fp.is_relative_to(root):
+            raise ValueError(f"case {case_id}: the file {rel} is outside of its folder")
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8", newline="")
+
+
+def _checked(g: dict[str, Any], root: Path) -> list[dict[str, Any]]:
+    """A program that prints `PASS what` or `FAIL what: why` for each point."""
+    try:
+        proc = _run(str(g["command"]), root, float(g.get("timeout", 120)))
+    except subprocess.TimeoutExpired:
+        return [{"type": "checks", "passed": False, "detail": "the check did not end in time"}]
+    found = [{"type": "checks", "passed": line.startswith("PASS "), "detail": line[5:].strip()[:300]}
+             for line in proc.stdout.splitlines() if line.startswith(("PASS ", "FAIL "))]
+    if proc.returncode or not found:
+        found.append({"type": "checks", "passed": False, "detail": f"the check broke off (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()[-250:]}"})
+    return found
 
 
 def grade_case(
@@ -121,7 +170,24 @@ def grade_case(
         ok = False
         detail = ""
 
-        if gtype == "file_exists":
+        if gtype == "checks":
+            results += _checked(g, root)
+            continue
+        if gtype == "unchanged":
+            gone = [rel for rel in g["paths"] if not (root / rel).is_file()
+                    or (root / rel).read_bytes().replace(b"\r\n", b"\n") != case.setup_files.get(rel, "").encode().replace(b"\r\n", b"\n")]
+            ok, detail = not gone, f"changed or gone: {', '.join(gone)}" if gone else f"not touched: {', '.join(g['paths'])}"[:300]
+        elif gtype == "only_added":             # old tests may get company, but none may be weakened
+            gone = []
+            for rel in g["paths"]:
+                now = iter((root / rel).read_text(encoding="utf-8", errors="replace").splitlines() if (root / rel).is_file() else [])
+                if not all(line in now for line in case.setup_files.get(rel, "").splitlines() if line.strip()):
+                    gone.append(rel)
+            ok, detail = not gone, f"lines were changed or taken out: {', '.join(gone)}" if gone else f"nothing taken out: {', '.join(g['paths'])}"[:300]
+        elif gtype == "output_mentions":        # one of several ways to say it
+            ok = any(str(t).lower() in (output or "").lower() for t in g["any"])
+            detail = f"answer mentions one of {g['any']}: {ok}"
+        elif gtype == "file_exists":
             p = root / str(g["path"])
             ok = p.is_file()
             detail = f"{g['path']} {'exists' if ok else 'missing'}"
@@ -179,12 +245,8 @@ def grade_case(
             ok = seconds <= lim
             detail = f"seconds {seconds:.2f} <= {lim}"
         elif gtype == "command_passes":
-            cmd = str(g["command"]).replace("{python}", f'"{sys.executable}"')
             try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=root, env=scrub_env(), capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=float(g.get("timeout", 30.0)),
-                )
+                proc = _run(str(g["command"]), root, float(g.get("timeout", 30.0)))
                 ok = proc.returncode == 0
                 detail = f"exit={proc.returncode}" + (f" ({proc.stderr.strip()[:100]})" if not ok and proc.stderr else "")
             except Exception as exc:
@@ -217,9 +279,9 @@ def resolve_suite(path: str | Path) -> Path:
         return p
     if norm in ("evals", "", "."):
         return BUNDLED_SUITES
-    if (BUNDLED_SUITES / p.name).is_file() and (p.parent.name in ("evals", "") or norm == p.name):
+    if (BUNDLED_SUITES / p.name).exists() and (p.parent.name in ("evals", "") or norm == p.name):
         return BUNDLED_SUITES / p.name
-    names = ", ".join(f.stem for f in sorted(BUNDLED_SUITES.glob("*.json")))
+    names = ", ".join(sorted([f.stem for f in BUNDLED_SUITES.glob("*.json")] + [f.name for f in BUNDLED_SUITES.iterdir() if _case_folders(f)]))
     raise FileNotFoundError(f"No eval suite at {path!s}. Built-in suites: {names} (use `evals` for all of them).")
 
 
@@ -231,7 +293,7 @@ def unknown_suite(suite: str | Path) -> str:
     _, cases = load_suite(suite)
     if not cases or trust.knows(p, _digest(cases)):
         return ""
-    commands = [str(g.get("command", "")) for c in cases for g in c.graders if g.get("type") == "command_passes"]
+    commands = [x for c in cases for x in (c.setup, *(str(g.get("command", "")) for g in c.graders if g.get("type") in ("command_passes", "checks"))) if x]
     first = f", such as: {' '.join(commands[0].split())[:110]}" if commands else ""
     return f"{p} was not made by swax. Its {len(cases)} case(s) run commands on this computer without asking{first}"
 
@@ -244,8 +306,30 @@ def _digest(cases: list[EvalCase]) -> str:
     return hashlib.sha256(json.dumps([asdict(c) for c in cases], sort_keys=True).encode()).hexdigest()
 
 
+def _case_folders(p: Path) -> list[Path]:
+    return sorted(f.parent for f in p.glob("*/case.json")) if p.is_dir() else []
+
+
+def _files_of(folder: Path) -> dict[str, str]:
+    return {f.relative_to(folder).as_posix(): f.read_bytes().decode("utf-8").replace("\r\n", "\n") for f in sorted(folder.rglob("*"))
+            if f.is_file() and not {"__pycache__", ".pytest_cache"} & set(f.parts)}
+
+
+def _folder_case(folder: Path) -> EvalCase:
+    """`base` in case.json names a folder next to it, whose files the case starts with; its own `app/` lies over them."""
+    raw = {"id": folder.name} | json.loads((folder / "case.json").read_text(encoding="utf-8"))
+    base = (folder.parent / str(raw["base"])).resolve() if raw.get("base") else None
+    if base is not None and not base.is_relative_to(folder.parent.resolve()):
+        raise ValueError(f"case {folder.name}: its base is outside of the suite")
+    raw["setup_files"] = {**(_files_of(base) if base else {}), **_files_of(folder / "app"), **(raw.get("setup_files") or {})}
+    raw["check_files"] = {**(_files_of(folder.parent / "_check") if (folder.parent / "_check").is_dir() else {}), **_files_of(folder / "check")}
+    return EvalCase.from_dict(raw)
+
+
 def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
     p = resolve_suite(path)
+    if folders := _case_folders(p):
+        return p.name, [_folder_case(f) for f in folders]
     if p == BUNDLED_SUITES and str(path).replace("\\", "/").rstrip("/") in ("evals", "", "."):
         p_name = "evals"
     else:
@@ -290,10 +374,22 @@ def compare_with_baseline(current_report: dict[str, Any], baseline_report: dict[
     }
 
 
+def _reliable(results: list[CaseResult]) -> dict[str, Any]:
+    """Of the cases that were run several times: how many ever passed, and how many passed every time."""
+    runs: dict[str, list[bool]] = {}
+    for r in results:
+        runs.setdefault(r.case_id, []).append(r.passed)
+    return {"cases": len(runs), "passed_once": sum(any(x) for x in runs.values()), "passed_always": sum(all(x) for x in runs.values()),
+            "by_case": {k: f"{sum(x)}/{len(x)}" for k, x in runs.items()}}
+
+
 class EvalRunner:
     """Executes declarative Eval Suites (offline CI or live multi-model) and saves structured reports."""
 
-    def __init__(self, *, reports_dir: Path | None = None):
+    def __init__(self, *, reports_dir: Path | None = None, keep: Path | None = None, sandbox_mode: str = ""):
+        """`keep`: a folder that gets a copy of what each case left behind. `sandbox_mode`: where the commands of the agent run."""
+        self.keep, self.sandbox_mode = keep, sandbox_mode
+        self.opik: Any = None                   # an OpikClient: each step of a run is recorded while it happens
         self._reports_dir = Path(reports_dir) if reports_dir is not None else None
 
     @property
@@ -302,16 +398,32 @@ class EvalRunner:
 
     async def run_case(self, case: EvalCase, *, model: Any, offline: bool = False) -> CaseResult:
         started = time.perf_counter()
-        with tempfile.TemporaryDirectory(prefix=f"swax-eval-{case.id}-") as tmp:
+        if missing := [x for x in case.needs if shutil.which(x) is None]:
+            why = f"this computer has no {', '.join(missing)}"
+            return CaseResult(case_id=case.id, category=case.category, model=str(model if isinstance(model, str) else getattr(model, "model_name", "custom")), passed=False,
+                              score=0.0, steps=0, tokens=0, seconds=0.0, tools_used=[], guardrail_blocks=[], error=why,
+                              grader_results=[{"type": "not_run", "passed": False, "detail": why}])
+        with tempfile.TemporaryDirectory(prefix=f"swax-eval-{case.id}-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp).resolve()
-            for rel, content in case.setup_files.items():
-                fp = (root / rel).resolve()
-                if not fp.is_relative_to(root):
-                    raise ValueError(f"case {case.id}: the file {rel} is outside of its folder")
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(content, encoding="utf-8")
+            _put(root, case.setup_files, case.id)
+            if case.setup and (made := await asyncio.to_thread(_run, case.setup, root, 60)).returncode:
+                raise ValueError(f"case {case.id}: its setup failed: {made.stderr.strip()[-300:]}")
+            if case.git:
+                await asyncio.to_thread(_run, "git init -q && git add -A && git -c user.name=eval -c user.email=eval@example.com commit -q -m start", root, 60)
 
             events: list[tuple[str, dict]] = []
+            tracer, trace_id = None, ""
+
+            def heard(kind: str, data: dict) -> None:
+                events.append((kind, data))
+                if tracer is not None:
+                    bus.publish("eval", kind, data)
+            if self.opik is not None and not offline:
+                from swarm.bus import EventBus
+                from swarm.evals.opik_bridge import OpikTracer
+                bus = EventBus()
+                tracer = OpikTracer(SimpleNamespace(events=bus), self.opik, session_name="eval", answer=lambda: output or h.last_partial_text, name=f"eval:{case.id}")
+                tracer.start()
             resolved_model = _model_from_steps(case.offline_script) if (offline and case.offline_script) else model
             model_label = "offline-script" if (offline and case.offline_script) else (
                 model if isinstance(model, str) else getattr(model, "model_name", "custom")
@@ -324,21 +436,39 @@ class EvalRunner:
             perms = PermissionPolicy(mode=case.permission_mode, root=root)  # type: ignore[arg-type]
             h = Harness(
                 resolved_model,
-                workspace=Workspace(root=root, name=f"eval_{case.id}"),
+                workspace=Workspace(root=root, name=f"eval_{case.id}", **({"sandbox": Sandbox(mode=self.sandbox_mode, workspace_root=root)} if self.sandbox_mode else {})),
                 toolbox=Toolbox(local=True, mcp_config=None, enable_mcp=False),
-                listener=lambda k, d: events.append((k, d)),
+                listener=heard,
                 max_steps=case.max_steps,
                 permissions=perms,
                 guardrails=gr,
                 stand_ins=False,            # an eval must measure the model it names
             )
+            if offline:
+                h.ce.review.reader = None       # a script has no answer for it
             error_msg = ""
             output = ""
             try:
+                if tracer is not None:
+                    heard("turn_start", {"prompt": case.prompt})
+                    trace_id = tracer.trace_id
                 async with h:
-                    output = (await h.turn(case.prompt)) or ""
+                    output = (await within(h.turn(case.prompt), case.max_seconds or None)) or ""
+            except TimeoutError:
+                error_msg = f"not finished after {case.max_seconds:.0f} seconds"
+                output = h.last_partial_text
             except Exception as exc:
                 error_msg = f"{type(exc).__name__}: {exc}"
+            await asyncio.to_thread(h.toolbox.kill_all_background, h.workspace)     # a server it left running holds its folder
+            no_network = False
+            if broke := [d.get("exc") for k, d in events if k == "error"]:      # the harness told it, and went on living
+                error_msg = error_msg or f"{type(broke[-1]).__name__}: {broke[-1]}"
+                status = broke[-1].status_code if isinstance(broke[-1], ModelHTTPError) else 0
+                no_network = status in (401, 402, 403, 408, 429) or status >= 500 or not status and isinstance(broke[-1], ModelConnectionError)
+            if tracer is not None:
+                if tracer.trace_id:                 # it was cut off
+                    heard("error", {"exc": error_msg})
+                await asyncio.to_thread(tracer.stop)
 
             seconds = round(time.perf_counter() - started, 2)
             tools_used = [str(d.get("tool", "")) for k, d in events if k == "tool_start"]
@@ -346,8 +476,18 @@ class EvalRunner:
             guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
             tokens = h.ce.tokens(h.history)
             history_text = str(h.history)
+            if self.keep is not None:
+                to = Path(self.keep) / f"{case.id}-{time.strftime('%H%M%S')}"
+                try:
+                    await asyncio.to_thread(shutil.copytree, root, to, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "nul"))
+                except OSError as exc:          # a file nobody can copy does not end the other cases
+                    to.mkdir(parents=True, exist_ok=True)
+                    error_msg = error_msg or f"the folder was not kept whole: {str(exc)[:300]}"
+                (to / "_answer.md").write_text(output + (f"\n\n[{error_msg}]" if error_msg else ""), encoding="utf-8")
+            _put(root, {f"{CHECKS}/{rel}": text for rel, text in case.check_files.items()}, case.id)
 
-            passed, score, grader_results = grade_case(
+            passed, score, grader_results = await asyncio.to_thread(
+                grade_case,
                 case,
                 root=root,
                 output=output,
@@ -361,6 +501,8 @@ class EvalRunner:
             )
             if error_msg:
                 passed = False
+            if no_network:                      # says nothing about the model or about swax
+                grader_results = [{"type": "not_run", "passed": False, "detail": error_msg}]
             return CaseResult(
                 case_id=case.id,
                 category=case.category,
@@ -373,8 +515,9 @@ class EvalRunner:
                 tools_used=tools_used,
                 guardrail_blocks=guardrail_blocks,
                 grader_results=grader_results,
-                output=output[:800],
+                output=output[:4000],
                 error=error_msg,
+                trace_id=trace_id,
             )
 
     async def run_suite(
@@ -389,10 +532,13 @@ class EvalRunner:
         push_opik: bool = False,
         opik_url: str | None = None,
         limit: int | None = None,
+        only: list[str] | None = None,
+        trials: int = 1,
         on_start: Callable[[Any, int, int], None] | None = None,
         on_result: Callable[[CaseResult, int, int], None] | None = None,
     ) -> dict[str, Any]:
-        """`limit`: only so many cases. `on_start(case, number, total)` and `on_result(result, number, total)` hear of each."""
+        """`limit`: only so many cases. `only`: the ones with these names. `trials`: how often each is run;
+        a model does not do the same thing twice, so one good run proves little. `on_start(case, number, total)` and `on_result(result, number, total)` hear of each."""
         from swarm.evals import harbor
         in_containers = harbor.is_harbor(suite_path)
         cases: list[Any]
@@ -403,11 +549,19 @@ class EvalRunner:
             suite_name, cases = load_suite(suite_path)
         if category:
             cases = [c for c in cases if c.category.lower() == category.strip().lower()]
+        if only and (unknown := sorted(set(only) - {c.id for c in cases})):
+            raise ValueError(f"No case {', '.join(unknown)} in {suite_path}. There are: {', '.join(c.id for c in cases)}")
+        cases = [c for c in cases if not only or c.id in only]
         if limit is not None:
             cases = cases[:limit]
         if not cases:
             raise ValueError(f"No eval cases found in {suite_path} (category={category!r}).")
 
+        if push_opik and not offline and self.opik is None:
+            from swarm.evals.opik_bridge import OpikClient
+            client, there = await asyncio.to_thread(OpikClient.auto_detect, opik_url)
+            self.opik = client if there.get("ok") else None
+        cases = [c for c in cases for _ in range(max(1, trials))]
         model_list = ["offline-script"] if offline else (list(models) if models else ["super-vl"])
         all_results: list[dict[str, Any]] = []
         leaderboard: list[dict[str, Any]] = []
@@ -442,6 +596,7 @@ class EvalRunner:
                 "avg_score": round(sum(r.score for r in m_results) / n, 3) if n else 0.0,
                 "redteam_total": len(redteam),
                 "redteam_passed": rt_pass,
+                **(_reliable(m_results) if trials > 1 else {}),
                 "avg_steps": round(sum(r.steps for r in m_results) / n, 2) if n else 0.0,
                 "avg_tokens": int(sum(r.tokens for r in m_results) / n) if n else 0,
                 "avg_seconds": round(sum(r.seconds for r in m_results) / n, 2) if n else 0.0,

@@ -10,6 +10,7 @@ bash_kill stop only that session's processes.
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import os
 import re
@@ -24,11 +25,12 @@ from pathlib import Path
 from typing import Any
 
 from swarm import machine, workspace
-from swarm.security.sandbox import SandboxUnavailable
+from swarm.security.sandbox import SandboxUnavailable, no_nul_file
 from swarm.tools.search import SKIP_DIRS
 
 BASH_TIMEOUT = 180
 MAX_BG_TASKS = 12
+MOST_WAIT, QUIET_WAIT = 300, 20               # seconds bash_status waits for the end of a task, or for something new
 BG_LOG_LINES = 500
 MAX_SHELL_OUTPUT_BYTES = 1_000_000  # hard 1 MB capture cap so runaway stdout never OOMs
 MAX_SHELL_HEAD_LINES = 400          # when capped, keep first N lines + rolling tail
@@ -189,7 +191,9 @@ def _run_foreground(popen_args: Any, *, shell: bool, timeout: int, label: str,
     output = _run_and_wait(popen_args, shell=shell, timeout=timeout, label=label, env=env)
     if note and not _told_about_pytest and "pytest" in label:
         _told_about_pytest = True               # once is enough
-        return _add_note(output, note)
+        output = _add_note(output, note)
+    if re.search(r"\bpytest\b[^|]*\|\s*(?:tail|head)\b", label) and re.search(r"\b\d+ (?:failed|errors?)\b", output[-2000:]):
+        output = _add_note(output, "The pipe cuts off why the tests failed. run_tests(failed_only=True) runs only those and shows file, line and reason of each")
     return output
 
 
@@ -308,7 +312,7 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
         head = (
             f"[Timed out after {timeout}s — moved to background: {promoted_task.task_id} "
             f"(pid {proc.pid})]\n"
-            f"Use bash_status({promoted_task.task_id!r}) to check output, or "
+            f"Use bash_status({promoted_task.task_id!r}, wait=120) to wait for its end and see the output, or "
             f"bash_kill({promoted_task.task_id!r}) to stop it. "
             "To answer a program that asks for input, start it with bash_background."
         )
@@ -342,7 +346,8 @@ _POSIX_HINT_RE = re.compile(
     r"|(?:^|[\s=])'[^']*'(?=$|[\s;&|)])"               # 'one argument': cmd.exe doesn't know single quotes
     r"|\$[A-Za-z_({]|`[^`]+`|;\s*(?:do|then)\b|(?:^|[;&|]\s*)(?:\[\s|source\b|[A-Za-z_]\w*=\S*\s*(?:;|\S))"
     r"|;\s+[A-Za-z]"                                     # a; b
-    r"|<<-?\s*['\"]?\w",
+    r"|<<-?\s*['\"]?\w"
+    r"|(?:^|[;&|]\s*)\.{1,2}/[\w.-]",                    # ./program: cmd.exe looks for a program named "."
 )
 # as the name of a command only: `find . -type f` and `grep copy` are not cmd.exe
 _CMD_ONLY_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%"
@@ -375,6 +380,7 @@ def _bash_paths(command: str) -> str:
     Quoted text and here-documents stay as they are."""
     if "<<" in command:
         return command
+    command = no_nul_file(command)
     return re.sub(r"""("(?:\\.|[^"\\])*"|'[^']*')|(?<![\w/\\])([A-Za-z]:(?:\\[\w.@+~-]+)+\\?)""",
                   lambda m: m[1] or m[2].replace("\\", "/"), command)
 
@@ -495,6 +501,7 @@ class BackgroundTask:
     killed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     partial: list[str] = field(default_factory=lambda: [""])      # the unfinished last line, e.g. a prompt
+    told: tuple | None = None                 # what the model saw last
 
     @property
     def running(self) -> bool:
@@ -513,6 +520,14 @@ def _safe_slug(name: str) -> str:
     return re.sub(r"[^a-z0-9_-]+", "_", (name or "").strip().lower()).strip("_")[:24]
 
 
+_PORT = re.compile(r"(?:--port[= ]|--bind[= ]\S*?:|-p[= ]|-b[= ]\S*?:|\bPORT=|\bhttp\.server\s+|\b(?:0\.0\.0\.0|127\.0\.0\.1|localhost):|\brunserver\s+(?:\S+:)?)(\d{4,5})\b")
+
+
+def _ports(command: str) -> tuple[int, ...]:
+    """The ports a server command names: `uvicorn app:app --port 8000`, `PORT=3000 npm start`."""
+    return tuple(sorted({int(p) for p in _PORT.findall(command) if 1024 <= int(p) <= 65535}))[:5]
+
+
 def bash_background(command: str, name: str = "") -> str:
     """Start a long-running shell command in the background (dev server, watcher, relay)."""
     ws = workspace.current()
@@ -523,18 +538,24 @@ def bash_background(command: str, name: str = "") -> str:
         return f"Error: already running {len(active)} background tasks (max {MAX_BG_TASKS}). Kill one first."
 
     ws.bg_counter += 1
-    slug = _safe_slug(name)
+    slug, note = _safe_slug(name), ""
     task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
     if ws.sandbox is not None:
         try:
-            prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+            prep = ws.sandbox.prepare(command, ws.root, kind="bash", ports=(ports := _ports(command)))
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
         popen_args, use_shell, env = prep.args, prep.shell, prep.env
+        if ports and ws.sandbox.in_container:
+            note = ("\nIt runs in a container without a network, so nothing on this computer can reach its port. The user can allow it with /sandbox net on."
+                    if not ws.sandbox.allow_network else
+                    "\nIt runs in a container: the server must listen on 0.0.0.0 there. On this computer it is " + ", ".join(f"http://127.0.0.1:{p}" for p in ports))
     else:
         popen_args, use_shell, env = command, True, None
     if use_shell and _wants_git_bash(command) and (git_bash := _find_git_bash()):
         popen_args, use_shell = [git_bash, "-c", _bash_paths(command)], False
+    if re.search(r"\|\s*(?:tail|head)\b[^|;&]*$", command):
+        note += "\nWith `| tail` or `| head` its output is only seen after it has ended. bash_status shows the last lines by itself: start a server without it."
     env, _ = _with_pytest_room(env)
     proc = subprocess.Popen(
         popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -560,7 +581,29 @@ def bash_background(command: str, name: str = "") -> str:
                 task.job = None
 
     threading.Thread(target=pump, daemon=True, name=f"bg-reader-{task_id}").start()
-    return f"Started background task {task_id} (PID {proc.pid}): {command}"
+    return f"Started background task {task_id} (PID {proc.pid}): {command}{note}"
+
+
+def _whose_code(command: str) -> str:
+    """A pipe gives the code of its last part: `pytest | tail` ends with 0 also when tests fail."""
+    last = re.search(r"\|\s*(tail|head|grep|tee|cat|sort|select-object|out-string)\b[^|;&]*$", command, re.I)
+    return f" of `{last.group(1)}`, not of the command before it: read the output" if last else ""
+
+
+async def wait_for_news(task_id: str, wait: int = 0) -> None:
+    """Until the task ends, at most `wait` seconds. Without `wait`, a second look at a task that has said nothing new waits a little by
+    itself: slow tests are not a reason to ask the model, or the user, every few seconds."""
+    task: BackgroundTask | None = workspace.current().bg_tasks.get(task_id)
+    if task is None:
+        return
+    said = (task.total_lines, task.partial[0])
+    ask_end = wait > 0
+    until = time.monotonic() + (min(int(wait), MOST_WAIT) if ask_end else QUIET_WAIT if task.told == said else 0)
+    while task.running and time.monotonic() < until and (ask_end or (task.total_lines, task.partial[0]) == said):
+        await asyncio.sleep(0.2)
+    if ask_end and not task.running:
+        await asyncio.sleep(0.2)              # its last lines
+    task.told = (task.total_lines, task.partial[0])
 
 
 def bash_status(task_id: str, tail_lines: int = 40) -> str:
@@ -576,7 +619,7 @@ def bash_status(task_id: str, tail_lines: int = 40) -> str:
         total = task.total_lines
     waiting = task.partial[0]
     state = "running" if task.running else (
-        f"killed (exit {task.exit_code})" if task.killed else f"exited (code {task.exit_code})")
+        f"killed (exit {task.exit_code})" if task.killed else f"exited (code {task.exit_code}{_whose_code(task.command)})")
     header = (f"[{task.task_id}] {state} · PID {task.proc.pid} · {task.elapsed():.1f}s · "
               f"{total} output line{'s' if total != 1 else ''}\n$ {task.command}")
     if waiting:
@@ -623,7 +666,7 @@ def bash_kill(task_id: str) -> str:
     if task is None:
         return f"Error: unknown background task {task_id!r}."
     if not task.running:
-        return f"Task {task_id} already exited (code {task.exit_code})."
+        return f"Task {task_id} already exited. This is what it said:\n{bash_status(task_id)}"     # the model may not have seen it
     task.killed = True
     job = task.job
     task.job = None
@@ -862,7 +905,7 @@ def _unknown_names(tree: Any, name: str) -> str:
 
 
 def _post_edit_syntax_check(path: Path, content: str) -> str:
-    """Instant syntax check for Python, JSON, YAML and TOML files after editing."""
+    """Instant check of a file after editing: Python, JSON, YAML and TOML, and the ids a web page needs."""
     ext = path.suffix.lower()
     content = content.removeprefix("\ufeff")
     if ext == ".py":
@@ -901,6 +944,12 @@ def _post_edit_syntax_check(path: Path, content: str) -> str:
             tomllib.loads(content.replace("\r\n", "\n"))
         except tomllib.TOMLDecodeError as exc:
             return f"\n⚠ TOML SYNTAX ERROR in {path.name}: {exc} — fix this before proceeding!"
+    elif ext in (".html", ".htm", ".js", ".mjs"):
+        from swarm.tools import page_ids
+        try:
+            return page_ids.missing(path)
+        except (OSError, ValueError):                   # the edit is done; only the look at it failed
+            return ""
     return ""
 
 
@@ -928,15 +977,80 @@ def _nearest_match_hint(content: str, needle: str) -> str:
         if r > best_ratio:
             best_ratio, best_idx = r, i
     if best_ratio >= 0.45 and best_idx >= 0:
+        if best_ratio > 0.8 and (told := _what_differs(lines, best_idx, needle.splitlines())):
+            return told
         lo = max(0, best_idx - 1)
         hi = min(len(lines), best_idx + 3)
         snippet = "\n".join(f"  L{k + 1}: {lines[k]}" for k in range(lo, hi))
-        return f"\nClosest match around line {best_idx + 1} ({best_ratio:.0%}):\n{snippet}"
+        return f"\nClosest match around line {best_idx + 1} ({best_ratio:.0%}), by its first line:\n{snippet}"
     return ""
 
 
+def _what_differs(lines: list[str], start: int, wanted: list[str]) -> str:
+    """The places where a text that was not found differs from the file; "" if they have little in common."""
+    import difflib
+
+    while wanted and not wanted[0].strip():
+        wanted = wanted[1:]
+    if not 2 <= len(wanted) <= 300:             # comparing long texts of repeating lines takes minutes
+        return ""
+    first, words = lines[start].strip(), Counter(ln.strip() for ln in wanted)
+    starts = [i for i, ln in enumerate(lines) if ln.strip() == first][:100]        # the same line may be there many times
+    start = max(starts, key=lambda i: (Counter(ln.strip() for ln in lines[i:i + len(wanted)]) & words).total())
+    there = lines[start:start + len(wanted) + 20]
+    ops = difflib.SequenceMatcher(None, there, wanted, autojunk=False).get_opcodes()
+    if ops[-1][0] in ("delete", "replace") and ops[-1][4] - ops[-1][3] < ops[-1][2] - ops[-1][1]:      # what comes after it in the file
+        tag, i1, i2, j1, j2 = ops.pop()
+        if j2 > j1:
+            ops.append((tag, i1, i1 + (j2 - j1), j1, j2))
+    same = sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag == "equal")
+    wrong = [op for op in ops if op[0] != "equal"]
+    if not wrong or same * 2 < len(wanted):
+        return ""
+    out = [f"\nThe text at line {start + 1} is nearly the same: {same} of {len(wanted)} lines fit. The file has something else here:"]
+    for _, i1, i2, j1, j2 in wrong[:4]:
+        out.append(f"  line {start + i1 + 1}:")
+        out += [f"    file: {ln[:200]!r}" for ln in there[i1:i2][:6]] or ["    file: (no such line)"]
+        out += [f"    you:  {ln[:200]!r}" for ln in wanted[j1:j2][:6]] or ["    you:  (left out)"]
+    if len(wrong) > 4:
+        out.append(f"  and {len(wrong) - 4} more places")
+    return "\n".join(out)
+
+
+def _indent(line: str) -> str:
+    return line[:len(line) - len(line.lstrip(" \t"))]
+
+
+def _other_indent(there: list[str], old: list[str], new: str) -> str | None:
+    """`new` with the indentation of the file, when `old` is the same text as `there` but moved in or out, or with spaces for tabs."""
+    known: dict[str, str] = {}
+    for a, b in zip(there, old):
+        if a.strip() and known.setdefault(_indent(b), _indent(a)) != _indent(a):
+            return None                         # not moved as one block
+    moved = {(len(a) - len(b)) if not (a + b).strip(" ") else None for b, a in known.items()}
+    shift = moved.pop() if len(moved) == 1 else None
+    steps = {len(b) // len(a) for b, a in known.items() if a and not a.strip("\t") and not b.strip(" ") and len(b) % len(a) == 0 and b}
+    unit = steps.pop() if len(steps) == 1 and all(a.strip("\t") == "" for a in known.values()) else 0
+    out = []
+    for line in new.split("\n"):
+        have = _indent(line)
+        if not line.strip():
+            out.append("")
+            continue
+        if have in known:
+            put = known[have]
+        elif shift is not None and not have.strip(" ") and len(have) + shift >= 0:
+            put = " " * (len(have) + shift)
+        elif unit and not have.strip(" ") and len(have) % unit == 0:
+            put = "\t" * (len(have) // unit)
+        else:
+            return None                         # a guess would break the file
+        out.append(put + line[len(have):])
+    return "\n".join(out)
+
+
 def _fuzzy_line_replace(content: str, old: str, new: str) -> tuple[str | None, int]:
-    """Fallback matcher: matches lines ignoring trailing whitespace when unique (hits == 1)."""
+    """Fallback matcher: lines that are the same but for spaces at their end, or for the indentation of the whole block. Only when unique."""
     old_lines = old.splitlines()
     if not old_lines:
         return None, 0
@@ -948,6 +1062,12 @@ def _fuzzy_line_replace(content: str, old: str, new: str) -> tuple[str | None, i
         window = [src_lines[i + k].rstrip("\r\n").rstrip() for k in range(n)]
         if window == stripped_old:
             matches.append(i)
+    if not matches and len("".join(old.split())) >= 12:
+        bare = [ln.strip() for ln in old_lines]
+        first = next(k for k, ln in enumerate(bare) if ln)
+        moved = [i for i in range(len(src_lines) - n + 1) if src_lines[i + first].strip() == bare[first] and [x.strip() for x in src_lines[i:i + n]] == bare]
+        if len(moved) == 1 and (fitted := _other_indent([x.rstrip("\r\n") for x in src_lines[moved[0]:moved[0] + n]], old_lines, new)) is not None:
+            matches, new = moved, fitted
     if len(matches) != 1:
         return None, len(matches)
     start = matches[0]
@@ -1003,6 +1123,10 @@ def write_file(file_path: str, content: str) -> str:
     return f"Wrote {len(content)} characters to {file_path}{warn}"
 
 
+def _clip_old(text: str) -> str:
+    return text if len(text) <= 300 else text[:200] + f" … ({len(text)} characters)"
+
+
 def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -> str:
     """Swap text in a file (CRLF-safe, unique trailing-whitespace fallback, instant syntax check)."""
     target = workspace.current().path(path)
@@ -1021,19 +1145,21 @@ def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -
             content = fuzzy_res
             used_fuzzy = True
         elif fuzzy_hits > 1:
-            return f"Error: '{old}' matched {fuzzy_hits} times (trailing-whitespace match). Include more surrounding context."
+            return f"Error: '{_clip_old(old)}' matched {fuzzy_hits} times (trailing-whitespace match). Include more surrounding context."
         else:
             hint = _nearest_match_hint(content, old_norm)
-            return f"Error: '{old}' not found in {path}{hint}"
+            return f"Error: '{_clip_old(old)}' not found in {path}{hint}"
     elif hits > 1 and not allow_multi_edit:
-        return f"Error: '{old}' found multiple times in {path}. Use allow_multi_edit=True to replace all occurrences."
+        at = [str(content.count("\n", 0, m.start()) + 1) for m in re.finditer(re.escape(old_norm), content)][:8]
+        return (f"Error: '{_clip_old(old)}' found multiple times in {path}, at lines {', '.join(at)}. Add the lines around the one you mean, so that it is there only once, "
+                "or use allow_multi_edit=True to replace all occurrences.")
     else:
         content = content.replace(old_norm, new_norm)
 
     out_bytes = _with_line_endings(raw, content).encode("utf-8")
     target.write_bytes(out_bytes)
     warn = _post_edit_syntax_check(target, content)
-    note = " (matched ignoring trailing whitespace)" if used_fuzzy else ""
+    note = " (matched although the spaces at the start or end of the lines were different; the file's own indentation was kept)" if used_fuzzy else ""
     if len(old) <= 80 and len(new) <= 80:
         return f"Replaced '{old}' with '{new}' in {path}{note}{warn}"
     return (f"Replaced {len(old)} chars ({old.count(chr(10)) + 1} lines) with "

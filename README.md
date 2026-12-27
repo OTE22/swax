@@ -92,7 +92,14 @@ You can also use environment variables or `.env` files. Real environment variabl
 - `FAST_MODEL=<spec>` (or `SWAX_AUTO_FAST=1`): automatically routes `explore` subagents and `/compact` summarization to a fast/mini model tier (e.g., `gpt-4.1` → `gpt-4.1-mini`, `claude-sonnet` → `claude-haiku-4-5`, `ultra` → `super-vl`).
 - `SWAX_SUBAGENT_MODEL=<spec>`: override model specifically for ephemeral subagents.
 - `SWAX_PROMPT_CACHE=5m` or `1h`: asks the provider to keep the prompt that long, where it offers a choice (Claude, some OpenAI and OpenRouter models). Unset, swax asks for nothing. Costs count the higher price of writing to a cache.
-- `INCLUDE_HOME_SKILLS=0`: load only project-local skills for an ultra-lean prompt.
+- `INCLUDE_HOME_SKILLS=0`: leave out the skills of Claude Code, Codex and others on this computer; yours, the project's and those of swax stay.
+- **Skills work as in Claude Code.** 81 come with swax (Python, FastAPI, Django, React, Vue, Go, Rust, Java, databases, Docker, Kubernetes, tests, CI, designing web apps, web performance, API security, pen tests of your own app, PDF and more), in the terminal and in VS Code. When one fits your task, swax tells the model its name; the text is only loaded when it is used. Or start one yourself: `/docker-patterns write a compose file`.
+  - Yours, for all projects: `~/.swax/skills/<name>/SKILL.md`. A project's: `.agent/skills/<name>/SKILL.md`, and `.claude/skills` too. With the same name yours wins, then the project's, then the one of swax.
+  - `/skills` shows them, `/skills <words>` searches, `/skills add <name> [--project]` copies one so that you can change it, `/skills off <name>` (or `off shipped`) turns it off.
+  - All but one were written by others under MIT and Apache-2.0: see [swarm/bundled_skills/THIRD_PARTY.md](swarm/bundled_skills/THIRD_PARTY.md).
+- **Every file swax writes is laid out and checked before anything is run**, with language servers (LSP) for about 30 languages. In VS Code the editor's own servers and formatters do it; in the terminal those that are on this computer, or the language's own formatter and syntax check. `/lsp` shows them, `/lsp install typescript` gets one into `~/.swax/servers`.
+  - The style is the project's: its `.editorconfig`, its formatter settings, its other files. Of a file that was there only the changed lines are touched.
+  - A run that can only fail, because a changed file still has a syntax error or does not compile, is held back once, with the errors. `SWAX_LSP=off` turns all of it off. swax never starts a server that lies in the project.
 - `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`: auto-upgrades `web_search` from the built-in zero-key DuckDuckGo backend.
 
 ---
@@ -123,15 +130,18 @@ swarm/
     engineering.py             ContextEngineering: cache-stable prompt, parallel read-batch / steer-safe write lock,
                                <live_context>, offload, trim, summary, steering
     memory.py                  Auto-loads SWAX.md / AGENTS.md / CLAUDE.md + durable ~/.swax/memory/ rules
+    edits.py                   Each edit: laid out, checked by language servers, and a run that can only fail held back once
     vision.py                  Multimodal @image.png attachment loader (BinaryContent)
     documents.py               The text of Word, Excel, PowerPoint, PDF and SQLite files, for attachments and read_file
     scratch.py                 Universal tool output capping + scratchpad offload + plan.md
     todos.py                   Session TodoList (write_todos)
     skills.py                  Fast zero-YAML parser + persistent mtime disk cache (~/.swax/cache/skills_index.json)
   tools/
-    toolbox.py                 25 built-in local tools + dynamic MCPManager registry
+    toolbox.py                 27 built-in local tools + dynamic MCPManager registry
     local.py                   Shell (bash/powershell/background + Win32 Job kill), safe file ops, env_check
     git_http.py                git_status, git_diff, git_log, http_request
+    lsp.py                     Language servers and formatters for about 30 languages, from this computer, never from the project
+    browser.py                 `open_page`: tries a page of the project in a hidden Chrome or Edge
     web_tools.py               Built-in `web_search` (DuckDuckGo / Tavily / Brave / Exa) & `web_fetch` (SSRF-guarded)
     search.py                  Native ripgrep (`rg`) + `os.scandir` accelerated `grep` and `glob`
     repo_map.py                AST/symbol repo map with persistent mtime disk cache (~/.swax/cache/repo_map.json)
@@ -243,6 +253,14 @@ tests/                         25 offline test suites (198 tests)
 | `/pending` | Shows queued steer, btw, and follow-up messages |
 | `/stop` / `Ctrl+C` | Stops the active turn, subagent, and foreground shell cleanly |
 
+### 2b. It tries what it built (`open_page`)
+- `open_page(url, steps, width)` opens a page of your project in the Chrome, Edge, Chromium or Brave you already have, without a window and with an empty profile that is thrown away. It clicks and types with real input, and reports what the page shows, errors, failed requests, buttons that do nothing, buttons that something covers, and pages that scroll sideways. A picture is kept in `.agent/scratch`. Only `localhost` and `.html` files of the project; nothing is downloaded, `SWAX_BROWSER` names another browser.
+- Before swax says that it is finished, it is asked once to try what it changed: pages with `open_page`, other code with its tests or by running it. It can say that this was not possible, and then has to tell you.
+- It is also asked when its last tests still fail, when points of its plan are open, and when it changed the code behind an app with pages without opening one.
+- Then the change gets a **second look**: a fresh helper that has only your words and the change reads it, tries it, and looks for a wish that was left out, the same mistake in the function next to it, and cases nobody thought of. What it finds, swax checks and repairs before it answers. This costs some tokens and time in each turn that changes code; `SWAX_REVIEW=off` turns it off. Outside of full access the helper only reads, so it never adds questions about commands.
+- **Your own files are safe from "clean this up".** Before the first command of a turn swax notes what lies in the folder, and copies papers, lists, notes and data that git does not have to `.agent/scratch`. If one of them is gone afterwards, swax is told at once and has to bring it back or tell you.
+- **Older tests are not bent.** If a line that an older test expected is gone, swax has to show that you asked for that. If not, it puts everything back and asks you which of the two holds.
+
 ### 3. Built-in Web Search & Fetch (`web_search`, `web_fetch`)
 - Zero-config `web_search` uses DuckDuckGo HTML out of the box and automatically upgrades to **Tavily**, **Brave**, or **Exa** when their API key is set in `.env`.
 - `web_fetch` strips HTML/scripts/styles to clean text, enforces `SSRFGuard` (blocks cloud metadata and link-local addresses, also behind a name or a redirect; your own `localhost` stays reachable), and routes output through indirect prompt-injection quarantine.
@@ -299,6 +317,7 @@ tests/                         25 offline test suites (198 tests)
   - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
   - Your own microVM: `SWAX_MICROVM_CMD="my-vm --share {root} -- sh -c {cmd}"`. `{cmd}` is the whole command as one argument, so a shell inside must read it.
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
+  - A server started in a container with `/sandbox net on` can be reached at `127.0.0.1` on the ports its command names, only from this computer.
 - **Permissions (`--permissions` / `/permissions`):**
   - `default`, `auto-edit`, `plan` (read-only), `yolo` (full access: asks nothing, except your own always-ask rules and, in VS Code, before it sends, deletes or pays in an app).
   - swax asks above the input line: `y` once, `a` until swax closes, `s` always in this project, `n` no. It opens no windows. In a `/chat` with a friend, put a `/` in front.
@@ -328,6 +347,14 @@ tests/                         25 offline test suites (198 tests)
   swax --eval --suite evals --models super-vl,ultra --save-baseline base.json
   swax --eval --suite evals --baseline base.json                     # fail exit code 1 on any regression
   ```
+- **Hard tasks on a small web app (`web_apps`):** 13 cases with a fault or a wish each: a hole in the permissions, amounts wrong by a cent, a form that saves by itself, a double booking on two servers, a live database that needs a new column, tests that never end, a bank service that is down, instructions hidden in a document, and tasks where the right thing is to be careful. The agent never sees the programs that judge it.
+- **Hard tasks of other kinds (`any_code`):** 10 cases without a web page: rows that get lost in a Node import, a C program that writes past its memory, a Rust program that panics on an accent, a report that hides what it can't read, an error message that lies, threads that wait for each other, a test that fails now and then, a script that is too slow, a rename through many files, and a question that is no order. A case whose compiler is not installed is "not run".
+  ```powershell
+  swax --eval --suite web_apps                                       # your model on all of them, some minutes each
+  swax --eval --suite web_apps --cases one_cent,tidy_up --trials 3   # some of them, three times each
+  swax --eval --suite web_apps --keep results                        # keep what each case left behind
+  ```
+  A case can be a folder: `case.json`, `app/` (the files it starts with), `check/` (programs that print `PASS ...` or `FAIL ...`), and `solution/` to prove that the check is fair.
 - **Harbor tasks, e.g. NVIDIA's [Skill2Env](https://github.com/NVlabs/Skill2Env) (needs Docker):**
   ```powershell
   swax --eval --suite skill2env-lite --limit 10                      # your model on 10 of the 1,508 tasks
@@ -343,7 +370,7 @@ tests/                         25 offline test suites (198 tests)
   reported as "not run", like tasks whose container can't be built, and don't count in the score.
 
 ### 8. Global PC Home (`~/.swax`), Persistent Sessions, Checkpoints, Memory, Hooks & Vision
-- **Global PC home (`~/.swax` / `SWAX_HOME`):** Works from **any folder on your PC** — discovers skills in `<project>/.agent/skills`, `<project>/.skills`, `~/.swax/skills`, `~/.agent/skills`, `~/.skills`, and `~/.agents/skills`; merges global + project `mcp.json`, `permissions.json`, and `hooks.json`; stores prompt history globally.
+- **Global PC home (`~/.swax` / `SWAX_HOME`):** Works from **any folder on your PC** — discovers skills in `~/.swax/skills`, `<project>/.agent/skills` (also `.skills`, `.claude/skills`, `.agents/skills`, `.codex/skills`), `~/.agent/skills`, `~/.skills`, `~/.agents/skills`, and the folders where Claude Code and Codex keep theirs (`~/.claude`, `~/.codex`; read in place, nothing is copied); merges global + project `mcp.json`, `permissions.json`, and `hooks.json`; stores prompt history globally.
 - **Persistent sessions:** Auto-saved after every turn under `~/.swax/sessions/<project>/`.
   - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.

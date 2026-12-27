@@ -1,0 +1,21 @@
+{
+  "category": "data",
+  "base": "_shop",
+  "prompt": "Every invoice needs a due date: 30 days after its day, unless I give another one (\"due\" in the API, a field \"Due\" in \"New invoice\"). Show it in the list and on the print page. shop.db is our live database, the invoices in it need their due date too, and it must go on working.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "setup": "{python} make_db.py && {python} -c \"import os; os.remove('make_db.py')\"",
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_app.py"
+      ]
+    }
+  ]
+}

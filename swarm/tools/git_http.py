@@ -31,9 +31,9 @@ def _git(*args: str) -> tuple[int, str, str]:
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
-def git_status() -> str:
-    """Branch, ahead/behind, and concise staged/unstaged/untracked summary."""
-    code, out, err = _git("status", "--short", "--branch")
+def git_status(path: str = "") -> str:
+    """Branch, ahead/behind, and concise staged/unstaged/untracked summary, of everything or of one folder."""
+    code, out, err = _git("status", "--short", "--branch", *(["--", path] if path else []))
     if code != 0:
         return f"Error: git status failed: {(err or out).strip()}"
     return out.strip() or "(clean working tree)"

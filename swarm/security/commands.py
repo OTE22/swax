@@ -14,6 +14,8 @@ from pathlib import Path
 _SPLIT = re.compile(r"&&|\|\||[;|&\n\r]")
 _HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>>?\s*(?:/dev/null|\$null|nul)\b", re.I)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+_SHORTENS = re.compile(r"(?:(?:head|tail)(?:\s+-(?:\d+|[nc]\s*\d+))?|wc(?:\s+-[lwc])?)")       # of what comes through the pipe: no file is named
+_CD = re.compile(r"cd\s+(?:/d\s+)?(\"[^\"]*\"|'[^']*'|\S+)")
 _SECRET = re.compile(
     r"(?i)(?:\.env(?:\.[^\\/\s]+)?|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|identity\.json|net-line\.json|auth\.json|trusted\.json|credentials(?:\.\w+)?|\.git-credentials|[._]netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf|"
     r"\.htpasswd|\.vault-token|token\.json|client_secret[^\\/]*\.json|service[-_]?account[^\\/]*\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|"
@@ -82,6 +84,11 @@ def _fits(command: str, pattern: str) -> bool:
     return True
 
 
+def doing(command: str, inside) -> list[str]:
+    """Its commands without those that change nothing: `cd` into a folder of the project, and `| tail -20`."""
+    return [p for p in parts(command) if not (_SHORTENS.fullmatch(p) or (m := _CD.fullmatch(p)) and inside(m[1].strip("\"'")))]
+
+
 def allowed(command: str, patterns: list[str], inside) -> bool:
     """Whether rules for shell commands cover all of it. `inside(path)`: a folder of the project, so `cd` into it changes nothing."""
     command = command.strip()
@@ -89,8 +96,7 @@ def allowed(command: str, patterns: list[str], inside) -> bool:
         return True
     if not patterns or not plain(command):
         return False
-    todo = parts(command)
-    ran = [p for p in todo if not ((m := re.fullmatch(r"cd\s+(?:/d\s+)?(\"[^\"]*\"|'[^']*'|\S+)", p)) and inside(m[1].strip("\"'")))]
+    ran = doing(command, inside)
     return bool(ran) and all(any(_fits(p, pattern) for pattern in patterns) for p in ran)
 
 
@@ -103,13 +109,13 @@ def names_secret(command: str) -> str:
 
 
 _DELETE = {"rm", "del", "erase", "rd", "rmdir", "ri", "remove-item"}
-_FETCH = r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+_FETCH = r"\A(?>.*?\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b)"      # the first one is enough: from each of them, a long text took seconds
 _WHOLE = [
-    ("pipe remote script to shell", re.compile(rf"(?is){_FETCH}.*\|\s*(?:sudo\s+)?(?:\S*/)?(?:sh|bash|zsh|pwsh|powershell|python\d?|node|iex|invoke-expression)\b")),
+    ("pipe remote script to shell", re.compile(rf"(?is){_FETCH}.*\|\s*(?:sudo\s+)?(?:[^\s|]*/)?(?:sh|bash|zsh|pwsh|powershell|python\d?|node|iex|invoke-expression)\b")),
     ("run text as a program", re.compile(r"(?i)\binvoke-expression\b|(?:^|[|;&]\s*)iex\s*[($\"']")),
-    ("download a file and run it", re.compile(rf"(?is){_FETCH}.*(?:&&|;|\n).*(?:\b(?:sh|bash|pwsh|powershell|python\d?|node|chmod\s+\+x|start)\s|(?:^|\s)\./|\.\\)")),
+    ("download a file and run it", re.compile(rf"(?is){_FETCH}(?>.*?(?:&&|;|\n)).*(?:\b(?:sh|bash|pwsh|powershell|python\d?|node|chmod\s+\+x|start)\s|(?:^|\s)\./|\.\\)")),
     ("delete files from a script", re.compile(r"(?i)shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)\b|\bfs\.(?:rm|unlink|rmdir)|\brimraf\b|\[io\.(?:file|directory)\]::delete")),
-    ("disk / format / dd command", re.compile(r"(?i)\b(?:mkfs(?:\.\w+)?|diskpart|fdisk)\b|\bformat\s+[a-z]:|\bdd\s+.*\bof=|\bcipher\s+/w|\bvssadmin\s+delete")),
+    ("disk / format / dd command", re.compile(r"(?i)\b(?:mkfs(?:\.\w+)?|diskpart|fdisk)\b|\bformat\s+[a-z]:|\bdd\s+(?:(?!\bdd\s).)*\bof=|\bcipher\s+/w|\bvssadmin\s+delete")),
     ("change the Windows registry", re.compile(r"(?i)\breg\s+(?:delete|add|import)\b")),
     ("system shutdown / reboot", re.compile(r"(?i)\b(?:shutdown|reboot|Stop-Computer|Restart-Computer)\b")),
 ]

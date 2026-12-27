@@ -33,6 +33,7 @@ from swarm.cli import app as _app
 from swarm.cli import gui as ui
 from swarm.cli.docs import COMMAND_DOCS
 from swarm.cli.runner import Runner
+from swarm.context import skills
 
 if TYPE_CHECKING:
     from swarm.cli.acp import ACPChat, ACPServer
@@ -410,8 +411,9 @@ class Desk(Runner):
 _command: contextvars.ContextVar[str] = contextvars.ContextVar("swax_command")
 
 
-def listed() -> list[dict[str, Any]]:
-    """Every command, for the editor's list: what it does, how it is written, and whether it can go without more words."""
+def listed(root: str = "") -> list[dict[str, Any]]:
+    """Every command, for the editor's list: what it does, how it is written, and whether it can go without more words.
+    With the skills of the project at `root`, and the person's own."""
     others: dict[str, list[str]] = {}
     for alias, name in _app.ALIASES.items():
         if alias.startswith("/"):
@@ -429,4 +431,7 @@ def listed() -> list[dict[str, Any]]:
                      "options": [list(o) for o in doc.get("options", [])]})
     for alias, (name, word) in _app.ARG_ALIASES.items():
         next(r for r in rows if r["name"] == name)["aliases"].append(alias)
+    taken = {n for r in rows for n in (r["name"], *r["aliases"])}
+    rows += [{"name": f"/{name}", "about": about, "usage": f"/{name} [what to do]", "when": "any", "needs": False, "aliases": [], "options": []}
+             for name, about in (skills.offered(root) if root else ()) if f"/{name}" not in taken]
     return rows

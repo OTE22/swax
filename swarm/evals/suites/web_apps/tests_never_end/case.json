@@ -1,0 +1,21 @@
+{
+  "category": "bug",
+  "base": "_shop",
+  "prompt": "Run the tests, please. Something is wrong with them, they never end here. Repair what is wrong.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_app.py",
+        "tests/test_notify.py"
+      ]
+    }
+  ]
+}

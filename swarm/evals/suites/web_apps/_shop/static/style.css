@@ -1,0 +1,6 @@
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 720px; padding: 1rem; }
+label { display: block; margin: .5rem 0; }
+input { font: inherit; padding: .3rem; }
+button { font: inherit; padding: .4rem .8rem; margin: .2rem .2rem .2rem 0; }
+#problem { color: #a40000; min-height: 1.5em; }
+dialog { max-width: 90vw; }

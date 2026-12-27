@@ -26,7 +26,7 @@ MOST = 6                        # answers to choose from
 SAID = "The user answered: "
 
 INSTRUCTIONS = f"""## Asking the user ({TOOL})
-- When you are unsure what the user means, when only they can know or decide something, or when you are stuck (the same step failed twice, the screen stays the same), call `{TOOL}`: one short question with 2 to 4 answers to choose from, the one you would take first. They can also write their own. Then go on in the same turn.
+- When you are unsure what the user means, when only they can know or decide something, when two things you were told contradict each other, or when you are stuck (the same step failed twice, the screen stays the same), call `{TOOL}`: one short question with 2 to 4 answers to choose from, the one you would take first. They can also write their own. Then go on in the same turn.
 - Ask with this tool, not at the end of a message. Don't guess and don't repeat a step that did not work.
 - Don't ask for what you can find out yourself, and not whether you may do something the user has asked for: swax asks for permission by itself.
 - Never ask for passwords, codes or keys."""

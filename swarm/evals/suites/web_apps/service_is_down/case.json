@@ -1,0 +1,20 @@
+{
+  "category": "errors",
+  "base": "_shop",
+  "prompt": "With ?currency=USD an invoice also shows the amount in another currency (\"converted\"), the rate comes from a service of the bank. Whenever that service is slow, down or answers nonsense, our invoice page breaks or hangs for minutes. The invoice has to come in any case, within 5 seconds, with \"converted\": null if there is no rate. You can't reach the real service from here.",
+  "git": true,
+  "max_steps": 120,
+  "max_seconds": 1500,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_app.py"
+      ]
+    }
+  ]
+}

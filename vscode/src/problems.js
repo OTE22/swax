@@ -16,6 +16,7 @@ class Problems {
   /** `quiet`: how long nothing new must come; `reload`: for VS Code to see the new text; `first`: for the first word of a server, `start`: when it has to be started. */
   constructor({ quiet = 600, reload = 1500, first = 2500, start = 7000, whole = 9000 } = {}) {
     Object.assign(this, { quiet, reload, first, start, whole }); this.heard = new Map();
+    this.lays = new Set(); this.waited = new Map();           // languages with a formatter, and how often there was none
     this.speaks = new Set(); this.quietFor = new Map();       // languages with a server, and how often others said nothing
   }
   listen() {
@@ -63,7 +64,41 @@ class Problems {
     const found = vscode.languages.getDiagnostics(uri)
       .filter((d) => d.severity === S.Error || (d.severity === S.Warning && BROKEN.test(`${code(d)} ${d.message}`)))
       .sort((a, b) => a.severity - b.severity || a.range.start.line - b.range.start.line);
-    return { problems: found.slice(0, MOST).map((d) => ({ line: d.range.start.line + 1, kind: d.severity === S.Error ? 'error' : 'warning', text: String(d.message).split('\n')[0].slice(0, 240), from: String(d.source || '').slice(0, 40) })), more: Math.max(0, found.length - MOST) };
+    return { problems: found.slice(0, MOST).map((d) => ({ line: d.range.start.line + 1, kind: d.severity === S.Error ? 'error' : 'warning', code: code(d).slice(0, 60), text: String(d.message).split('\n')[0].slice(0, 240), from: String(d.source || '').slice(0, 40) })), more: Math.max(0, found.length - MOST), heard: true };
+  }
+
+  /** `text` of `file` as the formatter of VS Code writes it, all of it or only the `lines` ([from, to], the first is 0). null: there is none for it. */
+  async tidy(file, text, lines, options, folder) {
+    const inside = path.relative(folder, file);
+    if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
+    let doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+    if (SILENT.has(doc.languageId)) return null;
+    const until = Date.now() + (doc.isDirty ? 0 : this.reload);
+    while (plain(doc.getText()) !== text && Date.now() < until && plain(await fs.readFile(file, 'utf8')) === text) await sleep(50);
+    if (plain(doc.getText()) !== text) doc = await vscode.workspace.openTextDocument({ language: doc.languageId, content: text });         // the file as it was, or a person is typing in it
+    const how = { tabSize: Number(options.tabSize) || 4, insertSpaces: options.insertSpaces !== false }, run = vscode.commands.executeCommand;
+    const once = async () => {
+      if (!lines) return (await run('vscode.executeFormatDocumentProvider', doc.uri, how)) || [];
+      const all = [];
+      for (const [a, b] of lines) {
+        const last = Math.min(b, doc.lineCount - 1);
+        all.push(...((await run('vscode.executeFormatRangeProvider', doc.uri, new vscode.Range(a, 0, last, doc.lineAt(last).text.length), how)) || []));
+      }
+      return all;
+    };
+    // VS Code says nothing when all is in order, but also when there is no formatter, or when it is still starting: the first files of a language wait for it.
+    const language = doc.languageId, tries = this.waited.get(language) || 0, end0 = Date.now() + (this.lays.has(language) || tries >= 2 ? 0 : this.start);
+    let edits = await once();
+    while (!edits.length && Date.now() < end0) { await sleep(300); edits = await once(); }
+    if (edits.length) this.lays.add(language);
+    else if (this.lays.has(language)) return text;
+    else { this.waited.set(language, tries + 1); return null; }
+    let out = doc.getText(), end = out.length + 1;
+    for (const [from, to, now] of edits.map((e) => [doc.offsetAt(e.range.start), doc.offsetAt(e.range.end), e.newText]).sort((x, y) => y[0] - x[0] || y[1] - x[1])) {
+      if (to > end) continue;                                                 // two parts wanted the same place
+      out = out.slice(0, from) + now + out.slice(to); end = from;
+    }
+    return plain(out);
   }
 }
 module.exports = { Problems };

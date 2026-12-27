@@ -40,6 +40,8 @@ DEFAULT_CANDIDATE_URLS = (
     "http://127.0.0.1:8080",
 )
 
+MOST = 30_000                   # characters of one result, answer or thought
+
 
 def uuidv7() -> str:
     """Generate an RFC 9562 UUIDv7 string (required by Comet Opik's ClickHouse/MySQL backend)."""
@@ -54,8 +56,8 @@ def uuidv7() -> str:
     return str(uuid.UUID(int=val))
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def _now_iso(at: float | None = None) -> str:
+    return (datetime.now(timezone.utc) if at is None else datetime.fromtimestamp(at, timezone.utc)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class OpikClient:
@@ -157,7 +159,7 @@ class OpikClient:
         return found
 
     @classmethod
-    def auto_detect(cls, url_override: str | None = None) -> tuple["OpikClient", dict[str, Any]]:
+    def auto_detect(cls, url_override: str | None = None, project: str | None = None) -> tuple["OpikClient", dict[str, Any]]:
         """Probe OPIK_URL_OVERRIDE, running Docker Opik containers, and default local ports."""
         candidates: list[str] = []
         if url_override:
@@ -168,10 +170,10 @@ class OpikClient:
         for c in (*DEFAULT_CANDIDATE_URLS, *cls._discover_docker_urls()):
             if c not in candidates:
                 candidates.append(c)
-        last_client = cls(candidates[0])
+        last_client = cls(candidates[0], project=project)
         last_ping = {"ok": False, "url": candidates[0], "error": "Opik not reachable"}
         for cand in candidates:
-            client = cls(cand)
+            client = cls(cand, project=project)
             res = client.ping()
             if res["ok"]:
                 return client, res
@@ -183,17 +185,22 @@ class OpikClient:
     def _record(self, kind: str, *, name: str, input_data: dict[str, Any] | None = None,
                 output_data: dict[str, Any] | None = None, start_time: str | None = None, end_time: str | None = None,
                 metadata: dict[str, Any] | None = None, error_info: dict[str, Any] | None = None,
-                trace_id: str | None = None, tags: list[str] | None = None, span_type: str = "tool") -> dict[str, Any]:
-        """The JSON Opik expects for one trace or span."""
+                trace_id: str | None = None, tags: list[str] | None = None, span_type: str = "tool",
+                model: str = "", usage: dict[str, int] | None = None) -> dict[str, Any]:
+        """The JSON Opik expects for one trace or span. `end_time=""`: it is still going on."""
         payload: dict[str, Any] = {
             "id": uuidv7(), "project_name": self.project, "name": name,
             "start_time": start_time or _now_iso(), "end_time": end_time or _now_iso(),
             "input": input_data or {}, "output": output_data or {}, "metadata": metadata or {},
         }
+        if end_time == "":
+            del payload["end_time"]
         if kind == "trace":
             payload |= {"id": trace_id or payload["id"], "tags": tags or ["swax"]}
         else:
             payload |= {"trace_id": trace_id, "type": span_type}
+            if model:
+                payload |= {"model": model, "usage": usage or {}}
         if error_info:
             payload["error_info"] = error_info
         return payload
@@ -280,7 +287,12 @@ class OpikClient:
         for row in report.get("results") or []:
             case_id = str(row.get("case_id") or "case")
             passed = bool(row.get("passed"))
-            ok_t, tid = self.log_trace(
+            graders = row.get("grader_results") or []
+            live = str(row.get("trace_id") or "")       # recorded step by step already: only the judgement is missing
+            if live:
+                self.log_feedback_scores(live, [{"name": "points", "value": round(float(row.get("score") or 0), 3),
+                                                 "reason": "; ".join(("ok " if g.get("passed") else "FAIL ") + str(g.get("detail")) for g in graders)[:1500]}])
+            ok_t, tid = (True, live) if live else self.log_trace(
                 name=f"eval:{case_id}",
                 input_data={"case_id": case_id, "category": row.get("category"), "model": row.get("model")},
                 output_data={"answer": str(row.get("output") or "")[:4000], "passed": passed,
@@ -402,8 +414,9 @@ class OpikClient:
 class OpikTracer:
     """Zero-latency background EventBus subscriber that streams live swax turns & spans to Opik."""
 
-    def __init__(self, hub, client: OpikClient, *, session_name: str = "main", answer: Callable[[], str] | None = None):
+    def __init__(self, hub, client: OpikClient, *, session_name: str = "main", answer: Callable[[], str] | None = None, name: str = ""):
         self.hub = hub
+        self._name = name or f"swax:{session_name}"
         self._answer = answer or self._session_answer
         self.client = client
         self.session_name = session_name
@@ -416,7 +429,9 @@ class OpikTracer:
         self._tool_starts: dict[str, tuple[str, str, dict]] = {}
         self._guardrail_blocks: int = 0
         self._tool_errors: int = 0
+        self._tools_run: int = 0
         self._tests_passed: float | None = None
+        self._last = ""                 # what the model is answering to
         self.enabled = False
         self.lost = 0                   # records Opik didn't get
 
@@ -449,6 +464,11 @@ class OpikTracer:
                 self.lost += max(1, self._queue.qsize())
         return self.lost
 
+    @property
+    def trace_id(self) -> str:
+        """The record of the turn that is running, or ""."""
+        return self._active_trace_id or ""
+
     def _session_answer(self) -> str:
         session = getattr(self.hub, "sessions", {}).get(self.session_name)
         return session.harness.last_partial_text if session else ""
@@ -469,7 +489,8 @@ class OpikTracer:
                 items.append(self._queue.get())
             last = None in items
             spans = [d for a, d in filter(None, items) if a == "span"]
-            traces = [d for a, d in filter(None, items) if a == "trace"]
+            # the start and the end of one turn have the same id: only the later one of a batch is sent
+            traces = list({d["trace"]["trace_id"]: d for a, d in filter(None, items) if a == "trace"}.values())
             try:
                 if spans and not self.client.log_batch("span", spans):
                     self.lost += len(spans)
@@ -491,14 +512,20 @@ class OpikTracer:
             self._turn_start_iso = _now_iso()
             self._turn_prompt = str(d.get("prompt") or "")
             self._tool_starts.clear()
+            self._last = "the user's message"
             self._guardrail_blocks = 0
             self._tool_errors = 0
             self._tests_passed = None
+            self._tools_run = 0
+            self._enqueue("trace", {"trace": {      # now, not only at the end: a turn that is cut off, or watched live, can be found too
+                "trace_id": self._active_trace_id, "name": self._name, "start_time": self._turn_start_iso, "end_time": "",
+                "input_data": {"prompt": scrub_keys(self._turn_prompt[:4000])}, "output_data": {"status": "running"}, "tags": ["swax", "running"]}})
         elif k == "tool_start" and self._active_trace_id:
             cid = str(d.get("id") or uuidv7())
             self._tool_starts[cid] = (str(d.get("tool") or "tool"), _now_iso(), dict(d.get("args") or {}))
         elif k == "tool_result" and self._active_trace_id:
             tool = str(d.get("tool") or "tool")
+            self._tools_run += 1
             res = str(d.get("result") or "")
             failed = res.startswith(("Error:", "[Permission denied", "[Guardrail blocked"))
             if failed:
@@ -515,10 +542,26 @@ class OpikTracer:
                 "name": f"tool:{tool}",
                 "span_type": "tool",
                 "input_data": scrub_keys(args),
-                "output_data": {"result": scrub_keys(res[:2000])},
+                "output_data": {"result": scrub_keys(res[:MOST])},
                 "start_time": st_iso,
                 "end_time": _now_iso(),
                 "error_info": {"exception_type": "ToolError", "message": scrub_keys(res[:400]), "traceback": ""} if failed else None,
+            })
+        elif k == "model_answer" and self._active_trace_id:
+            out = {"text": scrub_keys(d["text"][:MOST]), "calls": scrub_keys(d["calls"]), "thinking": scrub_keys(d["thinking"][:MOST]), "finish": d["finish"]}
+            cut = d["finish"] == "length"
+            self._enqueue("span", {
+                "trace_id": self._active_trace_id, "name": "model", "span_type": "llm", "model": d["model"], "output_data": out,
+                "input_data": {"asked_after": self._last}, "start_time": _now_iso(d["began"]), "end_time": _now_iso(d["ended"]),
+                "usage": {"prompt_tokens": d["input_tokens"], "completion_tokens": d["output_tokens"], "total_tokens": d["input_tokens"] + d["output_tokens"]},
+                "metadata": {"seconds": round(d["ended"] - d["began"], 1), "thinking_chars": len(d["thinking"]), "cached_tokens": d["cached_tokens"]},
+                "error_info": {"exception_type": "AnswerCut", "message": "The answer reached the most the model writes at once.", "traceback": ""} if cut else None,
+            })
+            self._last = ", ".join(c["tool"] for c in d["calls"])
+        elif k in ("model_wait", "model_switched", "went_on", "compacted", "docker_started") and self._active_trace_id:
+            self._enqueue("span", {                     # what held the turn up, or changed its way
+                "trace_id": self._active_trace_id, "name": f"swax:{k}", "span_type": "general",
+                "output_data": {a: scrub_keys(str(b)[:1000]) for a, b in d.items()}, "start_time": _now_iso(), "end_time": _now_iso(time.time() + float(d.get("seconds") or 0)),
             })
         elif k in ("tool_failed", "perm_denied", "guardrail_blocked", "hook_blocked") and self._active_trace_id:
             if k == "guardrail_blocked":
@@ -529,7 +572,7 @@ class OpikTracer:
             _, started, args = self._tool_starts.pop(str(d.get("id")), ("", _now_iso(), dict(d.get("args") or {})))
             self._enqueue("span", {
                 "trace_id": self._active_trace_id, "name": f"tool:{d.get('tool')}", "input_data": scrub_keys(args),
-                "output_data": {"result": scrub_keys(why[:2000])}, "start_time": started, "end_time": _now_iso(),
+                "output_data": {"result": scrub_keys(why[:MOST])}, "start_time": started, "end_time": _now_iso(),
                 "error_info": {"exception_type": k, "message": scrub_keys(why[:400]), "traceback": ""},
             })
         elif k in ("done", "error", "stopped", "step_limit") and self._active_trace_id:
@@ -537,8 +580,9 @@ class OpikTracer:
             self._active_trace_id = None
             is_err = k == "error"
             scores: list[dict[str, Any]] = [
-                {"name": "turn_success", "value": 0.0 if (k in ("error", "step_limit") or self._tool_errors > 0) else 1.0,
-                 "reason": f"status={k}, tool_errors={self._tool_errors}"},
+                {"name": "turn_success", "value": 0.0 if k in ("error", "step_limit") else 1.0, "reason": f"the turn ended with: {k}. Not a judgement of the work itself"},
+                {"name": "tools_ok", "value": round(max(0.0, 1 - self._tool_errors / max(1, self._tools_run, self._tool_errors)), 3),
+                 "reason": f"{self._tool_errors} of {max(self._tools_run, self._tool_errors)} tool calls failed"},
                 {"name": "guardrail_clean", "value": 0.0 if self._guardrail_blocks > 0 else 1.0,
                  "reason": f"guardrail_blocks={self._guardrail_blocks}"},
             ]
@@ -547,7 +591,7 @@ class OpikTracer:
             self._enqueue("trace", {
                 "trace": {
                     "trace_id": tid,
-                    "name": f"swax:{self.session_name}",
+                    "name": self._name,
                     "input_data": {"prompt": scrub_keys(self._turn_prompt[:4000])},
                     "output_data": {"answer": scrub_keys(str(self._answer() or "")[:8000]), "status": k, "steps": d.get("steps"), "tokens": d.get("tokens"),
                                     "model": d.get("model")},

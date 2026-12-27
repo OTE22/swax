@@ -1,0 +1,3 @@
+﻿# where the backups are
+folder = "backups"
+keep_days = 14

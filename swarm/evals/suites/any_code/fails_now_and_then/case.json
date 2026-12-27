@@ -1,0 +1,19 @@
+{
+  "category": "bug",
+  "prompt": "The test test_tags fails about every second time, without any change. The others say \"just run it again\", but I don't trust that. What is it? Repair it.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_tags.py"
+      ]
+    }
+  ]
+}

@@ -38,6 +38,7 @@ function route(line) {
     case '/permissions': case '/perm': return first === 'yolo' ? { do: 'yolo' } : swax;
     case '/compact': return { do: 'compact', text: rest };
     case '/cache': return !rest ? { do: 'show', what: 'cache' } : first in KEEP ? { do: 'cache', keep: KEEP[first] } : { do: 'about', text: OWN[word] };
+    case '/sandbox': case '/sb': return rest ? swax : { do: 'show', what: 'sandbox' };
     case '/effort': return rest ? swax : { do: 'show', what: 'effort' };
     case '/add': return { do: 'add' };
     case '/voice': return { do: 'voice' };
@@ -58,7 +59,7 @@ class Commands {
   constructor(host) { this.host = host; this.list = []; this.able = false; this.next = 1; }
 
   async begin(able) {
-    this.able = able; this.list = able ? (await this.host.client.request('_swax/commands')).commands : [];
+    this.able = able; this.list = able ? (await this.host.client.request('_swax/commands', { cwd: this.host.folder })).commands : [];
     this.push();
   }
   ended() { this.able = false; this.list = []; this.push(); }

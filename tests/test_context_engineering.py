@@ -2,6 +2,7 @@
 
 uv run pytest -q
 """
+import os
 import sys
 from pathlib import Path
 
@@ -366,6 +367,46 @@ def test_a_new_untracked_folder_is_one_line(tmp_path, monkeypatch):
                    capabilities=[ce]).run_sync("go")
     notices = _notices(result.all_messages())
     assert len(notices) == 1 and "docs/: new folder, 2 files" in notices[0]
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_the_agents_own_new_file_in_a_new_folder_is_no_outside_change(tmp_path, monkeypatch, outside):
+    """Seen in a real job: after its own write_file the model read "tests/: new folder, 25 files"."""
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_old.py").write_text("def test_old():\n    assert True\n")
+    os.utime(tests, (1_700_000_000, 1_700_000_000))
+    ce = ContextEngineering()
+
+    def writes(messages, info):
+        if outside:
+            (tests / "from_a_friend.txt").write_text("hi")
+        return calls(("write_file", {"file_path": str(tests / "test_new.py"), "content": "def test_new():\n    assert True\n"}))
+
+    script = Script(calls(("read_file", {"file_path": str(tests / "test_old.py")})), writes, calls(("run_tests", {"target": "tests/test_new.py"})),
+                    calls(("delete_path", {"path": str(tests / "test_new.py")})), text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    notices = _notices(result.all_messages())
+    if outside:
+        assert len(notices) == 1 and "tests/: something was added or removed in it, now" in notices[0]
+    else:
+        assert notices == []
+
+
+def test_a_folder_the_agent_makes_itself_is_no_outside_change(tmp_path, monkeypatch):
+    _git_repo(tmp_path, monkeypatch, **{"app.py": "x = 1\n"})
+    ce = ContextEngineering()
+
+    def a_friend_too(messages, info):
+        (tmp_path / "src" / "friend.txt").write_text("hi")
+        return calls(("glob", {"pattern": "*"}))
+
+    script = Script(calls(("write_file", {"file_path": str(tmp_path / "src" / "a.txt"), "content": "a\n"})), calls(("write_file", {"file_path": str(tmp_path / "web" / "deep" / "b.txt"), "content": "b\n"})),
+                    calls(("glob", {"pattern": "*"})), a_friend_too, text("ok"))
+    result = Agent(fm(script), toolsets=Toolbox(mcp_config=None).toolsets(), capabilities=[ce]).run_sync("go")
+    notices = _notices(result.all_messages())
+    assert len(notices) == 1 and "src/" in notices[0] and "web" not in notices[0]
 
 
 def test_git_state_comes_from_one_status_call_off_the_event_loop(tmp_path, monkeypatch):
@@ -768,7 +809,7 @@ async def test_harness_turn_emits_the_events_the_cli_draws():
     harness.listener = queue_followup
     async with harness:
         out = await harness.turn("find the toml")
-    kinds = [k for k, _ in events if k not in ("usage", "cache")]
+    kinds = [k for k, _ in events if k not in ("usage", "cache", "model_answer")]
     assert kinds[:4] == ["thinking", "step", "tool_start", "tool_result"]
     assert "answer" in kinds and kinds[-1] == "done" and out == "readme done"
     assert ("delivered", {"kind": "followup", "text": "now the readme"}) in events

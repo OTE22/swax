@@ -102,7 +102,7 @@ def test_thinking_and_a_real_diff_are_sent(home):
 
     async def run():
         think = ModelResponse(parts=[ThinkingPart("Let me look"), *call("str_replace", {"path": "a.py", "old": "x = 1", "new": "x = 5"}).parts])
-        async with Client(home, model_of(think, SAY_OK)) as c:
+        async with Client(home, model_of(think, SAY_OK, SAY_OK)) as c:
             await c.new()
             assert (await c.ask())["result"]["stopReason"] == "end_turn"
             assert "".join(u["content"]["text"] for u in c.updates("agent_thought_chunk")) == "Let me look"
@@ -352,7 +352,7 @@ def test_providers_and_the_model_in_use(home, monkeypatch):
 
 def test_a_reopened_chat_says_which_answer_was_cut_off(home):
     async def slow(messages, info):
-        whole = "whole" in str(messages[-1])
+        whole = "a whole answer" in str(messages[-1])
         for i in range(3 if whole else 2000):
             yield f"tick{i} "
             await asyncio.sleep(0.005)

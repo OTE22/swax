@@ -351,6 +351,9 @@ def git_steps(root, web):
 
 def web_steps(root, web):
     return [
+        ("open_page", {"url": f"{web}/404", "steps": ["ü" * 5000, "click"], "width": -5}, lambda r, _: "FAILED" in r or "no Chrome" in r),
+        ("open_page", {"url": "https://example.com"}, "Error: open_page is only for"),
+        ("open_page", {"url": "../../x.html"}, "Error"),
         ("http_request", {"url": f"{web}/json"}, "HTTP 200", '"a": "ü"'),
         ("http_request", {"url": f"{web}/404"}, "HTTP 404"),
         ("http_request", {"url": f"{web}/big"}, "truncated", under(260_000)),

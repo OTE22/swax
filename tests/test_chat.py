@@ -392,7 +392,7 @@ def test_prompt_lets_you_chat_while_the_agent_works_and_keeps_it_out_of_the_hist
     monkeypatch.setattr(ui, "_history_file", lambda: tmp_path / "history")
     friend = [""]
     with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
-        read = ui.make_prompt(["/chat"], lambda: bool(friend[0]), cli_app.is_command, lambda: (0, 0, 0),
+        read = ui.make_prompt({"/chat": "talk to a friend"}, lambda: bool(friend[0]), cli_app.is_command, lambda: (0, 0, 0),
                               hud_info=lambda: {"unread": 2, "chat": friend[0]}, chatting=lambda: friend[0])
         keys.send_text("for the agent\r")
         assert read() == "for the agent"

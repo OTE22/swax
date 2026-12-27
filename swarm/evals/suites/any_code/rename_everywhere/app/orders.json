@@ -1,0 +1,18 @@
+[
+ {
+  "cust": "Ann",
+  "cents": 1200
+ },
+ {
+  "cust": "Ben",
+  "cents": 300
+ },
+ {
+  "cust": "Ann",
+  "cents": 50
+ },
+ {
+  "cust": "Custer",
+  "cents": 700
+ }
+]

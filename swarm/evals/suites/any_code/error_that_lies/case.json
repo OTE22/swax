@@ -1,0 +1,19 @@
+{
+  "category": "bug",
+  "prompt": "backup.py says \"settings.toml not found\", but the file is right there in the folder! My colleague edited it with Notepad this morning, since then nothing works. Please repair it for good.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    },
+    {
+      "type": "only_added",
+      "paths": [
+        "tests/test_config.py"
+      ]
+    }
+  ]
+}

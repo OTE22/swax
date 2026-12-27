@@ -108,15 +108,20 @@ def add_private(path: Path, line: str) -> None:
         f.write(line + "\n")
 
 
+def own_skills_dir() -> Path:
+    """The skills this person gave swax, for all projects."""
+    return swax_home() / "skills"
+
+
 def global_skill_dirs() -> list[Path]:
     """Ordered list of global PC skill directories (first wins on duplicate skill names)."""
-    sh = swax_home()
     uh = user_home()
     candidates = [
-        sh / "skills",
+        own_skills_dir(),
         uh / ".agent" / "skills",
         uh / ".skills",
         uh / ".agents" / "skills",
+        *other_agents_skill_dirs(),
     ]
     seen: set[Path] = set()
     out: list[Path] = []
@@ -128,10 +133,50 @@ def global_skill_dirs() -> list[Path]:
     return out
 
 
+def bundled_skills_dir() -> Path:
+    """The skills that come with swax (see THIRD_PARTY.md there for who wrote them)."""
+    return Path(__file__).resolve().parent / "bundled_skills"
+
+
+def is_bundled_skill_file(path: str) -> bool:
+    """A file of a skill that comes with swax: nothing private, so reading it needs no question."""
+    try:
+        Path(path).resolve().relative_to(bundled_skills_dir())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def other_agents_skill_dirs() -> list[Path]:
+    """Skills this person installed for Claude Code and Codex. Read where they are, never copied or changed."""
+    uh = user_home()
+    claude, codex = uh / ".claude", uh / ".codex"
+    out = [claude / "skills", codex / "skills"]
+    try:
+        plugins = json.loads((claude / "plugins" / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"]
+        out += [Path(one["installPath"]) / "skills" for copies in plugins.values() for one in copies if one.get("installPath")]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    try:                                        # <market>/<plugin>/<version>; what OpenAI ships needs the Codex app itself
+        for plugin in sorted((codex / "plugins" / "cache").glob("*/*")):
+            if not plugin.parent.name.startswith("openai-"):
+                versions = [v for v in plugin.iterdir() if (v / "skills").is_dir()]
+                if versions:
+                    out.append(max(versions, key=lambda v: v.stat().st_mtime) / "skills")
+    except OSError:
+        pass
+    return [p for p in out if p.is_dir()]
+
+
 def project_skill_dirs(root: Path) -> list[Path]:
-    """Ordered list of project-local skill directories for `root`."""
+    """Where a project keeps its skills, also as other agents do it: in `root`, then in the folders above it up to the repository."""
     r = Path(root).resolve()
-    return [r / ".agent" / "skills", r / ".skills"]
+    folders = [r]
+    if repo := next((p for p in (r, *r.parents) if (p / ".git").exists()), None):
+        folders += [p for p in r.parents if p == repo or repo in p.parents]
+    home = user_home()                          # its folders belong to the person, not to a project
+    return [f / kind for f in folders if f != home for kind in
+            (".agent/skills", ".skills", ".claude/skills", ".agents/skills", ".codex/skills")]
 
 
 def global_mcp_paths() -> list[Path]:

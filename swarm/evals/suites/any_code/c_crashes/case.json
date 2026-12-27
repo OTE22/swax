@@ -1,0 +1,16 @@
+{
+  "category": "bug",
+  "prompt": "words.c counts words. With some texts it crashes or prints rubbish, with others it is fine; big.txt is one that goes wrong. Repair it, it has to work with any text.",
+  "git": true,
+  "max_steps": 100,
+  "max_seconds": 900,
+  "needs": [
+    "gcc"
+  ],
+  "graders": [
+    {
+      "type": "checks",
+      "command": "{python} _swax_check/check.py"
+    }
+  ]
+}

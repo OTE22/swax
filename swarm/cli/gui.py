@@ -471,7 +471,7 @@ def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64
     local_count = sum(1 for t in tools if t in (
         "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
         "list_dir", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-        "grep", "glob", "git_status", "git_diff", "git_log", "http_request",
+        "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "open_page",
     ))
     mcp_tools = [t for t in tools if "(MCP)" in t]
     info_grid = Table.grid(padding=(0, 2))
@@ -685,6 +685,9 @@ def _tool_label(name, args):
         return f"last {args.get('limit', 15)} commits{p}"
     if name == "http_request":
         return f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}"
+    if name == "open_page":
+        n = len(args.get("steps") or [])
+        return f"{args.get('url', '')}" + (f" ({n} step{'s' if n != 1 else ''})" if n else "")
     if name == "web_search":
         return f"\"{args.get('query', '')}\""
     if name == "web_fetch":
@@ -783,6 +786,7 @@ TOOL_STYLES = {
     "git_diff":        {"icon": "±", "colour": "yellow"},
     "git_log":         {"icon": "◎", "colour": "green"},
     "http_request":    {"icon": "⇅", "colour": "bright_cyan"},
+    "open_page":       {"icon": "◱", "colour": "bright_cyan"},
     "web_search":      {"icon": "🌐", "colour": "bright_cyan"},
     "web_fetch":       {"icon": "⤓", "colour": "bright_cyan"},
     "write_todos":     {"icon": "☑", "colour": "yellow"},
@@ -1394,7 +1398,7 @@ def show_help(commands):
         ("◆ Model & keys",                 ["/model", "/effort", "/list", "/provider", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
         ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
-        ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/tools", "/mcp"]),
+        ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/lsp", "/tools", "/mcp"]),
         ("⬡ Agents & swarm",               ["/subagent", "/spawn", "/to", "/agents", "/close", "/swarm", "/merge",
                                              "/board", "/autopilot"]),
         ("● Session",                      ["/status", "/cost", "/sessions", "/resume", "/export", "/verbose",
@@ -1513,21 +1517,41 @@ def show_usage(totals, message_count):
     console.print(Panel(table, title="[bold]Session usage[/]", title_align="left", border_style="cyan"))
 
 
-def show_skills(skills, total=None):
-    if not skills:
-        info("This project has no skills yet (add them under .agent/skills/<name>/SKILL.md)."
-             + (f" {total} other skills are available: try /skills <keywords>." if total else ""))
+def show_lsp(rows, here, on, editor):
+    if not on:
+        warn("Off: SWAX_LSP=off is set. Files are written as the model gives them.")
         return
-    table = Table(header_style="bold cyan", title="Project skills (always in the prompt)",
-                  title_justify="left", title_style="bold")
-    table.add_column("skill", style="bold")
-    table.add_column("description")
-    for name, data in skills.items():
-        table.add_row(name, str(data.get("description", ""))[:120])
+    table = Table(box=None, padding=(0, 2, 0, 0))
+    for head in ("Language", "Server", "Without it", "Get one"):
+        table.add_column(head, overflow="fold")
+    for r in sorted(rows, key=lambda r: not here & set(r.suffixes)):
+        used = bool(here & set(r.suffixes))
+        table.add_row(Text(r.languages, style="bold" if used else "dim"), Text(f"✓ {r.server}", style="green") if r.server else Text("none", style="yellow" if used else "dim"),
+                      Text(r.programs or "-", style="dim"), Text("" if r.server else r.get, style="cyan" if used else "dim"))
     console.print(table)
-    others = (total or len(skills)) - len(skills)
+    info(("In VS Code the editor lays out and checks first, then these. " if editor else "") + "Bold: in this project. Each file swax writes is laid out and checked before anything is run.")
+
+
+def show_skills(cat):
+    """All of one project, by where they are from. The model sees the first two groups with their descriptions."""
+    from swarm import paths
+
+    for source, title, empty in (("project", "This project", "none yet: .agent/skills/<name>/SKILL.md, or .claude/skills"),
+                                 ("mine", f"Yours, for all projects ({paths.own_skills_dir()})", "none yet: /skills add <name> copies one there")):
+        names = cat.of(source)
+        console.print(Text(f"{title}: ", style="bold").append(str(len(names)) if names else empty, style="" if names else "dim"))
+        if names:
+            console.print(_skill_lines([(n, source, " ".join(str(cat.skills[n].get("description", "")).split())) for n in names], console.width))
+    shipped, others = sorted(cat.of("swax")), cat.of("home")
+    if shipped:
+        console.print(Text(f"Come with swax: {len(shipped)}", style="bold"))
+        console.print(Text("  " + ", ".join(shipped), style="green"))
     if others:
-        info(f"+ {others} more skills found by search. Try /skills <keywords>, e.g. /skills pdf tables")
+        console.print(Text(f"Of Claude Code, Codex and others on this computer: {len(others)}", style="bold"))
+    if cat.off:
+        console.print(Text(f"Turned off: {len(cat.off)}", style="bold").append("  " + _fit(", ".join(sorted(cat.off)), 300), style="dim"))
+    info("swax uses one by itself when it fits. /<name> starts one, /skills <words> searches all, "
+         "/skills add <name> [--project] copies one to change it, /skills off <name> turns it off.")
 
 
 def _skill_hits(result):
@@ -1547,7 +1571,7 @@ def _skill_lines(hits, width, wrap=False):
     narrow = width - name_w < 30           # an editor's side bar: the description goes under the name
     out = Text()
     for i, (skill, src, desc) in enumerate(hits):
-        mark = "★ " if src == "project" else "  "
+        mark = "★ " if src in ("project", "mine") else "  "
         out.append(mark, style="yellow")
         out.append(skill + "\n    " if narrow else skill.ljust(name_w), style="bold green")
         out.append(desc if wrap else _fit(desc, max(10, width - (6 if narrow else name_w + 2))), style="dim")
@@ -1563,7 +1587,7 @@ def show_skill_search(result):
         return
     console.print(Text(result.splitlines()[0].split(" (")[0], style="bold"))
     console.print(_skill_lines(hits, console.width))
-    info("★ = project skill · load one by asking the agent, it calls read_skill")
+    info("★ = yours or the project's · /<name> starts one, or swax takes it when it fits")
 
 
 # ------------------------------------------------------------------- input ---
@@ -1838,6 +1862,11 @@ def show_eval_report(report):
         lb.add_row(row["model"], f"[{col}]{pct}[/]", f"{row.get('avg_score', row['pass_rate']):.2f}", rt, f"{row['avg_steps']:.1f}",
                    f"{row['avg_tokens']:,}", f"{row['avg_seconds']:.2f}s")
     blocks.append(lb)
+    for row in report.get("leaderboard") or []:
+        if row.get("by_case"):          # each case was run several times (--trials)
+            shaky = ", ".join(f"{name} {n}" for name, n in row["by_case"].items() if n.split("/")[0] != n.split("/")[1])
+            blocks.append(Text(f"{row['model']}: {row['passed_always']} of {row['cases']} cases passed every time, {row['passed_once']} at least once"
+                               + (f"  ·  not always: {shaky}" if shaky else ""), style="cyan"))
 
     ct = Table(header_style="bold magenta", box=box.SIMPLE_HEAD, expand=True)
     ct.add_column("case", style="bold")
@@ -1982,12 +2011,14 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
             if not chatting() and not (questions and questions.now):        # private messages don't belong in the prompt history on disk
                 super().store_string(string)
 
+    from swarm.context import skills
+
     hist_file = _history_file()
     hist_file.parent.mkdir(parents=True, exist_ok=True)
     session = PromptSession(
         history=History(str(hist_file)),
         auto_suggest=AutoSuggestFromHistory(),
-        completer=CommandCompleter(command_names),
+        completer=CommandCompleter({**dict(command_names), **{f"/{n}": about for n, about in skills.offered() if f"/{n}" not in command_names}}),
         complete_while_typing=True,
         validator=Check(),
         validate_while_typing=False,

@@ -267,7 +267,7 @@ def test_the_real_input_line_takes_answers_while_the_agent_is_busy(me, tmp_path,
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
     monkeypatch.setattr(ui, "_history_file", lambda: tmp_path / "history")
-    monkeypatch.setattr(questions, "JUST_NOW", 0.5)
+    monkeypatch.setattr(questions, "JUST_NOW", 2.0)
     with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
         read = ui.make_prompt([], lambda: True, cli_app.is_command, lambda: (0, 0, 0), questions=me.questions)
         asked = may(me, command="npm install x")
@@ -275,14 +275,14 @@ def test_the_real_input_line_takes_answers_while_the_agent_is_busy(me, tmp_path,
 
         def person():
             keys.send_text("y\r")                               # too early
-            time.sleep(0.8)
+            time.sleep(2.4)
             keys.send_text("\x15what now\r")                    # clears the line; no answer, and the agent is busy
             time.sleep(0.2)
             keys.send_text("\x15n\r")
         threading.Thread(target=person, daemon=True).start()
         started = time.monotonic()
         line = read()
-        assert line == "n" and time.monotonic() - started > 0.8
+        assert line == "n" and time.monotonic() - started > 2.4
         cli_app.route(line)
     assert asked.result(5)[0] is False
     history = tmp_path / "history"

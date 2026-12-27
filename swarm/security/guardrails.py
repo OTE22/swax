@@ -398,6 +398,7 @@ class GuardrailDecision:
 @dataclass
 class _SharedGuardrailState:
     """Session-wide guardrail state shared between a main agent and its helpers/subagents."""
+    config: GuardrailConfig
     lock: threading.RLock = field(default_factory=threading.RLock)
     edited_files_turn: set[str] = field(default_factory=set)
     more_files: int = 0                    # what the person allowed on top of max_files_per_turn, this turn
@@ -421,8 +422,7 @@ class GuardrailEngine:
     ):
         self.root = Path(root).resolve() if root is not None else Path.cwd().resolve()
         self._audit_path = Path(audit_path) if audit_path is not None else None
-        self.config = GuardrailConfig.for_profile(profile)
-        self._shared = _SharedGuardrailState()
+        self._shared = _SharedGuardrailState(config=GuardrailConfig.for_profile(profile))
         self._lock = self._shared.lock
         self._audit_lock = threading.Lock()
         self._is_child = False
@@ -430,6 +430,15 @@ class GuardrailEngine:
         # Per-agent doom-loop detector (kept separate for each helper)
         self._recent_calls: deque[str] = deque(maxlen=12)
         self.load()
+
+    @property
+    def config(self) -> GuardrailConfig:
+        return self._shared.config
+
+    @config.setter
+    def config(self, val: GuardrailConfig) -> None:
+        with self._shared.lock:
+            self._shared.config = val
 
     @property
     def _edited_files_turn(self) -> set[str]:
@@ -521,21 +530,20 @@ class GuardrailEngine:
         with self._shared.lock:
             self._shared.tainted_reason = ""
 
-    def reset_turn(self) -> None:
+    def reset_turn(self, *, by_person: bool = False) -> None:
         self._recent_calls.clear()
-        if not self._is_child:
+        if not self._is_child or by_person:
             with self._shared.lock:
                 self._shared.edited_files_turn.clear()
                 self._shared.more_files = 0
                 self._shared.files_refused = False
 
     def clone_for_child(self) -> "GuardrailEngine":
-        """Create a child GuardrailEngine sharing session taint, token budget, and file limits under one lock,
-        while keeping repeat detection separate and preventing child `reset_turn()` from clearing parent state."""
+        """Create a child GuardrailEngine sharing policy/config, taint, token budget, and file limits under one lock,
+        while keeping repeat detection separate and preventing delegated `reset_turn()` from clearing parent state."""
         child = GuardrailEngine.__new__(GuardrailEngine)
         child.root = self.root
         child._audit_path = self._audit_path
-        child.config = self.config
         child._shared = self._shared
         child._lock = self._shared.lock
         child._audit_lock = self._audit_lock

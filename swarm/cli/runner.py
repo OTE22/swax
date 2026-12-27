@@ -205,7 +205,8 @@ class Runner:
         root = self.session.workspace.root
         return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
                                         parent=self.name, sandbox=self.sandbox,
-                                        permissions=self.permissions), timeout=120)
+                                        permissions=self.permissions,
+                                        guardrails=self.guardrails.clone_for_child()), timeout=120)
 
     def send_to(self, name: str, kind: str, text: str = ""):
         """A command to any session. A prompt returns at once; its progress shows as helper lines."""

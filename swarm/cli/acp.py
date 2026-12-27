@@ -471,6 +471,7 @@ class ACPChat:
     turn_usage: Counter = field(default_factory=Counter)
     desk: Any = None                        # runs the /commands (cli/acp_commands.py); our own extension only
     starting: bool = False                  # a turn is about to begin
+    pending_model: list[asyncio.Task] = field(default_factory=list)   # in-flight session/set_model tasks
     saved_at: float = 0.0
     outside: bool = False                   # this turn was not started by the editor
     sub_seq: itertools.count = field(default_factory=lambda: itertools.count(1))
@@ -1364,6 +1365,8 @@ class ACPServer:
             chat = self.chats.get(sid)
             if chat is None:
                 raise ProtocolError(INVALID_PARAMS, f"unknown session {sid!r}")
+            while chat.pending_model:
+                await asyncio.gather(*list(chat.pending_model), return_exceptions=True)
             if chat.session.busy or chat.starting:
                 raise ProtocolError(INTERNAL_ERROR, "a turn is already running; cancel it first")
 
@@ -1486,8 +1489,29 @@ class ACPServer:
         if handler is None:
             self.conn.fail(request_id, METHOD_NOT_FOUND, f"method not found: {method}")
             return
+        if method == "session/set_model":
+            chat = self.chats.get(str(params.get("sessionId") or ""))
+            prior = list(chat.pending_model) if chat is not None else []
+
+            async def _switch() -> None:
+                if prior:
+                    await asyncio.gather(*prior, return_exceptions=True)
+                await self._answer(handler, request_id, params)
+
+            task = asyncio.create_task(_switch(), name=f"acp-model-{request_id}")
+            self._bg_tasks.add(task)
+            if chat is not None:
+                chat.pending_model.append(task)
+
+            def _done(t: asyncio.Task) -> None:
+                self._bg_tasks.discard(t)
+                if chat is not None and t in chat.pending_model:
+                    chat.pending_model.remove(t)
+
+            task.add_done_callback(_done)
+            return
         if method in (
-            "session/new", "session/load", "session/set_model",
+            "session/new", "session/load",
             "_swax/compact", "_swax/context", "_swax/steer", "_swax/computer",
             "_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models",
             "_swax/effort", "_swax/sandbox", "_swax/mask_view", "_swax/commands", "_swax/command",

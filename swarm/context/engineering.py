@@ -1611,6 +1611,30 @@ def _read_bounds(args: dict[str, Any]) -> tuple[int, int]:
         return offset, 2000
 
 
+_READ_LINES_RE = re.compile(r"\[lines\s+(\d+)-(\d+)\s+of\s+(\d+)(?:[:\]])")
+
+
+def _actual_read_range(args: dict[str, Any], result_text: str) -> tuple[int, int] | None:
+    """Actual half-open line range `[start, end_excl)` returned by `read_file`.
+
+    Uses `read_file`'s `[lines a-b of N...]` footer when present so a read that hit the
+    100 KB / 2,000-line cap never pretends to cover lines that were not actually returned.
+    Returns None when the output was offloaded/truncated without exact line bounds.
+    """
+    matches = list(_READ_LINES_RE.finditer(result_text))
+    if matches:
+        m = matches[-1]
+        start, end = int(m.group(1)), int(m.group(2))
+        return (start, end + 1) if end >= start else None
+    if "[Output" in result_text or ".agent/scratch/" in result_text:
+        return None
+    offset, limit = _read_bounds(args)
+    line_count = len(result_text.splitlines())
+    if line_count == 0:
+        return None
+    return offset, offset + min(limit, line_count)
+
+
 def prune_superseded(
     messages: list[ModelMessage],
     *,
@@ -1619,8 +1643,8 @@ def prune_superseded(
 ) -> tuple[list[ModelMessage], int]:
     """Lossless trajectory reduction before L1 trim: replace older tool returns only when
     strictly superseded by a later successful call covering the same content (a later `read_file`
-    covering the same lines, or a later identical `run_tests`), leaving edits and the latest
-    `keep_steps` responses untouched."""
+    that actually returned the same lines, or a later identical `run_tests`), leaving edits and
+    the latest `keep_steps` responses untouched."""
     responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
     if len(responses) <= keep_steps:
         return messages, 0
@@ -1628,6 +1652,7 @@ def prune_superseded(
 
     call_info: dict[str, tuple[str, dict[str, Any], int]] = {}
     return_ok: dict[str, bool] = {}
+    return_text: dict[str, str] = {}
     for idx, msg in enumerate(messages):
         if isinstance(msg, ModelResponse):
             for p in msg.parts:
@@ -1637,6 +1662,7 @@ def prune_superseded(
             for p in msg.parts:
                 if isinstance(p, ToolReturnPart) and p.tool_call_id:
                     txt = part_text(p)
+                    return_text[p.tool_call_id] = txt
                     return_ok[p.tool_call_id] = not txt.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped"))
 
     reads_by_path: dict[str, list[tuple[int, int, int]]] = {}
@@ -1647,9 +1673,9 @@ def prune_superseded(
             continue
         if tname == "read_file":
             key = _norm_key(str(targs.get("file_path") or targs.get("path") or ""), root)
-            if key:
-                off, lim = _read_bounds(targs)
-                reads_by_path.setdefault(key, []).append((idx, off, lim))
+            bounds = _actual_read_range(targs, return_text.get(cid, "")) if key else None
+            if key and bounds is not None:
+                reads_by_path.setdefault(key, []).append((idx, bounds[0], bounds[1]))
         elif tname == "run_tests":
             tkey = repr(sorted(targs.items(), key=str))
             latest_tests[tkey] = max(latest_tests.get(tkey, -1), idx)
@@ -1675,11 +1701,11 @@ def prune_superseded(
                     raw = str(targs.get("file_path") or targs.get("path") or "")
                     key = _norm_key(raw, root)
                     label = Path(raw).name or raw
-                    if key:
-                        my_off, my_lim = _read_bounds(targs)
-                        my_end = my_off + my_lim
-                        if any(r_idx > call_idx and r_off <= my_off and (r_off + r_lim) >= my_end
-                               for r_idx, r_off, r_lim in reads_by_path.get(key, ())):
+                    my_bounds = _actual_read_range(targs, return_text.get(p.tool_call_id, "")) if key else None
+                    if key and my_bounds is not None:
+                        my_start, my_end = my_bounds
+                        if any(r_idx > call_idx and r_start <= my_start and r_end >= my_end
+                               for r_idx, r_start, r_end in reads_by_path.get(key, ())):
                             stub = f"{STUB_PREFIX}: superseded read_file({label}) — covered by a later read.]"
                 elif tname == "run_tests":
                     tkey = repr(sorted(targs.items(), key=str))

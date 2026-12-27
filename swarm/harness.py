@@ -313,7 +313,7 @@ class Harness:
         self.why_paused = ""
         self.pace, limits = Pace(self.model_name, self.max_steps), UsageLimits(request_limit=None)
         if self.guardrails is not None:
-            self.guardrails.reset_turn()
+            self.guardrails.reset_turn(by_person=by_person)
         self.ce.begin_turn()
         self.ce.review.asked(prompt, new=True)
         run_ref, counted = None, False

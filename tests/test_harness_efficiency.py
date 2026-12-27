@@ -325,3 +325,34 @@ def test_docker_workspace_mount_path_resolves_safely_inside_root(tmp_path):
     assert _is_inside("/workspace/tests/test_spec.py", tmp_path) is True
     assert _is_inside("/workspace/../../etc/passwd", tmp_path) is False
 
+
+def test_cmd_eval_accepts_cli_style_flags(monkeypatch):
+    """Regression from VS Code E2E audit: `/eval --offline --suite hard_edge_cases --category hard_management --opik`
+    must parse CLI-style flags instead of treating `--offline` as a live run."""
+    from swarm.cli import app as cli_app
+    from swarm.evals import runner as eval_runner
+
+    captured: dict = {}
+
+    async def fake_run_suite(self, suite, **kwargs):
+        captured["suite"] = suite
+        captured.update(kwargs)
+        return {"run_id": "test", "suite": suite, "offline": kwargs.get("offline"), "summary": {"total": 0, "passed": 0, "pass_rate": 1.0}, "leaderboard": [], "results": []}
+
+    class DummyRunner:
+        def call(self, coro, timeout=None):
+            return asyncio.run(coro)
+
+    monkeypatch.setattr(eval_runner.EvalRunner, "run_suite", fake_run_suite)
+    monkeypatch.setattr(cli_app, "runner", DummyRunner(), raising=False)
+    monkeypatch.setattr(cli_app.ui, "show_eval_report", lambda r: None)
+
+    cli_app.cmd_eval("--offline --suite hard_edge_cases --category hard_management --opik --limit 2 --trials 2")
+    assert captured["suite"] == "hard_edge_cases"
+    assert captured["offline"] is True
+    assert captured["category"] == "hard_management"
+    assert captured["push_opik"] is True
+    assert captured["limit"] == 2
+    assert captured["trials"] == 2
+
+

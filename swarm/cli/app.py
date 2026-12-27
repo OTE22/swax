@@ -1892,16 +1892,44 @@ def cmd_eval(arg):
     words = arg.split()
     yes = "--trust" in words
     words = [w for w in words if w != "--trust"]
-    offline = not words or words[0].lower() == "offline"
+    offline = not words or words[0].lower() == "offline" or "--offline" in words
+    push_opik = "--opik" in words
     suite = "evals"
+    category = ""
     models = None
     baseline = None
     save_baseline = None
+    only = None
+    limit = None
+    trials = 1
     i = 1 if (words and words[0].lower() in ("offline", "run")) else 0
     while i < len(words):
         w = words[i]
-        if w == "--models" and i + 1 < len(words):
+        if w in ("--offline", "--opik"):
+            i += 1
+        elif w == "--suite" and i + 1 < len(words):
+            suite = words[i + 1]
+            i += 2
+        elif w == "--category" and i + 1 < len(words):
+            category = words[i + 1]
+            i += 2
+        elif w in ("--models", "--model") and i + 1 < len(words):
             models = [m.strip() for m in words[i + 1].split(",") if m.strip()]
+            i += 2
+        elif w == "--only" and i + 1 < len(words):
+            only = [c.strip() for c in words[i + 1].split(",") if c.strip()]
+            i += 2
+        elif w == "--limit" and i + 1 < len(words):
+            try:
+                limit = int(words[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif w == "--trials" and i + 1 < len(words):
+            try:
+                trials = max(1, int(words[i + 1]))
+            except ValueError:
+                pass
             i += 2
         elif w == "--baseline" and i + 1 < len(words):
             baseline = words[i + 1]
@@ -1926,7 +1954,8 @@ def cmd_eval(arg):
             return
         ev = EvalRunner()
         report = runner.call(ev.run_suite(
-            suite, models=models, offline=offline,
+            suite, models=models, offline=offline, category=category,
+            only=only, limit=limit, trials=trials, push_opik=push_opik,
             baseline_path=baseline, save_baseline_path=save_baseline,
         ), timeout=600)
         ui.show_eval_report(report)

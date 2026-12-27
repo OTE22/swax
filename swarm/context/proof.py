@@ -16,8 +16,7 @@ PAGES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"}
 CODE = {".py", ".js", ".mjs", ".cjs", ".ts", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".c", ".cc", ".cpp", ".cs", ".swift", ".sh", ".ps1"} | PAGES
 EDITS = {"write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
 # these look at files or move them, and run nothing of the project
-_LOOKS = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|echo|pwd|grep|rg|find|findstr|git|sed|awk|sort|diff|mkdir|touch|cp|mv|rm|del|which|where|sleep"
-                    r"|get-\w+|select-\w+|set-location|write-\w+)\b", re.I)
+_READ_ONLY_SHELL = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|pwd|grep|rg|find|findstr|diff|which|where|sleep|get-\w+|select-\w+|set-location)\b", re.I)
 _FAILS = re.compile(r"\b[1-9]\d* (?:failed|failing|failures?)\b|^(?:FAILED|--- FAIL|not ok)\b|\bfail(?:ures|ed)?[:=] ?[1-9]|^\W+ fail [1-9]", re.M | re.I)
 _PASSES = re.compile(r"\b[1-9]\d* (?:passed|passing)\b|^OK\b|^ok\s|\btest result: ok\b|^\W+ pass [1-9]|\bTests:\s+[1-9]\d* passed", re.M)
 _TESTS = re.compile(r"\b(?:pytest|unittest|jest|vitest|mocha|(?:npm|pnpm|yarn|bun|cargo|go|dotnet|mvn|gradlew?|deno|node) (?:run )?(?:--)?test|phpunit|rspec|ctest|tox|nox)\b", re.I)
@@ -158,8 +157,9 @@ class Proof:
         return "\n\n".join(say) + ("\n\nThen give your whole answer again." if say else "")
 
     def _tests(self, what: str, result: str) -> None:
-        failed = bool(_FAILS.search(result)) or "[run_tests · FAIL" in result or "[run_tests · TIMEOUT" in result
-        if not failed and not _PASSES.search(result) and "[run_tests · PASS" not in result:
+        explicit_pass = "[run_tests · PASS" in result
+        failed = (not explicit_pass) and (bool(_FAILS.search(result)) or "[run_tests · FAIL" in result or "[run_tests · TIMEOUT" in result)
+        if not failed and not explicit_pass and not _PASSES.search(result):
             return
         self.broke = self.broke or self.edited and failed
         lines = [x.strip()[:200] for x in result.splitlines() if _FAILS.search(x) or x.startswith(("E  ", "FAIL", "ERROR"))]
@@ -170,8 +170,17 @@ class Proof:
     def saw(self, tool: str, args: dict, result, root: Path) -> None:
         if tool in ("bash", "powershell", "bash_background", "write_file", "str_replace", "multi_edit", "delete_path", "move_path"):
             command = str(args.get("command") or args.get("script") or "")
-            if not command or not _TESTS.search(command) and any(p.strip() and not _LOOKS.match(p) for p in commands.parts(command)):
-                self.invalidate_tests()          # something may have changed
+            if not command:
+                self.invalidate_tests()
+            else:
+                cmd_parts = [p.strip() for p in commands.parts(command) if p.strip()]
+                has_redirect = ">" in command and not commands.plain(command)
+                has_mutating_part = has_redirect or any(
+                    not _READ_ONLY_SHELL.match(p) and not _TESTS.search(p)
+                    for p in cmd_parts
+                )
+                if has_mutating_part:
+                    self.invalidate_tests()          # something may have changed
         if not isinstance(result, str) or result.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped")):
             return
         if tool == "read_file":
@@ -227,7 +236,7 @@ class Proof:
             self.broke = self.broke or self.edited and bool(_FAILS.search(result))
         elif tool in ("bash", "powershell", "bash_background"):
             command = str(args.get("command") or args.get("script") or "")
-            if any(p.strip() and not _LOOKS.match(p) for p in commands.parts(command)):
+            if any(p.strip() and not _READ_ONLY_SHELL.match(p) for p in commands.parts(command)):
                 self.unrun = []
                 if tool != "bash_background":
                     if _TESTS.search(command):

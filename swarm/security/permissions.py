@@ -58,7 +58,7 @@ READ_TOOLS = {
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 }
 WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
-EXEC_TOOLS = {"bash", "powershell", "bash_background", "bash_input", "bash_kill", "http_request", "open_page"}
+EXEC_TOOLS = {"bash", "powershell", "run_tests", "bash_background", "bash_input", "bash_kill", "http_request", "open_page"}
 SWARM_TOOLS = {"spawn_agent", "message_agent", "close_agent", "send_message", "swarm_run", "merge_agent"}
 _OTHER_NAMES = (            # what people and other agents call our tools
     ({"shell", "run_shell", "run_command", "terminal", "sh", "exec", "cmd"}, "bash"),
@@ -201,12 +201,17 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         target = "\n".join([str(args.get("url", "")).strip(), *map(str, steps if isinstance(steps, (list, tuple)) else [steps])])
         page = re.match(r"(?:https?://)?[^/\s]+", str(args.get("url", "")).strip())
         suggested = f"open_page:{page[0] if page else ''}*"
+    elif tool == "run_tests":
+        target = str(args.get("target", "")).strip()
+        if target:
+            outside = not _is_inside(target, root)
+        suggested = f"run_tests:{target}*" if target else "run_tests"
     elif tool in ("read_file", "write_file"):
         target = str(args.get("file_path", "")).strip()
         outside = not _is_inside(target, root) and not (tool == "read_file" and _paths.is_bundled_skill_file(target))
         sensitive = _secret(target, root)
         suggested = tool
-    elif tool in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "grep", "glob"):
+    elif tool in ("str_replace", "multi_edit", "delete_path", "file_info", "list_dir", "repo_map", "grep", "glob"):
         target = str(args.get("path", "")).strip()
         if target:
             outside = not _is_inside(target, root)

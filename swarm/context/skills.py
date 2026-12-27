@@ -55,12 +55,14 @@ def _fast_parse_simple_yaml(block_lines: list[str]) -> dict | None:
             return None
         if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
             val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
         out[key] = val
     return out
 
 
 def parse_frontmatter(text):
-    lines = text.splitlines()
+    lines = text.lstrip("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return None
     for index in range(1, len(lines)):
@@ -355,13 +357,19 @@ def _words(text):
     return words
 
 
+_INDEX_LOCK = threading.RLock()
+
+
 def _index(cat):
-    if not cat.index:
-        for name, data in cat.skills.items():
-            if name in cat.for_person:
-                continue
-            cat.index[name] = (_words(name.replace("-", " ")), _words(data.get("description", "")))
-    return cat.index
+    with _INDEX_LOCK:
+        if not cat.index:
+            built = {}
+            for name, data in cat.skills.items():
+                if name in cat.for_person:
+                    continue
+                built[name] = (_words(name.replace("-", " ")), _words(data.get("description", "")))
+            cat.index = built
+        return cat.index
 
 
 def _prefix(q, words):

@@ -161,6 +161,18 @@ Stay under 500 words in total."""
 
 # ------------------------------------------------------------- components ---
 
+def _content_text(value: Any) -> str:
+    """Serialize part content for token sizing without dumping megabytes of raw BinaryContent image bytes."""
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "data") and isinstance(getattr(value, "data", None), (bytes, bytearray)):
+        media = getattr(value, "media_type", "binary")
+        return f"[binary:{media}]"
+    if isinstance(value, (list, tuple)):
+        return "\n".join(_content_text(item) for item in value)
+    return _as_text(value)
+
+
 def part_text(part) -> str:
     """The text of one message part, as the model would read it."""
     if isinstance(part, ToolCallPart):
@@ -169,7 +181,7 @@ def part_text(part) -> str:
     content = getattr(part, "content", None)
     if content is None:
         return ""
-    return content if isinstance(content, str) else _as_text(content)
+    return _content_text(content)
 
 
 def _as_text(value) -> str:
@@ -969,6 +981,8 @@ class ContextEngineering(AbstractCapability[Any]):
         try:
             result = await self._execute_tool_guarded(ctx, call=call, **how)
         except Exception as exc:
+            if type(exc).__name__ == "RunCancelled":
+                raise
             if not circles.failed(ctx.run_step) or not (told := await circles.help(_why(exc))):
                 raise
             return f"Error: {exc}\n{told}"
@@ -1086,10 +1100,6 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.edits is not None and (known := self.edits.hold(call.tool_name, args)):
             self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return known
-        if call.tool_name == "run_tests" and (cached := self.proof.cached_tests(args)):
-            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
-            self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": cached, "id": call.tool_call_id})
-            return cached
         reason = ""
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
@@ -1114,6 +1124,10 @@ class ContextEngineering(AbstractCapability[Any]):
                 if hr.blocked:
                     self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
                     return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
+        if call.tool_name == "run_tests" and (cached := self.proof.cached_tests(args)):
+            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+            self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": cached, "id": call.tool_call_id})
+            return cached
         if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
@@ -1553,7 +1567,7 @@ def _names_in(text: str) -> str:
 def _trim_args(part: ToolCallPart) -> ToolCallPart:
     if part.tool_name not in ("write_file", "str_replace"):
         return part
-    args = part.args_as_dict() if hasattr(part, "args_as_dict") else (part.args or {})
+    args = dict(_call_args_dict(part))
     changed = False
     for key in ("content", "old", "new"):
         value = args.get(key)
@@ -1595,11 +1609,11 @@ def _read_bounds(args: dict[str, Any]) -> tuple[int, int]:
         offset = 1
     raw_lim = args.get("limit")
     if raw_lim is None:
-        return offset, 10**9
+        return offset, 2000  # local.MAX_READ_LINES; never assume unbounded reads past line 2000
     try:
-        return offset, max(1, int(raw_lim))
+        return offset, max(1, min(2000, int(raw_lim)))
     except (TypeError, ValueError):
-        return offset, 10**9
+        return offset, 2000
 
 
 def prune_superseded(
@@ -1753,10 +1767,13 @@ def cut_index(messages, meter: Meter, *, keep_steps: int, keep_tokens: int, forc
     points = [k for k in range(1, len(messages)) if is_cut_point(messages, k)]
     if not points:
         return None
-    if force:
-        responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
-        start = responses[-keep_steps] if len(responses) >= keep_steps else points[0]
-        candidates = [k for k in points if k >= start] or [points[-1]]
+    responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
+    if keep_steps and len(responses) >= keep_steps:
+        limit_k = responses[-keep_steps]
+        if force:
+            candidates = [k for k in points if k >= limit_k] or [points[-1]]
+        else:
+            candidates = [k for k in points if k <= limit_k] or [points[0]]
     else:
         candidates = points
     rest = [0] * (len(messages) + 1)            # characters from message k to the end, counted once: a chat can have thousands of steps

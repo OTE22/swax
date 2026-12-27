@@ -98,9 +98,9 @@ class OpikClient:
 
     def _request(self, method: str, path: str, payload: Any = None, *, timeout: float | None = None) -> tuple[int, Any]:
         url = f"{self.base_url}/{path.lstrip('/')}"
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
         try:
+            data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(url, data=data, headers=self._headers(), method=method)
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
                 if not raw:
@@ -499,11 +499,11 @@ class OpikTracer:
             # the start and the end of one turn have the same id: only the later one of a batch is sent
             traces = list({d["trace"]["trace_id"]: d for a, d in filter(None, items) if a == "trace"}.values())
             try:
-                if spans and not self.client.log_batch("span", spans):
-                    self.lost += len(spans)
                 if traces and not self.client.log_batch("trace", [t["trace"] for t in traces]):
                     self.lost += len(traces)
                     traces = []
+                if spans and not self.client.log_batch("span", spans):
+                    self.lost += len(spans)
                 for t in traces:
                     if t.get("scores"):
                         self.client.log_feedback_scores(t["trace"]["trace_id"], t["scores"])

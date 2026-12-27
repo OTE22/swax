@@ -203,15 +203,17 @@ class ManagedMCPClient:
             ts = self._factory()
             try:
                 await within(ts.__aenter__(), timeout=timeout or self.spec.connect_timeout)
-            except Exception as exc:
+            except BaseException as exc:
                 try:
-                    await ts.__aexit__(type(exc), exc, exc.__traceback__)
+                    await within(ts.__aexit__(type(exc), exc, exc.__traceback__), timeout=5.0)
                 except Exception:
                     pass
                 self._toolset = None
                 self.status = "offline"
                 self.last_error = f"{type(exc).__name__}: {exc}{self.spec.kept_back()}"
                 self.timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 return False
             self.timed_out = False
             self._toolset = ts
@@ -263,12 +265,17 @@ class ManagedMCPClient:
                 if not await self.connect():
                     self.errors += 1
                     return f"Error: MCP server {self.spec.name!r} is offline ({self.last_error})."
-            assert self._toolset is not None
+            ts = self._toolset
+            if ts is None:
+                if attempt == 0 and await self.connect():
+                    continue
+                self.errors += 1
+                return f"Error: MCP server {self.spec.name!r} disconnected before call."
             try:
                 inner_ctx = replace(ctx, tool_name=raw_name)
                 inner_tool = replace(raw_tool, tool_def=replace(raw_tool.tool_def, name=raw_name))
                 result = await within(
-                    self._toolset.call_tool(raw_name, tool_args, inner_ctx, inner_tool),
+                    ts.call_tool(raw_name, tool_args, inner_ctx, inner_tool),
                     timeout=self.spec.call_timeout,
                 )
                 return normalize_mcp_result(result)
@@ -381,27 +388,40 @@ class MCPManager(AbstractToolset[Any]):
             raise ValueError(f"{target} can't be read: {exc}") from None
         if not isinstance(raw, dict) or not isinstance(raw.get("mcpServers", {}), dict):
             raise ValueError(f'{target} must look like {{"mcpServers": {{...}}}}')
-        added: list[ManagedMCPClient] = []
+        specs: list[MCPServerSpec] = []
         for name, entry in (raw.get("mcpServers") or {}).items():
+            if not isinstance(entry, dict):
+                raise ValueError(f"MCP server {name!r} in {target} must be a JSON object")
             if entry.get("disabled"):
                 continue
             entry = expand_env(entry)
-            c_timeout = float(entry.get("connectTimeout", DEFAULT_CONNECT_TIMEOUT))
-            t_timeout = float(entry.get("timeout", DEFAULT_CALL_TIMEOUT))
+            try:
+                raw_ct = entry.get("connectTimeout", DEFAULT_CONNECT_TIMEOUT)
+                raw_tt = entry.get("timeout", DEFAULT_CALL_TIMEOUT)
+                c_timeout = float(DEFAULT_CONNECT_TIMEOUT if raw_ct is None else raw_ct)
+                t_timeout = float(DEFAULT_CALL_TIMEOUT if raw_tt is None else raw_tt)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"MCP server {name!r} in {target} has invalid timeout: {exc}") from None
             if entry.get("command"):
-                added.append(self.add_stdio(
-                    name, entry["command"], entry.get("args"),
-                    env=entry.get("env"), cwd=entry.get("cwd"),
-                    connect_timeout=c_timeout, call_timeout=t_timeout, replace=replace,
+                raw_args = entry.get("args")
+                if raw_args is not None and not isinstance(raw_args, list):
+                    raise ValueError(f"MCP server {name!r} in {target}: 'args' must be a list of strings")
+                specs.append(MCPServerSpec(
+                    name=name, kind="stdio",
+                    target=" ".join([str(entry["command"]), *[str(a) for a in (raw_args or [])]]),
+                    command=str(entry["command"]), args=[str(a) for a in (raw_args or [])],
+                    env=entry.get("env") if isinstance(entry.get("env"), dict) else None,
+                    cwd=entry.get("cwd"), connect_timeout=c_timeout, call_timeout=t_timeout,
                 ))
             elif entry.get("url"):
-                added.append(self.add_http(
-                    name, entry["url"], headers=entry.get("headers"),
-                    connect_timeout=c_timeout, call_timeout=t_timeout, replace=replace,
+                specs.append(MCPServerSpec(
+                    name=name, kind="http", target=str(entry["url"]), url=str(entry["url"]),
+                    headers=entry.get("headers") if isinstance(entry.get("headers"), dict) else None,
+                    connect_timeout=c_timeout, call_timeout=t_timeout,
                 ))
             else:
                 raise ValueError(f"MCP server {name!r} in {target} needs a 'command' or a 'url'")
-        return added
+        return [self.register(spec, replace=replace) for spec in specs]
 
     # ------------------------------------------------------ live lifecycle ---
 
@@ -447,12 +467,27 @@ class MCPManager(AbstractToolset[Any]):
         return client.describe()
 
     async def reload_config(self, path: str | Path | None = None) -> list[dict[str, Any]]:
-        """Close current MCP servers, re-read .agent/mcp.json, and reconnect live."""
+        """Re-read .agent/mcp.json (preserving global MCP servers) and reconnect live."""
+        from swarm import paths as _paths
+
+        target = Path(path) if path is not None else self.config_path
+        # Validate new config upfront before tearing down active servers
+        probe = MCPManager()
+        for gpath in _paths.global_mcp_paths():
+            if gpath.is_file():
+                try:
+                    probe.load_config(gpath)
+                except ValueError:
+                    pass
+        if target is not None and target.is_file() and _may_use(target):
+            probe.load_config(target, replace=True)
+
         await self.close_all()
         self.clients.clear()
         self._routes.clear()
-        if _may_use(Path(path) if path is not None else self.config_path):
-            self.load_config(path)
+        for client in probe.clients.values():
+            self.register(client.spec, replace=True)
+        self.config_path = target
         if self._entered:
             await self.connect_all()
         return self.describe()

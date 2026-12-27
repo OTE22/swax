@@ -229,10 +229,15 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
             ws.bg_tasks[tid] = task
             promoted_task = task
             job = None  # ownership transferred to BackgroundTask
+            if not reader.is_alive():
+                threading.Thread(target=task.settle, daemon=True).start()
         else:
             _kill_tree(proc, job=job)
             job = None
-            proc.wait()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
             timed_out_killed = True
     finally:
         ws.proc = None
@@ -253,12 +258,13 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
 
     reader.join(timeout=2)
 
-    if capped:
-        notice = (f"\n… [output capped at {MAX_SHELL_OUTPUT_BYTES // 1000} KB: "
-                  f"{dropped_lines} middle line(s) / ~{dropped_bytes // 1024} KB omitted] …\n")
-        output = ("\n".join(head_lines) + notice + "\n".join(tail_lines)).strip()
-    else:
-        output = "\n".join(head_lines).strip()
+    with state_lock:
+        if capped:
+            notice = (f"\n… [output capped at {MAX_SHELL_OUTPUT_BYTES // 1000} KB: "
+                      f"{dropped_lines} middle line(s) / ~{dropped_bytes // 1024} KB omitted] …\n")
+            output = ("\n".join(head_lines) + notice + "\n".join(tail_lines)).strip()
+        else:
+            output = "\n".join(head_lines).strip()
     if timed_out_killed:
         return (output + f"\nCommand timed out after {timeout}s (max {MAX_BG_TASKS} background tasks reached): {label}").strip()
     if ws.killed:
@@ -530,7 +536,13 @@ class BackgroundTask:
 
     @property
     def running(self) -> bool:
-        return self.proc.poll() is None or (self.spreads and self.finished_at is None and processes.alive(self.proc, self.job))
+        if self.proc.poll() is None:
+            return True
+        if not (self.spreads and self.finished_at is None):
+            return False
+        with self.lock:
+            job = self.job
+        return processes.alive(self.proc, job)
 
     def take_job(self) -> Any:
         """Only one of us may close it."""
@@ -783,20 +795,34 @@ DEFAULT_BINARIES = ["git", "python", "uv", "node", "npm", "npx", "pwsh", "powers
 
 
 def env_check(binaries: list[str] | None = None) -> str:
-    """Inspect OS, shell, workspace root, and installed developer CLI binaries (no secret env vars)."""
+    """Inspect OS, shell, workspace root, test Python interpreter, and CLI binaries / Python packages (no secrets)."""
+    import importlib.util
+    from swarm.tools.test_runner import detect_test_runner
+
     ws = workspace.current()
     targets = binaries if binaries else DEFAULT_BINARIES
+    runner_kind, runner_cmd = detect_test_runner(ws.root)
     lines = [
         f"OS: {sys.platform} ({os.name})",
-        f"Python: {sys.version.split()[0]} ({sys.executable})",
+        f"Python (swax & default run_tests): {sys.version.split()[0]} ({sys.executable})",
+        f"Detected test runner: {runner_kind} -> {' '.join(runner_cmd)}",
         f"Workspace root: {ws.root}",
         "Terminals:",
         *(f"  - {name}: {how}" for name, how in machine.terminals().items()),
-        "Binaries:",
+        "Binaries / Python packages (in swax Python above):",
     ]
     for name in targets[:25]:
         found = machine.find_program(name)
-        lines.append(f"  - {name}: {found or '(not found)'}")
+        pkg = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+        has_pkg = bool(pkg and pkg.isidentifier() and importlib.util.find_spec(pkg) is not None)
+        if found and has_pkg:
+            lines.append(f"  - {name}: {found} (also Python package)")
+        elif found:
+            lines.append(f"  - {name}: {found}")
+        elif has_pkg:
+            lines.append(f"  - {name}: Python package installed (not a CLI binary)")
+        else:
+            lines.append(f"  - {name}: (not found)")
     return "\n".join(lines)
 
 
@@ -1351,7 +1377,16 @@ def delete_path(path: str, recursive: bool = False) -> str:
     if is_link:                                             # remove the link, never what it points to
         if not _inside_workspace(target.parent, ws):
             return "Error: refusing to delete a path outside the workspace."
-        target.rmdir() if target.is_dir() and os.name == "nt" else target.unlink()
+        if os.name == "nt":
+            if target.is_dir():
+                target.rmdir()
+            else:
+                try:
+                    target.unlink()
+                except PermissionError:
+                    target.rmdir()  # broken directory symlink or NTFS junction on Windows
+        else:
+            target.unlink()
         return f"Deleted link {path}"
     resolved = target.resolve()
     root = ws.root.resolve()

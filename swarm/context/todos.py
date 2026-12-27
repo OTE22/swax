@@ -28,9 +28,12 @@ class Todo(BaseModel):
     @field_validator("status", mode="before")
     @classmethod
     def _lenient(cls, value):
-        """Models sometimes say 'completed'; anything unknown is still to do."""
-        value = {"completed": "done", "complete": "done", "in-progress": "in_progress"}.get(value, value)
-        return value if value in MARKS else "pending"
+        """Models sometimes say 'completed', 'DONE', or 'in progress'; non-strings/unknown fall back safely."""
+        if not isinstance(value, str):
+            return "pending"
+        norm = value.strip().lower().replace("-", "_").replace(" ", "_")
+        norm = {"completed": "done", "complete": "done", "finished": "done", "active": "in_progress", "working": "in_progress"}.get(norm, norm)
+        return norm if norm in MARKS else "pending"
 
 
 class TodoList:

@@ -193,7 +193,7 @@ async def run_subagent(
         max_steps=max_turns,
         max_tool_concurrency=6,             # parallel read-only batches; mutating/shell tools serialize via _serial_lock
         permissions=parent.ce.permissions,  # same PermissionPolicy: never a privilege escalation!
-        guardrails=parent.guardrails,       # same GuardrailEngine: never a guardrail bypass!
+        guardrails=parent.guardrails.clone_for_child() if parent.guardrails is not None else None,  # isolated turn counters!
     )
 
     child.is_helper = True
@@ -302,7 +302,10 @@ def subagent_toolset(get_parent: Callable[[], "Harness"]) -> FunctionToolset:
             raise ModelRetry("Provide a clear, standalone `description` for the subagent.")
         chosen: Literal["explore", "verify"] = "verify" if mode == "verify" else "explore"
         parent = get_parent()
-        res = await run_subagent(parent, desc, mode=chosen)
-        return res.report
+        try:
+            res = await run_subagent(parent, desc, mode=chosen)
+            return res.report
+        except Exception as exc:
+            return f"Error running subagent: {type(exc).__name__}: {exc}"
 
     return FunctionToolset([task], id="subagent")

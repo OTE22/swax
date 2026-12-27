@@ -377,6 +377,16 @@ def run_tests(target: str = "", failed_only: bool = False, fail_fast: bool = Fal
 
 def _safe(fn):
     """A failing local tool returns "Error: ..." for the model to read, instead of ending the run."""
+    import inspect
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def arun(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as exc:
+                return f"Error: {type(exc).__name__}: {exc}"
+        return arun
+
     @functools.wraps(fn)
     def run(*args, **kwargs):
         try:

@@ -22,7 +22,7 @@ from swarm.security.sandbox import SandboxUnavailable, scrub_env
 from swarm.tools import local as _local, processes
 
 _PYTEST_HEADER_RE = re.compile(r"^_{3,}\s+(.+?)\s+_{3,}$")
-_PYTEST_LOC_RE = re.compile(r"^([^\s:]+\.py):(\d+):(?:\s+in\s+(\S+))?")
+_PYTEST_LOC_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\n:]+\.py):(\d+):(?:\s+in\s+(\S+))?")
 _PYTEST_SUMMARY_RE = re.compile(r"={3,}\s+(.+?in\s+[\d.]+s.*?)\s+={3,}")
 
 
@@ -103,6 +103,12 @@ def parse_pytest_failures(output: str, *, max_failures: int = 10) -> dict[str, A
     for line in lines:
         if "=== FAILURES ===" in line or "=== ERRORS ===" in line:
             section = "failures"
+            continue
+        if "=== warnings summary ===" in line:
+            if current is not None:
+                failures.append(current)
+                current = None
+            section = "none"
             continue
         if "=== short test summary info ===" in line:
             if current is not None:
@@ -232,7 +238,10 @@ def run_tests(
         if target.strip():
             cmd.append(target.strip())
     elif target.strip():
-        cmd.append(target.strip())
+        if kind == "go" and "./..." in cmd:
+            cmd = [target.strip() if x == "./..." else x for x in cmd]
+        else:
+            cmd.append(target.strip())
 
     cmd_str = " ".join(cmd)
     # No .pyc: an edit made within the same second that keeps the file size would otherwise
@@ -289,6 +298,12 @@ def run_tests(
                 + "\n".join(combined.splitlines()[-5:]))
     if kind == "pytest":
         digest = format_pytest_digest(combined, runner_cmd=cmd_str, exit_code=proc.returncode)
+        if proc.returncode != 0 and "ModuleNotFoundError:" in combined:
+            digest += (
+                f"\n[swax env hint: run_tests ran `{cmd[0]}`. If you ran `pip install` in another Python, "
+                f"install into this interpreter (`\"{sys.executable}\" -m pip install ...`), create a project `.venv`, "
+                "or use already-installed / stdlib modules.]"
+            )
         return f"{digest}\n[{note}]" if note else digest
 
     status = "PASS" if proc.returncode == 0 else f"FAIL (exit {proc.returncode})"

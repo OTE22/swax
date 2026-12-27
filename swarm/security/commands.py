@@ -12,7 +12,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 _SPLIT = re.compile(r"&&|\|\||[;|&\n\r]")
-_HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>>?\s*(?:/dev/null|\$null|nul)\b", re.I)
+_HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>>?\s*(?:/dev/null|\$null|nul(?![./\\:-]))\b", re.I)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _SHORTENS = re.compile(r"(?:(?:head|tail)(?:\s+-(?:\d+|[nc]\s*\d+))?|wc(?:\s+-[lwc])?)")       # of what comes through the pipe: no file is named
 _CD = re.compile(r"cd\s+(?:/d\s+)?(\"[^\"]*\"|'[^']*'|\S+)")
@@ -36,11 +36,44 @@ def is_secret(path: str) -> bool:
 
 
 def _blank(command: str) -> str:
-    """The command with the text in quotes blanked, so that signs in it don't count. Substitutions in double quotes still do."""
-    def hide(m: re.Match[str]) -> str:
-        s = m[0]
-        return s if s[0] == '"' and ("$(" in s or "`" in s) else s[0] + "_" * (len(s) - 2) + s[-1]
-    return _QUOTED.sub(hide, command)
+    """The command with the text in quotes blanked, so that signs in it don't count.
+    Respects backslash-escaped quotes outside quotes; substitutions in double quotes still count."""
+    out: list[str] = []
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            end = command.find("'", i + 1)
+            if end == -1:
+                out.append(command[i:])
+                break
+            out.append("'" + "_" * (end - i - 1) + "'")
+            i = end + 1
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if command[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if command[j] == '"':
+                    break
+                j += 1
+            if j >= n:
+                out.append(command[i:])
+                break
+            seg = command[i : j + 1]
+            out.append(seg if ("$(" in seg or "`" in seg) else '"' + "_" * (len(seg) - 2) + '"')
+            i = j + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def parts(command: str) -> list[str]:
@@ -67,7 +100,17 @@ def everything(command: str) -> Iterator[str]:
     for piece in pieces:
         for p in re.split(r"&&|\|\||[;|&\n\r`(){}]|\$\(", piece):
             p = " ".join(p.split())
-            p = re.sub(r"^(?:(?:sudo|command|exec|nohup|time|env|call|start|then|do|else)\s+|\w+=\S*\s+)+", "", p)
+            # Strip wrappers and their options (e.g. `sudo -u root rm -rf /`, `env -i rm -rf /`)
+            while True:
+                nxt = re.sub(
+                    r"^(?:sudo(?:\s+(?:-[uUgCh]\s+\S+|-[A-Za-z]+))*|env(?:\s+(?:-[uSC]\s+\S+|-[A-Za-z]+|\w+=\S*))*|"
+                    r"(?:command|exec|nohup|time|call|start|then|do|else)(?:\s+-[A-Za-z]+)*|\w+=\S*)\s+",
+                    "",
+                    p,
+                )
+                if nxt == p:
+                    break
+                p = nxt
             p = re.sub(r"^(git)(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir\S*|--work-tree\S*|--no-pager|-P))+", r"\1", p)
             p = re.sub(r"(?i)^(\S+?)\.exe\b", r"\1", p)
             if p:
@@ -131,8 +174,8 @@ def destroys(command: str) -> str:
         if not words:
             continue
         first, rest = words[0].strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe"), [w.lower() for w in words[1:]]
-        flags = [w for w in rest if w.startswith("-") or re.fullmatch(r"/[a-z]", w)]
-        if first in _DELETE and any(w in ("--recursive", "/s") or w.startswith("-rec") or re.fullmatch(r"-[a-z]*r[a-z]*", w) and len(w) < 6 for w in flags):
+        flags = [w for w in rest if w.startswith("-") or re.fullmatch(r"(?:/[a-z])+", w)]
+        if first in _DELETE and any(w == "--recursive" or "/s" in (re.findall(r"/[a-z]", w) if w.startswith("/") else ()) or w.startswith("-rec") or re.fullmatch(r"-[a-z]*r[a-z]*", w) and len(w) < 6 for w in flags):
             return "recursive delete (rm -rf)" if first == "rm" else "recursive Windows delete (rmdir /s / del /s)" if first in ("rd", "rmdir", "del", "erase") else "PowerShell recursive force remove"
         if first == "find" and ("-delete" in rest or re.search(r"-exec(?:dir)?\s+(?:rm|del|unlink)\b", p)):
             return "delete every file that is found"

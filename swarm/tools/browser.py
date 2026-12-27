@@ -61,7 +61,7 @@ window.__swax = { find, label,
   names: (field) => [...document.querySelectorAll(field ? FIELD : PRESS)].filter(seen).map((e) => label(e).slice(0, 50) + (e.disabled ? ' (off)' : '')).filter(Boolean).slice(0, 40) }; })()"""
 
 
-_LINES = "[...new Set(document.body.innerText.split('\\n').map((x) => x.trim()).filter(Boolean))].slice(0, 400)"
+_LINES = "[...new Set(((document.body || document.documentElement)?.innerText || (document.documentElement?.textContent || '')).split('\\n').map((x) => x.trim()).filter(Boolean))].slice(0, 400)"
 
 
 def find_browser() -> str:
@@ -197,9 +197,20 @@ class _Page:
         elif what == "Page.javascriptDialogOpening":
             self._add(self.dialogs, f"{p.get('type')}: {p.get('message', '')[:200]}")
             asyncio.get_running_loop().create_task(self.cdp("Page.handleJavaScriptDialog", accept=True))
-        elif what == "Fetch.requestPaused":             # the page itself may not leave this computer
+        elif what == "Fetch.requestPaused":             # the page itself may not leave this computer or workspace
             url = p["request"]["url"]
-            ok = urlparse(url).scheme not in ("http", "https") or (urlparse(url).hostname or "").lower() in LOCAL
+            parsed = urlparse(url)
+            if parsed.scheme in ("http", "https"):
+                ok = (parsed.hostname or "").lower() in LOCAL
+            elif parsed.scheme == "file":
+                try:
+                    from urllib.request import url2pathname
+                    fp = Path(url2pathname(parsed.path)).resolve()
+                    ok = fp.is_relative_to(workspace.current().root.resolve()) and fp.suffix.lower() in (".html", ".htm", ".svg", ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff2", ".json")
+                except Exception:
+                    ok = False
+            else:
+                ok = parsed.scheme in ("data", "blob", "about")
             self.away = self.away if ok else url[:200]
             asyncio.get_running_loop().create_task(self.cdp("Fetch.continueRequest", requestId=p["requestId"]) if ok else
                                                    self.cdp("Fetch.failRequest", requestId=p["requestId"], errorReason="BlockedByClient"))
@@ -257,7 +268,7 @@ class _Page:
             await self.calm()
             names, there = _wanted(rest)
             want = {n: " ".join(n.split()).lower() for n in names}
-            shown = await self.seen("document.body.innerText.replace(/\\s+/g, ' ').toLowerCase()", lambda shown: all((w in shown) is there for w in want.values()))
+            shown = await self.seen("((document.body || document.documentElement)?.innerText || (document.documentElement?.textContent || '')).replace(/\\s+/g, ' ').toLowerCase()", lambda shown: all((w in shown) is there for w in want.values()))
             wrong = [n for n, w in want.items() if (w in shown) is not there]
             if not wrong:
                 return "ok" if there else "ok, the page does not show it"
@@ -265,7 +276,16 @@ class _Page:
             near = _nearest(want[wrong[0]], await self.js(_LINES)) if there else ""
             raise ValueError(f"the page does not show this: {which}" + (f". Closest on the page: \"{near}\"" if near else "") if there else f"the page still shows {which}")
         if do == "goto":
-            await self.cdp("Page.navigate", url=await self.js(f"new URL({json.dumps(bare(rest))}, location.href).href"))
+            target_url = await self.js(f"new URL({json.dumps(bare(rest))}, location.href).href")
+            parsed_t = urlparse(target_url)
+            if parsed_t.scheme == "file":
+                from urllib.request import url2pathname
+                fp = Path(url2pathname(parsed_t.path)).resolve()
+                if not fp.is_relative_to(workspace.current().root.resolve()) or fp.suffix.lower() not in (".html", ".htm", ".svg"):
+                    raise ValueError("goto can only open local http(s) URLs or .html/.htm/.svg files inside the project")
+            elif parsed_t.scheme in ("http", "https") and (parsed_t.hostname or "").lower() not in LOCAL:
+                raise ValueError("goto is only for pages of this computer (http://127.0.0.1:PORT)")
+            await self.cdp("Page.navigate", url=target_url)
             await self.calm()
             return "ok"
         if do == "click":                               # before the page is looked at: what comes while waiting is not the work of the click
@@ -356,8 +376,8 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
         shot = await page.cdp("Page.captureScreenshot", format="jpeg", quality=80)
         picture.parent.mkdir(parents=True, exist_ok=True)
         picture.write_bytes(base64.b64decode(shot["data"]))
-        see = await page.js("({title: document.title, url: location.href, text: document.body.innerText.replace(/[ \\t]+/g, ' ').replace(/\\n\\s*\\n+/g, '\\n').trim(), "
-                            "fields: __swax.names(true), press: __swax.names(false), wide: document.documentElement.scrollWidth - innerWidth})")
+        see = await page.js("({title: document.title, url: location.href, text: ((document.body || document.documentElement)?.innerText || (document.documentElement?.textContent || '')).replace(/[ \\t]+/g, ' ').replace(/\\n\\s*\\n+/g, '\\n').trim(), "
+                            "fields: __swax.names(true), press: __swax.names(false), wide: (document.documentElement?.scrollWidth || 0) - innerWidth})")
         out = [f"{see['url']} \"{see['title']}\" at {width} px" + (f", status {page.status}" if page.status else "")]
         out += done
         if page.errors:
@@ -372,13 +392,18 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
             out.append(f"⚠ The page is {see['wide']} px wider than the window: it scrolls sideways.")
         out.append("It shows:\n" + (see["text"][:MOST_TEXT] + (" …" if len(see["text"]) > MOST_TEXT else "") or "⚠ nothing: the page is empty"))
         out.append(f"Fields: {' | '.join(see['fields']) or 'none'}\nTo click: {' | '.join(see['press']) or 'none'}\nPicture: {picture}")
-        page.reader.cancel()
         return "\n".join(out)
     finally:
+        if "page" in locals() and getattr(page, "reader", None) is not None:
+            page.reader.cancel()
         if ws is not None:
             try:
                 await within(ws.send_json({"id": 0, "method": "Browser.close"}), 2)
                 await asyncio.to_thread(proc.wait, 4)
+            except Exception:
+                pass
+            try:
+                await within(ws.close(), 2)
             except Exception:
                 pass
         from swarm.tools.local import _kill_tree

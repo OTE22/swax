@@ -58,20 +58,27 @@ def is_free(model_id: str) -> bool:
 def seconds_until_reset(exc: BaseException) -> float | None:
     """How long the provider asks us to wait, or None when it doesn't say."""
     if (after := getattr(exc, "retry_after", None)) is not None:
-        return max(0.0, float(after))
+        try:
+            return max(0.0, float(after))
+        except (TypeError, ValueError):
+            pass
     found = {str(k).lower(): v for k, v in (getattr(exc, "headers", None) or {}).items()}
     body = getattr(exc, "body", None)
     error = body.get("error", body) if isinstance(body, dict) else {}
     meta = error.get("metadata") if isinstance(error, dict) else None
     if isinstance(meta, dict) and isinstance(meta.get("headers"), dict):
         found |= {str(k).lower(): v for k, v in meta["headers"].items()}
-    raw = str(found.get("retry-after") or found.get("x-ratelimit-reset") or "").strip()
-    if not re.fullmatch(r"\d+(\.\d+)?", raw):
-        return None
-    value = float(raw)
-    if value > 1e11:                            # milliseconds since 1970
-        value /= 1000
-    return max(0.0, value - time.time()) if value > 1e8 else value
+    for hdr in ("retry-after", "x-ratelimit-reset"):
+        val = found.get(hdr)
+        if val is None:
+            continue
+        raw = str(val).strip()
+        if re.fullmatch(r"\d+(\.\d+)?", raw):
+            value = float(raw)
+            if value > 1e11:                    # milliseconds since 1970
+                value /= 1000
+            return max(0.0, value - time.time()) if value > 1e8 else value
+    return None
 
 
 def is_down(exc: BaseException) -> bool:
@@ -81,13 +88,15 @@ def is_down(exc: BaseException) -> bool:
 
 def without_keys(exc: BaseException) -> BaseException:
     """The same error without API keys in it: some servers repeat the key that they refuse, and errors go to screens and logs."""
+    from collections.abc import Mapping
     from swarm.auth import load_auth
     from swarm.security.guardrails import DLPScanner
-    keys = {v for k, v in os.environ.items() if re.search(r"(?i)key|token|secret|password", k) and len(v) >= 8}
+    keys_set = {v for k, v in os.environ.items() if re.search(r"(?i)key|token|secret|password", k) and len(v) >= 8}
     try:
-        keys |= {str(v.get("api_key")) for v in load_auth().values() if isinstance(v, dict) and len(str(v.get("api_key") or "")) >= 8}
+        keys_set |= {str(v.get("api_key")) for v in load_auth().values() if isinstance(v, dict) and len(str(v.get("api_key") or "")) >= 8}
     except Exception:                               # no key store here
         pass
+    keys = sorted(keys_set, key=len, reverse=True)
 
     def clean(x: Any, depth: int = 0) -> Any:
         if isinstance(x, str):
@@ -96,16 +105,43 @@ def without_keys(exc: BaseException) -> BaseException:
             return DLPScanner.redact(re.sub(r"\b(?:sk|pk|key)-[\w*.-]{6,}", "[key]", x))[0]
         if depth < 6 and isinstance(x, dict):
             return {k: clean(v, depth + 1) for k, v in x.items()}
-        if depth < 6 and isinstance(x, (list, tuple)):
-            return type(x)(clean(v, depth + 1) for v in x)
+        if depth < 6 and isinstance(x, Mapping):
+            try:
+                return {k: clean(v, depth + 1) for k, v in x.items()}
+            except Exception:
+                return x
+        if depth < 6 and isinstance(x, list):
+            return [clean(v, depth + 1) for v in x]
+        if depth < 6 and isinstance(x, tuple):
+            vals = [clean(v, depth + 1) for v in x]
+            if hasattr(x, "_fields"):
+                try:
+                    return type(x)(*vals)
+                except Exception:
+                    return tuple(vals)
+            return tuple(vals)
         return x
-    try:
-        for name, value in list(vars(exc).items()):
-            if isinstance(value, (str, dict, list)):
-                setattr(exc, name, clean(value))
-        exc.args = clean(exc.args)
-    except (AttributeError, TypeError):
-        pass
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(seen) < 6:
+        seen.add(id(cur))
+        for name, value in list(getattr(cur, "__dict__", {}).items()):
+            if isinstance(value, (str, dict, list, tuple, Mapping)):
+                try:
+                    setattr(cur, name, clean(value))
+                except (AttributeError, TypeError):
+                    pass
+        try:
+            cur.args = clean(cur.args)
+        except (AttributeError, TypeError):
+            pass
+        if notes := getattr(cur, "__notes__", None):
+            try:
+                cur.__notes__ = clean(notes)
+            except (AttributeError, TypeError):
+                pass
+        cur = cur.__cause__ or cur.__context__
     return exc
 
 
@@ -219,9 +255,12 @@ class PatientModel(WrapperModel):
                 self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})
                 await asyncio.sleep(wait)
                 return True
-            if (asked is None or only_here) and self._switch("is overloaded"):
-                waits.clear()
-                return True
+            if (asked is None or only_here) and is_free(self.wrapped.model_name):
+                name = self.wrapped.model_name
+                _down_until[name] = time.time() + max(float(asked or 0.0), 120.0)
+                if self._switch("is overloaded"):
+                    waits.clear()
+                    return True
             return False
         if not is_down(exc):
             return False
@@ -247,7 +286,13 @@ class PatientModel(WrapperModel):
             e = e.__cause__ or e.__context__
         if self._in_the_middle is None or self._in_the_middle not in chain or self.broke_off >= MOST_BREAKS:
             return False
-        lost = isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError)) or isinstance(exc, ModelAPIError) and not isinstance(
+        transport_types: tuple[type[BaseException], ...] = (httpx.TransportError, ConnectionError, TimeoutError)
+        try:
+            import httpx2
+            transport_types = (*transport_types, httpx2.TransportError)
+        except Exception:
+            pass
+        lost = isinstance(exc, transport_types) or isinstance(exc, ModelAPIError) and not isinstance(
             exc, (ModelRequestRejectedError, ModelQuotaExceededError))
         if not lost or isinstance(exc, ModelHTTPError) and exc.status_code < 500 and exc.status_code not in (408, 429):
             return False

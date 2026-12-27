@@ -73,8 +73,22 @@ class Session:
         while True:
             command, future = await self.mailbox.get()
             if command.kind == "close":
-                await self._close()
-                future.set_result(True)
+                try:
+                    await self._close()
+                except Exception as exc:
+                    if not future.done():
+                        future.set_exception(exc)
+                else:
+                    if not future.done():
+                        future.set_result(True)
+                finally:
+                    while not self.mailbox.empty():
+                        try:
+                            _, pending_fut = self.mailbox.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if not pending_fut.done():
+                            pending_fut.set_exception(RuntimeError(f"Session {self.name!r} closed"))
                 return
             try:
                 result = await self.handle(command, future)
@@ -273,7 +287,7 @@ class Hub:
         base_perms = parent_sess.harness.ce.permissions if parent_sess is not None else None
         base_guardrails = parent_sess.harness.guardrails if parent_sess is not None else None
 
-        slots = max(1, agents.MAX_AGENTS - len(self.sessions))
+        slots = max(0, agents.MAX_AGENTS - len(self.sessions))
         if len(tasks) > slots:
             raise RuntimeError(
                 f"Cannot launch {len(tasks)} parallel workers: only {slots} slot(s) free "
@@ -326,7 +340,7 @@ class Hub:
                     parent=parent,
                     sandbox=base_sandbox,
                     permissions=base_perms,
-                    guardrails=base_guardrails,
+                    guardrails=base_guardrails.clone_for_child() if base_guardrails is not None else None,
                 )
                 answer = await within(
                     self.ask(sess.name, spec["task"], sender=parent),

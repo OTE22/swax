@@ -294,8 +294,17 @@ class Desk(Runner):
         self.loop.call_soon_threadsafe(self.net.changed)
         return True
 
-    def net_host(self, port: int = 8765) -> int:
-        self.call(self.net.open_relay(port), timeout=15)
+    @property
+    def door(self) -> Any:
+        return getattr(self.net, "door", None)
+
+    def full_access(self) -> None:
+        """Enable yolo mode safely in ACP without accessing terminal-only prompter internals."""
+        self.permissions.mode = "yolo"
+        self.server.settings_changed(self.chat_of)
+
+    def net_host(self, port: int = 8765, anywhere: bool = False) -> int:
+        self.call(self.net.open_relay(port, anywhere=anywhere) if anywhere else self.net.open_relay(port), timeout=15)
         self.loop.call_soon_threadsafe(self.net.changed)
         return self.relay.port
 

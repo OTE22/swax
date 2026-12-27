@@ -127,7 +127,7 @@ class Edits:
                 try:
                     if (new := waits.result(13)) is not None:
                         return new, "the formatter of the editor"
-                except NotInTime:
+                except Exception:
                     waits.cancel()
             return local.form(file, text, lines)
         return form
@@ -163,7 +163,7 @@ def _file(root: Path, name: str) -> Path:
     try:
         return workspace.current().path(name).resolve()
     except (OSError, ValueError, PermissionError):
-        return (root / name).resolve()
+        return root / Path(name).name
 
 
 def _time(file: Path) -> float:
@@ -176,7 +176,9 @@ def _time(file: Path) -> float:
 def _text(file: Path) -> tuple[str, str | None]:
     """As it is in the file, and with \\n endings and without the mark at its start. None: it is no text."""
     try:
-        raw = file.read_bytes().decode("utf-8") if file.stat().st_size < 4 * lsp.MOST_TEXT else ""
+        if file.stat().st_size >= 4 * lsp.MOST_TEXT:
+            return "", None
+        raw = file.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return "", None
     return raw, raw.removeprefix("\ufeff").replace("\r\n", "\n")

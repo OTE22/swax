@@ -204,15 +204,19 @@ def end(proc: subprocess.Popen, job=None) -> None:
         return
     ours = job or getattr(proc, "swax_job", None)
     if ours:
+        terminated = False
         try:
-            _k32().TerminateJobObject(ours, 1)
-            proc.wait(timeout=3)
+            terminated = bool(_k32().TerminateJobObject(ours, 1))
+            if terminated:
+                proc.wait(timeout=3)
+        except Exception:
+            terminated = False
+        finally:
             if job:                         # given to us to close; otherwise its owner still has it
                 proc.swax_job = None
                 close_job(job)
+        if terminated:
             return
-        except Exception:
-            pass
     try:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         proc.wait(timeout=2)
@@ -283,8 +287,8 @@ def ctrl_c():
     signal.signal(signal.SIGINT, pressed)
     try:
         yield
-        _over = False                       # not after an interruption: a thread of the work may start its command only now
     finally:
+        _over = False
         signal.signal(signal.SIGINT, before)
 
 

@@ -448,8 +448,8 @@ class Sandbox:
         return self._probe
 
     def _ensure_docker_probed(self) -> None:
-        if not self._docker_checked and self.mode in ("auto", "docker", "gvisor", "microvm"):
-            self.refresh(check_docker=True)
+        if not self._docker_checked and self.mode in ("auto", "os", "docker", "gvisor", "microvm"):
+            self.refresh(check_docker=self.mode != "os")
 
     @property
     def docker_ready(self) -> bool:
@@ -555,6 +555,8 @@ class Sandbox:
             if not b.get("sandbox-exec", {}).get("available"):
                 detail = b.get("sandbox-exec", {}).get("detail", "unavailable")
                 raise RuntimeError(f"Apple Seatbelt (sandbox-exec) unavailable ({detail}).")
+        elif m == "os" and not self._docker_checked:
+            self.refresh(check_docker=False)
         self.mode = m  # type: ignore[assignment]
         self.docker_refused = False
         return self.active_backend
@@ -606,7 +608,9 @@ class Sandbox:
         runtime: str | None = None, ports: tuple[int, ...] = (),
     ) -> list[str]:
         # the name lets us stop the container itself: killing `docker run` leaves it going
-        docker_args = ["docker", "run", "--rm", "-i", "--name", f"swax-{uuid.uuid4().hex[:12]}"]
+        docker_info = self._probe.get("backends", {}).get("docker", {})
+        docker_exe = docker_info.get("path") if docker_info.get("source") in ("workspace", "home") else "docker"
+        docker_args = [docker_exe, "run", "--rm", "-i", "--name", f"swax-{uuid.uuid4().hex[:12]}"]
         if runtime:
             docker_args.extend(["--runtime", runtime])
         docker_args.extend([

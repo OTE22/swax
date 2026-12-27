@@ -194,7 +194,7 @@ class SSRFGuard:
         parsed = urlparse((url or "").strip())
         if parsed.scheme not in ("http", "https"):
             return False, f"unsupported URL scheme {parsed.scheme!r} (only http/https allowed)"
-        host = (parsed.hostname or "").strip().lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         if not host:
             return False, "missing hostname in URL"
         if host in _BLOCKED_METADATA_HOSTS:
@@ -444,6 +444,25 @@ class GuardrailEngine:
         self._edited_files_turn.clear()
         self._more_files, self._files_refused = 0, False
 
+    def clone_for_child(self) -> "GuardrailEngine":
+        """Create an isolated child GuardrailEngine inheriting this policy/taint without sharing mutable per-turn counters."""
+        child = GuardrailEngine.__new__(GuardrailEngine)
+        child.root = self.root
+        child._audit_path = self._audit_path
+        child.config = self.config
+        child._lock = threading.Lock()
+        child._audit_lock = self._audit_lock
+        child._recent_calls = deque(maxlen=12)
+        child._edited_files_turn = set()
+        child._more_files = 0
+        child._any_files = self._any_files
+        child._files_refused = False
+        child._tainted_reason = self._tainted_reason
+        child._session_tokens = self._session_tokens
+        child.violation_count = 0
+        child.redaction_count = 0
+        return child
+
     def forget_repeats(self) -> None:
         """The user was asked about them."""
         self._recent_calls.clear()
@@ -564,6 +583,7 @@ class GuardrailEngine:
         """Evaluate all pre-execution guardrail layers before a tool runs."""
         cfg = self.config
         if cfg.profile == "off":
+            _RULES.set(None)
             return GuardrailDecision(allowed=True)
 
         warnings: list[str] = []
@@ -600,9 +620,14 @@ class GuardrailEngine:
             self._audit("taint", "block", {"tool": tool, "taint": self._tainted_reason})
             return GuardrailDecision(allowed=False, reason=reason, layer="taint")
 
-        # Layer 4: SSRF & network egress on http_request and web_fetch
-        if tool in ("http_request", "web_fetch") or tool == "open_page" and str(args.get("url", "")).lower().startswith("http"):
-            url = str(args.get("url", ""))
+        # Layer 4: SSRF & network egress on http_request, web_fetch, and open_page
+        raw_url = str(args.get("url", "")).strip()
+        open_page_net = tool == "open_page" and (
+            raw_url.lower().startswith(("http://", "https://"))
+            or bool(re.match(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|$)", raw_url, re.I))
+        )
+        if tool in ("http_request", "web_fetch") or open_page_net:
+            url = raw_url if raw_url.lower().startswith(("http://", "https://")) else (f"http://{raw_url}" if open_page_net else raw_url)
             _RULES.set({"allow_domains": cfg.allow_domains, "deny_domains": cfg.deny_domains,
                         "block_private_ips": cfg.ssrf_block_private_ips})
             if cfg.ssrf_block_metadata or cfg.allow_domains or cfg.deny_domains or cfg.ssrf_block_private_ips:
@@ -617,24 +642,36 @@ class GuardrailEngine:
                     self._audit("ssrf", "block", {"tool": tool, "url": url, "reason": url_reason})
                     return GuardrailDecision(allowed=False, reason=url_reason, layer="ssrf")
             if cfg.dlp_block_http:
-                body_blob = f"{args.get('body', '')}\n{json.dumps(args.get('headers') or {}, default=str)}"
+                body_blob = f"{url}\n{args.get('body', '')}\n{json.dumps(args.get('headers') or {}, default=str)}"
                 sec_hits = DLPScanner.find_secrets(body_blob)
                 if sec_hits:
                     self.violation_count += 1
-                    reason = f"DLP blocked secret exfiltration in http_request ({', '.join(sec_hits)})"
+                    reason = f"DLP blocked secret exfiltration in {tool} ({', '.join(sec_hits)})"
                     self._audit("dlp", "block", {"tool": tool, "secrets": sec_hits})
                     return GuardrailDecision(allowed=False, reason=reason, layer="dlp")
 
         # File-editing checks (Layers 1, 3c, 5)
         if tool in EDITS:
             path = _edit_path(args)
-            # Layer 3c: Protected path patterns
-            for pat in cfg.protected_paths:
-                if path and (fnmatch(path, pat) or fnmatch(Path(path).name, pat)):
-                    self.violation_count += 1
-                    reason = f"protected path guardrail: `{path}` matches `{pat}`"
-                    self._audit("blast_radius", "block", {"tool": tool, "path": path, "pattern": pat})
-                    return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
+            check_paths = [p for p in ([str(args.get("src", "")), str(args.get("dst", ""))] if tool == "move_path" else [path]) if p]
+            # Layer 3c: Protected path patterns (normalized relative to workspace root too)
+            from swarm.security.commands import clean_name
+            for raw_p in check_paths:
+                candidates = {raw_p.replace("\\", "/"), clean_name(raw_p).removeprefix("./")}
+                try:
+                    resolved = (self.root / clean_name(raw_p)).resolve() if not Path(raw_p).is_absolute() else Path(raw_p).resolve()
+                    if resolved.is_relative_to(self.root):
+                        candidates.add(resolved.relative_to(self.root).as_posix())
+                except (OSError, ValueError):
+                    pass
+                for cand in candidates:
+                    for pat in cfg.protected_paths:
+                        pat_base = pat[:-2] if pat.endswith("/*") else ""
+                        if cand and (fnmatch(cand, pat) or fnmatch(Path(cand).name, pat) or (pat_base and (cand == pat_base or cand.endswith("/" + pat_base)))):
+                            self.violation_count += 1
+                            reason = f"protected path guardrail: `{raw_p}` matches `{pat}`"
+                            self._audit("blast_radius", "block", {"tool": tool, "path": raw_p, "pattern": pat})
+                            return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
 
             # Layer 3d: Max files modified per turn
             if cfg.max_files_per_turn > 0 and path:

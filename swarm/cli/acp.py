@@ -728,7 +728,7 @@ class ACPServer:
                 "sessionUpdate": "usage_update",
                 "used": int(d.get("tokens") or 0),
                 "size": int(d.get("budget") or chat.session.harness.ce.budget),
-                **self._cost(chat, d.get("model")),
+                **self._cost(chat, d.get("model"), delta),
                 "_meta": {"swax": {"last_call": delta, "session_usage": dict(chat.usage),
                                    "price_unknown": pricing_for(str(d.get("model") or "")) is None,
                                    "seconds": d.get("seconds"), "steps": d.get("steps"), "model": d.get("model")}},
@@ -776,13 +776,14 @@ class ACPServer:
             except Exception:
                 pass
 
-    def _cost(self, chat: ACPChat, model: Any) -> dict[str, Any]:
+    def _cost(self, chat: ACPChat, model: Any, delta: dict[str, int] | None = None) -> dict[str, Any]:
         """The session's estimated cost so far; left out for free models and prices we don't know."""
-        turn, _ = estimate_cost(str(model or ""), input_tokens=chat.turn_usage["input_tokens"],
-                                output_tokens=chat.turn_usage["output_tokens"],
-                                cached_tokens=chat.turn_usage["cached_tokens"],
-                                cache_write_tokens=chat.turn_usage["cache_write_tokens"],
-                                cache_write_1h_tokens=chat.turn_usage["cache_write_1h_tokens"])
+        src = delta if delta is not None else chat.turn_usage
+        turn, _ = estimate_cost(str(model or ""), input_tokens=src.get("input_tokens", 0),
+                                output_tokens=src.get("output_tokens", 0),
+                                cached_tokens=src.get("cached_tokens", 0),
+                                cache_write_tokens=src.get("cache_write_tokens", 0),
+                                cache_write_1h_tokens=src.get("cache_write_1h_tokens", 0))
         chat.cost += turn
         return {"cost": {"amount": round(chat.cost, 6), "currency": "USD"}} if chat.cost else {}
 
@@ -818,13 +819,6 @@ class ACPServer:
     ) -> ACPChat:
         if not cwd.exists():
             raise ProtocolError(INVALID_PARAMS, f"cwd does not exist: {cwd}")
-        if isinstance(self.model, str) and not _auth.has_credentials_for(self.model):
-            raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
-
-        hub_name = f"acp_{chat_id}"
-        sb = Sandbox(mode=self.sandbox_mode, workspace_root=cwd)  # type: ignore[arg-type]
-        perms = PermissionPolicy(mode=self.permission_mode, root=cwd)  # type: ignore[arg-type]
-
         from swarm import paths as _paths
         from swarm.security import trust
         if self.swax_client:                        # VS Code starts the extension only in folders that the user trusts
@@ -833,6 +827,12 @@ class ACPServer:
         elif not trust.trusted(cwd):
             print(f"swax: this folder brings settings of its own ({'; '.join(trust.wants(cwd)[:3])}). They are not used. "
                   "Start `swax` there once to allow them.", file=sys.stderr)
+        if isinstance(self.model, str) and not _auth.has_credentials_for(self.model):
+            raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
+
+        hub_name = f"acp_{chat_id}"
+        sb = Sandbox(mode=self.sandbox_mode, workspace_root=cwd)  # type: ignore[arg-type]
+        perms = PermissionPolicy(mode=self.permission_mode, root=cwd)  # type: ignore[arg-type]
         tb = Toolbox(mcp_config=cwd / ".agent" / "mcp.json", enable_mcp=True)
         for spec in parse_acp_mcp_servers(mcp_entries):
             tb.mcp.register(spec, replace=True)
@@ -920,8 +920,20 @@ class ACPServer:
     async def delete_session(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params["sessionId"])
         chat = self.chats.get(sid)
-        if chat is not None and chat.session.busy:
+        if chat is not None and (chat.session.busy or chat.starting):
             raise ProtocolError(INTERNAL_ERROR, "that session is still working; stop it first")
+        if chat is not None:
+            self.chats.pop(sid, None)
+            self._by_hub_name.pop(chat.hub_name, None)
+            if chat.desk is not None and getattr(chat.desk, "recorder", None) is not None:
+                try:
+                    chat.desk.recorder.close()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wrap_future(self.hub.send(chat.hub_name, "close", sender="acp"))
+            except Exception:
+                pass
         for rec in self.store.list(all_projects=True, limit=100_000):
             if rec.session_id == sid:           # the exact one only: find() also matches titles
                 Path(rec.path).unlink(missing_ok=True)
@@ -1427,6 +1439,8 @@ class ACPServer:
             return
 
         if method == "session/prompt":
+            if request_id is None:
+                return
             task = asyncio.create_task(self._run_prompt(request_id, params), name=f"acp-prompt-{request_id}")
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)
@@ -1472,7 +1486,12 @@ class ACPServer:
         if handler is None:
             self.conn.fail(request_id, METHOD_NOT_FOUND, f"method not found: {method}")
             return
-        if method in ("_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models", "_swax/effort", "_swax/sandbox", "_swax/mask_view", "_swax/commands", "_swax/command"):           # may take a while: the chats must go on meanwhile
+        if method in (
+            "session/new", "session/load", "session/set_model",
+            "_swax/compact", "_swax/context", "_swax/steer", "_swax/computer",
+            "_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models",
+            "_swax/effort", "_swax/sandbox", "_swax/mask_view", "_swax/commands", "_swax/command",
+        ):  # may take a while: stdin must stay responsive for session/cancel and permission replies
             task = asyncio.create_task(self._answer(handler, request_id, params), name=f"acp-side-{request_id}")
             self._bg_tasks.add(task)
             task.add_done_callback(self._bg_tasks.discard)

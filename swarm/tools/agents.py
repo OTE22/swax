@@ -90,7 +90,8 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
             session = await hub.spawn(name, model or mine.harness.model, root=mine.workspace.root,
                                       worktree=worktree, role=task_role, parent=me,
                                       sandbox=mine.workspace.sandbox,
-                                      permissions=mine.harness.ce.permissions)
+                                      permissions=mine.harness.ce.permissions,
+                                      guardrails=mine.harness.guardrails.clone_for_child() if mine.harness.guardrails is not None else None)
         except Exception as exc:              # a taken name, no git repo for a worktree, a bad model spec
             return f"Error: could not start {name}: {type(exc).__name__}: {exc}"
         where = (f"its own worktree {session.workspace.root} on branch swax/{session.name}" if worktree
@@ -244,8 +245,12 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
                 lines.append("Diff:\n```diff\n" + info["diff"] + "\n```")
             return "\n\n".join(lines)
 
-        if name in hub.sessions and name != me:
-            await asyncio.wrap_future(hub.send(name, "close", sender=me))
+        from swarm.workspace import Workspace as _Ws
+
+        norm_name = _Ws(name=name).name
+        if norm_name in hub.sessions and norm_name != me:
+            await asyncio.wrap_future(hub.send(norm_name, "close", sender=me))
+            asked.pop(norm_name, None)
             asked.pop(name, None)
 
         try:
@@ -324,9 +329,13 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
 
         if session.busy:
             queued = await asyncio.wrap_future(hub.send(target, "btw", framed, sender=me))
+            if not queued:
+                return f"Could not queue note to '{target}' (it just finished its turn; send again without busy-wait)."
             if not wait:
-                return (f"Delivered note to busy agent '{target}' (it will read it at its next step)."
-                        if queued else f"Could not queue note to '{target}'.")
+                return f"Delivered note to busy agent '{target}' (it will read it at its next step)."
+            mine_sess = hub.sessions.get(me)
+            if mine_sess is not None and mine_sess.parent == target:
+                return f"Delivered note to busy parent '{target}' (did not wait to avoid parent/child deadlock)."
             # Wait for the target's active turn to finish and report its outcome/last text
             turn = session.turn
             if turn is not None:
@@ -334,7 +343,9 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
                     await within(asyncio.shield(turn), timeout_seconds)
                 except asyncio.TimeoutError:
                     return f"Delivered note to '{target}', but it is still working after {timeout_seconds}s."
-            return f"Delivered note to '{target}' and its turn completed ({session.last_outcome or 'done'})."
+            tail = (session.harness.last_partial_text or "").strip()[:1200]
+            outcome = session.last_outcome or "done"
+            return f"Delivered note to '{target}' and its turn completed ({outcome})." + (f"\n\n{tail}" if tail else "")
 
         future = hub.send(target, "prompt", framed, sender=me)
         if not wait:

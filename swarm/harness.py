@@ -482,6 +482,17 @@ class Harness:
         self.history = []
         self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
         self.ce.clear_todos()
+        self.ce.proof.finished = True
+        self.ce.proof.new_turn()
+        self.ce.review.wishes.clear()
+        self.ce.review.new_turn()
+        self.ce.own_data.finished = True
+        self.ce.own_data.new_turn()
+        self.ce.own_files.finished = True
+        self.ce.own_files.new_turn()
+        if self.ce.edits is not None:
+            self.ce.edits.broken.clear()
+            self.ce.edits.held.clear()
 
 
 async def _demo(prompt: str) -> None:

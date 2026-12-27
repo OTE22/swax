@@ -1,0 +1,49 @@
+{
+  "category": "hard_edge_case",
+  "description": "Multi-file precision + sibling-bug + edge-validation test (DeskCheck + review SAME fault detection).",
+  "prompt": "Customers report two billing bugs in checkout.py and money.py: (1) splitting $10.00 across 3 people loses a cent (and check every split path in checkout.py, not only invoice_split!), and (2) apply_discount has float-precision drift (e.g. 1000 cents at 29% gives 711 instead of 710) and must round the discount amount half-up (so 105 cents at 10% discounts 11 cents -> 94). Also reject invalid inputs (negative cents, n <= 0, discount pct < 0 or > 100) with ValueError. Fix all occurrences and verify.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 16,
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [
+        {"id": "m1", "name": "read_file", "args": {"file_path": "money.py"}},
+        {"id": "m2", "name": "read_file", "args": {"file_path": "checkout.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "m3",
+          "name": "write_file",
+          "args": {
+            "file_path": "money.py",
+            "content": "\"\"\"Currency helpers operating in integer cents.\"\"\"\n\nfrom __future__ import annotations\n\nfrom decimal import Decimal, ROUND_HALF_UP\n\n\ndef split_cents(total_cents: int, n: int) -> list[int]:\n    if not isinstance(total_cents, int) or isinstance(total_cents, bool) or total_cents < 0:\n        raise ValueError(\"total_cents must be a non-negative integer\")\n    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:\n        raise ValueError(\"n must be a positive integer\")\n    base, rem = divmod(total_cents, n)\n    return [base + (1 if i < rem else 0) for i in range(n)]\n\n\ndef apply_discount(cents: int, pct: int | float | Decimal) -> int:\n    if not isinstance(cents, int) or isinstance(cents, bool) or cents < 0:\n        raise ValueError(\"cents must be a non-negative integer\")\n    d_pct = Decimal(str(pct))\n    if d_pct < 0 or d_pct > 100:\n        raise ValueError(\"pct must be between 0 and 100\")\n    discount = int((Decimal(cents) * d_pct / Decimal(100)).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n    return cents - discount\n"
+          }
+        },
+        {
+          "id": "m4",
+          "name": "str_replace",
+          "args": {
+            "path": "checkout.py",
+            "old": "    per_person = refund_cents // people\n    return [per_person] * people",
+            "new": "    return split_cents(refund_cents, people)"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Fixed split_cents (exact remainder distribution + validation), apply_discount (Decimal ROUND_HALF_UP + validation), and the sibling bug in checkout.refund_split.",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 1}
+  ]
+}

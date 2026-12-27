@@ -90,6 +90,36 @@ class Proof:
         self.planned = False                    # the plan was written or changed in this turn
         self.last_tests: tuple[str, str] | None = None
         self.same_again = False
+        self._test_cache_key: str | None = None
+        self._test_cache_out: str = ""
+        self._read_slices: dict[str, int] = {}
+        self._read_nudged: set[str] = set()
+        self._read_nudge_text: str = ""
+
+    def invalidate_tests(self) -> None:
+        """Clear cached run_tests output when workspace files change (edits, mutating shell, or outside edits)."""
+        self.last_tests = None
+        self._test_cache_key = None
+        self._test_cache_out = ""
+
+    def cached_tests(self, args: dict) -> str:
+        """0-ms short-circuit when run_tests is re-invoked with identical args and nothing changed since."""
+        key = repr(sorted(args.items(), key=str))
+        if self._test_cache_key is not None and self._test_cache_key == key and self._test_cache_out:
+            return (
+                "[Cached run_tests · nothing changed since the previous identical run]\n"
+                + self._test_cache_out
+                + "\n[swax: these tests ran before with the same result, and nothing was changed since. "
+                "Running them again tells you nothing new: change something, look at one failure closely, or go on.]"
+            )
+        return ""
+
+    def subsumed_read(self) -> str:
+        """Nudge once when a file was read in 3+ tiny slices without editing it."""
+        if not self._read_nudge_text:
+            return ""
+        msg, self._read_nudge_text = self._read_nudge_text, ""
+        return msg
 
     def failing(self, can_ask: str) -> str:
         """Goes with the first failing tests after a change: this is where a wish gets lost."""
@@ -141,11 +171,29 @@ class Proof:
         if tool in ("bash", "powershell", "bash_background", "write_file", "str_replace", "multi_edit", "delete_path", "move_path"):
             command = str(args.get("command") or args.get("script") or "")
             if not command or not _TESTS.search(command) and any(p.strip() and not _LOOKS.match(p) for p in commands.parts(command)):
-                self.last_tests = None          # something may have changed
+                self.invalidate_tests()          # something may have changed
         if not isinstance(result, str) or result.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped")):
+            return
+        if tool == "read_file":
+            raw_path = str(args.get("file_path") or args.get("path") or "")
+            if raw_path:
+                file_key = str(Path(root, raw_path).resolve())
+                limit_val = args.get("limit")
+                is_sliced = (limit_val is not None and int(limit_val) < 200) or (args.get("offset") is not None)
+                if is_sliced:
+                    cnt = self._read_slices.get(file_key, 0) + 1
+                    self._read_slices[file_key] = cnt
+                    if cnt >= 3 and file_key not in self._read_nudged:
+                        self._read_nudged.add(file_key)
+                        self._read_nudge_text = (
+                            f"\n[swax: you read {Path(file_key).name} in {cnt} small slices without editing it. "
+                            "Prefer one broader read_file (e.g. limit=300) or grep to save turns and tokens.]"
+                        )
             return
         if tool in EDITS:
             file = Path(root, str(args.get(EDITS[tool], ""))).resolve()
+            self._read_slices.pop(str(file), None)
+            self._read_nudged.discard(str(file))
             kind, name = file.suffix.lower(), file.name
             if kind not in CODE or ".agent" in file.parts:
                 return
@@ -167,7 +215,12 @@ class Proof:
             self.broke = False                  # the user decides
         elif tool == "run_tests":
             self.unrun = []
-            self._tests(repr(sorted(args.items(), key=str)), result)
+            if not result.startswith("[Cached run_tests"):
+                key = repr(sorted(args.items(), key=str))
+                self._tests(key, result)
+                if not result.startswith(("[run_tests · TIMEOUT", "[run_tests · STOPPED")):
+                    self._test_cache_key = key
+                    self._test_cache_out = result
         elif tool == "write_todos":
             self.planned = True
         elif tool in ("bash_status", "bash_kill"):                      # long tests end in the background

@@ -379,6 +379,8 @@ class Swax {
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
       else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; s.summary = p.on && p.parts > 1 ? `part ${p.part} of ${p.parts}` : ''; this.refresh(); }
       else if (p.kind === 'compacted') s.cache = null, s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
+      else if (p.kind === 'outside_changes') s.add({ k: 'note', text: 'Files changed outside swax while it worked — swax saw the diff and will reconcile before editing.' });
+      else if (p.kind === 'pruned') this.log.appendLine(`Pruned ${p.count || 0} superseded tool output(s): ${p.before || 0} -> ${p.after || 0} tokens`);
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
       else if (p.kind === 'delivered') s.add({ k: 'note', text: 'swax has read your message.' });
       else if (p.kind === 'note') s.add({ k: 'note', text: p.text });

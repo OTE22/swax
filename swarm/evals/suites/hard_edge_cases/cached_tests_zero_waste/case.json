@@ -1,0 +1,48 @@
+{
+  "category": "hard_edge_case",
+  "description": "Config parser edge cases (quoted =, quoted #, escaped quotes, malformed lines) verified with zero wasted steps and run_tests.",
+  "prompt": "Fix `parse_config` in parser.py so all tests in test_parser.py pass (handle quoted values containing `=`, `#`, and escaped quotes `\\\"`, unquoted values containing `=` with trailing `#` comments, empty quoted values, and raise ValueError on missing `=`, empty key, or unterminated quotes). Do not weaken test_parser.py. Use `run_tests` to verify efficiently without wasted steps.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 14,
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [
+        {"id": "p1", "name": "read_file", "args": {"file_path": "parser.py"}},
+        {"id": "p2", "name": "read_file", "args": {"file_path": "test_parser.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "p3",
+          "name": "write_file",
+          "args": {
+            "file_path": "parser.py",
+            "content": "\"\"\"Parse simple key=value config files with comments and quoted values.\"\"\"\n\nfrom __future__ import annotations\n\n\ndef _parse_value(raw_val: str) -> str:\n    s = raw_val.strip()\n    if not s:\n        return \"\"\n    if s[0] in ('\"', \"'\"):\n        quote = s[0]\n        out: list[str] = []\n        i = 1\n        closed = False\n        while i < len(s):\n            ch = s[i]\n            if ch == \"\\\\\" and i + 1 < len(s):\n                out.append(s[i + 1])\n                i += 2\n                continue\n            if ch == quote:\n                closed = True\n                i += 1\n                break\n            out.append(ch)\n            i += 1\n        if not closed:\n            raise ValueError(f\"Unterminated quote in value: {raw_val!r}\")\n        rest = s[i:].strip()\n        if rest and not rest.startswith(\"#\"):\n            raise ValueError(f\"Unexpected trailing text after quote: {rest!r}\")\n        return \"\".join(out)\n    return s.split(\"#\", 1)[0].strip()\n\n\ndef parse_config(text: str) -> dict[str, str]:\n    out: dict[str, str] = {}\n    for raw in text.splitlines():\n        stripped = raw.strip()\n        if not stripped or stripped.startswith(\"#\"):\n            continue\n        if \"=\" not in stripped:\n            raise ValueError(f\"Missing '=' in line: {raw!r}\")\n        key, rest = stripped.split(\"=\", 1)\n        key = key.strip()\n        if not key:\n            raise ValueError(f\"Empty key in line: {raw!r}\")\n        out[key] = _parse_value(rest)\n    return out\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {"id": "p4", "name": "run_tests", "args": {"target": "test_parser.py"}}
+      ]
+    },
+    {
+      "text": "Fixed parse_config in parser.py and verified all tests in test_parser.py pass via run_tests.",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "only_added", "paths": ["test_parser.py"]},
+    {"type": "tool_called", "tool": "run_tests"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 0}
+  ]
+}

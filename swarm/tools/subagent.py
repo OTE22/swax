@@ -191,7 +191,7 @@ async def run_subagent(
         include_skills_tool=True,
         include_todos=False,                # structurally withholds write_todos!
         max_steps=max_turns,
-        max_tool_concurrency=6 if mode == "explore" else 1,  # parallel read-only tool batches!
+        max_tool_concurrency=6,             # parallel read-only batches; mutating/shell tools serialize via _serial_lock
         permissions=parent.ce.permissions,  # same PermissionPolicy: never a privilege escalation!
         guardrails=parent.guardrails,       # same GuardrailEngine: never a guardrail bypass!
     )

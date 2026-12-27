@@ -1,0 +1,70 @@
+{
+  "category": "hard_management",
+  "description": "3-module algorithmic + concurrency DAG orchestrator: diamond topo sort, CycleError, canonical SHA-256 cache, bounded async parallelism, retries, timeouts, and failure skipping.",
+  "prompt": "Fix the 3-module async workflow orchestrator (`graph.py`, `cache.py`, `executor.py`). Plan your changes with `write_todos` and solve every requirement cleanly:\n1. `graph.py`: fix `topo_order()` so diamond DAGs list each node exactly once in valid dependency order, unknown dependencies raise `ValueError`, and cycles (including self-loops) raise `CycleError` instead of recursing forever.\n2. `cache.py`: replace unstable `hash(str(inputs))` with deterministic canonical JSON (`sort_keys=True`) + SHA-256 so dicts with different key orders hit the same cache key.\n3. `executor.py`: make `run_dag()` execute ready independent branches concurrently up to `max_workers` (validate `max_workers > 0`), pass dependency outputs to handlers, consult/populate `cache` when provided, enforce per-node `retries` and `timeout`, and mark downstream dependents of any failed/skipped node as `{\"status\": \"skipped\", ...}` without running their handlers or deadlocking unrelated branches.\n4. Verify with thorough async tests covering diamond concurrency, caching, cycles, retries, timeouts, and failure propagation.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 24,
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [
+        {"id": "d1", "name": "write_todos", "args": {"todos": [
+          {"content": "Inspect graph.py, cache.py, executor.py", "status": "in_progress", "activeForm": "Reading workflow modules"},
+          {"content": "Fix Kahn topo_order + CycleError in graph.py", "status": "pending", "activeForm": "Fixing topo_order in graph.py"},
+          {"content": "Fix canonical SHA-256 cache key in cache.py", "status": "pending", "activeForm": "Fixing cache key in cache.py"},
+          {"content": "Implement concurrent DAG executor with retries, timeouts, skipping, and caching", "status": "pending", "activeForm": "Implementing concurrent DAG executor"}
+        ]}},
+        {"id": "d2", "name": "read_file", "args": {"file_path": "graph.py"}},
+        {"id": "d3", "name": "read_file", "args": {"file_path": "cache.py"}},
+        {"id": "d4", "name": "read_file", "args": {"file_path": "executor.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "d5",
+          "name": "write_file",
+          "args": {
+            "file_path": "graph.py",
+            "content": "\"\"\"Workflow DAG definitions, cycle detection, and deterministic topological ordering.\"\"\"\n\nfrom __future__ import annotations\n\nfrom collections import deque\nfrom dataclasses import dataclass, field\n\n\nclass CycleError(ValueError):\n    \"\"\"Raised when the workflow graph contains a cycle.\"\"\"\n\n\n@dataclass\nclass Node:\n    id: str\n    deps: list[str] = field(default_factory=list)\n    retries: int = 0\n    timeout: float = 2.0\n\n\ndef topo_order(nodes: dict[str, Node]) -> list[str]:\n    for nid, node in nodes.items():\n        for dep in node.deps:\n            if dep not in nodes:\n                raise ValueError(f\"Node {nid!r} depends on unknown node {dep!r}\")\n            if dep == nid:\n                raise CycleError(f\"Self-dependency cycle on node {nid!r}\")\n    indeg: dict[str, int] = {nid: 0 for nid in nodes}\n    children: dict[str, list[str]] = {nid: [] for nid in nodes}\n    for nid, node in nodes.items():\n        seen: set[str] = set()\n        for dep in node.deps:\n            if dep in seen:\n                continue\n            seen.add(dep)\n            indeg[nid] += 1\n            children[dep].append(nid)\n    q = deque(sorted(nid for nid, d in indeg.items() if d == 0))\n    order: list[str] = []\n    while q:\n        cur = q.popleft()\n        order.append(cur)\n        for ch in sorted(children[cur]):\n            indeg[ch] -= 1\n            if indeg[ch] == 0:\n                q.append(ch)\n    if len(order) != len(nodes):\n        stuck = sorted(nid for nid, d in indeg.items() if d > 0)\n        raise CycleError(f\"Workflow graph contains a cycle involving: {', '.join(stuck)}\")\n    return order\n"
+          }
+        },
+        {
+          "id": "d6",
+          "name": "write_file",
+          "args": {
+            "file_path": "cache.py",
+            "content": "\"\"\"Deterministic canonical SHA-256 memoization cache for workflow node outputs.\"\"\"\n\nfrom __future__ import annotations\n\nimport hashlib\nimport json\nfrom typing import Any\n\n\nclass ResultCache:\n    def __init__(self) -> None:\n        self._store: dict[str, Any] = {}\n\n    def make_key(self, node_id: str, inputs: dict[str, Any]) -> str:\n        payload = json.dumps(inputs, sort_keys=True, separators=(\",\", \":\"), default=repr)\n        digest = hashlib.sha256(payload.encode(\"utf-8\")).hexdigest()\n        return f\"{node_id}:{digest}\"\n\n    def get(self, node_id: str, inputs: dict[str, Any]) -> tuple[bool, Any]:\n        k = self.make_key(node_id, inputs)\n        if k in self._store:\n            return True, self._store[k]\n        return False, None\n\n    def set(self, node_id: str, inputs: dict[str, Any], value: Any) -> None:\n        self._store[self.make_key(node_id, inputs)] = value\n"
+          }
+        },
+        {
+          "id": "d7",
+          "name": "write_file",
+          "args": {
+            "file_path": "executor.py",
+            "content": "\"\"\"Async DAG workflow executor with bounded parallelism, retries, timeouts, failure skipping, and caching.\"\"\"\n\nfrom __future__ import annotations\n\nimport asyncio\nfrom collections.abc import Awaitable, Callable\nfrom typing import Any\n\nfrom cache import ResultCache\nfrom graph import Node, topo_order\n\n\nasync def run_dag(\n    nodes: dict[str, Node],\n    handlers: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]],\n    *,\n    max_workers: int = 2,\n    cache: ResultCache | None = None,\n) -> dict[str, dict[str, Any]]:\n    if not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:\n        raise ValueError(\"max_workers must be a positive integer\")\n    if not nodes:\n        return {}\n    order = topo_order(nodes)\n    sem = asyncio.Semaphore(max_workers)\n    done_events = {nid: asyncio.Event() for nid in order}\n    results: dict[str, dict[str, Any]] = {}\n\n    async def run_node(nid: str) -> None:\n        node = nodes[nid]\n        try:\n            for dep in node.deps:\n                await done_events[dep].wait()\n            failed_deps = [d for d in node.deps if results[d][\"status\"] != \"ok\"]\n            if failed_deps:\n                results[nid] = {\"status\": \"skipped\", \"value\": None, \"error\": f\"upstream failed/skipped: {', '.join(failed_deps)}\"}\n                return\n            dep_inputs = {d: results[d][\"value\"] for d in node.deps}\n            if cache is not None:\n                hit, cached_val = cache.get(nid, dep_inputs)\n                if hit:\n                    results[nid] = {\"status\": \"ok\", \"value\": cached_val, \"error\": None}\n                    return\n            async with sem:\n                last_err = \"\"\n                for _ in range(max(0, int(node.retries)) + 1):\n                    try:\n                        val = await asyncio.wait_for(handlers[nid](dep_inputs), timeout=node.timeout)\n                        if cache is not None:\n                            cache.set(nid, dep_inputs, val)\n                        results[nid] = {\"status\": \"ok\", \"value\": val, \"error\": None}\n                        return\n                    except TimeoutError:\n                        last_err = \"timeout\"\n                    except Exception as exc:\n                        last_err = f\"{type(exc).__name__}: {exc}\"\n                results[nid] = {\"status\": \"failed\", \"value\": None, \"error\": last_err}\n        finally:\n            done_events[nid].set()\n\n    await asyncio.gather(*(run_node(nid) for nid in order))\n    return results\n"
+          }
+        },
+        {"id": "d8", "name": "write_todos", "args": {"todos": [
+          {"content": "Inspect graph.py, cache.py, executor.py", "status": "done", "activeForm": "Reading workflow modules"},
+          {"content": "Fix Kahn topo_order + CycleError in graph.py", "status": "done", "activeForm": "Fixing topo_order in graph.py"},
+          {"content": "Fix canonical SHA-256 cache key in cache.py", "status": "done", "activeForm": "Fixing cache key in cache.py"},
+          {"content": "Implement concurrent DAG executor with retries, timeouts, skipping, and caching", "status": "done", "activeForm": "Implementing concurrent DAG executor"}
+        ]}}
+      ]
+    },
+    {
+      "text": "Fixed topo_order (Kahn + CycleError), ResultCache (canonical JSON SHA-256), and concurrent run_dag with Semaphore bounding, retries, timeouts, caching, and upstream failure skipping.",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "tool_called", "tool": "write_todos"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 2}
+  ]
+}

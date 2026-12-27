@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import os
 import re
 import threading
 from collections.abc import Callable
@@ -727,7 +728,7 @@ class ContextEngineering(AbstractCapability[Any]):
         ws = workspace.current()
         env_bits: list[str] = []
         if ws.sandbox is not None:
-            inside = f", commands run in the Linux container {ws.sandbox.docker_image} and see only its programs" \
+            inside = f", commands run in Linux container {ws.sandbox.docker_image} at /workspace (use relative paths, never host C:\\... paths) and see only its programs" \
                 if ws.sandbox.in_container else ""
             env_bits.append(f"sandbox={ws.sandbox.active_backend} (net={ws.sandbox.network}{inside})")
         if self.permissions is not None:
@@ -816,6 +817,7 @@ class ContextEngineering(AbstractCapability[Any]):
         if not self.sandboxed:
             # git status and file reads block: run them off the loop that other sessions share.
             if notice := await asyncio.to_thread(self.freshness.check):
+                self.proof.invalidate_tests()
                 ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
                 self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
@@ -927,7 +929,7 @@ class ContextEngineering(AbstractCapability[Any]):
         self.proof.saw(call.tool_name, args, result, workspace.current().root)
         out = self.process_tool_result(call.tool_name, args, result, call.tool_call_id)
         if isinstance(out, str):
-            out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again()
+            out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again() + self.proof.subsumed_read()
             if self.can_use and call.tool_name in own_files.LOOKS:
                 out += await asyncio.to_thread(self.own_files.changed, workspace.current().root, "\n".join(self.review.wishes))
             if self.can_use and call.tool_name in own_data.LOOKS:
@@ -1084,6 +1086,10 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.edits is not None and (known := self.edits.hold(call.tool_name, args)):
             self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return known
+        if call.tool_name == "run_tests" and (cached := self.proof.cached_tests(args)):
+            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+            self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": cached, "id": call.tool_call_id})
+            return cached
         reason = ""
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
@@ -1239,11 +1245,19 @@ class ContextEngineering(AbstractCapability[Any]):
         return self.meter.tokens(messages)
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Checkpoint 1, before every model call: measure, trim, and ask for a summary if still too big."""
+        """Checkpoint 1, before every model call: measure, prune superseded outputs, trim, and ask for a summary if still too big."""
         self._measure_fixed(ctx)
         self.meter.calibrate(messages)
         messages = self._save_long_prompts(ctx, messages)
-        before = self.meter.tokens(messages)
+        before_prune = self.meter.tokens(messages)
+        ws = workspace.current()
+        messages, pruned = prune_superseded(messages, root=ws.root if ws is not None else None)
+        if pruned:
+            after_prune = self.meter.tokens(messages)
+            self._emit("pruned", {"count": pruned, "before": before_prune, "after": after_prune})
+            before = after_prune
+        else:
+            before = before_prune
         if before >= self.trim_at * self.budget:
             messages, trimmed = trim(messages, self.keep_steps)
             if trimmed:
@@ -1547,6 +1561,139 @@ def _trim_args(part: ToolCallPart) -> ToolCallPart:
             args[key] = value[:200] + f"\n… [{len(value)} characters trimmed from the history]" + _names_in(value)
             changed = True
     return replace(part, args=args) if changed else part
+
+
+PRUNE_MIN_CHARS = 300
+_SUPERSEDE_EDIT_TOOLS = {"write_file": "file_path", "str_replace": "path", "multi_edit": "path", "delete_path": "path"}
+
+
+def _norm_key(raw_path: str, root: Path | None) -> str:
+    if not raw_path:
+        return ""
+    p = Path(raw_path)
+    try:
+        resolved = (root / p).resolve() if (root is not None and not p.is_absolute()) else p.resolve()
+        return str(resolved).lower() if os.name == "nt" else str(resolved)
+    except OSError:
+        return raw_path.replace("\\", "/").lower()
+
+
+def _call_args_dict(part: ToolCallPart) -> dict[str, Any]:
+    if hasattr(part, "args_as_dict"):
+        try:
+            d = part.args_as_dict()
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            pass
+    return part.args if isinstance(part.args, dict) else {}
+
+
+def _read_bounds(args: dict[str, Any]) -> tuple[int, int]:
+    try:
+        offset = max(1, int(args.get("offset") or 1))
+    except (TypeError, ValueError):
+        offset = 1
+    raw_lim = args.get("limit")
+    if raw_lim is None:
+        return offset, 10**9
+    try:
+        return offset, max(1, int(raw_lim))
+    except (TypeError, ValueError):
+        return offset, 10**9
+
+
+def prune_superseded(
+    messages: list[ModelMessage],
+    *,
+    root: Path | None = None,
+    keep_steps: int = 1,
+) -> tuple[list[ModelMessage], int]:
+    """Lossless AgentDiet trajectory reduction before L1 trim: replace stale superseded tool returns
+    (old `read_file` of a file later edited or re-read with a covering range, or an older identical `run_tests`)
+    with 1-line stubs while leaving the latest `keep_steps` responses untouched."""
+    responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
+    if len(responses) <= keep_steps:
+        return messages, 0
+    cutoff = responses[-keep_steps] if keep_steps else len(messages)
+
+    call_info: dict[str, tuple[str, dict[str, Any], int]] = {}
+    return_ok: dict[str, bool] = {}
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, ModelResponse):
+            for p in msg.parts:
+                if isinstance(p, ToolCallPart) and p.tool_call_id:
+                    call_info[p.tool_call_id] = (p.tool_name, _call_args_dict(p), idx)
+        elif isinstance(msg, ModelRequest):
+            for p in msg.parts:
+                if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                    txt = part_text(p)
+                    return_ok[p.tool_call_id] = not txt.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped", "[Cached run_tests"))
+
+    latest_edit: dict[str, int] = {}
+    reads_by_path: dict[str, list[tuple[int, int, int]]] = {}
+    latest_tests: dict[str, int] = {}
+
+    for cid, (tname, targs, idx) in call_info.items():
+        if not return_ok.get(cid, False):
+            continue
+        if tname in _SUPERSEDE_EDIT_TOOLS:
+            key = _norm_key(str(targs.get(_SUPERSEDE_EDIT_TOOLS[tname]) or ""), root)
+            if key:
+                latest_edit[key] = max(latest_edit.get(key, -1), idx)
+        elif tname == "move_path":
+            for k in ("src", "dst"):
+                key = _norm_key(str(targs.get(k) or ""), root)
+                if key:
+                    latest_edit[key] = max(latest_edit.get(key, -1), idx)
+        elif tname == "read_file":
+            key = _norm_key(str(targs.get("file_path") or targs.get("path") or ""), root)
+            if key:
+                off, lim = _read_bounds(targs)
+                reads_by_path.setdefault(key, []).append((idx, off, lim))
+        elif tname == "run_tests":
+            tkey = repr(sorted(targs.items(), key=str))
+            latest_tests[tkey] = max(latest_tests.get(tkey, -1), idx)
+
+    if not latest_edit and not reads_by_path and not latest_tests:
+        return messages, 0
+
+    out: list[ModelMessage] = []
+    count = 0
+    for i, msg in enumerate(messages):
+        if i >= cutoff or not isinstance(msg, ModelRequest):
+            out.append(msg)
+            continue
+        parts = []
+        changed = False
+        for p in msg.parts:
+            if (isinstance(p, ToolReturnPart) and p.tool_call_id
+                    and len(part_text(p)) >= PRUNE_MIN_CHARS
+                    and not part_text(p).startswith(STUB_PREFIX)):
+                tname, targs, call_idx = call_info.get(p.tool_call_id, ("", {}, -1))
+                stub = ""
+                if tname == "read_file":
+                    raw = str(targs.get("file_path") or targs.get("path") or "")
+                    key = _norm_key(raw, root)
+                    label = Path(raw).name or raw
+                    if key and latest_edit.get(key, -1) > call_idx:
+                        stub = f"{STUB_PREFIX}: superseded read_file({label}) — file was edited later.]"
+                    elif key:
+                        my_off, my_lim = _read_bounds(targs)
+                        my_end = my_off + my_lim
+                        if any(r_idx > call_idx and r_off <= my_off and (r_off + r_lim) >= my_end
+                               for r_idx, r_off, r_lim in reads_by_path.get(key, ())):
+                            stub = f"{STUB_PREFIX}: superseded read_file({label}) — covered by a later read.]"
+                elif tname == "run_tests":
+                    tkey = repr(sorted(targs.items(), key=str))
+                    if latest_tests.get(tkey, -1) > call_idx:
+                        stub = f"{STUB_PREFIX}: superseded run_tests output — replaced by a later identical run.]"
+                if stub:
+                    p = replace(p, content=stub)
+                    count += 1
+                    changed = True
+            parts.append(p)
+        out.append(replace(msg, parts=parts) if changed else msg)
+    return out, count
 
 
 def trim(messages: list[ModelMessage], keep_steps: int) -> tuple[list[ModelMessage], int]:

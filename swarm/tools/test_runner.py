@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,10 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = Tr
     if is_python:
         if (root / "pyproject.toml").is_file() and which_fn("uv"):
             return "pytest", ["uv", "run", "pytest"]
+        if use_venv and which_fn is shutil.which:
+            sibling = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
+            if sibling.is_file():
+                return "pytest", [str(sibling)]
         if which_fn("pytest"):
             return "pytest", ["pytest"]
         py = which_fn("python") or which_fn("python3")
@@ -76,6 +81,10 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = Tr
         return "go", ["go", "test", "./..."]
 
     # Default fallback to pytest
+    if use_venv and which_fn is shutil.which:
+        sibling = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
+        if sibling.is_file():
+            return "pytest", [str(sibling)]
     if which_fn("pytest"):
         return "pytest", ["pytest"]
     return "pytest", ["python3" if which_fn("python3") and not which_fn("python") else "python", "-m", "pytest"]     # Ubuntu has only python3

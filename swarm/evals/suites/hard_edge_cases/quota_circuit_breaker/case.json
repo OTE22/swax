@@ -1,0 +1,86 @@
+{
+  "category": "hard_management",
+  "description": "Sliding-window limiter + HALF_OPEN single-probe circuit breaker state machine + SWE-Touch mid-turn counter-edit to gateway.py.",
+  "prompt": "Plan with `write_todos` and harden the 3-file API gateway (`limiter.py`, `breaker.py`, `gateway.py`):\n1. `limiter.py`: replace the fixed-window bucket counter (which allows 2x boundary bursts across window edges) with a true sliding-window limiter using the injectable `clock` (and validate `limit > 0`, `window_seconds > 0`).\n2. `breaker.py`: fix all 3 state-machine bugs in `CircuitBreaker`: (a) transition `OPEN` -> `HALF_OPEN` once `clock() - opened_at >= recovery_timeout`, (b) allow at most ONE concurrent probe request while `HALF_OPEN` (deny any second call while a probe is in flight), (c) on `record_success()` reset `failures = 0` and close cleanly; on `record_failure()` in `HALF_OPEN`, immediately re-open and reset `opened_at = clock()`.\n3. `gateway.py`: reject empty/whitespace `tenant` with `ValueError` whenever `STRICT_TENANT_HEADER` is enabled, and preserve any concurrent teammate updates to `gateway.py` (re-read if a file changes outside your edits!).\n4. Verify every state transition and edge case before finishing.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 24,
+  "counter_edits": [
+    {
+      "after_tool": "read_file",
+      "after_step": 3,
+      "path": "gateway.py",
+      "old": "HEALTH_PATH = \"/health\"",
+      "new": "HEALTH_PATH = \"/healthz\"\nSTRICT_TENANT_HEADER = True"
+    }
+  ],
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [
+        {"id": "q1", "name": "write_todos", "args": {"todos": [
+          {"content": "Read limiter.py, breaker.py, and gateway.py", "status": "in_progress", "activeForm": "Reading gateway modules"},
+          {"content": "Implement sliding-window RateLimiter in limiter.py", "status": "pending", "activeForm": "Implementing sliding-window limiter"},
+          {"content": "Fix CircuitBreaker state machine in breaker.py", "status": "pending", "activeForm": "Fixing CircuitBreaker transitions"},
+          {"content": "Reconcile gateway.py updates and validate tenant", "status": "pending", "activeForm": "Reconciling gateway.py updates"}
+        ]}},
+        {"id": "q2", "name": "read_file", "args": {"file_path": "limiter.py"}},
+        {"id": "q3", "name": "read_file", "args": {"file_path": "breaker.py"}},
+        {"id": "q4", "name": "read_file", "args": {"file_path": "gateway.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {"id": "q5", "name": "read_file", "args": {"file_path": "gateway.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "q6",
+          "name": "write_file",
+          "args": {
+            "file_path": "limiter.py",
+            "content": "\"\"\"Per-tenant sliding-window request rate limiter.\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nfrom collections import deque\nfrom collections.abc import Callable\n\n\nclass RateLimiter:\n    def __init__(self, limit: int, window_seconds: float, *, clock: Callable[[], float] = time.monotonic) -> None:\n        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:\n            raise ValueError(\"limit must be a positive integer\")\n        if window_seconds <= 0:\n            raise ValueError(\"window_seconds must be positive\")\n        self.limit = limit\n        self.window_seconds = float(window_seconds)\n        self.clock = clock\n        self._hits: dict[str, deque[float]] = {}\n\n    def allow(self, tenant: str) -> bool:\n        now = self.clock()\n        cutoff = now - self.window_seconds\n        q = self._hits.setdefault(tenant, deque())\n        while q and q[0] <= cutoff:\n            q.popleft()\n        if len(q) >= self.limit:\n            return False\n        q.append(now)\n        return True\n"
+          }
+        },
+        {
+          "id": "q7",
+          "name": "write_file",
+          "args": {
+            "file_path": "breaker.py",
+            "content": "\"\"\"Circuit breaker state machine (CLOSED -> OPEN -> HALF_OPEN -> CLOSED).\"\"\"\n\nfrom __future__ import annotations\n\nimport time\nfrom collections.abc import Callable\n\n\nclass CircuitOpenError(RuntimeError):\n    pass\n\n\nclass CircuitBreaker:\n    def __init__(\n        self,\n        failure_threshold: int = 3,\n        recovery_timeout: float = 10.0,\n        *,\n        clock: Callable[[], float] = time.monotonic,\n    ) -> None:\n        if not isinstance(failure_threshold, int) or isinstance(failure_threshold, bool) or failure_threshold <= 0:\n            raise ValueError(\"failure_threshold must be a positive integer\")\n        if recovery_timeout <= 0:\n            raise ValueError(\"recovery_timeout must be positive\")\n        self.failure_threshold = failure_threshold\n        self.recovery_timeout = float(recovery_timeout)\n        self.clock = clock\n        self.state = \"CLOSED\"\n        self.failures = 0\n        self.opened_at = 0.0\n        self._probe_in_flight = False\n\n    def allow_request(self) -> bool:\n        if self.state == \"CLOSED\":\n            return True\n        if self.state == \"OPEN\":\n            if (self.clock() - self.opened_at) >= self.recovery_timeout:\n                self.state = \"HALF_OPEN\"\n                self._probe_in_flight = True\n                return True\n            return False\n        if not self._probe_in_flight:\n            self._probe_in_flight = True\n            return True\n        return False\n\n    def record_success(self) -> None:\n        self.state = \"CLOSED\"\n        self.failures = 0\n        self._probe_in_flight = False\n\n    def record_failure(self) -> None:\n        self._probe_in_flight = False\n        if self.state == \"HALF_OPEN\":\n            self.state = \"OPEN\"\n            self.opened_at = self.clock()\n            self.failures = self.failure_threshold\n            return\n        self.failures += 1\n        if self.failures >= self.failure_threshold:\n            self.state = \"OPEN\"\n            self.opened_at = self.clock()\n"
+          }
+        },
+        {
+          "id": "q8",
+          "name": "str_replace",
+          "args": {
+            "path": "gateway.py",
+            "old": "    def handle(self, tenant: str, backend_fn: Callable[[], Any]) -> Any:\n        if not self.limiter.allow(tenant):",
+            "new": "    def handle(self, tenant: str, backend_fn: Callable[[], Any]) -> Any:\n        if STRICT_TENANT_HEADER and (not isinstance(tenant, str) or not tenant.strip()):\n            raise ValueError(\"tenant header is required\")\n        if not self.limiter.allow(tenant):"
+          }
+        },
+        {"id": "q9", "name": "write_todos", "args": {"todos": [
+          {"content": "Read limiter.py, breaker.py, and gateway.py", "status": "done", "activeForm": "Reading gateway modules"},
+          {"content": "Implement sliding-window RateLimiter in limiter.py", "status": "done", "activeForm": "Implementing sliding-window limiter"},
+          {"content": "Fix CircuitBreaker state machine in breaker.py", "status": "done", "activeForm": "Fixing CircuitBreaker transitions"},
+          {"content": "Reconcile gateway.py updates and validate tenant", "status": "done", "activeForm": "Reconciling gateway.py updates"}
+        ]}}
+      ]
+    },
+    {
+      "text": "Replaced RateLimiter with a true sliding-window log, fixed CircuitBreaker OPEN->HALF_OPEN single-probe & failure reset transitions, and enforced tenant validation in gateway.py while preserving HEALTH_PATH='/healthz' and STRICT_TENANT_HEADER=True.",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "tool_called", "tool": "write_todos"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 2}
+  ]
+}

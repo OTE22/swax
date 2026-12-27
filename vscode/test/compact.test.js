@@ -58,3 +58,12 @@ test('a paused answer says why, also when nobody is looking', async () => {
   const end = s.log.find((e) => e.k === 'end');
   assert.equal(end.reason, 'max_turn_requests'); assert.equal(end.why, 'It seems to go in circles.'); assert.match(told[0], /paused/);
 });
+
+test('outside_changes adds a reconciliation note and pruned logs token savings', () => {
+  const { h, notes } = make(() => ({}));
+  const lines = []; h.log = { appendLine: (line) => lines.push(line) };
+  event(h, { kind: 'outside_changes', text: 'settings.py changed' });
+  event(h, { kind: 'pruned', count: 2, before: 9000, after: 5400 });
+  assert.match(notes()[0], /changed outside swax/i);
+  assert.match(lines[0], /Pruned 2 superseded tool output\(s\): 9000 -> 5400 tokens/);
+});

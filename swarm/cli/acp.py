@@ -116,6 +116,7 @@ PERMISSION_OPTIONS = [
 TOOL_KINDS: dict[str, str] = {
     "bash": "execute",
     "powershell": "execute",
+    "run_tests": "execute",
     "bash_background": "execute",
     "bash_input": "execute",
     "bash_kill": "execute",
@@ -123,6 +124,7 @@ TOOL_KINDS: dict[str, str] = {
     "bash_list": "read",
     "env_check": "read",
     "list_dir": "search",
+    "repo_map": "search",
     "file_info": "read",
     "read_file": "read",
     "read_skill": "read",
@@ -210,6 +212,15 @@ def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
         return str(args.get("command") or "bash")[:120]
     if name == "powershell":
         return f"powershell: {str(args.get('script') or '')[:100]}"
+    if name == "run_tests":
+        bits = [str(args.get("target") or "").strip()]
+        if args.get("failed_only"):
+            bits.append("--lf")
+        if args.get("fail_fast"):
+            bits.append("-x")
+        return f"run_tests {' '.join(b for b in bits if b)}".strip()
+    if name == "repo_map":
+        return f"repo_map {args.get('path', '.')}".strip()
     if name == "open_page":
         return f"open_page {args.get('url', '')}".strip()
     if name in ("read_file", "write_file"):
@@ -664,6 +675,10 @@ class ACPServer:
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
         elif kind in ("prompt_saved", "went_on"):
             self._notify_swax(chat.id, "note", text=str(d.get("text") or ""))
+        elif kind == "outside_changes":
+            self._notify_swax(chat.id, "outside_changes", text=str(d.get("text") or "")[:2000])
+        elif kind == "pruned":
+            self._notify_swax(chat.id, "pruned", count=int(d.get("count") or 0), before=int(d.get("before") or 0), after=int(d.get("after") or 0))
         elif kind == "cache":
             self._notify_swax(chat.id, "cache", **d)
         elif kind == "masked":

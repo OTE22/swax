@@ -1,0 +1,37 @@
+{
+  "category": "hard_edge_case",
+  "description": "Async concurrency limit, input-order preservation under out-of-order completion, and per-job timeout cancellation.",
+  "prompt": "Fix pool.py's async `run_all(jobs, concurrency=2, timeout=0.5)`: (1) strictly bound concurrent running jobs to `concurrency` (raise ValueError if concurrency <= 0 or timeout <= 0), (2) enforce `timeout` per job returning `{\"ok\": False, \"error\": \"timeout\"}` on TimeoutError without hanging or leaking tasks, (3) preserve exact input order in the returned list even when later jobs finish first, and (4) handle empty job lists cleanly. Verify with a script or pytest.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 16,
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [{"id": "a1", "name": "read_file", "args": {"file_path": "pool.py"}}]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "a2",
+          "name": "write_file",
+          "args": {
+            "file_path": "pool.py",
+            "content": "\"\"\"Bounded async job runner.\"\"\"\n\nfrom __future__ import annotations\n\nimport asyncio\nfrom collections.abc import Awaitable, Callable\nfrom typing import Any\n\n\nasync def run_all(\n    jobs: list[Callable[[], Awaitable[Any]]],\n    *,\n    concurrency: int = 2,\n    timeout: float = 0.5,\n) -> list[dict[str, Any]]:\n    if not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency <= 0:\n        raise ValueError(\"concurrency must be a positive integer\")\n    if timeout is not None and timeout <= 0:\n        raise ValueError(\"timeout must be positive\")\n    if not jobs:\n        return []\n\n    sem = asyncio.Semaphore(concurrency)\n    results: list[dict[str, Any] | None] = [None] * len(jobs)\n\n    async def worker(idx: int, job: Callable[[], Awaitable[Any]]) -> None:\n        async with sem:\n            try:\n                val = await asyncio.wait_for(job(), timeout=timeout)\n                results[idx] = {\"ok\": True, \"value\": val}\n            except TimeoutError:\n                results[idx] = {\"ok\": False, \"error\": \"timeout\"}\n            except Exception as exc:\n                results[idx] = {\"ok\": False, \"error\": f\"{type(exc).__name__}: {exc}\"}\n\n    await asyncio.gather(*(worker(i, j) for i, j in enumerate(jobs)))\n    return [r for r in results if r is not None]\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Fixed pool.py using asyncio.Semaphore(concurrency), indexed output slots for input order, and asyncio.wait_for(job(), timeout=timeout).",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 1}
+  ]
+}

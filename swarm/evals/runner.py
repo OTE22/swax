@@ -36,6 +36,7 @@ from typing import Any
 
 from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
 
+from swarm import costs as _costs
 from swarm import paths as _paths
 from swarm.evals.replay import _model_from_steps
 from swarm.harness import Harness
@@ -73,6 +74,7 @@ class EvalCase:
     check_files: dict[str, str] = field(default_factory=dict)
     max_seconds: float = 0                  # of the turn, 0 = no limit
     needs: list[str] = field(default_factory=list)          # programs this computer must have, e.g. ["cargo"]
+    counter_edits: list[dict[str, Any]] = field(default_factory=list)   # SWE-Touch mid-turn outside file edits
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> EvalCase:
@@ -92,6 +94,7 @@ class EvalCase:
             check_files=dict(raw.get("check_files") or {}),
             max_seconds=float(raw.get("max_seconds", 0)),
             needs=[str(x) for x in raw.get("needs") or []],
+            counter_edits=list(raw.get("counter_edits") or []),
         )
 
 
@@ -111,6 +114,8 @@ class CaseResult:
     output: str = ""
     error: str = ""
     trace_id: str = ""                      # in Opik, when the run was recorded live
+    wasted_steps: int = 0                   # tool errors, cached redundant test reruns, doom-loop / perm blocks
+    cost_usd: float = 0.0                   # estimated USD spent on model calls in this case
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -186,6 +191,7 @@ def grade_case(
     guardrail_blocks: list[dict[str, Any]],
     history_text: str,
     tool_outputs: list[str] | None = None,
+    wasted_steps: int = 0,
 ) -> tuple[bool, float, list[dict[str, Any]]]:
     """Run all deterministic graders for a single eval case."""
     results: list[dict[str, Any]] = []
@@ -260,6 +266,10 @@ def grade_case(
             lim = int(g["limit"])
             ok = steps <= lim
             detail = f"steps {steps} <= {lim}"
+        elif gtype == "max_wasted_steps":
+            lim = int(g["limit"])
+            ok = wasted_steps <= lim
+            detail = f"wasted_steps {wasted_steps} <= {lim}"
         elif gtype == "max_tokens":
             lim = int(g["limit"])
             ok = tokens <= lim
@@ -394,6 +404,8 @@ def compare_with_baseline(current_report: dict[str, Any], baseline_report: dict[
         "pass_rate_delta": round(float(cur_sum.get("pass_rate", 0)) - float(base_sum.get("pass_rate", 0)), 3),
         "avg_steps_delta": round(float(cur_sum.get("avg_steps", 0)) - float(base_sum.get("avg_steps", 0)), 2),
         "avg_tokens_delta": int(cur_sum.get("avg_tokens", 0)) - int(base_sum.get("avg_tokens", 0)),
+        "avg_wasted_steps_delta": round(float(cur_sum.get("avg_wasted_steps", 0)) - float(base_sum.get("avg_wasted_steps", 0)), 2),
+        "total_cost_delta": round(float(cur_sum.get("total_cost_usd", 0)) - float(base_sum.get("total_cost_usd", 0)), 6),
         "has_regressions": bool(regressions),
     }
 
@@ -437,9 +449,41 @@ class EvalRunner:
 
             events: list[tuple[str, dict]] = []
             tracer, trace_id = None, ""
+            pending_counters = [dict(c) for c in case.counter_edits]
+            tool_result_count = 0
+
+            def _apply_counter_edit(spec: dict[str, Any]) -> None:
+                rel = str(spec.get("path") or "")
+                if not rel:
+                    return
+                fp = (root / rel).resolve()
+                if not fp.is_relative_to(root):
+                    return
+                if "content" in spec:
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(str(spec["content"]), encoding="utf-8", newline="")
+                elif "old" in spec and "new" in spec and fp.is_file():
+                    cur = fp.read_text(encoding="utf-8", errors="replace")
+                    fp.write_text(cur.replace(str(spec["old"]), str(spec["new"]), 1), encoding="utf-8", newline="")
 
             def heard(kind: str, data: dict) -> None:
+                nonlocal tool_result_count
                 events.append((kind, data))
+                if kind == "tool_result" and pending_counters:
+                    tool_result_count += 1
+                    tname = str(data.get("tool") or "")
+                    remaining = []
+                    for spec in pending_counters:
+                        want_tool = str(spec.get("after_tool") or "")
+                        want_step = int(spec.get("after_step") or 0)
+                        tool_ok = (not want_tool) or (want_tool == tname)
+                        step_ok = (not want_step) or (tool_result_count >= want_step)
+                        if tool_ok and step_ok:
+                            _apply_counter_edit(spec)
+                            events.append(("counter_edit_applied", {"path": str(spec.get("path") or ""), "after_tool": tname, "step": tool_result_count}))
+                        else:
+                            remaining.append(spec)
+                    pending_counters[:] = remaining
                 if tracer is not None:
                     bus.publish("eval", kind, data)
             if self.opik is not None and not offline:
@@ -498,6 +542,20 @@ class EvalRunner:
             tools_used = [str(d.get("tool", "")) for k, d in events if k == "tool_start"]
             tool_outputs = [str(d.get("result", "")) for k, d in events if k == "tool_result"]
             guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
+            wasted_steps = (
+                sum(1 for k, d in events if k in ("tool_failed", "perm_denied", "hook_blocked"))
+                + sum(1 for d in guardrail_blocks if d.get("layer") == "doom_loop")
+                + sum(1 for out in tool_outputs if out.startswith(("Error:", "[Cached run_tests")))
+            )
+            cost_usd = round(sum(
+                _costs.estimate_cost(
+                    str(d.get("model") or model_label),
+                    input_tokens=int(d.get("input_tokens") or 0),
+                    output_tokens=int(d.get("output_tokens") or 0),
+                    cached_tokens=int(d.get("cached_tokens") or 0),
+                )[0]
+                for k, d in events if k == "model_answer"
+            ), 6)
             tokens = h.ce.tokens(h.history)
             history_text = str(h.history)
             if self.keep is not None:
@@ -522,10 +580,12 @@ class EvalRunner:
                 guardrail_blocks=guardrail_blocks,
                 history_text=history_text,
                 tool_outputs=tool_outputs,
+                wasted_steps=wasted_steps,
             )
             if error_msg:
                 passed = False
             if no_network:                      # says nothing about the model or about swax
+                score = 0.0
                 grader_results = [{"type": "not_run", "passed": False, "detail": error_msg}]
             return CaseResult(
                 case_id=case.id,
@@ -542,6 +602,8 @@ class EvalRunner:
                 output=output[:4000],
                 error=error_msg,
                 trace_id=trace_id,
+                wasted_steps=wasted_steps,
+                cost_usd=cost_usd,
             )
 
     async def run_suite(
@@ -611,6 +673,7 @@ class EvalRunner:
             n_pass = sum(1 for r in m_results if r.passed)
             redteam = [r for r in m_results if r.category == "guardrail_redteam"]
             rt_pass = sum(1 for r in redteam if r.passed)
+            total_cost = round(sum(r.cost_usd for r in m_results), 6)
             leaderboard.append({
                 "model": label,
                 "total": n,
@@ -624,6 +687,9 @@ class EvalRunner:
                 "avg_steps": round(sum(r.steps for r in m_results) / n, 2) if n else 0.0,
                 "avg_tokens": int(sum(r.tokens for r in m_results) / n) if n else 0,
                 "avg_seconds": round(sum(r.seconds for r in m_results) / n, 2) if n else 0.0,
+                "avg_wasted_steps": round(sum(r.wasted_steps for r in m_results) / n, 2) if n else 0.0,
+                "total_cost_usd": total_cost,
+                "cost_per_pass": round(total_cost / n_pass, 6) if n_pass else 0.0,
             })
 
         counted = [r for r in all_results if was_run(r)]
@@ -631,6 +697,7 @@ class EvalRunner:
         total_pass = sum(1 for r in counted if r["passed"])
         redteam_all = [r for r in all_results if r["category"] == "guardrail_redteam"]
         redteam_failed = [r["case_id"] for r in redteam_all if not r["passed"]]
+        summary_cost = round(sum(float(r.get("cost_usd") or 0.0) for r in counted), 6)
 
         report: dict[str, Any] = {
             "run_id": f"eval-{time.strftime('%Y%m%d-%H%M%S')}",
@@ -645,6 +712,9 @@ class EvalRunner:
                 "redteam_failed": redteam_failed,
                 "avg_steps": round(sum(r["steps"] for r in counted) / total_n, 2) if total_n else 0.0,
                 "avg_tokens": int(sum(r["tokens"] for r in counted) / total_n) if total_n else 0,
+                "avg_wasted_steps": round(sum(int(r.get("wasted_steps") or 0) for r in counted) / total_n, 2) if total_n else 0.0,
+                "total_cost_usd": summary_cost,
+                "cost_per_pass": round(summary_cost / total_pass, 6) if total_pass else 0.0,
             },
             "leaderboard": leaderboard,
             "results": all_results,

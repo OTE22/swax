@@ -69,22 +69,29 @@ class Workspace:
         return self.scratch_dir / "plan.md"
 
     def path(self, path: str | Path) -> Path:
-        """A path the model gave, resolved against this workspace's root (normalizes MSYS2 `/e/...` on Windows)."""
-        if isinstance(path, str) and os.name == "nt":
+        """A path the model gave, resolved against this workspace's root (normalizes container `/workspace/...` and MSYS2 `/e/...` on Windows)."""
+        if isinstance(path, str):
             s = path.strip()
-            # 1. MSYS2 / Git Bash POSIX drive path: `/e/foo/bar` -> `E:/foo/bar`
-            m = re.match(r"^/([a-zA-Z])/(.*)$", s)
-            if m:
-                path = f"{m.group(1).upper()}:/{m.group(2)}"
-            else:
-                # 2. Dropped leading slash/colon matching workspace root: `e/YT-AVB/...` -> `E:/YT-AVB/...`
-                root_parts = self.root.resolve().parts
-                if len(root_parts) >= 2:
-                    drv = root_parts[0].rstrip("\\/:").lower()
-                    top = root_parts[1].lower()
-                    norm = s.replace("\\", "/")
-                    if norm.lower().startswith(f"{drv}/{top}/") or norm.lower() == f"{drv}/{top}":
-                        path = f"{drv.upper()}:/{norm[len(drv) + 1:]}"
+            norm_s = s.replace("\\", "/")
+            # 0. Container mount path (`/workspace/...`) printed by tracebacks/tools inside Docker/gVisor/microVM sandboxes
+            if norm_s == "/workspace" or norm_s.startswith("/workspace/"):
+                in_container = bool(self.sandbox is not None and getattr(self.sandbox, "in_container", False))
+                if in_container or not Path("/workspace").exists():
+                    rel = norm_s[len("/workspace"):].lstrip("/")
+                    return self.root / rel if rel else self.root
+            if os.name == "nt":
+                # 1. MSYS2 / Git Bash POSIX drive path: `/e/foo/bar` -> `E:/foo/bar`
+                m = re.match(r"^/([a-zA-Z])/(.*)$", s)
+                if m:
+                    path = f"{m.group(1).upper()}:/{m.group(2)}"
+                else:
+                    # 2. Dropped leading slash/colon matching workspace root: `e/YT-AVB/...` -> `E:/YT-AVB/...`
+                    root_parts = self.root.resolve().parts
+                    if len(root_parts) >= 2:
+                        drv = root_parts[0].rstrip("\\/:").lower()
+                        top = root_parts[1].lower()
+                        if norm_s.lower().startswith(f"{drv}/{top}/") or norm_s.lower() == f"{drv}/{top}":
+                            path = f"{drv.upper()}:/{norm_s[len(drv) + 1:]}"
         p = Path(path)
         return p if p.is_absolute() else self.root / p
 

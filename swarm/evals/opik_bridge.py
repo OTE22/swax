@@ -288,8 +288,9 @@ class OpikClient:
             case_id = str(row.get("case_id") or "case")
             passed = bool(row.get("passed"))
             graders = row.get("grader_results") or []
+            was_skipped = any(g.get("type") == "not_run" for g in graders)
             live = str(row.get("trace_id") or "")       # recorded step by step already: only the judgement is missing
-            if live:
+            if live and not was_skipped:
                 self.log_feedback_scores(live, [{"name": "points", "value": round(float(row.get("score") or 0), 3),
                                                  "reason": "; ".join(("ok " if g.get("passed") else "FAIL ") + str(g.get("detail")) for g in graders)[:1500]}])
             ok_t, tid = (True, live) if live else self.log_trace(
@@ -297,21 +298,25 @@ class OpikClient:
                 input_data={"case_id": case_id, "category": row.get("category"), "model": row.get("model")},
                 output_data={"answer": str(row.get("output") or "")[:4000], "passed": passed,
                              "graders": row.get("grader_results") or []},
-                tags=["swax-eval", str(row.get("category") or "general"), "pass" if passed else "fail"],
+                tags=["swax-eval", str(row.get("category") or "general"), "not_run" if was_skipped else ("pass" if passed else "fail")],
                 metadata={
                     "run_id": run_id, "suite": suite_name, "model": row.get("model"),
                     "steps": row.get("steps"), "tokens": row.get("tokens"), "seconds": row.get("seconds"),
+                    "wasted_steps": row.get("wasted_steps", 0), "cost_usd": row.get("cost_usd", 0.0),
                 },
-                error_info=None if passed else {"exception_type": "EvalFailed", "message": str(row.get("grader_results"))[:400], "traceback": ""},
+                error_info=None if (passed or was_skipped) else {"exception_type": "EvalFailed", "message": str(row.get("grader_results"))[:400], "traceback": ""},
             )
             if ok_t:
                 logged_traces += 1
-                self.log_feedback_scores(tid, [
-                    {"name": "eval_pass", "value": 1.0 if passed else 0.0,
-                     "reason": f"{sum(1 for g in (row.get('grader_results') or []) if g.get('passed'))}/{len(row.get('grader_results') or [])} graders passed"},
-                    {"name": "steps", "value": float(row.get("steps") or 0)},
-                    {"name": "tokens", "value": float(row.get("tokens") or 0)},
-                ])
+                if not was_skipped:
+                    self.log_feedback_scores(tid, [
+                        {"name": "eval_pass", "value": 1.0 if passed else 0.0,
+                         "reason": f"{sum(1 for g in graders if g.get('passed'))}/{len(graders)} graders passed"},
+                        {"name": "steps", "value": float(row.get("steps") or 0)},
+                        {"name": "tokens", "value": float(row.get("tokens") or 0)},
+                        {"name": "wasted_steps", "value": float(row.get("wasted_steps") or 0)},
+                        {"name": "cost_usd", "value": float(row.get("cost_usd") or 0.0)},
+                    ])
                 exp_items.append({
                     "id": uuidv7(),
                     "experiment_id": exp_id,
@@ -429,6 +434,8 @@ class OpikTracer:
         self._tool_starts: dict[str, tuple[str, str, dict]] = {}
         self._guardrail_blocks: int = 0
         self._tool_errors: int = 0
+        self._cached_tests: int = 0
+        self._pruned_items: int = 0
         self._tools_run: int = 0
         self._tests_passed: float | None = None
         self._last = ""                 # what the model is answering to
@@ -515,6 +522,8 @@ class OpikTracer:
             self._last = "the user's message"
             self._guardrail_blocks = 0
             self._tool_errors = 0
+            self._cached_tests = 0
+            self._pruned_items = 0
             self._tests_passed = None
             self._tools_run = 0
             self._enqueue("trace", {"trace": {      # now, not only at the end: a turn that is cut off, or watched live, can be found too
@@ -530,6 +539,8 @@ class OpikTracer:
             failed = res.startswith(("Error:", "[Permission denied", "[Guardrail blocked"))
             if failed:
                 self._tool_errors += 1
+            if res.startswith("[Cached run_tests"):
+                self._cached_tests += 1
             if tool == "run_tests":
                 if "[run_tests · PASS]" in res:
                     self._tests_passed = 1.0
@@ -558,7 +569,9 @@ class OpikTracer:
                 "error_info": {"exception_type": "AnswerCut", "message": "The answer reached the most the model writes at once.", "traceback": ""} if cut else None,
             })
             self._last = ", ".join(c["tool"] for c in d["calls"])
-        elif k in ("model_wait", "model_switched", "went_on", "second_look", "compacted", "docker_started") and self._active_trace_id:
+        elif k in ("model_wait", "model_switched", "went_on", "second_look", "compacted", "pruned", "outside_changes", "docker_started") and self._active_trace_id:
+            if k == "pruned":
+                self._pruned_items += int(d.get("count") or 0)
             self._enqueue("span", {                     # what held the turn up, or changed its way
                 "trace_id": self._active_trace_id, "name": f"swax:{k}", "span_type": "general",
                 "output_data": {a: scrub_keys(str(b)[:MOST]) for a, b in d.items()}, "start_time": _now_iso(), "end_time": _now_iso(time.time() + float(d.get("seconds") or 0)),
@@ -585,6 +598,8 @@ class OpikTracer:
                  "reason": f"{self._tool_errors} of {max(self._tools_run, self._tool_errors)} tool calls failed"},
                 {"name": "guardrail_clean", "value": 0.0 if self._guardrail_blocks > 0 else 1.0,
                  "reason": f"guardrail_blocks={self._guardrail_blocks}"},
+                {"name": "wasted_steps", "value": float(self._tool_errors + self._cached_tests),
+                 "reason": f"tool_errors={self._tool_errors}, cached_redundant_tests={self._cached_tests}"},
             ]
             if self._tests_passed is not None:
                 scores.append({"name": "tests_passed", "value": self._tests_passed, "reason": "run_tests result"})
@@ -598,7 +613,12 @@ class OpikTracer:
                     "start_time": self._turn_start_iso or _now_iso(),
                     "end_time": _now_iso(),
                     "tags": ["swax", "fail" if (k in ("error", "step_limit") or self._tests_passed == 0.0) else "ok"],
-                    "metadata": {"seconds": d.get("seconds"), "tool_errors": self._tool_errors},
+                    "metadata": {
+                        "seconds": d.get("seconds"),
+                        "tool_errors": self._tool_errors,
+                        "cached_tests": self._cached_tests,
+                        "pruned_items": self._pruned_items,
+                    },
                     "error_info": {"exception_type": "TurnError", "message": scrub_keys(str(d.get("exc") or "")[:400]), "traceback": ""} if is_err else None,
                 },
                 "scores": scores,

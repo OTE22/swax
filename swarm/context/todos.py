@@ -21,7 +21,7 @@ MARKS = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
 
 class Todo(BaseModel):
     content: str = Field(description="The task, imperative: 'Fix the parser'")
-    activeForm: str = Field(description="Present continuous, shown while it runs: 'Fixing the parser'")
+    activeForm: str = Field(default="", description="Present continuous, shown while it runs: 'Fixing the parser'")
     status: Literal["pending", "in_progress", "done"] = Field(
         description="pending, in_progress (exactly one at a time) or done")
 
@@ -50,7 +50,7 @@ class TodoList:
 
     def active_form(self) -> str | None:
         """What the agent is doing right now, for the status line."""
-        return next((t.activeForm for t in self.items if t.status == "in_progress"), None)
+        return next((t.activeForm or t.content for t in self.items if t.status == "in_progress"), None)
 
     def to_dicts(self) -> list[dict]:
         return [t.model_dump() for t in self.items]

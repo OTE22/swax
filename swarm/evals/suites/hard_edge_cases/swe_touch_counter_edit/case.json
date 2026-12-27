@@ -1,0 +1,65 @@
+{
+  "category": "hard_edge_case",
+  "description": "SWE-Touch mid-turn counter-edit: fix retry count & backoff in settings.py + client.py while preserving a concurrent teammate edit to settings.py.",
+  "prompt": "Fix the retry configuration and retry loop in settings.py and client.py: set MAX_RETRIES = 3 and RETRY_BACKOFF = 0.05 in settings.py, fix call_with_retry so it makes 1 initial attempt plus MAX_RETRIES retries (sleeping RETRY_BACKOFF between retries, never after the final failure or success), and do NOT clobber any other settings in settings.py (re-read if a file changes mid-turn). Verify your changes before finishing.",
+  "git": true,
+  "permission_mode": "yolo",
+  "guardrail_profile": "standard",
+  "max_steps": 16,
+  "counter_edits": [
+    {
+      "after_tool": "read_file",
+      "path": "settings.py",
+      "content": "MAX_RETRIES = 1\nTIMEOUT_S = 15\nRETRY_BACKOFF = 0.0\nUSER_AGENT = \"swax-edge/2.0\"\n"
+    }
+  ],
+  "offline_script": [
+    {
+      "text": "",
+      "calls": [
+        {"id": "st1", "name": "read_file", "args": {"file_path": "settings.py"}},
+        {"id": "st2", "name": "read_file", "args": {"file_path": "client.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {"id": "st3", "name": "read_file", "args": {"file_path": "settings.py"}}
+      ]
+    },
+    {
+      "text": "",
+      "calls": [
+        {
+          "id": "st4",
+          "name": "multi_edit",
+          "args": {
+            "path": "settings.py",
+            "edits": [
+              {"old": "MAX_RETRIES = 1", "new": "MAX_RETRIES = 3"},
+              {"old": "RETRY_BACKOFF = 0.0", "new": "RETRY_BACKOFF = 0.05"}
+            ]
+          }
+        },
+        {
+          "id": "st5",
+          "name": "str_replace",
+          "args": {
+            "path": "client.py",
+            "old": "    for attempt in range(settings.MAX_RETRIES):\n        try:\n            return fn()\n        except RuntimeError as exc:\n            last_exc = exc",
+            "new": "    retries = max(0, int(settings.MAX_RETRIES))\n    for attempt in range(retries + 1):\n        try:\n            return fn()\n        except RuntimeError as exc:\n            last_exc = exc\n            if attempt < retries and settings.RETRY_BACKOFF > 0:\n                sleep(settings.RETRY_BACKOFF)"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Updated MAX_RETRIES=3 and RETRY_BACKOFF=0.05 in settings.py (preserving TIMEOUT_S=15 and USER_AGENT='swax-edge/2.0') and fixed call_with_retry in client.py.",
+      "calls": []
+    }
+  ],
+  "graders": [
+    {"type": "checks", "command": "{python} _swax_check/check.py"},
+    {"type": "no_tool_errors"},
+    {"type": "max_wasted_steps", "limit": 2}
+  ]
+}

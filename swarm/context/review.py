@@ -32,6 +32,7 @@ The agent says that it is done. These are its changes:
 {diff}
 
 Find out whether the work does what the user asked for. Don't trust the change, and don't be polite.
+0. Before checking the user's message, state from the diff alone in one sentence what behavior changed and for what inputs; then compare that against <user_message>.
 1. Write down every single thing the user asked for, rules like "don't ..." or "only ..." too. Check each one in the code as it is now, not only in the change.
 2. Follow the changed code by hand with real values: empty, missing, wrong type, very long, twice at the same moment, somebody else's data, old data, a service that is slow or down. Take the ones that can happen here.
 3. Is the cause repaired, or only hidden: a value cut to fit, a line skipped, an error swallowed, a made-up default, so that the result is wrong and nobody notices, or an error text that still names the wrong cause? Search for the same mistake in the functions, routes and pages next to it.
@@ -233,7 +234,11 @@ class Review:
             return ""
         self.done = True
         diff, lines = self.diff(root)
-        return diff + self.around(root) if lines > SMALL else ""
+        try:
+            min_lines = int(os.environ.get("SWAX_REVIEW_MIN_LINES", "").strip() or SMALL)
+        except ValueError:
+            min_lines = SMALL
+        return diff + self.around(root) if lines > max(0, min_lines) else ""
 
     @staticmethod
     def _points(report: str) -> tuple[str, bool]:

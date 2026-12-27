@@ -145,10 +145,17 @@ class Headless:
                                   "todos": s.harness.ce.todos.to_dicts()} for s in self.hub.sessions.values()])
                 return None
             if kind == "spawn":
+                main_sess = self.hub.sessions.get("main")
+                child_gr = (
+                    main_sess.harness.guardrails.clone_for_child(root=msg.get("root"))
+                    if main_sess is not None and main_sess.harness.guardrails is not None
+                    else None
+                )
                 session = await self.hub.spawn(msg["name"], msg.get("model", "super-vl"), root=msg.get("root"),
                                                budget=msg.get("budget"), worktree=bool(msg.get("worktree")),
                                                coordinator=bool(msg.get("coordinator")), role=msg.get("role", ""),
-                                               sandbox=self.sandbox, permissions=self.permissions)
+                                               sandbox=self.sandbox, permissions=self.permissions,
+                                               guardrails=child_gr)
                 self.reply(rid, {"name": session.name, "model": session.harness.model_name,
                                  "root": str(session.workspace.root)})
                 return None

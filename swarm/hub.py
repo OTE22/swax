@@ -194,6 +194,8 @@ class Hub:
         if worktree:
             root = await asyncio.to_thread(make_worktree, root or Path.cwd(), name)
         ws = Workspace(root, name, sandbox=sandbox)
+        if guardrails is not None and getattr(guardrails, "_is_child", False):
+            guardrails.root = ws.root.resolve()
         ws.output_hook = lambda line: self.events.publish(name, "tool_output", {"line": line})
         if sandboxed:
             toolbox = toolbox or Toolbox(local=False, mcp_config=None, enable_mcp=False)

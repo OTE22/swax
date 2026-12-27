@@ -538,11 +538,11 @@ class GuardrailEngine:
                 self._shared.more_files = 0
                 self._shared.files_refused = False
 
-    def clone_for_child(self) -> "GuardrailEngine":
+    def clone_for_child(self, *, root: str | Path | None = None) -> "GuardrailEngine":
         """Create a child GuardrailEngine sharing policy/config, taint, token budget, and file limits under one lock,
         while keeping repeat detection separate and preventing delegated `reset_turn()` from clearing parent state."""
         child = GuardrailEngine.__new__(GuardrailEngine)
-        child.root = self.root
+        child.root = Path(root).resolve() if root is not None else self.root
         child._audit_path = self._audit_path
         child._shared = self._shared
         child._lock = self._shared.lock

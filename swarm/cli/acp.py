@@ -1365,8 +1365,6 @@ class ACPServer:
             chat = self.chats.get(sid)
             if chat is None:
                 raise ProtocolError(INVALID_PARAMS, f"unknown session {sid!r}")
-            while chat.pending_model:
-                await asyncio.gather(*list(chat.pending_model), return_exceptions=True)
             if chat.session.busy or chat.starting:
                 raise ProtocolError(INTERNAL_ERROR, "a turn is already running; cancel it first")
 
@@ -1378,6 +1376,12 @@ class ACPServer:
             chat.before.clear()
             chat.starting = True                        # until it is busy, so that a note sent now is not refused
             try:
+                while pending := [t for t in chat.pending_model if not t.done()]:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                chat.pending_model[:] = [t for t in chat.pending_model if not t.done()]
+                if chat.cancelled:                      # stopped while waiting for model switch
+                    self.conn.reply(request_id, {"stopReason": "cancelled"})
+                    return
                 if chat.desk is not None:               # what /rewind goes back to
                     try:
                         await asyncio.to_thread(chat.desk.checkpoints.create, chat.session.harness, label=text[:60])
@@ -1491,24 +1495,24 @@ class ACPServer:
             return
         if method == "session/set_model":
             chat = self.chats.get(str(params.get("sessionId") or ""))
-            prior = list(chat.pending_model) if chat is not None else []
+            prior = [t for t in (chat.pending_model if chat is not None else []) if not t.done()]
+            holder: list[asyncio.Task] = []
 
             async def _switch() -> None:
-                if prior:
-                    await asyncio.gather(*prior, return_exceptions=True)
-                await self._answer(handler, request_id, params)
+                try:
+                    if prior:
+                        await asyncio.gather(*prior, return_exceptions=True)
+                    await self._answer(handler, request_id, params)
+                finally:
+                    if chat is not None and holder and holder[0] in chat.pending_model:
+                        chat.pending_model.remove(holder[0])
 
             task = asyncio.create_task(_switch(), name=f"acp-model-{request_id}")
+            holder.append(task)
             self._bg_tasks.add(task)
             if chat is not None:
                 chat.pending_model.append(task)
-
-            def _done(t: asyncio.Task) -> None:
-                self._bg_tasks.discard(t)
-                if chat is not None and t in chat.pending_model:
-                    chat.pending_model.remove(t)
-
-            task.add_done_callback(_done)
+            task.add_done_callback(self._bg_tasks.discard)
             return
         if method in (
             "session/new", "session/load",

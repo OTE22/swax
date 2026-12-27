@@ -15,7 +15,10 @@ from swarm.tools import browser
 PAGES = {".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"}
 CODE = {".py", ".js", ".mjs", ".cjs", ".ts", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".c", ".cc", ".cpp", ".cs", ".swift", ".sh", ".ps1"} | PAGES
 EDITS = {"write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
-# these look at files or move them, and run nothing of the project
+# These look at files, inspect repo state, or move/create files without running the project.
+_LOOKS = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|echo|pwd|grep|rg|find|findstr|git|sed|awk|sort|diff|mkdir|touch|cp|mv|rm|del|which|where|sleep"
+                    r"|get-\w+|select-\w+|set-location|write-\w+)\b", re.I)
+# Narrow read-only shell commands that cannot mutate workspace files (used to clear `last_tests`).
 _READ_ONLY_SHELL = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|pwd|grep|rg|find|findstr|diff|which|where|sleep|get-\w+|select-\w+|set-location)\b", re.I)
 _FAILS = re.compile(r"\b[1-9]\d* (?:failed|failing|failures?)\b|^(?:FAILED|--- FAIL|not ok)\b|\bfail(?:ures|ed)?[:=] ?[1-9]|^\W+ fail [1-9]", re.M | re.I)
 _PASSES = re.compile(r"\b[1-9]\d* (?:passed|passing)\b|^OK\b|^ok\s|\btest result: ok\b|^\W+ pass [1-9]|\bTests:\s+[1-9]\d* passed", re.M)
@@ -89,29 +92,13 @@ class Proof:
         self.planned = False                    # the plan was written or changed in this turn
         self.last_tests: tuple[str, str] | None = None
         self.same_again = False
-        self._test_cache_key: str | None = None
-        self._test_cache_out: str = ""
         self._read_slices: dict[str, int] = {}
         self._read_nudged: set[str] = set()
         self._read_nudge_text: str = ""
 
     def invalidate_tests(self) -> None:
-        """Clear cached run_tests output when workspace files change (edits, mutating shell, or outside edits)."""
+        """Clear previous test comparison state when workspace files change."""
         self.last_tests = None
-        self._test_cache_key = None
-        self._test_cache_out = ""
-
-    def cached_tests(self, args: dict) -> str:
-        """0-ms short-circuit when run_tests is re-invoked with identical args and nothing changed since."""
-        key = repr(sorted(args.items(), key=str))
-        if self._test_cache_key is not None and self._test_cache_key == key and self._test_cache_out:
-            return (
-                "[Cached run_tests · nothing changed since the previous identical run]\n"
-                + self._test_cache_out
-                + "\n[swax: these tests ran before with the same result, and nothing was changed since. "
-                "Running them again tells you nothing new: change something, look at one failure closely, or go on.]"
-            )
-        return ""
 
     def subsumed_read(self) -> str:
         """Nudge once when a file was read in 3+ tiny slices without editing it."""
@@ -224,19 +211,14 @@ class Proof:
             self.broke = False                  # the user decides
         elif tool == "run_tests":
             self.unrun = []
-            if not result.startswith("[Cached run_tests"):
-                key = repr(sorted(args.items(), key=str))
-                self._tests(key, result)
-                if not result.startswith(("[run_tests · TIMEOUT", "[run_tests · STOPPED")):
-                    self._test_cache_key = key
-                    self._test_cache_out = result
+            self._tests(repr(sorted(args.items(), key=str)), result)
         elif tool == "write_todos":
             self.planned = True
         elif tool in ("bash_status", "bash_kill"):                      # long tests end in the background
             self.broke = self.broke or self.edited and bool(_FAILS.search(result))
         elif tool in ("bash", "powershell", "bash_background"):
             command = str(args.get("command") or args.get("script") or "")
-            if any(p.strip() and not _READ_ONLY_SHELL.match(p) for p in commands.parts(command)):
+            if any(p.strip() and not _LOOKS.match(p) for p in commands.parts(command)):
                 self.unrun = []
                 if tool != "bash_background":
                     if _TESTS.search(command):

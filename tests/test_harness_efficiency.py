@@ -92,8 +92,8 @@ def test_all_subagent_modes_get_parallel_read_concurrency(tmp_path, monkeypatch,
 
 
 def test_prune_superseded_replaces_stale_reads_and_old_tests_losslessly(tmp_path):
-    """Older read_file superseded by edit or covering re-read, and older identical run_tests, become 1-line stubs;
-    newest step and non-overlapping reads stay untouched."""
+    """Older read_file superseded by a covering re-read, and older identical run_tests, become 1-line stubs;
+    a file edit alone must NOT drop an earlier read_file, and the newest step stays untouched."""
     big_a = "line\n" * 120
     big_b = "other\n" * 120
     test_out = "[run_tests · FAIL (exit 1)]\n" + ("E assertion\n" * 40)
@@ -111,7 +111,7 @@ def test_prune_superseded_replaces_stale_reads_and_old_tests_losslessly(tmp_path
             ToolReturnPart("read_file", big_b, tool_call_id="r2"),
             ToolReturnPart("run_tests", test_out, tool_call_id="t1"),
         ]),
-        # Step 2: edit app.py (supersedes r1), broader read other.py (supersedes r2), re-run same tests (supersedes t1)
+        # Step 2: edit app.py (must NOT prune r1!), broader read other.py (supersedes r2), re-run same tests (supersedes t1)
         ModelResponse(parts=[
             ToolCallPart("str_replace", {"path": "app.py", "old": "a", "new": "b"}, tool_call_id="e1"),
             ToolCallPart("read_file", {"file_path": "other.py", "offset": 1, "limit": 200}, tool_call_id="r3"),
@@ -125,9 +125,9 @@ def test_prune_superseded_replaces_stale_reads_and_old_tests_losslessly(tmp_path
     ]
 
     pruned, count = prune_superseded(messages, root=tmp_path, keep_steps=1)
-    assert count == 3
+    assert count == 2
     step1_returns = {p.tool_call_id: p.content for p in pruned[2].parts if isinstance(p, ToolReturnPart)}
-    assert step1_returns["r1"].startswith(STUB_PREFIX) and "edited later" in step1_returns["r1"]
+    assert step1_returns["r1"] == big_a
     assert step1_returns["r2"].startswith(STUB_PREFIX) and "covered by a later read" in step1_returns["r2"]
     assert step1_returns["t1"].startswith(STUB_PREFIX) and "later identical run" in step1_returns["t1"]
     # Latest step (keep_steps=1) must remain completely intact!
@@ -168,8 +168,8 @@ def test_prune_superseded_preserves_disjoint_slices_and_failed_edits(tmp_path):
 
 
 def test_run_tests_short_circuit_cache_and_invalidation(tmp_path, monkeypatch):
-    """Identical back-to-back run_tests returns cached result in 0 ms without calling subprocess;
-    editing a file or outside change invalidates the cache."""
+    """run_tests always executes for real (never returns stale cached output), while Proof.again()
+    appends the unchanged-rerun hint and editing a file clears that hint."""
     monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("SWAX_REVIEW", "off")
     work = tmp_path / "work"
@@ -190,9 +190,9 @@ def test_run_tests_short_circuit_cache_and_invalidation(tmp_path, monkeypatch):
 
     model = _scripted(
         ModelResponse(parts=[ToolCallPart("run_tests", {"target": "test_ok.py"}, tool_call_id="t1")]),
-        # Redundant identical run_tests with zero changes -> MUST hit 0-ms cache!
+        # Identical back-to-back run_tests -> MUST still really execute (no stale cache)!
         ModelResponse(parts=[ToolCallPart("run_tests", {"target": "test_ok.py"}, tool_call_id="t2")]),
-        # Now edit the file -> cache MUST invalidate and run_tests executes for real!
+        # Edit the file -> clears last_tests so t3 runs without the again() hint
         ModelResponse(parts=[ToolCallPart("write_file", {"file_path": "test_ok.py", "content": "def test_one():\n    assert 2 + 2 == 4\n"}, tool_call_id="w1")]),
         ModelResponse(parts=[ToolCallPart("run_tests", {"target": "test_ok.py"}, tool_call_id="t3")]),
         ModelResponse(parts=[TextPart("All passed.")]),
@@ -210,25 +210,30 @@ def test_run_tests_short_circuit_cache_and_invalidation(tmp_path, monkeypatch):
             listener=lambda k, d: events.append((k, d)),
         )
         async with h:
-            return await h.turn("Run tests")
+            return await h.turn("Run tests"), h.history
 
-    out = asyncio.run(go())
+    out, hist = asyncio.run(go())
     assert out == "All passed."
-    assert actual_runs == 2  # t1 ran, t2 was 0-ms cached, w1 invalidated, t3 ran!
-    tool_results = [d["result"] for k, d in events if k == "tool_result" and d["tool"] == "run_tests"]
-    assert len(tool_results) == 3
-    assert not tool_results[0].startswith("[Cached run_tests")
-    assert tool_results[1].startswith("[Cached run_tests")
-    assert not tool_results[2].startswith("[Cached run_tests")
+    assert actual_runs == 3  # every run_tests executes for real!
+    returns = {
+        p.tool_call_id: p.content
+        for m in hist for p in getattr(m, "parts", ())
+        if isinstance(p, ToolReturnPart) and p.tool_name == "run_tests"
+    }
+    assert not str(returns["t1"]).startswith("[Cached run_tests")
+    assert "these tests ran before with the same result" in str(returns["t2"])
+    assert "these tests ran before with the same result" not in str(returns["t3"])
 
 
 def test_proof_invalidate_tests_clears_cache_and_subsumed_read_nudges_once(tmp_path):
     p = Proof()
     p.new_turn()
     p.saw("run_tests", {"target": "t.py"}, "[run_tests · PASS]\n1 passed", tmp_path)
-    assert p.cached_tests({"target": "t.py"}).startswith("[Cached run_tests")
+    assert p.last_tests is not None
     p.invalidate_tests()
-    assert p.cached_tests({"target": "t.py"}) == ""
+    assert p.last_tests is None
+    p.saw("run_tests", {"target": "t.py"}, "[run_tests · PASS]\n1 passed", tmp_path)
+    assert p.again() == ""
 
     # 3 small sliced reads on the same file without edit -> nudges once
     p.saw("read_file", {"file_path": "big.py", "offset": 1, "limit": 30}, "a", tmp_path)

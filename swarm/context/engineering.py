@@ -1124,10 +1124,6 @@ class ContextEngineering(AbstractCapability[Any]):
                 if hr.blocked:
                     self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
                     return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
-        if call.tool_name == "run_tests" and (cached := self.proof.cached_tests(args)):
-            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
-            self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": cached, "id": call.tool_call_id})
-            return cached
         if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
@@ -1259,19 +1255,18 @@ class ContextEngineering(AbstractCapability[Any]):
         return self.meter.tokens(messages)
 
     async def process_history(self, ctx: RunContext[Any], messages: list[ModelMessage]) -> list[ModelMessage]:
-        """Checkpoint 1, before every model call: measure, prune superseded outputs, trim, and ask for a summary if still too big."""
+        """Checkpoint 1, before every model call: measure, prune/trim when nearing budget, and ask for a summary if still too big."""
         self._measure_fixed(ctx)
         self.meter.calibrate(messages)
         messages = self._save_long_prompts(ctx, messages)
-        before_prune = self.meter.tokens(messages)
-        ws = workspace.current()
-        messages, pruned = prune_superseded(messages, root=ws.root if ws is not None else None)
-        if pruned:
-            after_prune = self.meter.tokens(messages)
-            self._emit("pruned", {"count": pruned, "before": before_prune, "after": after_prune})
-            before = after_prune
-        else:
-            before = before_prune
+        before = self.meter.tokens(messages)
+        if before >= self.trim_at * self.budget:
+            ws = workspace.current()
+            messages, pruned = prune_superseded(messages, root=ws.root if ws is not None else None)
+            if pruned:
+                after_prune = self.meter.tokens(messages)
+                self._emit("pruned", {"count": pruned, "before": before, "after": after_prune})
+                before = after_prune
         if before >= self.trim_at * self.budget:
             messages, trimmed = trim(messages, self.keep_steps)
             if trimmed:
@@ -1622,9 +1617,10 @@ def prune_superseded(
     root: Path | None = None,
     keep_steps: int = 1,
 ) -> tuple[list[ModelMessage], int]:
-    """Lossless AgentDiet trajectory reduction before L1 trim: replace stale superseded tool returns
-    (old `read_file` of a file later edited or re-read with a covering range, or an older identical `run_tests`)
-    with 1-line stubs while leaving the latest `keep_steps` responses untouched."""
+    """Lossless trajectory reduction before L1 trim: replace older tool returns only when
+    strictly superseded by a later successful call covering the same content (a later `read_file`
+    covering the same lines, or a later identical `run_tests`), leaving edits and the latest
+    `keep_steps` responses untouched."""
     responses = [i for i, m in enumerate(messages) if isinstance(m, ModelResponse)]
     if len(responses) <= keep_steps:
         return messages, 0
@@ -1641,25 +1637,15 @@ def prune_superseded(
             for p in msg.parts:
                 if isinstance(p, ToolReturnPart) and p.tool_call_id:
                     txt = part_text(p)
-                    return_ok[p.tool_call_id] = not txt.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped", "[Cached run_tests"))
+                    return_ok[p.tool_call_id] = not txt.startswith(("Error", "[Permission denied", "[Guardrail blocked", "[Blocked by", "[Skipped"))
 
-    latest_edit: dict[str, int] = {}
     reads_by_path: dict[str, list[tuple[int, int, int]]] = {}
     latest_tests: dict[str, int] = {}
 
     for cid, (tname, targs, idx) in call_info.items():
         if not return_ok.get(cid, False):
             continue
-        if tname in _SUPERSEDE_EDIT_TOOLS:
-            key = _norm_key(str(targs.get(_SUPERSEDE_EDIT_TOOLS[tname]) or ""), root)
-            if key:
-                latest_edit[key] = max(latest_edit.get(key, -1), idx)
-        elif tname == "move_path":
-            for k in ("src", "dst"):
-                key = _norm_key(str(targs.get(k) or ""), root)
-                if key:
-                    latest_edit[key] = max(latest_edit.get(key, -1), idx)
-        elif tname == "read_file":
+        if tname == "read_file":
             key = _norm_key(str(targs.get("file_path") or targs.get("path") or ""), root)
             if key:
                 off, lim = _read_bounds(targs)
@@ -1668,7 +1654,7 @@ def prune_superseded(
             tkey = repr(sorted(targs.items(), key=str))
             latest_tests[tkey] = max(latest_tests.get(tkey, -1), idx)
 
-    if not latest_edit and not reads_by_path and not latest_tests:
+    if not reads_by_path and not latest_tests:
         return messages, 0
 
     out: list[ModelMessage] = []
@@ -1689,9 +1675,7 @@ def prune_superseded(
                     raw = str(targs.get("file_path") or targs.get("path") or "")
                     key = _norm_key(raw, root)
                     label = Path(raw).name or raw
-                    if key and latest_edit.get(key, -1) > call_idx:
-                        stub = f"{STUB_PREFIX}: superseded read_file({label}) — file was edited later.]"
-                    elif key:
+                    if key:
                         my_off, my_lim = _read_bounds(targs)
                         my_end = my_off + my_lim
                         if any(r_idx > call_idx and r_off <= my_off and (r_off + r_lim) >= my_end

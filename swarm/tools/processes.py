@@ -287,8 +287,8 @@ def ctrl_c():
     signal.signal(signal.SIGINT, pressed)
     try:
         yield
+        _over = False                       # not after an interruption: a thread of the work may start its command only now
     finally:
-        _over = False
         signal.signal(signal.SIGINT, before)
 
 

@@ -32,7 +32,8 @@ async def run_all(
     async def worker(idx: int, job: Callable[[], Awaitable[Any]]) -> None:
         async with sem:
             try:
-                val = await asyncio.wait_for(job(), timeout=timeout)
+                async with asyncio.timeout(timeout):
+                    val = await job()
                 results[idx] = {"ok": True, "value": val}
             except TimeoutError:
                 results[idx] = {"ok": False, "error": "timeout"}

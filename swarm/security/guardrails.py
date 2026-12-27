@@ -395,6 +395,20 @@ class GuardrailDecision:
     layer: str = ""
 
 
+@dataclass
+class _SharedGuardrailState:
+    """Session-wide guardrail state shared between a main agent and its helpers/subagents."""
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    edited_files_turn: set[str] = field(default_factory=set)
+    more_files: int = 0                    # what the person allowed on top of max_files_per_turn, this turn
+    any_files: bool = False                # ... or without a limit, for this session
+    files_refused: bool = False            # they said no: don't ask again this turn
+    tainted_reason: str = ""
+    session_tokens: int = 0
+    violation_count: int = 0
+    redaction_count: int = 0
+
+
 class GuardrailEngine:
     """Unified stateful 6-layer guardrail engine for one Harness/session."""
 
@@ -408,20 +422,86 @@ class GuardrailEngine:
         self.root = Path(root).resolve() if root is not None else Path.cwd().resolve()
         self._audit_path = Path(audit_path) if audit_path is not None else None
         self.config = GuardrailConfig.for_profile(profile)
-        self._lock = threading.Lock()
+        self._shared = _SharedGuardrailState()
+        self._lock = self._shared.lock
         self._audit_lock = threading.Lock()
+        self._is_child = False
 
-        # Per-turn & per-session circuit-breaker state
+        # Per-agent doom-loop detector (kept separate for each helper)
         self._recent_calls: deque[str] = deque(maxlen=12)
-        self._edited_files_turn: set[str] = set()
-        self._more_files = 0                    # what the person allowed on top of max_files_per_turn, this turn
-        self._any_files = False                 # ... or without a limit, for this session
-        self._files_refused = False             # they said no: don't ask again this turn
-        self._tainted_reason: str = ""
-        self._session_tokens: int = 0
-        self.violation_count: int = 0
-        self.redaction_count: int = 0
         self.load()
+
+    @property
+    def _edited_files_turn(self) -> set[str]:
+        return self._shared.edited_files_turn
+
+    @_edited_files_turn.setter
+    def _edited_files_turn(self, val: set[str]) -> None:
+        with self._shared.lock:
+            self._shared.edited_files_turn = val
+
+    @property
+    def _more_files(self) -> int:
+        return self._shared.more_files
+
+    @_more_files.setter
+    def _more_files(self, val: int) -> None:
+        with self._shared.lock:
+            self._shared.more_files = val
+
+    @property
+    def _any_files(self) -> bool:
+        return self._shared.any_files
+
+    @_any_files.setter
+    def _any_files(self, val: bool) -> None:
+        with self._shared.lock:
+            self._shared.any_files = val
+
+    @property
+    def _files_refused(self) -> bool:
+        return self._shared.files_refused
+
+    @_files_refused.setter
+    def _files_refused(self, val: bool) -> None:
+        with self._shared.lock:
+            self._shared.files_refused = val
+
+    @property
+    def _tainted_reason(self) -> str:
+        return self._shared.tainted_reason
+
+    @_tainted_reason.setter
+    def _tainted_reason(self, val: str) -> None:
+        with self._shared.lock:
+            self._shared.tainted_reason = val
+
+    @property
+    def _session_tokens(self) -> int:
+        return self._shared.session_tokens
+
+    @_session_tokens.setter
+    def _session_tokens(self, val: int) -> None:
+        with self._shared.lock:
+            self._shared.session_tokens = val
+
+    @property
+    def violation_count(self) -> int:
+        return self._shared.violation_count
+
+    @violation_count.setter
+    def violation_count(self, val: int) -> None:
+        with self._shared.lock:
+            self._shared.violation_count = val
+
+    @property
+    def redaction_count(self) -> int:
+        return self._shared.redaction_count
+
+    @redaction_count.setter
+    def redaction_count(self, val: int) -> None:
+        with self._shared.lock:
+            self._shared.redaction_count = val
 
     @property
     def profile(self) -> str:
@@ -434,33 +514,33 @@ class GuardrailEngine:
 
     @property
     def tainted(self) -> bool:
-        return bool(self._tainted_reason)
+        with self._shared.lock:
+            return bool(self._shared.tainted_reason)
 
     def clear_taint(self) -> None:
-        self._tainted_reason = ""
+        with self._shared.lock:
+            self._shared.tainted_reason = ""
 
     def reset_turn(self) -> None:
         self._recent_calls.clear()
-        self._edited_files_turn.clear()
-        self._more_files, self._files_refused = 0, False
+        if not self._is_child:
+            with self._shared.lock:
+                self._shared.edited_files_turn.clear()
+                self._shared.more_files = 0
+                self._shared.files_refused = False
 
     def clone_for_child(self) -> "GuardrailEngine":
-        """Create an isolated child GuardrailEngine inheriting this policy/taint without sharing mutable per-turn counters."""
+        """Create a child GuardrailEngine sharing session taint, token budget, and file limits under one lock,
+        while keeping repeat detection separate and preventing child `reset_turn()` from clearing parent state."""
         child = GuardrailEngine.__new__(GuardrailEngine)
         child.root = self.root
         child._audit_path = self._audit_path
         child.config = self.config
-        child._lock = threading.Lock()
+        child._shared = self._shared
+        child._lock = self._shared.lock
         child._audit_lock = self._audit_lock
+        child._is_child = True
         child._recent_calls = deque(maxlen=12)
-        child._edited_files_turn = set()
-        child._more_files = 0
-        child._any_files = self._any_files
-        child._files_refused = False
-        child._tainted_reason = self._tainted_reason
-        child._session_tokens = self._session_tokens
-        child.violation_count = 0
-        child.redaction_count = 0
         return child
 
     def forget_repeats(self) -> None:
@@ -476,43 +556,50 @@ class GuardrailEngine:
     def over_file_cap(self, tool: str, args: dict[str, Any]) -> int:
         """How many files were edited this turn, if this call would go over the limit. Otherwise 0."""
         path = _edit_path(args) if tool in EDITS else ""
-        full = self.config.max_files_per_turn > 0 and not self._any_files and (
-            len(self._edited_files_turn) >= self.config.max_files_per_turn + self._more_files)
-        return len(self._edited_files_turn) if path and full and path not in self._edited_files_turn else 0
+        if not path or self.config.max_files_per_turn <= 0:
+            return 0
+        with self._shared.lock:
+            full = not self._shared.any_files and (
+                len(self._shared.edited_files_turn) >= self.config.max_files_per_turn + self._shared.more_files)
+            return len(self._shared.edited_files_turn) if full and path not in self._shared.edited_files_turn else 0
 
     async def offer_more_files(self, tool: str, args: dict[str, Any], permissions: Any, seen: bool = False) -> None:
         """A long task reached the limit: ask the person whether it may go on. Without a person, it is blocked.
 
         With full access it goes on without asking. `seen`: they have just approved this very edit.
         """
-        edited = self.over_file_cap(tool, args)
-        if not edited or self._files_refused:
-            return
-        if seen:
-            self._more_files += 1
-            return
-        if permissions is None or permissions.prompter is None:
-            return
+        with self._shared.lock:
+            edited = self.over_file_cap(tool, args)
+            if not edited or self._shared.files_refused:
+                return
+            if seen:
+                self._shared.more_files += 1
+                return
+            if permissions is None or permissions.prompter is None:
+                return
+            cap = self.config.max_files_per_turn
+            if permissions.mode == "yolo":
+                self._shared.more_files += cap
+                self._audit("blast_radius", "extended", {"tool": tool, "edited": edited, "by": "full access"})
+                return
         from swarm.security.permissions import PermissionRequest, ToolAssessment
-        cap = self.config.max_files_per_turn
-        if permissions.mode == "yolo":
-            self._more_files += cap
-            self._audit("blast_radius", "extended", {"tool": tool, "edited": edited, "by": "full access"})
-            return
         answer = await permissions.prompter.ask_permission(PermissionRequest(
             req_id=uuid.uuid4().hex[:10], tool="more_files", args={},
             assessment=ToolAssessment("more_files", "write", f"Edit up to {cap} more files?", "more_files", "more_files"),
             reason=f"swax has edited {edited} files for this request. The next one is {_edit_path(args)}."))
-        if answer.action in ("allow_session", "allow_always"):
-            self._any_files = True
-        elif answer.action in ("allow_once", "always_ask"):
-            self._more_files += cap
-        else:
-            self._files_refused = True
-        self._audit("blast_radius", "refused" if self._files_refused else "extended", {"tool": tool, "edited": edited})
+        with self._shared.lock:
+            if answer.action in ("allow_session", "allow_always"):
+                self._shared.any_files = True
+            elif answer.action in ("allow_once", "always_ask"):
+                self._shared.more_files += cap
+            else:
+                self._shared.files_refused = True
+            refused = self._shared.files_refused
+        self._audit("blast_radius", "refused" if refused else "extended", {"tool": tool, "edited": edited})
 
     def record_tokens(self, tokens: int) -> None:
-        self._session_tokens += max(0, int(tokens))
+        with self._shared.lock:
+            self._shared.session_tokens += max(0, int(tokens))
 
     def set_profile(self, profile: str) -> GuardrailConfig:
         p = (profile or "").strip().lower()
@@ -589,11 +676,13 @@ class GuardrailEngine:
         warnings: list[str] = []
 
         # Layer 3a: Session token budget ceiling
-        if cfg.max_session_tokens > 0 and self._session_tokens >= cfg.max_session_tokens:
-            self.violation_count += 1
-            reason = f"session token budget reached ({self._session_tokens:,} / {cfg.max_session_tokens:,})"
-            self._audit("budget", "block", {"tool": tool, "reason": reason})
-            return GuardrailDecision(allowed=False, reason=reason, layer="budget")
+        with self._shared.lock:
+            used_tokens = self._shared.session_tokens
+            if cfg.max_session_tokens > 0 and used_tokens >= cfg.max_session_tokens:
+                self._shared.violation_count += 1
+                reason = f"session token budget reached ({used_tokens:,} / {cfg.max_session_tokens:,})"
+                self._audit("budget", "block", {"tool": tool, "reason": reason})
+                return GuardrailDecision(allowed=False, reason=reason, layer="budget")
 
         # Layer 3b: Doom-loop detection (identical repeated tool call signature)
         if cfg.doom_loop_threshold > 0:
@@ -610,15 +699,18 @@ class GuardrailEngine:
                 return GuardrailDecision(allowed=False, reason=reason, layer="doom_loop")
 
         # Layer 2 (taint gate): if session was tainted by indirect prompt injection in strict mode
-        if cfg.taint_escalate and self._tainted_reason and tool in (
+        if cfg.taint_escalate and tool in (
             "bash", "powershell", "bash_background", "write_file", "str_replace",
             "multi_edit", "delete_path", "http_request", "open_page", "send_message",
         ):
-            self.violation_count += 1
-            reason = (f"taint guardrail active ({self._tainted_reason}): refusing `{tool}` until the user "
-                      "reviews the untrusted output and runs `/guardrails clear-taint`.")
-            self._audit("taint", "block", {"tool": tool, "taint": self._tainted_reason})
-            return GuardrailDecision(allowed=False, reason=reason, layer="taint")
+            with self._shared.lock:
+                taint = self._shared.tainted_reason
+                if taint:
+                    self._shared.violation_count += 1
+                    reason = (f"taint guardrail active ({taint}): refusing `{tool}` until the user "
+                              "reviews the untrusted output and runs `/guardrails clear-taint`.")
+                    self._audit("taint", "block", {"tool": tool, "taint": taint})
+                    return GuardrailDecision(allowed=False, reason=reason, layer="taint")
 
         # Layer 4: SSRF & network egress on http_request, web_fetch, and open_page
         raw_url = str(args.get("url", "")).strip()
@@ -673,17 +765,18 @@ class GuardrailEngine:
                             self._audit("blast_radius", "block", {"tool": tool, "path": raw_p, "pattern": pat})
                             return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
 
-            # Layer 3d: Max files modified per turn
+            # Layer 3d: Max files modified per turn (shared across main agent and helpers)
             if cfg.max_files_per_turn > 0 and path:
-                if edited := self.over_file_cap(tool, args):
-                    self.violation_count += 1
-                    reason = (f"blast-radius cap: already edited {edited} files this turn "
-                              f"(max {cfg.max_files_per_turn + self._more_files}). "
-                              + ("The user said no to more. " if self._files_refused else "")
-                              + "Don't try other files: stop here, and tell the user what is done and what is left.")
-                    self._audit("blast_radius", "block", {"tool": tool, "path": path})
-                    return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
-                self._edited_files_turn.add(path)
+                with self._shared.lock:
+                    if edited := self.over_file_cap(tool, args):
+                        self._shared.violation_count += 1
+                        reason = (f"blast-radius cap: already edited {edited} files this turn "
+                                  f"(max {cfg.max_files_per_turn + self._shared.more_files}). "
+                                  + ("The user said no to more. " if self._shared.files_refused else "")
+                                  + "Don't try other files: stop here, and tell the user what is done and what is left.")
+                        self._audit("blast_radius", "block", {"tool": tool, "path": path})
+                        return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
+                    self._shared.edited_files_turn.add(path)
 
             # Collect text being written for DLP + deletion size + static code safety
             written_text = ""
@@ -769,7 +862,8 @@ class GuardrailEngine:
                 if inj_hits:
                     self._audit("injection", "quarantine", {"tool": tool, "patterns": inj_hits})
                     if cfg.taint_escalate:
-                        self._tainted_reason = f"{tool} matched {', '.join(inj_hits)}"
+                        with self._shared.lock:
+                            self._shared.tainted_reason = f"{tool} matched {', '.join(inj_hits)}"
                     out = (
                         f"<untrusted_tool_output tool=\"{tool}\" warning=\"potential prompt injection: {', '.join(inj_hits)}\">\n"
                         f"{out}\n"

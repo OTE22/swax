@@ -55,7 +55,8 @@ async def run_dag(
                 attempts = max(0, int(node.retries)) + 1
                 for _ in range(attempts):
                     try:
-                        val = await asyncio.wait_for(handlers[nid](dep_inputs), timeout=node.timeout)
+                        async with asyncio.timeout(node.timeout):
+                            val = await handlers[nid](dep_inputs)
                         if cache is not None:
                             cache.set(nid, dep_inputs, val)
                         results[nid] = {"status": "ok", "value": val, "error": None}

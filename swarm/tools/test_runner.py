@@ -51,15 +51,15 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = Tr
     if is_python:
         if (root / "pyproject.toml").is_file() and which_fn("uv"):
             return "pytest", ["uv", "run", "pytest"]
-        if use_venv and which_fn is shutil.which:
-            sibling = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
-            if sibling.is_file():
-                return "pytest", [str(sibling)]
         if which_fn("pytest"):
             return "pytest", ["pytest"]
         py = which_fn("python") or which_fn("python3")
         if py:
             return "pytest", [py, "-m", "pytest"]
+        if use_venv and which_fn is shutil.which:
+            sibling = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
+            if sibling.is_file():
+                return "pytest", [str(sibling)]
 
     # 3. Node.js / TypeScript
     pkg = root / "package.json"
@@ -80,14 +80,17 @@ def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = Tr
     if (root / "go.mod").is_file() and which_fn("go"):
         return "go", ["go", "test", "./..."]
 
-    # Default fallback to pytest
+    # Default fallback to pytest (PATH first; swax's own sibling pytest only as very last resort)
+    if which_fn("pytest"):
+        return "pytest", ["pytest"]
+    py = which_fn("python") or which_fn("python3")
+    if py:
+        return "pytest", ["python3" if which_fn("python3") and not which_fn("python") else "python", "-m", "pytest"]
     if use_venv and which_fn is shutil.which:
         sibling = Path(sys.executable).with_name("pytest.exe" if os.name == "nt" else "pytest")
         if sibling.is_file():
             return "pytest", [str(sibling)]
-    if which_fn("pytest"):
-        return "pytest", ["pytest"]
-    return "pytest", ["python3" if which_fn("python3") and not which_fn("python") else "python", "-m", "pytest"]     # Ubuntu has only python3
+    return "pytest", ["python", "-m", "pytest"]
 
 
 def parse_pytest_failures(output: str, *, max_failures: int = 10) -> dict[str, Any]:

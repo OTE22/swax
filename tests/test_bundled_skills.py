@@ -216,10 +216,20 @@ def test_the_commands(pc, monkeypatch, capsys):
     app.handle_command("/skills off sentry nonsense")
     app.handle_command("/skills")
     out = capsys.readouterr().out
-    for words in ("Unknown command /no-such-thing", f"Come with swax: {len(list(SHIPPED.glob(chr(42) + chr(47) + "SKILL.md")))}", "none yet", "pdf is now in", "is already in", "sentry is off",
+    count = len(list(SHIPPED.glob("*/SKILL.md")))
+    for words in ("Unknown command /no-such-thing", f"Come with swax: {count}", "none yet", "pdf is now in", "is already in", "sentry is off",
                   "There is no skill nonsense", "This project: 1", "Turned off: 1"):
         assert words in " ".join(out.split()), words
     assert len(started) == 1
+
+
+def test_all_that_ship_are_counted_also_those_a_person_has_too(pc, capsys):
+    from swarm.cli import app
+    put(pc.home / ".claude" / "skills", "pdf")
+    skills.reset_cache()
+    app.handle_command("/skills")
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Come with swax: {len(list(SHIPPED.glob('*/SKILL.md')))} 1 of them you have yourself too" in out
 
 
 def test_every_trigger_belongs_to_a_shipped_skill():

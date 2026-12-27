@@ -101,8 +101,9 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
         key_url="https://aistudio.google.com/apikey",
         summary="Gemini models; may have a free tier",
         models=(
-            ModelOption("google:gemini-2.5-flash", "Gemini 2.5 Flash", "unknown", "may have a free tier"),
-            ModelOption("google:gemini-2.5-pro", "Gemini 2.5 Pro", "paid", "long context"),
+            ModelOption("google:gemini-4-hydrogen", "Gemini 4 Hydrogen", "unknown", "has a free tier with daily limits"),
+            ModelOption("google:gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", "unknown", "quick, has a free tier with daily limits"),
+            ModelOption("google:gemini-4-neon", "Gemini 4 Neon", "paid", "stronger, no free tier"),
         ),
     ),
     ProviderEntry(

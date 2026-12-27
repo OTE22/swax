@@ -64,7 +64,8 @@ test('the file is laid out by the formatter of VS Code', async () => {
     offsetAt: (p) => text.split('\n').slice(0, p.line).reduce((n, x) => n + x.length + 1, 0) + p.character });
   const open = vscode.workspace.openTextDocument, run = vscode.commands.executeCommand, asked = [];
   vscode.Range = class { constructor(a, b, c, e) { Object.assign(this, { start: { line: a, character: b }, end: { line: c, character: e } }); } };
-  vscode.workspace.openTextDocument = async (what) => doc(what.content ?? fs.readFileSync(file, 'utf8'));
+  const places = [];
+  vscode.workspace.openTextDocument = async (what) => { assert.ok(what.fsPath, 'a document without a file stays behind as unsaved work'); places.push(what.fsPath); return doc(fs.readFileSync(what.fsPath, 'utf8')); };
   let edits = [{ range: { start: { line: 1, character: 0 }, end: { line: 1, character: 0 } }, newText: '  ' }];
   vscode.commands.executeCommand = async (name, uri, a) => { asked.push([name, a]); return edits; };
   try {
@@ -74,6 +75,8 @@ test('the file is laid out by the formatter of VS Code', async () => {
     assert.equal(await p.tidy(file, 'if (a) {\nb()\n}\n', [[1, 1]], { tabSize: 2 }, folder), 'if (a) {\n  b()\n}\n');
     assert.deepEqual([asked[1][0], asked[1][1].start, asked[1][1].end], ['vscode.executeFormatRangeProvider', { line: 1, character: 0 }, { line: 1, character: 3 }]);
     assert.equal(await p.tidy(file, 'x\nb()\n', null, {}, folder), 'x\n  b()\n', 'another text than the one in the file');
+    const copy = places.find((x) => x !== file);
+    assert.ok(path.basename(copy) === path.basename(file) && !fs.existsSync(path.dirname(copy)), 'the copy is gone again');
     edits = undefined; assert.equal(await p.tidy(file, 'if (a) {\nb()\n}\n', null, {}, folder), 'if (a) {\nb()\n}\n', 'there is a formatter, and nothing to change');
     const q = make([]); fs.writeFileSync(file, 'x\n');
     assert.equal(await q.tidy(file, 'x\n', null, {}, folder), null, 'no formatter for it');

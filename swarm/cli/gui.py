@@ -1543,9 +1543,10 @@ def show_skills(cat):
         if names:
             console.print(_skill_lines([(n, source, " ".join(str(cat.skills[n].get("description", "")).split())) for n in names], console.width))
     shipped, others = sorted(cat.of("swax")), cat.of("home")
-    if shipped:
-        console.print(Text(f"Come with swax: {len(shipped)}", style="bold"))
-        console.print(Text("  " + ", ".join(shipped), style="green"))
+    if all_of_swax := sorted(cat.shipped - set(cat.off)):
+        also = len(all_of_swax) - len(shipped)
+        console.print(Text(f"Come with swax: {len(all_of_swax)}", style="bold").append(f"  {also} of them you have yourself too: yours are used" if also else "", style="dim"))
+        console.print(Text("  " + ", ".join(all_of_swax), style="green"))
     if others:
         console.print(Text(f"Of Claude Code, Codex and others on this computer: {len(others)}", style="bold"))
     if cat.off:

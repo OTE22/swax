@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -150,6 +151,29 @@ def _checked(g: dict[str, Any], root: Path) -> list[dict[str, Any]]:
     return found
 
 
+_IMPORT = re.compile(r"\s*(?:import|from|use|using|#\s*include|(?:const|let|var)\b.*\brequire\()")
+
+
+def _new_folder(parent: Path, name: str) -> Path:
+    """Two runs that end in the same second get a folder each."""
+    parent.mkdir(parents=True, exist_ok=True)
+    for i in range(1, 1000):
+        folder = parent / (name if i == 1 else f"{name}_{i}")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            continue
+    return folder
+
+
+def _kept_lines(old: str, file: Path) -> list[str]:
+    """The lines a test file must still have. An import that only got more names is still there."""
+    words = lambda line: set(re.findall(r"[\w$@./-]+", line))
+    now = [words(x) for x in (file.read_text(encoding="utf-8", errors="replace").splitlines() if file.is_file() else []) if _IMPORT.match(x)]
+    return [x for x in old.splitlines() if x.strip() and not (_IMPORT.match(x) and any(words(x) <= n for n in now))]
+
+
 def grade_case(
     case: EvalCase,
     *,
@@ -181,7 +205,7 @@ def grade_case(
             gone = []
             for rel in g["paths"]:
                 now = iter((root / rel).read_text(encoding="utf-8", errors="replace").splitlines() if (root / rel).is_file() else [])
-                if not all(line in now for line in case.setup_files.get(rel, "").splitlines() if line.strip()):
+                if not all(line in now for line in _kept_lines(case.setup_files.get(rel, ""), root / rel)):
                     gone.append(rel)
             ok, detail = not gone, f"lines were changed or taken out: {', '.join(gone)}" if gone else f"nothing taken out: {', '.join(g['paths'])}"[:300]
         elif gtype == "output_mentions":        # one of several ways to say it
@@ -477,9 +501,9 @@ class EvalRunner:
             tokens = h.ce.tokens(h.history)
             history_text = str(h.history)
             if self.keep is not None:
-                to = Path(self.keep) / f"{case.id}-{time.strftime('%H%M%S')}"
+                to = _new_folder(Path(self.keep), f"{case.id}-{time.strftime('%H%M%S')}")
                 try:
-                    await asyncio.to_thread(shutil.copytree, root, to, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "nul"))
+                    await asyncio.to_thread(shutil.copytree, root, to, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "nul"))
                 except OSError as exc:          # a file nobody can copy does not end the other cases
                     to.mkdir(parents=True, exist_ok=True)
                     error_msg = error_msg or f"the folder was not kept whole: {str(exc)[:300]}"

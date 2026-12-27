@@ -174,6 +174,23 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-156 | P3 | in VS Code the first file of a language was not laid out, because its formatter was still starting | the extension waits for it for the first files of a language; files swax created are laid out whole |
 | B-157 | P3 | the speed test with a million tokens failed on a busy computer (alone 3.5 s of 5 s) | it counts the time of its own process, the limit is the same |
 | B-158 | P3 | a long command with many downloads in it (40 KB of `curl`) took 3 s to be checked before it ran | the check reads it once (0.03 s); the same answer as before for 270,000 random commands |
+| B-159 | P3 | on Linux and Mac a command with `2>nul` left a file named nul in the project | it is `/dev/null` there too, at the place where commands start |
+| B-160 | P3 | /skills said "Come with swax: 26" on a computer that has 55 of the 81 already | all 81 are counted and named, and how many the person has too |
+| B-161 | P3 | /doctor said there is no key, although one was saved in swax | saved keys count, by the name of the provider |
+| B-162 | P3 | a line of a test could not be read by Python 3.11, so no test ran there on GitHub | the line is written for 3.11 |
+| B-163 | P1 | "keep everything" was in the message, and swax put a DELETE of double rows into the start of the app: two real bookings were gone | the second look is shown new code that deletes stored data; when rows of the person are gone, swax is told to put them back, take the deleting out of the code and let the person decide |
+| B-164 | P2 | the second look said OK although one of two complaints was not touched, and the same fault was in the next function | it must list each complaint with the line that settles it and each neighbour function; what it lists as missing counts even when it ends with OK; small files are shown whole, with the unchanged files they use |
+| B-165 | P2 | on Windows run_tests could not start npm ("test runner not found") | npm.cmd is found; a target with characters that cmd.exe reads as a command is refused |
+| B-166 | P3 | the judge of the evaluations took an import with one more name for a weakened test | an import that only got more names is still there |
+| B-167 | P3 | what the second look answered was not in Opik | it is recorded with the turn |
+| B-168 | P2 | an evaluation counted a passed run as failed when two runs of a case ended in the same second (seen on Linux) | each run gets a folder of its own |
+| B-169 | P2 | the second look could answer only "PROBLEMS" or "OK", and swax was told a report without a single point | it is asked once more for the lists of what was checked; an empty report never reaches the model |
+| B-170 | P1 | an error that is swallowed and turns into "nothing there" (`catch { return [] }`) was overlooked, so a damaged file was written over | such places in the changed files and the files they use are shown to the second look, for Python, JavaScript, C#, Java, Rust and Ruby |
+| B-171 | P3 | the list of Gemini models offered 2.5, which Google refuses for new keys | Gemini 4 Hydrogen, 3.5 Flash-Lite and 4 Neon |
+| B-172 | P2 | in VS Code (0.1.21) the layout check left unsaved documents behind, which came up as "Untitled" tabs with old code after a restart | the text is put into a file in the temporary folder for a moment; extension 0.1.22 |
+| B-173 | P1 | a provider that said "overloaded" (503) for a moment ended the whole task: swax waited only for "too many requests" (429) | the same request is sent again after 5, 15, 30 and 60 seconds, and the wait is shown; a model that does not exist is still an error at once |
+| B-174 | P2 | the second look called a function fine that had the same fault: a list whose order came from a set | when a change takes out something without a fixed order, the places that are left are shown to the second look; an answer that ends with "PROBLEMS" and "OK" at once is asked again |
+| B-175 | P2 | finding the place to shorten a long chat counted the rest of the chat again for every message: 17 seconds of standstill at 1,400 steps | counted once, from the end; twice as long a chat takes twice as long |
 
 ## Known and not fixed
 

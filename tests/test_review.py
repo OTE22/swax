@@ -73,7 +73,7 @@ def test_what_the_second_look_finds_goes_back_to_the_model(tmp_path, monkeypatch
 @pytest.mark.parametrize("report", ["OK", "OK, all three points hold. There are no PROBLEMS", "", "(subagent timed out after 180s with nothing to report.)"])
 def test_nothing_found_ends_the_turn(tmp_path, monkeypatch, report):
     seen = run(tmp_path, monkeypatch, report)
-    assert len(seen["questions"]) == 1 and seen["answer"] == "Done." and not any("Somebody who" in t for t in seen["told"])
+    assert len(seen["questions"]) == (2 if report[:2] == "OK" else 1) and seen["answer"] == "Done." and not any("Somebody who" in t for t in seen["told"])
 
 
 def test_a_review_that_breaks_never_breaks_the_work(tmp_path, monkeypatch):
@@ -280,3 +280,100 @@ def test_a_test_that_goes_along_with_a_rename_is_no_lost_expectation():
     assert not _only_renamed("assertTrue(ok(x))", ["assertFalse(ok(x))"]) and not _only_renamed("assert a in b", ["assert a not in b"])
     assert not _only_renamed('assert state(x) == "paid"', ['assert state(x) == "open"']), "what is in quotes is a value"
     assert not _only_renamed("assert f(x) == full", ["assert f(x) == half", "full = 3"]), "the old name is still there: that is another check"
+
+
+def changed(root, files, edits):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    r = Review()
+    r.reader = lambda q: None
+    r.asked("Repair it", new=True)
+    for name, text in edits.items():
+        r.keep("write_file", {"file_path": name}, root)
+        (root / name).write_text(text, encoding="utf-8")
+    return r.wanted(root)
+
+
+def test_the_reader_sees_the_sister_function_and_the_file_that_is_used(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_REVIEW", "on")
+    count = "\n" * 12 + "def count(text):\n    return {t: 1 for t in set(text.split())}\n"
+    shown = changed(tmp_path / "a", {"tags.py": "def tags(text):\n    return list(set(text.split()))\n" + count},
+                    {"tags.py": "def tags(text):\n    seen = dict.fromkeys(text.split())\n    return list(seen)\n" + count})
+    assert "def count(text)" in shown and "Not changed, but used" not in shown
+
+    store = "export async function load(file) {\n  try { return read(file) } catch { return [] }\n}\n"
+    shown = changed(tmp_path / "b", {"src/store.js": store, "src/other.js": "let secretly = 1\n", "src/import.js": "import { add } from './store.js'\nrows.forEach(add)\n"},
+                    {"src/import.js": "import { add } from './store.js'\nfor (const r of rows) {\n  await add(r)\n}\n"})
+    assert "used by the changed code: src/store.js" in shown and "catch { return [] }" in shown and "secretly" not in shown
+
+
+@pytest.mark.parametrize("line, told", [
+    ('con.execute("DELETE FROM bookings WHERE id NOT IN (SELECT MIN(id) FROM bookings)")', True), ("await prisma.booking.deleteMany({})", True), ("shutil.rmtree(folder)", True),
+    ('con.execute("SELECT id FROM bookings")', False), ("deleted = True", False),
+])
+def test_code_that_deletes_what_is_stored_is_pointed_out(tmp_path, monkeypatch, line, told):
+    monkeypatch.setenv("SWAX_REVIEW", "on")
+    shown = changed(tmp_path, {"db.py": "def start():\n    pass\n"}, {"db.py": f"def start():\n    x = 1\n    {line}\n"})
+    assert ("deletes something stored" in shown) == told
+    again = changed(tmp_path / "t", {"tests/test_db.py": "x = 1\n"}, {"tests/test_db.py": f"x = 2\ny = 3\n{line}\n"})
+    assert "deletes something stored" not in again, "a test cleans up behind itself"
+
+
+@pytest.mark.parametrize("report, has, not_has", [
+    ('ASKED\n"rows are missing" -> import.js:7\n"once the whole stock was gone" -> MISSING\nSAME\nno await: add -> fine\nOK', ["once the whole stock was gone"], ["rows are missing"]),
+    ("ASKED\nx -> a.py:1\nSAME\nset order: tags → fine\nset order: count → **SAME FAULT**\nPROBLEMS\na.py:9 count gives another order", ["count → **SAME FAULT**", "a.py:9"], ["tags"]),
+    ("ASKED\nx -> a.py:1\nSAME\nnone\n**OK**", [], []), ("## PROBLEMS\n- a.py:1 wrong", ["a.py:1 wrong"], []),
+])
+def test_what_the_reader_lists_as_missing_counts_even_when_it_ends_with_ok(report, has, not_has):
+    async def reader(question):
+        assert "ASKED" in question and "SAME" in question
+        return report
+    r = Review()
+    r.reader, r.wishes = reader, ["Rows are missing. Once the whole stock was gone."]
+    told = asyncio.run(r.look("+ x"))
+    assert bool(told) == bool(has) and all(w in told for w in has) and not any(w in told for w in not_has) and r.report == report
+
+
+@pytest.mark.parametrize("answers, asked, told", [
+    (["PROBLEMS\n\nPROBLEMS", "ASKED\nx -> a.py:1\nPROBLEMS\na.py:4 wrong"], 2, "a.py:4 wrong"), (["OK", "ASKED\nrows -> MISSING\nOK"], 2, "rows -> MISSING"),
+    (["OK", "OK"], 2, ""), ([""], 1, ""), (["ASKED\nevery row is there -> import.js:7\nSAME\nnot awaited: add -> fine\nOK"], 1, ""), (["PROBLEMS: a.py:1 wrong"], 1, "a.py:1 wrong"),
+    (["ASKED\nx -> a.py:1\nSAME\ncount -> fine\nPROBLEMS\nOK", "ASKED\nx -> a.py:1\nPROBLEMS\na.py:9 the order"], 2, "a.py:9 the order"),       # both at once: which one?
+])
+def test_an_answer_without_a_word_of_what_was_checked_is_asked_again_once(answers, asked, told):
+    questions, left = [], list(answers)
+
+    async def reader(question):
+        questions.append(question)
+        return left.pop(0)
+    r = Review()
+    r.reader, r.wishes = reader, ["Rows are missing."]
+    said = asyncio.run(r.look("+ x"))
+    assert len(questions) == asked and told in said and bool(said) == bool(told) and "reports:\n\nPROBLEMS" not in said
+
+
+@pytest.mark.parametrize("name, code, seen", [
+    ("a.js", "try { return JSON.parse(x) } catch { return [] }", True), ("a.js", "try {\n  a()\n} catch (e) {\n  // ignore\n}", True), ("a.js", "read(f).catch(() => ({}))", True),
+    ("a.js", "try { a() } catch (e) { throw new Error('no', { cause: e }) }", False), ("a.py", "try:\n    a()\nexcept OSError:\n    return []", True),
+    ("a.py", "try:\n    a()\nexcept Exception:  # never mind\n    pass", True), ("a.py", "try:\n    a()\nexcept OSError as e:\n    raise Broken from e", False),
+    ("a.py", "try:\n    a()\nexcept OSError:\n    return retry(a)", False), ("a.rs", "let x = read(p).unwrap_or_default();", True), ("a.cs", "try { A(); } catch (Exception) { return null; }", True),
+    ("a.rb", "begin\n  a\nrescue StandardError\n  nil\nend", True),
+])
+def test_an_error_that_turns_into_nothing_is_pointed_out(tmp_path, monkeypatch, name, code, seen):
+    monkeypatch.setenv("SWAX_REVIEW", "on")
+    shown = changed(tmp_path, {name: "one\n" + code + "\n"}, {name: "two\nthree\n" + code + "\n"})
+    assert ("an error is swallowed" in shown) == seen
+
+
+@pytest.mark.parametrize("name, was, now, line", [
+    ("a.py", "return list({t for t in x})", "return sorted(x)", "for n in set(names):"), ("a.py", "return list(set(x))", "return sorted(x)", "for f in os.listdir(p):"),
+    ("a.go.java", "var m = new HashMap<String, Integer>();", "var m = new TreeMap<String, Integer>();", "for (var x : new HashSet<>(names)) out.add(x);"),
+    ("a.rs", "let m = HashMap::new();", "let m = BTreeMap::new();", "let s: HashSet<_> = names.collect::<HashSet<_>>();"), ("a.js", "for (const f of readdirSync(p)) {}", "f()", "const all = await readdir(p)"),
+])
+def test_other_things_without_a_fixed_order_are_pointed_out(tmp_path, monkeypatch, name, was, now, line):
+    """The test that failed now and then was repaired, the function under it had the same set in it and was called fine."""
+    monkeypatch.setenv("SWAX_REVIEW", "on")
+    shown = changed(tmp_path / "a", {name: f"{was}\none\n{line}\n"}, {name: f"{now}\ntwo\n{line}\n"})
+    assert "no fixed order" in shown and f"{name}:3: {line}" in shown
+    for before, after in ((f"{was}\none\n", f"{now}\ntwo\n"), (f"a\nb\n{line}\n", f"c\nd\n{line}\n"), (f"{was}\none\nseen = set()\n", f"{now}\ntwo\nseen = set()\n")):
+        assert "no fixed order" not in changed(tmp_path / str(len(before) + len(after)), {name: before}, {name: after})

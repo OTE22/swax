@@ -35,7 +35,8 @@ FAST_TIER_MAP = {
     "anthropic:claude-opus-4-6": "anthropic:claude-haiku-4-5",
     "anthropic:claude-sonnet-4-6": "anthropic:claude-haiku-4-5",
     "anthropic:claude-sonnet-4-5": "anthropic:claude-haiku-4-5",
-    "google:gemini-2.5-pro": "google:gemini-2.5-flash",
+    "google:gemini-2.5-pro": "google:gemini-3.5-flash-lite",
+    "google:gemini-4-neon": "google:gemini-4-hydrogen",
 }
 RENAMED = {"google-gla": "google"}              # what older versions of Pydantic AI, and so saved settings, call it
 # provider -> its key's name, then (module, model class) and (module, provider class) in Pydantic AI
@@ -105,7 +106,7 @@ def fast_model_spec(primary_spec: str | None = None) -> str | None:
     if "sonnet" in model or "opus" in model:
         return f"{provider}:claude-haiku-4-5"
     if "gemini-2.5-pro" in model:
-        return f"{provider}:gemini-2.5-flash"
+        return f"{provider}:gemini-3.5-flash-lite"
     return None
 
 

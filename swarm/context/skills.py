@@ -180,6 +180,7 @@ class Catalog:
         if isinstance(project_dirs, (str, Path)):
             project_dirs = [project_dirs]
         self.off = {}                              # name -> source, of the ones that are turned off
+        self.shipped = set(shipped or {})
         for source, entries in (("mine", mine or {}), ("project", _scan_dirs(project_dirs)), ("home", home), ("swax", shipped or {})):
             for name, (data, path) in entries.items():
                 if name in off or source == "swax" and SHIPPED in off:

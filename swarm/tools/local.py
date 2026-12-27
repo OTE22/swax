@@ -428,6 +428,8 @@ def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     ws = workspace.current()
     if not (command or "").strip():
         return "Error: provide a command to run."
+    if os.name != "nt":
+        command = no_nul_file(command)
     unix = os.name == "nt" and (shell == "bash" or (shell != "cmd" and _wants_git_bash(command)))
     if shell == "bash" and os.name == "nt" and _find_git_bash() is None:
         return "Error: Git Bash is not installed on this PC. Use shell=\"cmd\" or the powershell tool."
@@ -533,6 +535,8 @@ def bash_background(command: str, name: str = "") -> str:
     ws = workspace.current()
     if not (command or "").strip():
         return "Error: provide a command to run."
+    if os.name != "nt":
+        command = no_nul_file(command)
     active = [t for t in ws.bg_tasks.values() if t.running]
     if len(active) >= MAX_BG_TASKS:
         return f"Error: already running {len(active)} background tasks (max {MAX_BG_TASKS}). Kill one first."

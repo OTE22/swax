@@ -232,6 +232,10 @@ def run_tests(
     if kind == "pytest" and not elsewhere:      # as `python -m pytest` does it: the tests find the project's own packages
         extra["PYTHONPATH"] = os.pathsep.join(filter(None, [".", os.environ.get("PYTHONPATH")]))
     args: Any = cmd
+    if os.name == "nt" and not boxed and (found := shutil.which(cmd[0])) and found.lower().endswith((".cmd", ".bat")):      # npm is npm.cmd, which only its full name starts
+        if any(c in arg for arg in cmd[1:] for c in '&|<>^%!"\r\n'):
+            return "Error: this target has a character that cmd.exe reads as a command. Use bash for it."
+        args = [found, *cmd[1:]]
     env = dict(os.environ) | extra
     if boxed:
         try:

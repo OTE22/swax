@@ -132,6 +132,7 @@ def test_offline_friend_gets_messages_later_and_a_full_inbox_is_reported(me, wal
     cli_app.route("/chat @walid")
     for i in range(12):
         cli_app.route(f"m{i}")
+    assert until(lambda: "Your message was: m11" in screen.getvalue())      # the network thread writes it a moment after it is sent
     out = screen.getvalue()
     assert out.count("is offline. Your messages wait") == 1
     assert out.count("Not sent: too many messages") == 2 and "Your message was: m11" in out

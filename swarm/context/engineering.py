@@ -1007,7 +1007,9 @@ class ContextEngineering(AbstractCapability[Any]):
             say = "Not finished yet: an older test was changed. swax looks whether you asked for that."
         if not text and (change := await asyncio.to_thread(self.review.wanted, workspace.current().root)):
             self._emit("went_on", {"text": "swax reads its change again with fresh eyes before it answers."})
-            if text := await self.review.look(change):
+            text = await self.review.look(change)
+            self._emit("second_look", {"text": self.review.report or "(it said nothing)"})
+            if text:
                 self.proof.reviewed()
                 say = "The second look found something. swax checks it."
         if not text and self.can_use and (text := await asyncio.to_thread(self.own_files.question, workspace.current().root, "\n".join(self.review.wishes))):
@@ -1596,7 +1598,9 @@ def cut_index(messages, meter: Meter, *, keep_steps: int, keep_tokens: int, forc
         candidates = [k for k in points if k >= start] or [points[-1]]
     else:
         candidates = points
-    cut = next((k for k in candidates if meter.tokens(messages[k:], with_fixed=False) <= keep_tokens),
-               candidates[-1])
-    gain = meter.tokens(messages[:cut], with_fixed=False)
+    rest = [0] * (len(messages) + 1)            # characters from message k to the end, counted once: a chat can have thousands of steps
+    for k in range(len(messages) - 1, -1, -1):
+        rest[k] = rest[k + 1] + chars(messages[k:k + 1])
+    cut = next((k for k in candidates if int(rest[k] / meter.chars_per_token) <= keep_tokens), candidates[-1])
+    gain = int((rest[0] - rest[cut]) / meter.chars_per_token)
     return cut if gain >= min_gain else None

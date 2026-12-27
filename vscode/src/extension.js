@@ -373,7 +373,7 @@ class Swax {
       if (['usage_update', 'current_mode_update', 'tool_call_update'].includes((p.update || {}).sessionUpdate)) this.refresh();
     } else if (method === '_swax/event') {
       if (p.kind === 'output') s.add({ k: 'out', id: p.toolCallId, d: p.line.replace(/\r?\n$/, '') + '\n' });
-      else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why === 'no connection' ? 'No model can be reached. Is the internet on?' : p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
+      else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why === 'no connection' ? 'No model can be reached. Is the internet on?' : p.why === 'overloaded' ? 'The provider says that this model is overloaded.' : p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }

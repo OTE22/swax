@@ -141,12 +141,13 @@ def run_doctor(runner=None, *, root: Path | None = None) -> list[dict[str, str]]
     # 2. Provider API keys (never prints values)
     key_names = ("API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
                  "GROQ_API_KEY", "MISTRAL_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY", "CEREBRAS_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY")
-    found_keys = [k for k in key_names if os.environ.get(k)]
+    from swarm import auth
+    found_keys = [k for k in key_names if os.environ.get(k)] + [f"{p.name} (saved)" for p in auth.PROVIDERS if auth.key_source(p.id) == "saved"]
     checks.append({
         "check": "Model API keys",
         "status": "ok" if found_keys else "warn",
-        "detail": f"Configured: {', '.join(found_keys)}" if found_keys else "No provider API keys found in env",
-        "fix": "" if found_keys else "Set API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY in .env (or use ollama: / test)",
+        "detail": f"Configured: {', '.join(found_keys)}" if found_keys else "No key in the environment or saved",
+        "fix": "" if found_keys else "/setup saves one (or set it in .env, or use ollama: / test)",
     })
 
     # 3. Git repository

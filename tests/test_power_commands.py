@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 
 from pydantic_ai.models.function import FunctionModel
@@ -52,6 +53,17 @@ def test_doctor_returns_structured_health_checks(tmp_path, monkeypatch):
     names = {c["check"] for c in checks}
     assert {"Python runtime", "Model API keys", "Git workspace", "Search engine (rg)", "Global swax home"} <= names
     assert all(c["status"] in ("ok", "warn", "fail", "info") for c in checks)
+
+
+def test_the_doctor_knows_a_saved_key(tmp_path, monkeypatch):
+    from swarm import auth
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    for name in [n for n in os.environ if n.endswith("API_KEY")]:
+        monkeypatch.delenv(name)
+    said = lambda: next(c for c in pc.run_doctor(runner=None, root=tmp_path) if c["check"] == "Model API keys")
+    assert said()["status"] == "warn" and "/setup" in said()["fix"]
+    monkeypatch.setattr(auth, "key_source", lambda provider: "saved" if provider == "openrouter" else "")
+    assert said()["status"] == "ok" and "OpenRouter" in said()["detail"] and "saved" in said()["detail"]
 
 
 def test_diff_and_review_prompt_on_git_changes(tmp_path):

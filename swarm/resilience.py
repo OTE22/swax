@@ -3,6 +3,7 @@
     too many requests a minute   wait until the provider's own reset time, then send the same request again
     no answer, or no connection  send the same request again, once or twice
     a free model is down         carry on with another free model for this turn, and say so
+    another model is overloaded  or its server has a fault: wait a little longer each time, then send the same request again
     no free model can be reached the network is off: try the chosen one again a few times, then stop and say so
     anything else                raise it, as before
 
@@ -36,6 +37,7 @@ MAX_WAIT = 75.0                 # longer than a one-minute limit needs; a daily 
 MAX_TOTAL_WAIT = 240.0          # per request
 PATIENCE = 30.0                 # an overloaded free model gets this long, then another free one goes on
 BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
+DOWN_WAITS = (5.0, 15.0, 30.0, 60.0)    # "overloaded", "bad gateway": most often over within a minute or two
 SILENCE = 180.0                 # a free model that says nothing for this long won't; a paid one gets the client's 10 minutes
 RESEND_WAIT = 2.0
 OFFLINE_WAITS = (10.0, 20.0, 40.0, 60.0, 60.0, 60.0)     # no model can be reached: a dropped Wi-Fi is often back by then
@@ -147,6 +149,7 @@ class PatientModel(WrapperModel):
         self._resent = 0
         self._unreached: set[str] = set()       # models that could not be reached
         self._offline = 0                       # waits because none could
+        self._down = 0                          # waits because the model was overloaded
 
     def _free_models(self) -> list:
         from swarm.providers import make_model
@@ -211,10 +214,21 @@ class PatientModel(WrapperModel):
                 waits.clear()
                 return True
             return False
-        if is_down(exc) and is_free(self.wrapped.model_name):
+        if not is_down(exc):
+            return False
+        if is_free(self.wrapped.model_name):
             _down_until[self.wrapped.model_name] = time.time() + (DOWN_FOR if exc.status_code == 404 else 60)
-            return self._switch("is not available right now")
-        return False
+            if self._switch("is not available right now"):
+                return True
+        if exc.status_code == 404 or self._down >= len(DOWN_WAITS):     # what isn't there won't be there in a minute either
+            return False
+        wait = max(DOWN_WAITS[self._down], seconds_until_reset(exc) or 0.0)
+        if wait > MAX_WAIT:
+            return False
+        self._down += 1
+        self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "overloaded"})
+        await asyncio.sleep(wait)
+        return True
 
     async def _not_reached(self) -> bool:
         """This free model can't be reached. Each of the others gets one chance. When all are out of reach it is the network,

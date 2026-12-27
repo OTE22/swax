@@ -15,6 +15,10 @@ KINDS = (".db", ".sqlite", ".sqlite3", ".db3")
 STARTS = frozenset({"bash", "powershell", "bash_background", "run_tests", "open_page"})
 LOOKS = STARTS | {"bash_status", "bash_kill"}
 MOST_BYTES, MOST_FILES, MOST_ROWS, DEEP = 20_000_000, 8, 20_000, 3
+FEWER = "rows fewer than before"
+LOST = (" Rows of theirs are gone. That is only right when they asked for exactly these rows to go. A rule for the future (\"never twice\", \"must be unique\", \"tidy\") does not ask for it, and \"keep everything\" forbids it. "
+        "Otherwise: put the rows back from the copy, and take the deleting out of the code too, or the next start does it again on their real database. Let the rule hold for new entries "
+        "(a check in the same transaction, a trigger, an index only over new rows, a mark on the old ones), and show the user the old entries that break it: they decide what becomes of them.")
 _NOT_IN = {"node_modules", "venv", "env", "site-packages", "__pycache__", "dist", "build", "target"}
 
 
@@ -70,7 +74,8 @@ def _difference(before: Path, now: Path) -> str:
             say.append(f"{name}: a new table")
         elif old[name][1] != new[name][1]:
             come, gone = len(new[name][1] - old[name][1]), len(old[name][1] - new[name][1])
-            say.append(f"{name}: " + ", ".join(filter(None, [f"{come} new or changed" if come else "", f"{gone} gone or changed" if gone else ""])))
+            fewer = old[name][0] - new[name][0]
+            say.append(f"{name}: " + ", ".join(filter(None, [f"{come} new or changed" if come else "", f"{gone} gone or changed" if gone else "", f"{fewer} {FEWER}" if fewer > 0 else ""])))
     return "; ".join(say[:12])
 
 
@@ -124,7 +129,7 @@ class OwnData:
             return ""
         return "\n[swax: " + " ".join(self._line(root, *n) for n in news) + (
             " It was there before you began, so it may hold the user's real data. If they did not ask for this change: stop your server, take out exactly what you put in, "
-            "and go on with a copy of the database (look how the app finds its database: often an environment variable).]")
+            "and go on with a copy of the database (look how the app finds its database: often an environment variable)." + (LOST if self._lost(n[2] for n in news) else "") + "]")
 
     def question(self, root: Path) -> str:
         """Before the end, once a turn."""
@@ -132,8 +137,12 @@ class OwnData:
         if not left or self._asked:
             return ""
         self._asked = True
-        return (" ".join(self._line(root, *x) for x in left) + " If the user asked for that, give your answer again and name it. If it comes from your trying: stop your server and take out exactly "
+        return (" ".join(self._line(root, *x) for x in left) + (LOST if self._lost(x[2] for x in left) else "") + " If the user asked for that, give your answer again and name it. If it comes from your trying: stop your server and take out exactly "
                 "what you put in, log entries and logins too (when nothing else uses the database, you may put the copy back). Then give your answer again, and say in one sentence what happened to their data.")
+
+    @staticmethod
+    def _lost(what) -> bool:
+        return any(FEWER in w or "is gone" in w for w in what)
 
     @staticmethod
     def _line(root: Path, path: Path, copy: Path, what: str) -> str:

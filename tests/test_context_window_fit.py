@@ -220,10 +220,14 @@ def test_a_chat_with_a_million_tokens_is_measured_fast(tmp_path, monkeypatch):
 
     from swarm.context.engineering import cut_index, trim
     h = small_harness(tmp_path, monkeypatch)
-    messages = [m for i in range(700) for m in (ModelResponse(parts=[ToolCallPart("read_file", {"file_path": f"f{i}"}, f"c{i}")]),
-                                                ModelRequest(parts=[ToolReturnPart("read_file", "x" * 5_000, f"c{i}")]))]
-    began = time.process_time()
-    assert h.ce.tokens(messages) > 900_000
-    assert trim(messages, 3)[1] > 600
-    assert cut_index(messages, h.ce.meter, keep_steps=3, keep_tokens=h.ce.keep_tokens, force=False)
-    assert time.process_time() - began < 5
+
+    def seconds(steps, tokens):
+        messages = [m for i in range(steps) for m in (ModelResponse(parts=[ToolCallPart("read_file", {"file_path": f"f{i}"}, f"c{i}")]),
+                                                      ModelRequest(parts=[ToolReturnPart("read_file", "x" * 5_000 + str(tokens), f"c{i}")]))]
+        began = time.process_time()
+        assert h.ce.tokens(messages) > tokens
+        assert trim(messages, 3)[1] > steps - 100
+        assert cut_index(messages, h.ce.meter, keep_steps=3, keep_tokens=h.ce.keep_tokens, force=False)
+        return time.process_time() - began
+    half, whole = seconds(350, 450_000), seconds(700, 900_000)
+    assert whole < 0.5 or whole < 3.2 * half, "twice as long a chat may take twice as long, on a slow computer too"

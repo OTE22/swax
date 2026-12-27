@@ -115,7 +115,8 @@ async def run_oneshot(
     def _on_event(kind: str, data: dict) -> None:
         events.append((kind, data))
         if kind == "model_wait":
-            what = {"": "too many requests this minute", "no connection": "no model can be reached, is the internet on?"}.get(
+            what = {"": "too many requests this minute", "no connection": "no model can be reached, is the internet on?",
+                    "overloaded": "the model is overloaded"}.get(
                 str(data.get("why") or ""), "no answer from the model")
             print(f"swax: {what}, going on in {max(1, round(data['seconds']))}s", file=sys.stderr)
         elif kind == "model_switched":

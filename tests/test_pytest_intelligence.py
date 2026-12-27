@@ -8,7 +8,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
+
+import pytest
 
 from swarm import workspace
 from swarm.context import scratch
@@ -108,3 +111,14 @@ def test_run_tests_end_to_end_fail_then_fix_then_pass(tmp_path, monkeypatch):
         (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
         out_pass = tr.run_tests(failed_only=True)
         assert "[run_tests · PASS]" in out_pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="npm is npm.cmd only on Windows")
+def test_npm_is_started_on_windows_and_no_target_becomes_a_command(tmp_path, monkeypatch):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "npm.cmd").write_text("@echo npm ran with %*\n")
+    (tmp_path / "package.json").write_text('{"scripts": {"test": "node --test"}}')
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    with workspace.use(workspace.Workspace(root=tmp_path)):
+        assert "npm ran with test -- a.test.js" in tr.run_tests("a.test.js")
+        assert "Use bash" in tr.run_tests("a.js&echo gone>x.txt") and not (tmp_path / "x.txt").exists()

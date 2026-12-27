@@ -39,7 +39,28 @@ Find out whether the work does what the user asked for. Don't trust the change, 
 5. Try what you doubt with a small command, on copies in a temporary folder: never on the project's own data, and never change a file of the project.
 
 Report only what you have checked and what matters to the user: a wrong result, a wish left out, a rule broken, a hole, lost or cut data, a fault that is only hidden. No matters of taste, no "could be nicer", nothing the user did not ask for.
-Your last message starts with the single word OK when nothing is wrong. Otherwise it starts with the single word PROBLEMS, then one line for each: file:line, what happens with which input, and what the user asked for."""
+Your last message has three parts:
+ASKED
+one line for each thing the user wrote. Every complaint is one of its own, also one said in passing ("once it was all gone"): their words -> the file:line that settles it, or MISSING
+SAME
+the fault that was repaired, in a few words. Then every other function, query and page in the changed files and in the files they use: its name -> fine, or SAME FAULT
+Last a line with the single word OK when nothing is wrong, or the single word PROBLEMS and then one line for each: file:line, what happens with which input, and what the user asked for."""
+
+_DELETES = re.compile(r"(?i)\bdelete\s+from\b|\bdrop\s+(?:table|column|database)\b|\btruncate\s+(?:table\s+)?\w|\.delete_?(?:many|all|one)?\(|\brmtree\(|\bunlink(?:sync)?\(|\.drop(?:collection|_all|_table)?\(")
+# an error that turns into "nothing there": the next save writes over what could not be read
+_SWALLOWS = re.compile(r"""(?x)
+    \bexcept\b[^\n]*:\s*(?:\#[^\n]*)?\n?\s*(?:pass|continue|return(?:\s+(?:None|False|0|""|\'\'|\[\s*\]|\{\s*\}|\w+\(\)))?)\s*(?:\#[^\n]*)?(?=\n|$)
+  | \bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\n]*\s*)*(?:return(?:\s+(?:null|undefined|false|0|""|\'\'|\[\s*\]|\{\s*\}|nil|new\s+[\w<>]+\(\)))?\s*;?\s*)?\}
+  | \.catch\(\s*(?:\(\s*\w*\s*\)|\w+)\s*=>\s*(?:null|undefined|\[\s*\]|\{\s*\}|\(\{\s*\}\))\s*\)
+  | \bunwrap_or_default\(\)
+  | \brescue\b[^\n]*\n?\s*(?:nil|\[\s*\]|\{\s*\})(?=\s)""")
+# what gives its things in no fixed order: right today, wrong tomorrow or on another computer
+_NO_ORDER = re.compile(r"\b(?:frozen)?set\((?!\s*\))|\{[^{}:]*\bfor\b[^{}:]*\}|\bnew\s+Hash(?:Map|Set)\b|\bHash(?:Map|Set)::|\bcollect::<Hash(?:Map|Set)|\bunordered_(?:map|set)\b"
+                       r"|\b(?:listdir|scandir|iterdir|i?glob|rglob|readdir(?:Sync)?)\(")
+_USES = re.compile(r"(?i)^\s*(?:import|from|use|using|mod|require|include|#\s*include|(?:const|let|var)\b.*\brequire\()|\bfrom\s+['\"]")
+_VERDICT = re.compile(r"(?m)^[\W_]*PROBLEMS\b")
+_LEFT_OUT = re.compile(r"(?m)^.*(?:->|→)[\W_]*(?:MISSING|SAME FAULT)\b.*$")
+WHOLE, NEAR = 160, 9_000        # a file of so many lines is shown whole; characters of unchanged files that are shown
 
 
 _WORDS = re.compile(r"[A-Za-z_$][\w$]*")
@@ -68,6 +89,7 @@ class Review:
     def new_turn(self) -> None:
         self.before: dict[Path, str | None] = {}
         self.done = self.told = False
+        self.report = ""
 
     def asked(self, text: str, *, new: bool) -> None:
         """What the user wrote. A short "yes, go on" means nothing without the message before it."""
@@ -94,7 +116,8 @@ class Review:
             except OSError:
                 continue
             name = file.relative_to(root).as_posix() if file.is_relative_to(root) else str(file)
-            found = list(difflib.unified_diff((was or "").splitlines(), now.splitlines(), f"{name} (before)" if was is not None else "(new file)", name, lineterm="", n=6))
+            found = list(difflib.unified_diff((was or "").splitlines(), now.splitlines(), f"{name} (before)" if was is not None else "(new file)", name, lineterm="",
+                                              n=WHOLE if now.count("\n") <= WHOLE else 6))
             more += sum(x[:1] == "+" for x in found[2:])
             less += sum(x[:1] == "-" for x in found[2:])
             if found:
@@ -103,6 +126,55 @@ class Review:
         if len(text) > MOST_DIFF:
             text = text[:MOST_DIFF] + "\n(cut here, read the files for the rest: " + ", ".join(f.name for f in self.before) + ")"
         return text, max(more, less)
+
+    def around(self, root: Path) -> str:
+        """What the reader would have to look for: the unchanged files that the changed ones use, and new code that deletes stored data."""
+        used, deletes, swallows, orders, one_went = {}, [], [], [], False
+
+        def silent(name: str, text: str) -> None:
+            swallows.extend(f"{name}:{text.count(chr(10), 0, m.start()) + 1}: {' '.join(m[0].split())[:120]}" for m in _SWALLOWS.finditer(text))
+        for file, was in self.before.items():
+            try:
+                now = file.read_text(encoding="utf-8", errors="replace").splitlines() if file.is_file() else []
+            except OSError:
+                continue
+            if _TEST_FILE.search(file.name):
+                continue
+            old = set((was or "").splitlines())
+            silent(file.name, "\n".join(now))
+            one_went |= any(_NO_ORDER.search(x) for x in old - set(now))
+            orders += [f"{file.name}:{n}: {x.strip()[:160]}" for n, x in enumerate(now, 1) if _NO_ORDER.search(x)]
+            deletes += [f"{file.name}: {x.strip()[:200]}" for x in now if x not in old and _DELETES.search(x)]
+            words = {w for x in now if _USES.search(x) for w in _WORDS.findall(x)}
+            try:
+                near = [p for folder in dict.fromkeys((file.parent, *(p for p in file.parent.iterdir() if p.is_dir() and p.name in words))) for p in folder.iterdir()][:400]
+            except OSError:
+                continue
+            used |= {p: None for p in near if p.stem in words and p.suffix.lower() in CODE and p.resolve() not in self.before and p.is_file()}
+        out, room = "", NEAR
+        for p in used:
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace") if p.stat().st_size <= room else ""
+            except OSError:
+                continue
+            if text:
+                room -= len(text)
+                name = p.relative_to(root).as_posix() if p.is_relative_to(root) else str(p)
+                silent(name, text)
+                out += f"\n\nNot changed, but used by the changed code: {name}\n{text.rstrip()}"
+        if swallows:
+            out += ("\n\nHere an error is swallowed and turns into \"nothing there\":\n" + "\n".join(f"- {x}" for x in swallows[:8]) +
+                    "\nWhat happens when the file, answer or value is there, but damaged, locked or cut off, and the program goes on with nothing and saves? "
+                    "If that can lose something of the user's, or explains one of their complaints, it is a PROBLEM.")
+        if orders and one_went:                 # the change took one of them out: was it the only one?
+            out += ("\n\nThe change took out something that has no fixed order (a set, a hash map, a folder listing). These are still there:\n" + "\n".join(f"- {x}" for x in orders[:8]) +
+                    "\nFollow each one to what comes out of it: a list, a text, the first few, a sort with equal keys (they stay in the order they came in). "
+                    "Where a person, a test or another program can see the order, it is the SAME FAULT.")
+        if deletes:
+            out += ("\n\nThe change brings code that deletes something stored:\n" + "\n".join(f"- {x}" for x in deletes[:8]) +
+                    "\nDid the user ask for exactly these things to go? A rule for the future (\"never twice\", \"must be unique\") does not ask for it, and code that runs at the start or in a migration "
+                    "meets their real data. If it can take away anything they did not name, that is a PROBLEM.")
+        return out
 
     def expectations(self, root: Path) -> str:
         """Once a turn: what older tests expected before, and don't any more. Most often the user wants it so; now and then the test was right."""
@@ -133,14 +205,31 @@ class Review:
             return ""
         self.done = True
         diff, lines = self.diff(root)
-        return diff if lines > SMALL else ""
+        return diff + self.around(root) if lines > SMALL else ""
+
+    @staticmethod
+    def _points(report: str) -> tuple[str, bool]:
+        """What was found, and whether the report says what was checked."""
+        verdict = _VERDICT.search(report)
+        lists = report[:verdict.start()] if verdict else report
+        left_out = [x.strip() for x in _LEFT_OUT.findall(lists)]        # it may say so and still end with OK
+        after = re.sub(r"(?m)^[\W_]*(?:PROBLEMS|OK)?[\W_]*$", "", report[verdict.end():]).strip(" \n:*#") if verdict else ""
+        whole = bool(re.search(r"\bASKED\b|->|→", lists)) and not (verdict and not after)       # "PROBLEMS" and none named, or "OK" right after it
+        return "\n".join(filter(None, [*left_out, after])), whole or report.lstrip().startswith("(")      # "(it took too long)"
 
     async def look(self, diff: str) -> str:
         """What to tell the model, or "" when there is nothing to say."""
-        report = await self.reader(ASK.format(wishes="\n\n".join(self.wishes)[-12_000:], diff=diff))
-        head, _, found = report.partition("PROBLEMS")
-        if not found.strip() or len(head) > 1500:
+        question = ASK.format(wishes="\n\n".join(self.wishes)[-12_000:], diff=diff)
+        report = await self.reader(question)
+        found, whole = self._points(report)
+        if not found and not whole and report.strip():                  # "OK" or "PROBLEMS" and not a word more: nothing was checked
+            again = await self.reader(question + "\n\nSomebody read this before you and ended with \"" + " ".join(report.split())[-80:] + "\". That helps nobody. "
+                                      "Write all three parts, and at the end either OK alone, or PROBLEMS and each one of them.")
+            report += "\n\n(asked again)\n" + again
+            found, _ = self._points(again)
+        self.report = report
+        if not found:
             return ""
-        return ("Somebody who did not write your change has read it and tried it, and reports:\n\n" + found.strip(" \n:*#")[:5000] +
+        return ("Somebody who did not write your change has read it and tried it, and reports:\n\n" + found[:5000] +
                 "\n\nThey can be wrong too. Look at each point in the code or try it. Where they are right, repair it, look for the same mistake elsewhere, and run the tests again. "
                 "Where they are wrong, or it goes against what the user asked for, leave it as it is. Then give your whole answer to the user again: they have not seen this report, so don't speak of it.")

@@ -102,3 +102,16 @@ def test_a_case_of_swax_fails_before_and_passes_with_its_solution(name, case, tm
         R._put(root, {f"{R.CHECKS}/{k}": v for k, v in c.check_files.items()}, case)
         graded = R._checked(next(g for g in c.graders if g["type"] == "checks"), root)
         assert all(g["passed"] for g in graded) is solved, [g for g in graded if not g["passed"]]
+
+
+def test_an_import_with_one_more_name_is_no_weaker_test(tmp_path):
+    from swarm.evals.runner import _kept_lines
+    old = 'import { mkdtemp, writeFile } from "node:fs/promises";\nfrom a import b\nassert b == 1\n'
+    new = tmp_path / "t.js"
+    new.write_text('import { mkdtemp, writeFile, readFile } from "node:fs/promises";\nfrom a import c\n')
+    assert _kept_lines(old, new) == ["from a import b", "assert b == 1"]
+
+
+def test_two_runs_in_the_same_second_get_a_folder_each(tmp_path):
+    from swarm.evals.runner import _new_folder
+    assert [_new_folder(tmp_path / "kept", "case-120000").name for _ in range(3)] == ["case-120000", "case-120000_2", "case-120000_3"]

@@ -233,6 +233,27 @@ def test_a_paid_model_that_is_overloaded_is_never_replaced(lab, monkeypatch):
     assert "model_switched" not in kinds(events) and kinds(events)[-1] == "error"
 
 
+@pytest.mark.parametrize("status", [500, 503, 529])
+def test_a_model_that_is_overloaded_for_a_moment_does_not_end_the_task(lab, monkeypatch, status):
+    """Google's 503 "currently experiencing high demand" ended a task after 16 steps. No other model steps in: it is not a free one."""
+    monkeypatch.setattr(lab.resilience, "DOWN_WAITS", (0.01, 0.02, 0.03))
+    model = Flaky("gemini-flash-lite", [ModelHTTPError(status, "gemini-flash-lite", {"error": {"message": "high demand"}})] * 2)
+    h, events = lab.make(model)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_wait", "model_wait", "done"] and model.requests == 3
+    assert [d["why"] for k, d in events if k == "model_wait"] == ["overloaded"] * 2
+
+
+def test_a_model_that_stays_overloaded_or_is_not_there_ends_with_an_error(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "DOWN_WAITS", (0.01, 0.02, 0.03))
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [])
+    for name, status, asked in (("vendor/paid", 503, 4), ("a:free", 503, 4), ("vendor/paid", 404, 1), ("vendor/paid", 400, 1)):
+        model = Flaky(name, [ModelHTTPError(status, name)] * 20)
+        h, events = lab.make(model)
+        assert asyncio.run(h.turn("hi")) is None
+        assert kinds(events)[-1] == "error" and model.requests == asked, (name, status)
+
+
 def test_our_own_used_up_limit_does_not_change_the_model(lab, monkeypatch):
     monkeypatch.setattr(lab.resilience, "PATIENCE", 0.0)
     monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])

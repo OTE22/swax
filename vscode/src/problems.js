@@ -3,6 +3,7 @@
 // swax asks after each edit, so that a wrong indentation or a name that does not exist is seen at once.
 const vscode = require('vscode');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 
 // TypeScript and others only look at files that have a tab, so the file gets one in the background for a moment.
@@ -69,13 +70,26 @@ class Problems {
 
   /** `text` of `file` as the formatter of VS Code writes it, all of it or only the `lines` ([from, to], the first is 0). null: there is none for it. */
   async tidy(file, text, lines, options, folder) {
-    const inside = path.relative(folder, file);
+    const inside = path.relative(folder, file), apart = {};
     if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
+    try { return await this._tidy(file, text, lines, options, apart); } finally { if (apart.folder) await fs.rm(apart.folder, { recursive: true, force: true }).catch(() => {}); }
+  }
+
+  /** `text` as a document, when it is not what is in the file. On the disk for a moment: VS Code keeps a document without a file as unsaved work, and shows it after the next start. */
+  async _apart(file, text, language, apart) {
+    apart.folder = await fs.mkdtemp(path.join(os.tmpdir(), 'swax-layout-'));
+    const copy = path.join(apart.folder, path.basename(file));
+    await fs.writeFile(copy, text, { mode: 0o600 });
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(copy));
+    return doc.languageId === language ? doc : vscode.languages.setTextDocumentLanguage(doc, language);
+  }
+
+  async _tidy(file, text, lines, options, apart) {
     let doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
     if (SILENT.has(doc.languageId)) return null;
     const until = Date.now() + (doc.isDirty ? 0 : this.reload);
     while (plain(doc.getText()) !== text && Date.now() < until && plain(await fs.readFile(file, 'utf8')) === text) await sleep(50);
-    if (plain(doc.getText()) !== text) doc = await vscode.workspace.openTextDocument({ language: doc.languageId, content: text });         // the file as it was, or a person is typing in it
+    if (plain(doc.getText()) !== text) doc = await this._apart(file, text, doc.languageId, apart);         // the file as it was, or a person is typing in it
     const how = { tabSize: Number(options.tabSize) || 4, insertSpaces: options.insertSpaces !== false }, run = vscode.commands.executeCommand;
     const once = async () => {
       if (!lines) return (await run('vscode.executeFormatDocumentProvider', doc.uri, how)) || [];

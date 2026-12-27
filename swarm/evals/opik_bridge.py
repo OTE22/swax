@@ -558,10 +558,10 @@ class OpikTracer:
                 "error_info": {"exception_type": "AnswerCut", "message": "The answer reached the most the model writes at once.", "traceback": ""} if cut else None,
             })
             self._last = ", ".join(c["tool"] for c in d["calls"])
-        elif k in ("model_wait", "model_switched", "went_on", "compacted", "docker_started") and self._active_trace_id:
+        elif k in ("model_wait", "model_switched", "went_on", "second_look", "compacted", "docker_started") and self._active_trace_id:
             self._enqueue("span", {                     # what held the turn up, or changed its way
                 "trace_id": self._active_trace_id, "name": f"swax:{k}", "span_type": "general",
-                "output_data": {a: scrub_keys(str(b)[:1000]) for a, b in d.items()}, "start_time": _now_iso(), "end_time": _now_iso(time.time() + float(d.get("seconds") or 0)),
+                "output_data": {a: scrub_keys(str(b)[:MOST]) for a, b in d.items()}, "start_time": _now_iso(), "end_time": _now_iso(time.time() + float(d.get("seconds") or 0)),
             })
         elif k in ("tool_failed", "perm_denied", "guardrail_blocked", "hook_blocked") and self._active_trace_id:
             if k == "guardrail_blocked":

@@ -2932,6 +2932,8 @@ def main(argv=None):
     global runner
     _utf8_output()
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    from swarm.tools import processes
+    processes.end_with_swax()
     if args.run_setup:
         from swarm import auth as _auth
         picked = _setup()

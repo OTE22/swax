@@ -166,7 +166,7 @@ class Client:
 
     def __init__(self, server: Server, root: Path) -> None:
         from swarm.security.sandbox import scrub_env
-        from swarm.tools.local import _make_win_job
+        from swarm.tools.processes import make_job
         self.server, self.root = server, root
         self.used = time.monotonic()
         self.lock, self.using, self.news = threading.Lock(), threading.RLock(), threading.Condition()
@@ -178,7 +178,7 @@ class Client:
         env = scrub_env() | {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly"}
         self.proc = subprocess.Popen([str(find(server.command[0])), *server.command[1:]], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, **({"creationflags": 0x08000000} if os.name == "nt" else {"start_new_session": True}))
-        self._job = _make_win_job(self.proc)
+        self._job = make_job(self.proc)
         threading.Thread(target=self._read, name=f"lsp-{server.name}", daemon=True).start()
 
     def begin(self, limit: float) -> None:

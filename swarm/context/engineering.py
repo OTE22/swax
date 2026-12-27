@@ -1005,6 +1005,11 @@ class ContextEngineering(AbstractCapability[Any]):
             say = "Not finished yet: a test still fails, or a point of the plan is open."
         if not text and self.can_use and (text := self.review.expectations(workspace.current().root)):
             say = "Not finished yet: an older test was changed. swax looks whether you asked for that."
+        if not text and self.can_use and {"bash", "powershell"} & self.can_use and (text := await asyncio.to_thread(
+                self.own_data.old_rows, workspace.current().root, Path(scratch.session_dir()), *self.review.files())):
+            say = "Not finished yet: the tables of a database were changed. swax tries that on a copy with the old data."
+        if not text and self.can_use and (text := await asyncio.to_thread(self.own_data.only_here, workspace.current().root, self.review.made())):
+            say = "Not finished yet: a rule is only in the database file, the program does not make it. swax puts that right."
         if not text and (change := await asyncio.to_thread(self.review.wanted, workspace.current().root)):
             self._emit("went_on", {"text": "swax reads its change again with fresh eyes before it answers."})
             text = await self.review.look(change)
@@ -1149,6 +1154,15 @@ class ContextEngineering(AbstractCapability[Any]):
                     self.inbox.wrapped[enqueue_id] = wrapped
                 if kind == "steer":
                     self.inbox.skip_tools = True
+
+    def keep_queued(self) -> None:
+        """The run goes on in a new one: what the user sent meanwhile, and what comes in between, goes along."""
+        with self.inbox.lock:
+            waiting = [(kind, text, self.inbox.wrapped.get(key, text), "when_idle" if kind == "followup" else "asap") for key, (kind, text) in self.inbox.queued.items()]
+            self.inbox.early[:0] = waiting
+            self.inbox.run = None
+            self.inbox.queued.clear()
+            self.inbox.wrapped.clear()
 
     def detach(self) -> list[tuple[str, str]]:
         """Call when the run ends. Returns follow-ups that were never delivered, to start the next run with."""

@@ -18,7 +18,7 @@ from typing import Any
 
 from swarm import workspace
 from swarm.security.sandbox import SandboxUnavailable, scrub_env
-from swarm.tools import local as _local
+from swarm.tools import local as _local, processes
 
 _PYTEST_HEADER_RE = re.compile(r"^_{3,}\s+(.+?)\s+_{3,}$")
 _PYTEST_LOC_RE = re.compile(r"^([^\s:]+\.py):(\d+):(?:\s+in\s+(\S+))?")
@@ -251,13 +251,12 @@ def run_tests(
 
     ws.killed = False
     try:
-        proc = subprocess.Popen(args, cwd=str(ws.root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        proc, job = processes.start(args, cwd=str(ws.root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError as exc:
         return f"Error: test runner not found ({exc}). Command was: {cmd_str}"
     except Exception as exc:
         return f"Error running tests ({type(exc).__name__}: {exc})"
-    job = _local._make_win_job(proc)
     ws.proc = proc                              # so /stop can end it
     try:
         out, err = proc.communicate(timeout=max(5, int(timeout)))
@@ -268,7 +267,7 @@ def run_tests(
     finally:
         ws.proc = None
         if job:
-            _local._close_win_job(job)
+            processes.release(proc, job)
 
     combined = ((out or "") + ("\n" + err if err else "")).strip()
     if ws.killed:

@@ -57,6 +57,9 @@ _SWALLOWS = re.compile(r"""(?x)
 # what gives its things in no fixed order: right today, wrong tomorrow or on another computer
 _NO_ORDER = re.compile(r"\b(?:frozen)?set\((?!\s*\))|\{[^{}:]*\bfor\b[^{}:]*\}|\bnew\s+Hash(?:Map|Set)\b|\bHash(?:Map|Set)::|\bcollect::<Hash(?:Map|Set)|\bunordered_(?:map|set)\b"
                        r"|\b(?:listdir|scandir|iterdir|i?glob|rglob|readdir(?:Sync)?)\(")
+# a table that is only made when it is missing: a rule or column added here never reaches a database that has the table
+_ONLY_NEW = re.compile(r"(?i)\bcreate\s+table\s+if\s+not\s+exists\b|\bcreate_all\(|\bensurecreated(?:async)?\(|\.createtableifnotexists\(|\bsync\(\s*\)")
+_MOVES = re.compile(r"(?i)\balter\s+table\b|\bcreate\s+unique\s+index\b|\brename\s+to\b|\bpragma\s+user_version\b|\bop\.\w+\(|\baddcolumn\(|\badd_column\b")
 _USES = re.compile(r"(?i)^\s*(?:import|from|use|using|mod|require|include|#\s*include|(?:const|let|var)\b.*\brequire\()|\bfrom\s+['\"]")
 _VERDICT = re.compile(r"(?m)^[\W_]*PROBLEMS\b")
 _LEFT_OUT = re.compile(r"(?m)^.*(?:->|→)[\W_]*(?:MISSING|SAME FAULT)\b.*$")
@@ -100,12 +103,29 @@ class Review:
         if self.reader is None or tool not in EDITS:
             return
         file = Path(root, str(args.get(EDITS[tool], ""))).resolve()
-        if file in self.before or file.suffix.lower() not in CODE or ".agent" in file.parts or len(self.before) >= 60:
+        if file in self.before or file.suffix.lower() not in CODE | {".sql", ".prisma"} or ".agent" in file.parts or len(self.before) >= 60:
             return
         try:
             self.before[file] = None if not file.is_file() else file.read_text(encoding="utf-8", errors="replace") if file.stat().st_size < BIG else "(too big to show)\n"
         except OSError:
             pass
+
+    def made(self) -> list[Path]:
+        """The files that were not there before."""
+        return [file for file, was in self.before.items() if was is None and file.is_file()]
+
+    def files(self) -> tuple[str, str]:
+        """The text of the changed files, before and now, without tests."""
+        old, now = [], []
+        for file, was in self.before.items():
+            if _TEST_FILE.search(file.name) or {"tests", "test"} & set(file.parts[-3:-1]):
+                continue
+            try:
+                now.append(file.read_text(encoding="utf-8", errors="replace") if file.is_file() else "")
+                old.append(was or "")
+            except OSError:
+                continue
+        return "\n".join(old), "\n".join(now)
 
     def diff(self, root: Path) -> tuple[str, int]:
         """The change, and how many lines were written or taken out, whichever is more."""
@@ -130,6 +150,7 @@ class Review:
     def around(self, root: Path) -> str:
         """What the reader would have to look for: the unchanged files that the changed ones use, and new code that deletes stored data."""
         used, deletes, swallows, orders, one_went = {}, [], [], [], False
+        tables, moves = [], False
 
         def silent(name: str, text: str) -> None:
             swallows.extend(f"{name}:{text.count(chr(10), 0, m.start()) + 1}: {' '.join(m[0].split())[:120]}" for m in _SWALLOWS.finditer(text))
@@ -142,6 +163,8 @@ class Review:
                 continue
             old = set((was or "").splitlines())
             silent(file.name, "\n".join(now))
+            tables += [f"{file.name}:{n}: {x.strip()[:200]}" for n, x in enumerate(now, 1) if was is not None and x not in old and _ONLY_NEW.search(x)]
+            moves |= any(_MOVES.search(x) for x in now if x not in old)
             one_went |= any(_NO_ORDER.search(x) for x in old - set(now))
             orders += [f"{file.name}:{n}: {x.strip()[:160]}" for n, x in enumerate(now, 1) if _NO_ORDER.search(x)]
             deletes += [f"{file.name}: {x.strip()[:200]}" for x in now if x not in old and _DELETES.search(x)]
@@ -170,6 +193,11 @@ class Review:
             out += ("\n\nThe change took out something that has no fixed order (a set, a hash map, a folder listing). These are still there:\n" + "\n".join(f"- {x}" for x in orders[:8]) +
                     "\nFollow each one to what comes out of it: a list, a text, the first few, a sort with equal keys (they stay in the order they came in). "
                     "Where a person, a test or another program can see the order, it is the SAME FAULT.")
+        if tables and not moves:
+            out += ("\n\nThe change is in a table that is only made when it is missing:\n" + "\n".join(f"- {x}" for x in tables[:8]) +
+                    "\nA database that is already in use has this table, so it keeps the old one: the new rule or column never gets there. Try it: copy the project's own database (or make one with the code "
+                    "from before the change), start the changed program on the copy, and do what the user complained about. If the old fault is still there, that is a PROBLEM: "
+                    "existing tables need a step of their own, which keeps every row.")
         if deletes:
             out += ("\n\nThe change brings code that deletes something stored:\n" + "\n".join(f"- {x}" for x in deletes[:8]) +
                     "\nDid the user ask for exactly these things to go? A rule for the future (\"never twice\", \"must be unique\") does not ask for it, and code that runs at the start or in a migration "

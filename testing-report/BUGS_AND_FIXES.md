@@ -191,6 +191,21 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-173 | P1 | a provider that said "overloaded" (503) for a moment ended the whole task: swax waited only for "too many requests" (429) | the same request is sent again after 5, 15, 30 and 60 seconds, and the wait is shown; a model that does not exist is still an error at once |
 | B-174 | P2 | the second look called a function fine that had the same fault: a list whose order came from a set | when a change takes out something without a fixed order, the places that are left are shown to the second look; an answer that ends with "PROBLEMS" and "OK" at once is asked again |
 | B-175 | P2 | finding the place to shorten a long chat counted the rest of the chat again for every message: 17 seconds of standstill at 1,400 steps | counted once, from the end; twice as long a chat takes twice as long |
+| B-176 | P1 | Linux and Mac: ending a background task ended only its shell. swax said "Killed", the server lived on and kept its port | everything swax starts has a process group of its own, on Linux a mark too; all of it is ended, politely first (`swarm/tools/processes.py`) |
+| B-177 | P1 | a server started with `&` in a command went on for ever, unknown to swax, also after the chat was closed | it becomes a background task with a name: it can be seen and ended, and ends with the chat |
+| B-178 | P1 | an answer that broke off in the middle (dropped line, 503) ended the whole task | the same is asked again, three times at most, from the last finished step; refusals are not repeated |
+| B-179 | P2 | an old program held the port, and its answers were taken for those of the server just started | the port is named with its owner when the server starts, and at each answer that comes from there |
+| B-180 | P2 | a new rule was written into `CREATE TABLE IF NOT EXISTS`, which never reaches a database in use | the second look is told so and asked to try it on a copy |
+| B-181 | P2 | `swax -p` left its background servers running; swax ended from outside left everything running | both end what they started; on Windows also when swax is killed |
+| B-182 | P2 | Windows: Git's bash.exe started the real shell before swax could put it into its job | programs start paused, are put into the job, and then run |
+| B-183 | P3 | Windows: `server &` was given to cmd.exe, which waited three minutes for it | it goes to Git Bash |
+| B-184 | P3 | a model that kept calling a tool wrongly ended with a text for programmers | said in plain words, with what to do |
+| B-185 | P2 | Linux and Mac: a command that started just after Ctrl+C was not ended, and swax waited until it was done | what starts after Ctrl+C ends at once |
+| B-186 | P1 | a new database rule was called done although the program no longer started on the old data: only tests with an empty database had run | swax compares the rule with a copy of the old rows, says what breaks it, and has the program tried on a copy, again after each repair (three times at most) |
+| B-187 | P1 | Windows: of a command with several lines only the first one ran, the rest was dropped without a word; `python -c "` with a script below it gave nothing, a comment in the first line an error | every line runs, in Git Bash or as one line for cmd.exe; what cannot be run says so |
+| B-188 | P1 | a model could end every Python or Node program of the user to stop its own test server (`taskkill /IM python.exe`, `killall`, `Stop-Process -Name`) | refused once with the reason and with what to end instead; no pop-up; the same command again is done |
+| B-189 | P1 | a rule was put into the database file by hand and called done: a new database did not have it | swax names a trigger, index or table that no code of the program makes, and has it put into the code and tried on a new and an old database |
+| B-190 | P2 | the check of the task "booked twice" said pass although refused requests broke off and a new database had no rule | each request needs an answer, and the same rush runs on a new database |
 
 ## Known and not fixed
 

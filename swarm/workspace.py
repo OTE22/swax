@@ -41,6 +41,7 @@ class Workspace:
         self.proc: Any = None              # the foreground shell command running now
         self.bg_tasks: dict[str, Any] = {} # task_id -> BackgroundTask owned by this session
         self.bg_counter = 0
+        self.warned: set[str] = set()      # commands that were refused once, with the reason
         self.killed = False
         self.counter = 0                   # numbered files in the scratch folder
         self._scratch: Path | None = None

@@ -300,7 +300,7 @@ def http_request(url: str, method: str = "GET", headers: dict[str, str] | None =
         body: Optional request body string (JSON auto-detected for Content-Type).
         timeout: Timeout in seconds (default 15).
     """
-    return git_http.http_request(url, method, headers, body, timeout)
+    return _local.who_answers(url, git_http.http_request(url, method, headers, body, timeout))
 
 
 def _as_list(steps: Any) -> Any:
@@ -330,7 +330,7 @@ def open_page(url: str, steps: Annotated[list[str] | None, BeforeValidator(_as_l
             Things are named by the text or label that a person sees, or by a selector such as #save.
         width: Width of the window. 390 shows it as on a phone.
     """
-    return _browser.open_page(url, steps, width)
+    return _local.who_answers(url, _browser.open_page(url, steps, width))
 
 
 def web_search(query: str, max_results: int = 5) -> str:

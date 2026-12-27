@@ -8,7 +8,7 @@
     anything else                raise it, as before
 
 A paid model is never swapped for another one, and nothing free is ever swapped for something paid.
-Only a request that has not started answering is sent again, so no text is shown twice and no tool runs twice.
+    the answer breaks off        ask the same again: nothing of it has run yet, as tools start when the answer is complete
 """
 
 from __future__ import annotations
@@ -23,13 +23,16 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
     ModelContextWindowExceededError,
     ModelHTTPError,
     ModelQuotaExceededError,
+    ModelRequestRejectedError,
     ModelTimeoutError,
+    UnexpectedModelBehavior,
 )
 from pydantic_ai.models.wrapper import WrapperModel
 
@@ -40,6 +43,7 @@ BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until whe
 DOWN_WAITS = (5.0, 15.0, 30.0, 60.0)    # "overloaded", "bad gateway": most often over within a minute or two
 SILENCE = 180.0                 # a free model that says nothing for this long won't; a paid one gets the client's 10 minutes
 RESEND_WAIT = 2.0
+MOST_BREAKS = 3                 # answers in a row that broke off: then it is no accident
 OFFLINE_WAITS = (10.0, 20.0, 40.0, 60.0, 60.0, 60.0)     # no model can be reached: a dropped Wi-Fi is often back by then
 FREE_MODELS = ("super-vl", "ultra", "free")
 DOWN_FOR = 600.0                # don't ask a model that was gone again for this long
@@ -107,6 +111,9 @@ def without_keys(exc: BaseException) -> BaseException:
 
 def explain(exc: BaseException) -> str:
     """One plain sentence on what to do about a model error, or "" when we know nothing better."""
+    if isinstance(exc, UnexpectedModelBehavior) and "etries" in type(exc).__name__ + str(exc):
+        return ("The model got the same thing wrong several times in a row (a tool that does not exist, broken arguments, or an empty answer). The work so far is kept: "
+                "say \"continue\", or choose another model with /model. Small free models do this now and then.")
     if not isinstance(exc, ModelAPIError):
         return ""
     code = getattr(exc, "status_code", None)
@@ -133,6 +140,7 @@ class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
     room = 0                                    # tokens for an answer, if one was cut off: more than usual
+    broke_off = 0                               # answers in a row that ended in the middle
 
     def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
                  own_settings: dict[str, Any] | None = None, too_big: Callable[[str], None] | None = None):
@@ -150,6 +158,7 @@ class PatientModel(WrapperModel):
         self._unreached: set[str] = set()       # models that could not be reached
         self._offline = 0                       # waits because none could
         self._down = 0                          # waits because the model was overloaded
+        self._in_the_middle: BaseException | None = None        # what broke off the answer that was coming
 
     def _free_models(self) -> list:
         from swarm.providers import make_model
@@ -230,6 +239,25 @@ class PatientModel(WrapperModel):
         await asyncio.sleep(wait)
         return True
 
+    async def ask_again(self, exc: BaseException) -> bool:
+        """The answer stopped in the middle, by no wish of anybody: a dropped line, a server that restarts. The person is told, and it is asked for again."""
+        chain, e = [], exc
+        while e is not None and len(chain) < 6:
+            chain.append(e)
+            e = e.__cause__ or e.__context__
+        if self._in_the_middle is None or self._in_the_middle not in chain or self.broke_off >= MOST_BREAKS:
+            return False
+        lost = isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError)) or isinstance(exc, ModelAPIError) and not isinstance(
+            exc, (ModelRequestRejectedError, ModelQuotaExceededError))
+        if not lost or isinstance(exc, ModelHTTPError) and exc.status_code < 500 and exc.status_code not in (408, 429):
+            return False
+        self.broke_off += 1
+        self._in_the_middle = None
+        wait = max(RESEND_WAIT * self.broke_off, min(seconds_until_reset(exc) or 0.0, MAX_WAIT))
+        self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "broke off"})
+        await asyncio.sleep(wait)
+        return True
+
     async def _not_reached(self) -> bool:
         """This free model can't be reached. Each of the others gets one chance. When all are out of reach it is the network,
         not the models: go back to the chosen one, wait longer each time, and give up in the end."""
@@ -293,9 +321,11 @@ class PatientModel(WrapperModel):
                 if not await self._recover(exc, waits):
                     raise
                 continue
-            try:                                # from here on text may have been shown: no second try
+            try:                                # from here on text may have been shown: see `ask_again`
                 yield stream
-            except BaseException:
+                self.broke_off = 0
+            except BaseException as exc:
+                self._in_the_middle = exc
                 if not await opened.__aexit__(*sys.exc_info()):
                     raise
             else:

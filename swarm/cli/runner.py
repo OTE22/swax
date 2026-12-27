@@ -738,7 +738,7 @@ class Runner:
             detail = d.get("exc") or d.get("reason") or ""
             ui.show_agent_line(name, "✗", f"{e.kind} {detail}".strip())
         elif e.kind == "model_wait":
-            what = "the model is overloaded" if d.get("why") == "overloaded" else "no answer from the model" if d.get("why") else "too many requests"
+            what = "the model is overloaded" if d.get("why") == "overloaded" else "the answer broke off, asking again" if d.get("why") == "broke off" else "no answer from the model" if d.get("why") else "too many requests"
             ui.show_agent_line(name, "◌", f"{what}, going on in {max(1, round(d['seconds']))}s", dim=True)
         elif e.kind == "model_switched":
             ui.show_agent_line(name, "◌", f"{d['from']} is not answering, using {d['to']}", dim=True)
@@ -905,6 +905,8 @@ class Runner:
             what = "No model can be reached. Is the internet on? Waiting for"
         elif d.get("why") == "overloaded":
             what = "The provider says it is overloaded:"
+        elif d.get("why") == "broke off":
+            what = "The answer broke off in the middle, it is asked for again:"
         ui.info(f"{what} {ui.short_model(d['model'])}. Going on by itself in "
                 f"{max(1, round(d['seconds']))}s (/stop to cancel).")
         ui.set_status("Waiting for the model…")

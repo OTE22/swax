@@ -88,6 +88,7 @@ async def run_oneshot(
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, session_id, guardrail_blocks}`."""
     from swarm.harness import base_prompt
     from swarm.sessions import SessionStore
+    from swarm.tools import processes
 
     _paths.ensure_home_dirs()
     resolved_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
@@ -116,7 +117,7 @@ async def run_oneshot(
         events.append((kind, data))
         if kind == "model_wait":
             what = {"": "too many requests this minute", "no connection": "no model can be reached, is the internet on?",
-                    "overloaded": "the model is overloaded"}.get(
+                    "overloaded": "the model is overloaded", "broke off": "the answer broke off in the middle, asking again"}.get(
                 str(data.get("why") or ""), "no answer from the model")
             print(f"swax: {what}, going on in {max(1, round(data['seconds']))}s", file=sys.stderr)
         elif kind == "model_switched":
@@ -164,9 +165,11 @@ async def run_oneshot(
     try:
         if bus is not None:
             bus.publish("oneshot", "turn_start", {"prompt": prompt})
-        async with h:
-            output = (await h.turn(prompt)) or ""
+        with processes.ctrl_c():
+            async with h:
+                output = (await h.turn(prompt)) or ""
     finally:
+        await asyncio.to_thread(h.toolbox.kill_all_background, ws)          # nobody is left who could end them
         if tracer is not None:
             if lost := await asyncio.to_thread(tracer.stop):
                 print(f"swax: Opik didn't get {lost} record(s) of this run.", file=sys.stderr)

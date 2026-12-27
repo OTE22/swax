@@ -33,8 +33,9 @@ from typing import Any
 from pydantic_ai import Agent
 from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded
 from pydantic_ai.messages import (
-    ModelResponse,
     ModelMessage,
+    ModelRequest,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -336,38 +337,51 @@ class Harness:
                                  too_big=self._too_big)
             self.ce.more_room = None if fixed else lambda: self._more_room(model, thinks.get("max_tokens") or max_out)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
-            async with self.agent.iter(prompt_payload, message_history=self.history, model=MaskedModel(model, self.mask),
-                                       model_settings={"max_tokens": max_out, **cache},
-                                       usage_limits=limits) as run:
-                run_ref = self.run_now = run
-                self.ce.attach(run)
-                async for node in run:
-                    if Agent.is_model_request_node(node):
-                        self.why_paused = self.pace.pause(step, run.usage)
-                        if self.why_paused:
-                            limits.request_limit = 0        # the library stops there, with every result in the history
-                        step += 1
-                        self.last_steps = step
-                        self._emit("thinking", {"step": step})
-                        began = time.time()
-                        # Stream live token deltas as they arrive (for responsive CLI & ACP clients)
-                        async with node.stream(run.ctx) as req_stream:
-                            async for ev in req_stream:
-                                if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart) and ev.part.content:
-                                    self._emit("text_delta", {"step": step, "delta": ev.part.content})
-                                elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
-                                    self._emit("text_delta", {"step": step, "delta": ev.delta.content_delta})
-                                elif isinstance(ev, PartStartEvent) and isinstance(ev.part, ThinkingPart) and ev.part.content:
-                                    self._emit("thinking_delta", {"step": step, "delta": ev.part.content})
-                                elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
-                                    self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
-                    elif Agent.is_call_tools_node(node):
-                        self._emit("cache", prompt_cache.report(model, cache, node.model_response.usage, began))
-                        self._emit("model_answer", _answer(node.model_response, model.model_name, began))
-                        txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
-                        if txt:
-                            self.last_partial_text = txt
-                        self._emit_response(node.model_response, step)
+            ask, history, spent = prompt_payload, self.history, {}
+            while True:
+                async with self.agent.iter(ask, message_history=history, model=MaskedModel(model, self.mask),
+                                           model_settings={"max_tokens": max_out, **cache},
+                                           usage_limits=limits, **spent) as run:
+                    run_ref = self.run_now = run
+                    self.ce.attach(run)
+                    try:
+                        async for node in run:
+                            if Agent.is_model_request_node(node):
+                                self.why_paused = self.pace.pause(step, run.usage)
+                                if self.why_paused:
+                                    limits.request_limit = 0        # the library stops there, with every result in the history
+                                step += 1
+                                self.last_steps = step
+                                self._emit("thinking", {"step": step})
+                                began = time.time()
+                                # Stream live token deltas as they arrive (for responsive CLI & ACP clients)
+                                async with node.stream(run.ctx) as req_stream:
+                                    async for ev in req_stream:
+                                        if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart) and ev.part.content:
+                                            self._emit("text_delta", {"step": step, "delta": ev.part.content})
+                                        elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta) and ev.delta.content_delta:
+                                            self._emit("text_delta", {"step": step, "delta": ev.delta.content_delta})
+                                        elif isinstance(ev, PartStartEvent) and isinstance(ev.part, ThinkingPart) and ev.part.content:
+                                            self._emit("thinking_delta", {"step": step, "delta": ev.part.content})
+                                        elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
+                                            self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
+                            elif Agent.is_call_tools_node(node):
+                                self._emit("cache", prompt_cache.report(model, cache, node.model_response.usage, began))
+                                self._emit("model_answer", _answer(node.model_response, model.model_name, began))
+                                txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
+                                if txt:
+                                    self.last_partial_text = txt
+                                self._emit_response(node.model_response, step)
+                        break
+                    except Exception as exc:        # an answer that broke off: nothing of it has run, so the same can be asked again
+                        history = list(run.all_messages())
+                        if history and isinstance(history[-1], ModelResponse) and history[-1].state == "interrupted":
+                            history.pop()               # the half that came
+                        if not history or not isinstance(history[-1], ModelRequest) or not await model.ask_again(exc):
+                            raise
+                        step -= 1
+                        ask, spent = None, {"usage": run.usage}
+                        self.ce.keep_queued()
             self.history = run.result.all_messages()
             output = run.result.output
             self.last_usage = run.result.usage

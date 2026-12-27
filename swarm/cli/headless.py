@@ -428,10 +428,11 @@ def main(model: Any, root: str | None = None, events: set[str] | None = None, sw
         print(f"swax --headless: --root is not a folder: {root}", file=sys.stderr)
         return 2
     try:
-        return asyncio.run(Headless(
+        from swarm.tools import processes
+        return asyncio.run(processes.with_ctrl_c(Headless(
             sys.stdin, sys.stdout, events,
             sandbox_mode=sandbox_mode, permission_mode=permission_mode,
-        ).run(model, root, swarm))
+        ).run(model, root, swarm)))
     except KeyboardInterrupt:
         return 130
     except Exception as exc:                        # e.g. a missing API key: say so on stderr

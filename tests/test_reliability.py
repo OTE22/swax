@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
@@ -254,6 +255,77 @@ def test_a_model_that_stays_overloaded_or_is_not_there_ends_with_an_error(lab, m
         assert kinds(events)[-1] == "error" and model.requests == asked, (name, status)
 
 
+class Breaks(FunctionModel):
+    """Every answer is a list of pieces; an exception among them breaks it off there."""
+
+    def __init__(self, *answers):
+        self.asked = []
+
+        async def stream(messages, info):
+            self.asked.append(messages)
+            for x in answers[min(len(self.asked), len(answers)) - 1]:
+                if isinstance(x, Exception):
+                    raise x
+                yield {0: DeltaToolCall(name=x[0], json_args=x[1], tool_call_id=f"c{len(self.asked)}")} if isinstance(x, tuple) else x
+        super().__init__(stream_function=stream, model_name="vendor/paid")
+
+
+READ = ("read_file", '{"file_path": "a.txt"}')
+
+
+@pytest.mark.parametrize("broken", [
+    ["half an ans", ModelAPIError("vendor/paid", "Connection error: peer closed connection")], ["half", httpx.RemoteProtocolError("peer closed connection")],
+    ["half", ModelHTTPError(503, "vendor/paid", "high demand")], [("read_file", '{"file_pa'), ModelAPIError("vendor/paid", "gone")],
+])
+def test_an_answer_that_breaks_off_is_asked_for_again_and_the_work_goes_on(lab, monkeypatch, broken):
+    """A dropped line in the middle of an answer ended the task, however much was done."""
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.01)
+    (lab.root / "a.txt").write_text("one")
+    model = Breaks([READ], broken, ["whole answer"])
+    h, events = lab.make(model)
+    assert asyncio.run(h.turn("hi")) == "whole answer"
+    assert kinds(events) == ["model_wait", "done"] and dict(events)["model_wait"]["why"] == "broke off"
+    assert len(model.asked) == 3 and sum(k == "tool_result" for k, _ in events) == 1        # what was done is not done again
+    assert "half" not in str(model.asked[2]) and "half" not in str(h.history)               # the half is not taken for an answer
+    done = dict(events)["done"]
+    assert done["steps"] == 2 and done["usage"].requests == 3                               # all of them are counted: they may cost money
+    assert asyncio.run(h.turn("go on")) == "whole answer"
+
+
+@pytest.mark.parametrize("error, asked", [(ModelAPIError("vendor/paid", "gone"), 4), (ModelHTTPError(400, "vendor/paid", "refused"), 1), (ModelHTTPError(402, "vendor/paid", "no credit"), 1),
+                                          (ValueError("our own mistake"), 1)])
+def test_only_accidents_are_repeated_and_not_for_ever(lab, monkeypatch, error, asked):
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.01)
+    model = Breaks(["half", error])
+    h, events = lab.make(model)
+    assert asyncio.run(h.turn("hi")) is None and kinds(events)[-1] == "error" and len(model.asked) == asked
+
+
+def test_stop_and_steering_work_in_the_pause_after_a_break(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 1.0)
+
+    async def run(act):
+        model = Breaks(["half", ModelAPIError("vendor/paid", "gone")], ["whole answer"])
+        h, events = lab.make(model)
+        turn = asyncio.create_task(h.turn("hi"))
+        while "model_wait" not in kinds(events):
+            await asyncio.sleep(0.01)
+        act(h)
+        await asyncio.wait_for(turn, 10)
+        return model, kinds(events)
+    model, seen = asyncio.run(run(lambda h: h.stop()))
+    assert seen[-1] == "stopped" and len(model.asked) == 1
+    model, seen = asyncio.run(run(lambda h: h.ce.btw("use tabs")))
+    assert seen[-1] == "done" and "use tabs" in str(model.asked[-1])
+
+
+def test_a_model_that_can_not_use_its_tools_is_explained_in_plain_words(lab):
+    h, events = lab.make(Breaks([("no_such_tool", "{}")]))
+    assert asyncio.run(h.turn("hi")) is None
+    told = lab.resilience.explain(dict(events)["error"]["exc"])
+    assert "several times in a row" in told and "/model" in told
+
+
 def test_our_own_used_up_limit_does_not_change_the_model(lab, monkeypatch):
     monkeypatch.setattr(lab.resilience, "PATIENCE", 0.0)
     monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [Flaky("up:free")])
@@ -356,7 +428,7 @@ def test_stopping_a_command_stops_its_container(monkeypatch, tmp_path):
     args = box.prepare("sleep 99", tmp_path).args
     started = []
     monkeypatch.setattr(local.subprocess, "Popen", lambda a, **k: started.append(a))
-    monkeypatch.setattr(local, "_kill_processes", lambda proc, job: None)
+    monkeypatch.setattr(local.processes, "end", lambda proc, job: None)
     local._kill_tree(SimpleNamespace(args=args, stdin=None))
     assert started == [["docker", "rm", "-f", args[args.index("--name") + 1]]]
     local._kill_tree(SimpleNamespace(args="echo hi", stdin=None))
@@ -374,6 +446,9 @@ def test_each_command_goes_to_the_shell_it_was_written_for(tmp_path):
            "powershell -Command \"$x=3; $x\"", "cd src && copy a b", "python src\\app.py"]
     assert [c for c in unix if not local._wants_git_bash(c)] == []
     assert [c for c in dos if local._wants_git_bash(c)] == []
+    unix = ["python a.py\npython b.py", 'python -c "\nprint(1)\n"', "set -e\nnpm test", "docker run \\\n  -it x", "# a note\nls", 'python -c "\ntype = 1\nset = 2\n"', "# only a note"]
+    dos = ["echo %OS%\ndir /b", "# a note\npython a.py", "python src\\a.py\npython src\\b.py", "docker run ^\n  -it x", "taskkill /F /PID 7", "set A=1"]
+    assert [c for c in unix if not local._wants_git_bash(c)] == [] == [c for c in dos if local._wants_git_bash(c)]
     if local._find_git_bash() is None:
         pytest.skip("Git Bash is not installed")
     with workspace.use(Workspace(root=tmp_path, sandbox=Sandbox(mode="os", workspace_root=tmp_path))):
@@ -383,6 +458,47 @@ def test_each_command_goes_to_the_shell_it_was_written_for(tmp_path):
         while "exited" not in (out := local.bash_status(task)) and time.time() < deadline:
             time.sleep(0.05)
         assert "n1" in out and "n2" in out
+
+
+def test_every_line_of_a_command_runs(tmp_path, monkeypatch):
+    """cmd.exe ran the first line and dropped the rest without a word: scripts did half of their work, `python -c "` with a script below it nothing."""
+    from swarm import workspace
+    from swarm.tools import local
+    (tmp_path / "a.py").write_text("print('A')")
+    script = 'python -c "\nimport sys\nprint(1 + 1)\n"'
+    with workspace.use(Workspace(root=tmp_path)):
+        assert local.bash("echo one\n\n# a note\necho two").split() == ["one", "two"]
+        if os.name == "nt":
+            assert local.bash("echo %OS%\nif 1==2 echo no\npython a.py").split() == ["Windows_NT", "A"]
+            task = local.bash_background("echo %OS%\necho two").split()[3]
+            assert "two" in local.bash_status(task, wait=10) if "wait" in local.bash_status.__code__.co_varnames else time.sleep(2) or "two" in local.bash_status(task)
+            assert "nothing was run" in local.bash("set A=1\necho %A%", shell="cmd")
+            if local._find_git_bash():
+                assert local.bash(script).split() == ["2"] == local.bash(script, shell="cmd").split()
+            monkeypatch.setattr(local, "_find_git_bash", lambda: None)
+            assert "nothing was run" in local.bash(script) and "nothing was run" in local.bash_background(script)
+            assert local.bash("python a.py\npython a.py").split() == ["A", "A"]
+
+
+@pytest.mark.parametrize("command, stopped", [
+    ("taskkill /F /IM python.exe /T", True), ("taskkill //F //IM node.exe", True), ("killall node", True), ("cd x && pkill -f python", True), ("Stop-Process -Name python -Force", True),
+    ("Get-Process python | Stop-Process", True), ("wmic process where name='python.exe' delete", True),
+    ("taskkill /F /PID 123", False), ("kill 123", False), ("Stop-Process -Id 5", False), ("Get-Process -Id 5 | Stop-Process", False), ("grep -rn killall src", False), ("Get-Process | Select-Object Name", False)])
+def test_programs_are_not_ended_by_their_name_without_a_second_thought(tmp_path, monkeypatch, command, stopped):
+    """`taskkill /IM python.exe` to stop a test server ends every Python program of the user."""
+    from swarm import workspace
+    from swarm.tools import local
+    ran = []
+    monkeypatch.setattr(local, "_run_foreground", lambda args, **k: ran.append(args) or "ran")
+    if os.name != "nt":
+        monkeypatch.setattr(local.shutil, "which", lambda name: name)       # as if PowerShell were there
+    with workspace.use(Workspace(root=tmp_path)):
+        for tool in (local.bash, local.powershell) if "-Process" in command else (local.bash,):
+            workspace.current().warned.clear()
+            ran.clear()
+            first = tool(command)
+            assert ("user's own ones" in first and not ran) if stopped else (first == "ran"), first
+            assert tool(command) == "ran", "the user may want exactly this"
 
 
 # ----------------------------------------------------------------------- 3. /stop ---

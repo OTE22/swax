@@ -26,6 +26,7 @@ from typing import Any
 
 from swarm import machine, workspace
 from swarm.security.sandbox import SandboxUnavailable, no_nul_file
+from swarm.tools import processes
 from swarm.tools.search import SKIP_DIRS
 
 BASH_TIMEOUT = 180
@@ -40,48 +41,10 @@ MAX_READ_BYTES = 100_000    # ...or here (~25k tokens): one read must never fill
 MAX_LINE_CHARS = 2000       # minified lines are cut
 
 
-def _make_win_job(proc: subprocess.Popen):
-    """Attach a Win32 Job Object so TerminateJobObject kills cmd.exe + every grandchild process."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        k32 = ctypes.windll.kernel32
-        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        if not k32.AssignProcessToJobObject(job, int(proc._handle)):
-            k32.CloseHandle(job)
-            return None
-        return job
-    except Exception:
-        return None
-
-
-def _close_win_job(job) -> None:
-    if job and os.name == "nt":
-        try:
-            import ctypes
-            ctypes.windll.kernel32.CloseHandle(job)
-        except Exception:
-            pass
-
-
 def _kill_tree(proc: subprocess.Popen, job=None) -> None:
     """Kill a shell and everything it started (cmd.exe /c x.exe needs the whole tree)."""
     try:
-        _kill_processes(proc, job)
+        processes.end(proc, job)
     finally:
         _remove_container(proc)
         if proc.stdin is not None:      # only now: someone blocked writing to it lets go once the process is dead
@@ -109,43 +72,6 @@ def _remove_container(proc: subprocess.Popen) -> None:
         subprocess.Popen(stop, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         pass
-
-
-def _kill_processes(proc: subprocess.Popen, job=None) -> None:
-    if os.name == "nt":
-        if job:
-            try:
-                import ctypes
-                ctypes.windll.kernel32.TerminateJobObject(job, 1)
-                proc.wait(timeout=3)
-                _close_win_job(job)
-                return
-            except Exception:
-                pass
-        try:
-            r = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-            if r.returncode == 0:
-                try:
-                    proc.wait(timeout=2)
-                    return
-                except subprocess.TimeoutExpired:
-                    pass
-        except Exception:
-            pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    else:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
 
 
 def kill_running(ws=None) -> bool:
@@ -201,11 +127,13 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
     ws = workspace.current()
     ws.killed = False
     started = time.time()
-    proc = subprocess.Popen(
+    spreads = _spreads(label, popen_args, shell)
+    taken = processes.listening() if spreads else None
+    proc, job = processes.start(
         popen_args, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ws.root,
         env=env, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
-    job = _make_win_job(proc)
+    proc.swax_spreads = spreads
     ws.proc = proc
     unfinished = [""]
     head_lines: list[str] = []
@@ -252,25 +180,28 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
                         dropped_lines += 1
                         dropped_bytes += len(evicted.encode("utf-8", "replace")) + 1
                     tail_lines.append(line)
-        # If promoted to background, record finish time & release job handle cleanly when process exits
         with state_lock:
             bg = promoted[0]
         if bg is not None:
-            try:
-                proc.wait()
-            except Exception:
-                pass
-            bg.finished_at = time.time()
-            if bg.job:
-                _close_win_job(bg.job)
-                bg.job = None
+            bg.settle()
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
     promoted_task: BackgroundTask | None = None
     timed_out_killed = False
+    left = ""
     try:
         proc.wait(timeout=max(1, int(timeout)))
+        if spreads and not ws.killed and processes.alive(proc, job):        # `server &`: its shell is done, the server is not
+            ws.bg_counter += 1
+            task = BackgroundTask(task_id=f"bg-{ws.bg_counter}-left", name="left", command=label, proc=proc, started=started, job=job, spreads=True, taken=taken)
+            ws.bg_tasks[task.task_id] = task
+            with state_lock:
+                promoted[0] = task              # what it says from now on
+            threading.Thread(target=task.settle, daemon=True).start()
+            job = None
+            left = (f"What you started with `&` goes on running as {task.task_id}: bash_status({task.task_id!r}) shows it and bash_kill({task.task_id!r}) ends it. "
+                    "It ends with this chat. bash_background is the better way to start a server")
     except subprocess.TimeoutExpired:
         active = [t for t in ws.bg_tasks.values() if t.running]
         if len(active) < MAX_BG_TASKS:
@@ -286,6 +217,8 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
                 started=started,
                 job=job,
                 partial=unfinished,
+                spreads=spreads,
+                taken=taken,
             )
             with state_lock:
                 snapshot_lines = list(head_lines) + list(tail_lines)
@@ -304,7 +237,7 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
     finally:
         ws.proc = None
         if job:
-            _close_win_job(job)
+            processes.release(proc, job)
 
     if promoted_task is not None:
         with state_lock:
@@ -332,7 +265,15 @@ def _run_and_wait(popen_args: Any, *, shell: bool, timeout: int, label: str, env
         return (output + "\n[stopped by the user]").strip()
     if proc.returncode != 0:
         output += f"\n[exit code {proc.returncode}]"
-    return output
+    return _add_note(output, left) if left else output
+
+
+def _spreads(command: str, args: Any, shell: bool) -> bool:
+    """Does it leave something running with `&`? Only where a Unix shell reads it: in cmd.exe `&` means "and then", in PowerShell "call"."""
+    if not re.search(r"(?<![&><|\\])&(?![&>\d])", command):
+        return False
+    words = [str(a) for a in args[:3]] if isinstance(args, list) else []
+    return "-NonInteractive" not in words and (os.name != "nt" or "bash" in Path(words[0] if words else "").name.lower())
 
 
 _GIT_BASH_PATHS = (
@@ -347,17 +288,76 @@ _POSIX_HINT_RE = re.compile(
     r"|\$[A-Za-z_({]|`[^`]+`|;\s*(?:do|then)\b|(?:^|[;&|]\s*)(?:\[\s|source\b|[A-Za-z_]\w*=\S*\s*(?:;|\S))"
     r"|;\s+[A-Za-z]"                                     # a; b
     r"|<<-?\s*['\"]?\w"
-    r"|(?:^|[;&|]\s*)\.{1,2}/[\w.-]",                    # ./program: cmd.exe looks for a program named "."
+    r"|(?:^|[;&|]\s*)\.{1,2}/[\w.-]"                    # ./program: cmd.exe looks for a program named "."
+    r"|(?<![&|>^])&\s*(?:$|\n)",                         # server &: cmd.exe would wait for it
 )
 # as the name of a command only: `find . -type f` and `grep copy` are not cmd.exe
 _CMD_ONLY_RE = re.compile(r"%[A-Za-z_][A-Za-z0-9_]*%"
-                          r"|(?:^|[;&|(]\s*)(?:dir|type|copy|xcopy|robocopy|tasklist|powershell|pwsh|cmd|set)(?:\.exe)?(?:\s|$)",
+                          r"|(?:^|[;&|(]\s*)(?:dir|type|copy|xcopy|robocopy|tasklist|taskkill(?!\s+//)|powershell|pwsh|cmd|set(?!\s+[-+][a-z]))(?:\.exe)?(?:\s|$)",
                           re.IGNORECASE)
+_NO_COMMAND = re.compile(r"(?i)\s*(?:#|::|rem\s|$)")        # a comment, an empty line
+_BACKSLASH = re.compile(r"(?<!\\)[\w.]\\[\w.]")            # src\\app.py: Git Bash eats the backslash
+
+
+def _goes_on(command: str) -> bool:
+    """A "quoted text" that goes over the end of a line, as in `python -c "` with a script below it."""
+    quotes = 0
+    for line in command.split("\n")[:-1]:
+        quotes += len(re.findall(r'(?<!\\)"', line))
+        if quotes % 2:
+            return True
+    return False
 
 
 def _wants_git_bash(command: str) -> bool:
     """Is this written for a Unix shell, on Windows, where the default is cmd.exe?"""
-    return os.name == "nt" and bool(_POSIX_HINT_RE.search(command)) and not _CMD_ONLY_RE.search(command)
+    if os.name != "nt":
+        return False
+    command = command.strip()
+    lines = [x for x in command.splitlines() if not _NO_COMMAND.match(x)]
+    if len(lines) > 1:                          # cmd.exe takes the first line and drops the rest without a word
+        if "<<" in command or _goes_on(command) or re.search(r"(?<!\\)\\\n", command):
+            return True
+        if any(_CMD_ONLY_RE.search(x) or x.rstrip().endswith("^") for x in lines):
+            return False
+        return bool(_POSIX_HINT_RE.search(command)) or not _BACKSLASH.search(re.sub(r'"[^"]*"', "", command))
+    if not lines:
+        return True                             # only a comment
+    command = lines[0]
+    return bool(_POSIX_HINT_RE.search(command)) and not _CMD_ONLY_RE.search(command)
+
+
+def _for_cmd(command: str) -> tuple[str, str]:
+    """cmd.exe runs one line only: the lines of a command as one, or ("", why that is not possible)."""
+    command = command.strip()
+    if "\n" not in command:
+        return command, ""
+    lines = [x.strip() for x in re.sub(r"\^[ \t]*\r?\n", "", command).splitlines() if not _NO_COMMAND.match(x)]
+    names = {m[1].lower() for x in lines if (m := re.match(r'(?i)set\s+(?:/a\s+)?"?(\w+)\s*=', x))}
+    if _goes_on(command) or names & {n.lower() for n in re.findall(r"%(\w+)%", command)}:
+        return "", ("Error: nothing was run. cmd.exe runs only one line, and this command can't be put into one. "
+                    "Write it into a file and run that, or use shell=\"bash\" or the powershell tool.")
+    out = ""
+    for x in lines:
+        if re.match(r"(?i)(?:if|for)\b", x) and not x.endswith("("):
+            x = f"({x})"                        # else what follows belongs to the if
+        out += x if not out else f" {x}" if out.endswith("(") or re.match(r"(?i)\)|else\b", x) else f"& {x}"
+    return out, ""
+
+
+_BY_NAME = re.compile(r"(?i)\btaskkill\b[^\n;&|]*\s/{1,2}im\b|(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:killall|pkill)\s+(?!-l\b|--?(?:help|version))|\bstop-process\b[^\n;|]*-(?:process)?name\b"
+                      r"|\b(?:get-process|gps)\s+(?!-id\b)[^\n;|]+\|\s*(?:stop-process|spps|kill)\b|\bwmic\s+process\b[^\n]*\bname\b[^\n]*\b(?:delete|terminate)\b")
+
+
+def _ends_others(command: str, ws) -> str:
+    """Programs ended by their name: that takes the user's own ones too. Said once for each command, then it is done as asked."""
+    if not _BY_NAME.search(command) or command in ws.warned:
+        return ""
+    ws.warned.add(command)
+    mine = ", ".join(f"{t.task_id} (PID {t.proc.pid})" for t in ws.bg_tasks.values() if t.running)
+    return ("Error: nothing was run. This ends every program of that name on the computer, the user's own ones too, and their unsaved work is lost. End only what you started: "
+            + (f"bash_kill for {mine}." if mine else "nothing of yours is running.")
+            + " For a port that is taken, use another one, or end the one process by its PID when you know that it is yours. Only if the user asked for exactly this, send the same command again.")
 
 
 def _find_git_bash() -> str | None:
@@ -425,6 +425,13 @@ def _container_hint(sandbox, output: str) -> str:
 
 def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
+    output = _bash(command, timeout, shell)
+    asked = [int(p) for p in re.findall(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})\b", command or "")]
+    return _add_note(output, note) if asked and (note := not_yours(asked)) else output
+
+
+def _bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
+    """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     ws = workspace.current()
     if not (command or "").strip():
         return "Error: provide a command to run."
@@ -433,10 +440,18 @@ def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     unix = os.name == "nt" and (shell == "bash" or (shell != "cmd" and _wants_git_bash(command)))
     if shell == "bash" and os.name == "nt" and _find_git_bash() is None:
         return "Error: Git Bash is not installed on this PC. Use shell=\"cmd\" or the powershell tool."
+    if refused := _ends_others(command, ws):
+        return refused
+    unix = unix or os.name == "nt" and _goes_on(command) and _find_git_bash() is not None
+    line, no = command, ""
+    if os.name == "nt" and not (ws.sandbox is not None and ws.sandbox.in_container):
+        line, no = _for_cmd(command)
+        if no and not unix:
+            return no
     native = "cmd" if os.name == "nt" else "bash"
     if ws.sandbox is not None:
         try:
-            prep = ws.sandbox.prepare(command, ws.root, kind="bash")
+            prep = ws.sandbox.prepare(line or command, ws.root, kind="bash")
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
         if (
@@ -447,6 +462,8 @@ def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
             res = _run_posix_on_windows(command, timeout=timeout, env=prep.env)
             if res is not None:
                 return _explain(ws.sandbox, "bash", res)
+        if no:
+            return no
         return _explain(ws.sandbox, native, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command,
                                                             env=prep.env))
     if unix:
@@ -456,7 +473,9 @@ def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
         # Fallback inside restricted Windows sandboxes: PowerShell supports pwd/ls/cat/rm/cp/mv natively
         if command.strip() in ("pwd", "ls", "ls ."):
             return powershell(command.strip(), timeout=timeout)
-    return _explain(None, native, _run_foreground(command, shell=True, timeout=timeout, label=command))
+        if no:
+            return no
+    return _explain(None, native, _run_foreground(line, shell=True, timeout=timeout, label=command))
 
 
 def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "") -> str:
@@ -468,6 +487,8 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
     if not exe:
         return "Error: neither pwsh nor powershell is available on PATH."
     ws = workspace.current()
+    if refused := _ends_others(body, ws):
+        return refused
     label = body.splitlines()[0][:80]
     if ws.sandbox is not None:
         try:
@@ -504,10 +525,31 @@ class BackgroundTask:
     lock: threading.Lock = field(default_factory=threading.Lock)
     partial: list[str] = field(default_factory=lambda: [""])      # the unfinished last line, e.g. a prompt
     told: tuple | None = None                 # what the model saw last
+    spreads: bool = False                     # started something with `&`, which goes on after its shell
+    taken: dict[int, set[str]] | None = None  # ports that others listened on before it started
 
     @property
     def running(self) -> bool:
-        return self.proc.poll() is None
+        return self.proc.poll() is None or (self.spreads and self.finished_at is None and processes.alive(self.proc, self.job))
+
+    def take_job(self) -> Any:
+        """Only one of us may close it."""
+        with self.lock:
+            job, self.job = self.job, None
+        return job
+
+    def settle(self) -> None:
+        """Wait for its end, and let go of what belongs to it."""
+        try:
+            self.proc.wait()
+            while self.running:
+                time.sleep(0.5)
+        except Exception:
+            pass
+        job = self.take_job()
+        self.finished_at = self.finished_at or time.time()
+        if job:
+            processes.release(self.proc, job)
 
     @property
     def exit_code(self) -> int | None:
@@ -540,13 +582,20 @@ def bash_background(command: str, name: str = "") -> str:
     active = [t for t in ws.bg_tasks.values() if t.running]
     if len(active) >= MAX_BG_TASKS:
         return f"Error: already running {len(active)} background tasks (max {MAX_BG_TASKS}). Kill one first."
+    if refused := _ends_others(command, ws):
+        return refused
+    line = command
+    if os.name == "nt" and not (ws.sandbox is not None and ws.sandbox.in_container) and not ((_wants_git_bash(command) or _goes_on(command)) and _find_git_bash()):
+        line, no = _for_cmd(command)
+        if no:
+            return no
 
     ws.bg_counter += 1
     slug, note = _safe_slug(name), ""
     task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
     if ws.sandbox is not None:
         try:
-            prep = ws.sandbox.prepare(command, ws.root, kind="bash", ports=(ports := _ports(command)))
+            prep = ws.sandbox.prepare(line, ws.root, kind="bash", ports=(ports := _ports(command)))
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
         popen_args, use_shell, env = prep.args, prep.shell, prep.env
@@ -555,19 +604,23 @@ def bash_background(command: str, name: str = "") -> str:
                     if not ws.sandbox.allow_network else
                     "\nIt runs in a container: the server must listen on 0.0.0.0 there. On this computer it is " + ", ".join(f"http://127.0.0.1:{p}" for p in ports))
     else:
-        popen_args, use_shell, env = command, True, None
-    if use_shell and _wants_git_bash(command) and (git_bash := _find_git_bash()):
+        popen_args, use_shell, env = line, True, None
+    if use_shell and (_wants_git_bash(command) or os.name == "nt" and _goes_on(command)) and (git_bash := _find_git_bash()):
         popen_args, use_shell = [git_bash, "-c", _bash_paths(command)], False
     if re.search(r"\|\s*(?:tail|head)\b[^|;&]*$", command):
         note += "\nWith `| tail` or `| head` its output is only seen after it has ended. bash_status shows the last lines by itself: start a server without it."
     env, _ = _with_pytest_room(env)
-    proc = subprocess.Popen(
+    taken = processes.listening()
+    for port in sorted(set(_ports(command)) & set(taken)):
+        note += f"\nPort {port} is already in use by {processes.name_of(min(taken[port]))}, which is not yours: take another port, or your server can't be reached."
+    spreads = _spreads(command, popen_args, use_shell)
+    proc, job = processes.start(
         popen_args, shell=use_shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.PIPE, cwd=ws.root, env=env, text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
-    job = _make_win_job(proc)
+    proc.swax_spreads = spreads
     task = BackgroundTask(task_id=task_id, name=slug or task_id, command=command,
-                          proc=proc, started=time.time(), job=job)
+                          proc=proc, started=time.time(), job=job, spreads=spreads, taken=taken)
     ws.bg_tasks[task_id] = task
 
     def pump():
@@ -578,14 +631,32 @@ def bash_background(command: str, name: str = "") -> str:
                     task.lines.append(line)
                     task.total_lines += 1
         finally:
-            proc.wait()
-            task.finished_at = time.time()
-            if task.job:
-                _close_win_job(task.job)
-                task.job = None
+            task.settle()
 
     threading.Thread(target=pump, daemon=True, name=f"bg-reader-{task_id}").start()
     return f"Started background task {task_id} (PID {proc.pid}): {command}{note}"
+
+
+def not_yours(ports, ws=None) -> str:
+    """A line for the model when a port it asks belongs to somebody who had it before the model's own server started."""
+    ws = ws or workspace.current()
+    mine = [t for t in ws.bg_tasks.values() if t.running and t.taken is not None]
+    asked = [p for p in ports if mine and all(p in t.taken for t in mine)]
+    if not asked:
+        return ""
+    now = processes.listening()
+    for port in asked:
+        if old := now.get(port, set()) & mine[-1].taken[port]:
+            return (f"Port {port} was already in use before you started {mine[-1].task_id}: {processes.name_of(min(old))} answers here, not your server. "
+                    "Don't judge your work by this answer. Start your server on another free port. Don't end a program you did not start: ask the user")
+    return ""
+
+
+def who_answers(url: str, output: str) -> str:
+    """The answer of a page or an address on this computer, and a warning when it is not the model's own server that gives it."""
+    m = re.match(r"(?i)\s*(https?)?(?:://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d{2,5}))?(?:[/?#]|\s*$)", url or "")
+    note = not_yours([int(m[2] or (443 if (m[1] or "").lower() == "https" else 80))]) if m else ""
+    return f"{output}\n[{note}]" if note else output
 
 
 def _whose_code(command: str) -> str:
@@ -672,9 +743,7 @@ def bash_kill(task_id: str) -> str:
     if not task.running:
         return f"Task {task_id} already exited. This is what it said:\n{bash_status(task_id)}"     # the model may not have seen it
     task.killed = True
-    job = task.job
-    task.job = None
-    _kill_tree(task.proc, job=job)
+    _kill_tree(task.proc, job=task.take_job())
     try:
         task.proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -703,9 +772,7 @@ def kill_all_background(ws=None) -> int:
     for task in list(ws.bg_tasks.values()):
         if task.running:
             task.killed = True
-            job = task.job
-            task.job = None
-            _kill_tree(task.proc, job=job)
+            _kill_tree(task.proc, job=task.take_job())
             killed += 1
     return killed
 

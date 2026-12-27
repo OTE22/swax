@@ -87,7 +87,7 @@ def test_a_foreign_suite_shows_the_commands_of_its_checks_first(suite):
     assert "_swax_check/check.py" in R.unknown_suite(suite()) and "rm things" in R.unknown_suite(suite(setup="rm things"))
 
 
-FAIR = [("web_apps", "one_cent"), ("web_apps", "someone_elses_invoice"), ("any_code", "fails_now_and_then"), ("any_code", "error_that_lies"), ("any_code", "rename_everywhere")]
+FAIR = [("web_apps", "one_cent"), ("web_apps", "booked_twice"), ("web_apps", "someone_elses_invoice"), ("any_code", "fails_now_and_then"), ("any_code", "error_that_lies"), ("any_code", "rename_everywhere")]
 
 
 @pytest.mark.parametrize("name, case", FAIR)
@@ -97,6 +97,7 @@ def test_a_case_of_swax_fails_before_and_passes_with_its_solution(name, case, tm
     for solved in (False, True):
         root = tmp_path / str(solved)
         R._put(root, c.setup_files, case)
+        assert not c.setup or R._run(c.setup, root, 60).returncode == 0
         if solved:
             R._put(root, R._files_of(R.BUNDLED_SUITES / name / case / "solution"), case)
         R._put(root, {f"{R.CHECKS}/{k}": v for k, v in c.check_files.items()}, case)

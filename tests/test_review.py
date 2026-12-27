@@ -377,3 +377,16 @@ def test_other_things_without_a_fixed_order_are_pointed_out(tmp_path, monkeypatc
     assert "no fixed order" in shown and f"{name}:3: {line}" in shown
     for before, after in ((f"{was}\none\n", f"{now}\ntwo\n"), (f"a\nb\n{line}\n", f"c\nd\n{line}\n"), (f"{was}\none\nseen = set()\n", f"{now}\ntwo\nseen = set()\n")):
         assert "no fixed order" not in changed(tmp_path / str(len(before) + len(after)), {name: before}, {name: after})
+
+
+@pytest.mark.parametrize("name, was, now, told", [
+    ("db.py", "CREATE TABLE IF NOT EXISTS b (id INT);", "CREATE TABLE IF NOT EXISTS b (id INT, UNIQUE(room, hour));", True),
+    ("db.py", "Base = 1", "Base.metadata.create_all(engine)", True), ("Db.cs", "x();", "db.Database.EnsureCreated();", True),
+    ("db.py", "CREATE TABLE IF NOT EXISTS b (id INT);", "CREATE TABLE IF NOT EXISTS b (id INT, n INT);\nALTER TABLE b ADD COLUMN n INT;", False),
+    ("db.py", "CREATE TABLE IF NOT EXISTS b (id INT);\nx = 1", "CREATE TABLE IF NOT EXISTS b (id INT);\nx = 2\ny = 3", False),
+])
+def test_a_rule_that_never_reaches_the_database_in_use_is_pointed_out(tmp_path, monkeypatch, name, was, now, told):
+    """UNIQUE was added to CREATE TABLE IF NOT EXISTS. The shop's real database had the table already, and went on taking double bookings."""
+    monkeypatch.setenv("SWAX_REVIEW", "on")
+    assert ("keeps the old one" in changed(tmp_path, {name: was + "\n"}, {name: "import a\n" + now + "\n"})) == told
+    assert "keeps the old one" not in changed(tmp_path / "new", {"other.py": "x = 1\n"}, {"other.py": "x = 2\ny = 3\n"})

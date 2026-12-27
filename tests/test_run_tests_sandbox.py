@@ -40,7 +40,7 @@ def started(monkeypatch):
         def communicate(self, timeout=None):
             return seen.out, ""
     monkeypatch.setattr(test_runner.subprocess, "Popen", Proc)
-    monkeypatch.setattr(local, "_make_win_job", lambda proc: None)
+    monkeypatch.setattr(local.processes, "make_job", lambda proc: None)
     return seen
 
 
@@ -115,11 +115,9 @@ def test_stop_ends_the_tests(tmp_path, monkeypatch):
     assert local.kill_running(ws)
     thread.join(15)
     assert out and "STOPPED" in out[0]
-    if os.name == "nt":
-        assert time.time() - stopped < 6                        # did not wait for the child to finish by itself
+    assert time.time() - stopped < 6                            # did not wait for the child to finish by itself
 
 
-@pytest.mark.skipif(os.name != "nt", reason="the whole tree is ended by a Windows job")
 def test_a_timeout_ends_the_whole_tree(tmp_path, monkeypatch):
     ws = sleeper(tmp_path, monkeypatch)
     began = time.time()

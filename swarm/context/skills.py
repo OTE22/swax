@@ -832,19 +832,17 @@ def suggest(task: str, limit: int = 3) -> list[str]:
 
 
 def _load_skill_raw(name: str, *, arguments: str = "") -> tuple[Path, str, str, str]:
-    from pydantic_ai import ModelRetry
-
     cat = catalog()
     paths = cat.paths
     if name in cat.for_person and name not in cat.called:
-        raise ModelRetry(f"Only the user can start the skill {name}, by typing /{name}.")
+        raise OSError(f"Only the user can start the skill {name}, by typing /{name}.")
     if name not in paths:
-        raise ModelRetry(f"Unknown skill: {name}. Call search_skills with keywords to find the right name.")
+        raise KeyError(f"Unknown skill: {name}")
     skill_file = paths[name]
     try:
         text = skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise ModelRetry(f"Cannot read skill {name} at {skill_file}: {exc}") from exc
+        raise OSError(f"Cannot read skill {name} at {skill_file}: {exc}") from exc
     effective_args = arguments or cat.call_args.get(name, "")
     src = cat.sources.get(name, "")
     return skill_file, text, effective_args, src

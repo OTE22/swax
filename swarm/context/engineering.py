@@ -875,13 +875,22 @@ class ContextEngineering(AbstractCapability[Any]):
             ce = self
 
             async def _guarded_read_skill(name: str) -> str:
-                """Open a skill by exact name and return its full instructions."""
-                return await skills.read_skill_async(
-                    name,
-                    permissions=ce.permissions,
-                    guardrails=ce.guardrails,
-                    hooks=ce.hooks,
-                )
+                """Read a skill's full instructions. Call this before using a skill.
+
+                Args:
+                    name: The skill name, exactly as listed.
+                """
+                try:
+                    return await skills.read_skill_async(
+                        name,
+                        permissions=ce.permissions,
+                        guardrails=ce.guardrails,
+                        hooks=ce.hooks,
+                    )
+                except KeyError:
+                    return f"Error: Unknown skill: {name}. Find one with search_skills."
+                except OSError as exc:
+                    return f"Error: {exc}"
 
             _guarded_read_skill.__name__ = "read_skill"
             tools.extend([search_skills, _guarded_read_skill])

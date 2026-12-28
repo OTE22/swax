@@ -33,7 +33,10 @@ class Client extends EventEmitter {
   constructor(program, args, { cwd, env } = {}) {
     super();
     this.nextId = 1; this.waiting = new Map(); this.buffer = ''; this.complaints = ''; this.closed = false;
-    const script = /\.(cmd|bat)$/i.test(program);       // npm's launcher needs cmd.exe; our own arguments have no spaces
+    const script = /\.(cmd|bat)$/i.test(program);       // npm's launcher needs cmd.exe; reject shell metacharacters
+    if (script && (/[&|<>^%"\r\n\0]/.test(program) || args.some((a) => /[&|<>^%"\r\n\0]/.test(String(a))))) {
+      throw new Error('Refused to launch .cmd/.bat with shell metacharacters in path or arguments.');
+    }
     this.child = spawn(script ? `"${program}"` : program, args,
       { cwd, env: { ...process.env, ...env, PYTHONIOENCODING: 'utf-8' }, stdio: 'pipe', shell: script, windowsHide: true });
     const text = new StringDecoder('utf8');

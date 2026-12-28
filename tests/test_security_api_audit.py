@@ -346,3 +346,29 @@ def test_all_newly_added_commands_registered_described_and_safe(tmp_path: Path, 
     for cmd in (*new_cmds, "/artifacts", "/channel", "/list-agents", "/dashboard"):
         app.handle_command(f"{cmd} --describe")
     assert set(new_cmds).issubset(set(described))
+
+
+def test_telegram_api_base_tls_and_own_data_sqlite_escaping(tmp_path: Path):
+    import sqlite3
+    from swarm.channels import TelegramChannel
+    from swarm.context import own_data
+
+    hub = Hub()
+    tg_http = TelegramChannel(hub.channels, "telegram", token="tok", api_base="http://evil.example")
+    with pytest.raises(ValueError, match="must use https://"):
+        tg_http._api_call_sync("getUpdates", {})
+    tg_file = TelegramChannel(hub.channels, "telegram", token="tok", api_base="file:///etc/passwd")
+    with pytest.raises(ValueError, match="must use https://"):
+        tg_file._api_call_sync("getUpdates", {})
+
+    # Crafted table/column identifier with embedded double quotes cannot inject SQL
+    db = tmp_path / "app.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE users (id INTEGER, email TEXT)")
+    con.commit()
+    con.close()
+    res = own_data._broken(db, {('users"; DROP TABLE users; --', ('email" OR 1=1 --',))})
+    assert res == []
+    con2 = sqlite3.connect(db)
+    assert con2.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").fetchone() is not None
+    con2.close()

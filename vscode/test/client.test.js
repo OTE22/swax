@@ -47,3 +47,7 @@ test('finding swax', () => {
   assert.equal(findSwax('C:\\x\\swax.exe', { ...win, exists: () => false }), '');
   assert.equal(findSwax('', { platform: 'darwin', home: '/U', env: { PATH: '/bin' }, exists: has('/opt/homebrew/bin/swax') }), '/opt/homebrew/bin/swax');
 });
+test('refuses shell metacharacters when spawning .cmd/.bat launchers', () => {
+  assert.throws(() => new Client('C:\\Users\\a&calc\\swax.cmd', ['--acp']), /shell metacharacters/);
+  assert.throws(() => new Client('C:\\npm\\swax.cmd', ['--acp', 'a&calc']), /shell metacharacters/);
+});

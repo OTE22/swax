@@ -21,6 +21,7 @@ import hmac
 import json
 import re
 import secrets
+import time
 from collections import deque
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlsplit
@@ -41,8 +42,12 @@ MAX_HEADER_LINES = 100
 MAX_BODY_BYTES = 1024 * 1024
 MAX_CLIENTS = 100
 REQUEST_SECONDS = 10.0          # for a whole request to arrive
+RATE_WINDOW_SECONDS = 60.0
+DEFAULT_RATE_LIMIT = 300
+AUTH_FAIL_LIMIT = 30
+ALLOWED_PROMPT_KINDS = frozenset({"prompt", "steer", "btw", "followup", "stop"})
 _REASONS = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
-            413: "Content Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error"}
+            413: "Content Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error"}
 _CLOSED = (b"<!doctype html><meta charset=utf-8><title>SWAX</title><p>Open the whole link that swax shows, with its key. "
            b"It is new at every start: <code>/web status</code> shows it again.")
 
@@ -213,6 +218,8 @@ class WebCockpit:
         sandbox: Any = None,
         permissions: Any = None,
         main: str = "main",
+        rate_limit: int = DEFAULT_RATE_LIMIT,
+        auth_fail_limit: int = AUTH_FAIL_LIMIT,
     ):
         self.main = main                        # the session this page calls "main"
         self.hub = hub
@@ -220,8 +227,12 @@ class WebCockpit:
         self.port = port
         self.sandbox = sandbox
         self.permissions = permissions
+        self.rate_limit = max(1, int(rate_limit))
+        self.auth_fail_limit = max(1, int(auth_fail_limit))
         self._server: asyncio.Server | None = None
         self._recent: deque[dict[str, Any]] = deque(maxlen=150)
+        self._req_times: deque[float] = deque()
+        self._auth_fail_times: deque[float] = deque()
         self._sse_queues: set[asyncio.Queue[str]] = set()
         self._key = secrets.token_urlsafe(24)
         self._clients = 0
@@ -401,6 +412,17 @@ class WebCockpit:
         if name not in ("127.0.0.1", "localhost", "::1", self.host.lower()):    # a foreign name that points here
             raise _Refused(403, "this address is not one of swax")
 
+    def _rate_check(self, bucket: deque[float], limit: int) -> tuple[bool, int, int]:
+        now = time.monotonic()
+        cutoff = now - RATE_WINDOW_SECONDS
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            retry = max(1, int(RATE_WINDOW_SECONDS - (now - bucket[0])) + 1)
+            return False, 0, retry
+        bucket.append(now)
+        return True, max(0, limit - len(bucket)), 0
+
     def _check(self, method: str, headers: dict[str, str]) -> None:
         """Raises for everybody but the person this page is for."""
         origin = headers.get("origin")
@@ -408,6 +430,9 @@ class WebCockpit:
             raise _Refused(403, "another web page may not use swax")
         cookies = dict(c.strip().partition("=")[::2] for c in headers.get("cookie", "").split(";"))
         if not self._is_key(headers.get("x-swax-key") or cookies.get(self._cookie, "")):
+            ok_auth, _, retry = self._rate_check(self._auth_fail_times, self.auth_fail_limit)
+            if not ok_auth:
+                raise _Refused(429, f"too many failed authentication attempts; retry in {retry}s")
             raise _Refused(401, "the key is missing or old")
         if method == "POST" and headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             raise _Refused(415, "send JSON")
@@ -421,6 +446,14 @@ class WebCockpit:
                 method, target, headers, body_bytes = await within(self._read_request(reader), REQUEST_SECONDS)
             except (ValueError, asyncio.IncompleteReadError) as exc:
                 raise _Refused(400, "the request is broken") from exc
+            ok_rl, rem_rl, retry_rl = self._rate_check(self._req_times, self.rate_limit)
+            if not ok_rl:
+                await self._send_http(
+                    writer, 429, "application/json",
+                    json.dumps({"ok": False, "error": "rate limit exceeded"}).encode(),
+                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                )
+                return
             self._check_host(headers)
             path, _, query = target.partition("?")
             qs = parse_qs(query)
@@ -570,8 +603,13 @@ class WebCockpit:
                     res = await self._handle_post(path, payload)
                 except LookupError as exc:
                     res = {"ok": False, "error": str(exc.args[0]) if exc.args else "not found"}
+                except ValueError as exc:
+                    raise _Refused(400, str(exc) or "invalid input") from exc
                 raw = json.dumps(_plain(res), ensure_ascii=False).encode("utf-8")
-                await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
+                await self._send_http(
+                    writer, 200, "application/json; charset=utf-8", raw,
+                    extra=f"X-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: {rem_rl}\r\n",
+                )
                 return
             await self._send_http(writer, 404, "application/json", b'{"error":"not found"}')
         except (asyncio.TimeoutError, ConnectionError):         # too slow, or gone
@@ -592,38 +630,55 @@ class WebCockpit:
 
     async def _handle_post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         if path == "/api/prompt":
-            to = str(body.get("to") or "main")
-            kind = str(body.get("kind") or "prompt")
+            to = str(body.get("to") or "main").strip()
+            kind = str(body.get("kind") or "prompt").strip().lower()
+            if kind not in ALLOWED_PROMPT_KINDS:
+                raise _Refused(400, f"unsupported prompt kind {kind!r}")
             text = str(body.get("text") or "")
+            if kind != "stop" and not text.strip():
+                raise _Refused(400, "text is required")
             self.hub.send(self.main if to == "main" else to, kind, text, sender="web")
             return {"ok": True}
         if path == "/api/perm":
+            req_id = str(body.get("req_id") or "").strip()
+            if not req_id:
+                raise _Refused(400, "req_id is required")
             if self.permissions is None or self.permissions.prompter is None:
                 return {"ok": False, "error": "no permission prompter"}
             handler = getattr(self.permissions.prompter, "fallback", self.permissions.prompter)
             if not hasattr(handler, "decide"):
                 return {"ok": False, "error": "answer this in the editor"}
-            ok = handler.decide(str(body["req_id"]), str(body.get("action", "deny")),
+            ok = handler.decide(req_id, str(body.get("action", "deny")),
                                 rule=str(body.get("rule", "")))
             return {"ok": ok}
         if path == "/api/net_decide":
+            req_id = str(body.get("req_id") or "").strip()
+            if not req_id:
+                raise _Refused(400, "req_id is required")
             net = self.hub.network
             if net is None:
                 return {"ok": False, "error": "not connected to Swax Network"}
             handler = getattr(net.confirm, "fallback", net.confirm)
-            ok = handler.decide(str(body["req_id"]), body) if hasattr(handler, "decide") else False
+            ok = handler.decide(req_id, body) if hasattr(handler, "decide") else False
             return {"ok": ok}
         if path == "/api/board":
             action = str(body.get("action") or "add_task")
             if action == "add_task":
-                t = self.hub.board.add_task(str(body["title"]), str(body.get("description", "")), created_by="web")
+                title = str(body.get("title") or "").strip()
+                if not title:
+                    raise _Refused(400, "title is required")
+                t = self.hub.board.add_task(title, str(body.get("description", "")), created_by="web")
                 return {"ok": True, "task": t.to_dict()}
             if action == "post_finding":
-                f = self.hub.board.post_finding(str(body.get("topic", "general")), str(body["content"]), author="web")
+                content = str(body.get("content") or "").strip()
+                if not content:
+                    raise _Refused(400, "content is required")
+                f = self.hub.board.post_finding(str(body.get("topic", "general")), content, author="web")
                 return {"ok": True, "finding": f.to_dict()}
             if action == "clear":
                 self.hub.board.clear()
                 return {"ok": True}
+            raise _Refused(400, f"unknown board action {action!r}")
         if path == "/api/artifacts":
             rec = self.hub.artifacts.publish(
                 title=str(body.get("title") or "Untitled Artifact"),
@@ -635,7 +690,15 @@ class WebCockpit:
             )
             return {"ok": True, "artifact": rec.to_dict()}
         if m_rb := re.fullmatch(r"/api/artifacts/([a-z0-9_-]+)/rollback", path):
-            ver = int(body["version"])
+            raw_ver = body.get("version")
+            if raw_ver is None or isinstance(raw_ver, bool):
+                raise _Refused(400, "version integer is required")
+            try:
+                ver = int(raw_ver)
+            except (TypeError, ValueError) as exc:
+                raise _Refused(400, "version must be a positive integer") from exc
+            if ver < 1:
+                raise _Refused(400, "version must be >= 1")
             rec = self.hub.artifacts.rollback(m_rb.group(1), ver, author="web")
             return {"ok": True, "artifact": rec.to_dict()}
-        return {"ok": False, "error": f"unknown endpoint {path}"}
+        raise _Refused(404, "unknown endpoint")

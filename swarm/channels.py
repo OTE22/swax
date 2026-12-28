@@ -36,6 +36,7 @@ import secrets
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,9 @@ DEFAULT_WEBHOOK_PORT = 8792
 PAIRING_TTL_SECONDS = 600.0
 MAX_CHANNEL_BODY_BYTES = 512 * 1024
 MAX_CHANNEL_CLIENTS = 64
+CHANNEL_RATE_WINDOW = 60.0
+CHANNEL_RATE_LIMIT = 180
+CHANNEL_AUTH_FAIL_LIMIT = 30
 _ATTR_KEY_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _PERM_VERDICT_RE = re.compile(r"^\s*(allow|yes|approve|ok|deny|no|reject)\s+([a-zA-Z0-9_-]{3,20})\s*$", re.IGNORECASE)
@@ -239,10 +243,28 @@ class BaseChannel:
 
 # ── Local HTTP Helper ─────────────────────────────────────────────────────────────────────────
 
+class _HttpRejection(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def _check_rate_window(bucket: deque[float], limit: int) -> tuple[bool, int, int]:
+    now = time.monotonic()
+    cutoff = now - CHANNEL_RATE_WINDOW
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        retry = max(1, int(CHANNEL_RATE_WINDOW - (now - bucket[0])) + 1)
+        return False, 0, retry
+    bucket.append(now)
+    return True, max(0, limit - len(bucket)), 0
+
+
 async def _read_http(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
     first = (await reader.readline()).decode("latin-1").split()
     if len(first) < 2:
-        raise ValueError("malformed HTTP request")
+        raise _HttpRejection(400, "malformed HTTP request")
     headers: dict[str, str] = {}
     for _ in range(100):
         line = await reader.readline()
@@ -250,10 +272,17 @@ async def _read_http(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, 
             break
         k, _, v = line.decode("latin-1").partition(":")
         headers[k.strip().lower()] = v.strip()
+    else:
+        raise _HttpRejection(413, "too many headers")
+    if "transfer-encoding" in headers:
+        raise _HttpRejection(400, "transfer-encoding is not supported")
     cl_raw = headers.get("content-length", "0")
-    if not cl_raw.isdigit() or int(cl_raw) > MAX_CHANNEL_BODY_BYTES:
-        raise ValueError("invalid or oversized content-length")
-    body = await reader.readexactly(int(cl_raw)) if int(cl_raw) else b""
+    if not re.fullmatch(r"[0-9]{1,12}", cl_raw):
+        raise _HttpRejection(400, "invalid content-length")
+    size = int(cl_raw)
+    if size > MAX_CHANNEL_BODY_BYTES:
+        raise _HttpRejection(413, "request body too large")
+    body = await reader.readexactly(size) if size else b""
     return first[0].upper(), first[1], headers, body
 
 
@@ -285,7 +314,7 @@ async def _write_http(
     csp: str = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     extra: str = "",
 ) -> None:
-    reasons = {200: "OK", 202: "Accepted", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 415: "Unsupported Media Type", 500: "Internal Server Error"}
+    reasons = {200: "OK", 202: "Accepted", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 413: "Content Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error"}
     head = (
         f"HTTP/1.1 {status} {reasons.get(status, 'OK')}\r\n"
         f"Content-Type: {content_type}\r\n"
@@ -366,13 +395,16 @@ class FakechatChannel(BaseChannel):
     kind = "fakechat"
 
     def __init__(self, manager: ChannelManager, name: str = "fakechat", *, port: int = DEFAULT_FAKECHAT_PORT,
-                 permission_relay: bool = True, secret: str = ""):
+                 permission_relay: bool = True, secret: str = "", rate_limit: int = CHANNEL_RATE_LIMIT):
         super().__init__(manager, name, permission_relay=permission_relay)
         self.host = "127.0.0.1"
         self.port = port
         self.secret = secret or secrets.token_urlsafe(18)
+        self.rate_limit = max(1, int(rate_limit))
         self._server: asyncio.Server | None = None
         self._clients = 0
+        self._req_times: deque[float] = deque()
+        self._auth_fail_times: deque[float] = deque()
         self.messages: list[dict[str, Any]] = []
 
     @property
@@ -424,6 +456,13 @@ class FakechatChannel(BaseChannel):
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
             method, target, headers, body = await within(_read_http(reader), 10.0)
+            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
+            if not ok_rl:
+                await _write_http(
+                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
+                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                )
+                return
             if bad := _check_localhost_and_origin(headers, require_json_for_post=True, method=method):
                 code = 415 if "Content-Type" in bad else 403
                 await _write_http(writer, code, "application/json", json.dumps({"ok": False, "error": bad}).encode("utf-8"))
@@ -437,22 +476,29 @@ class FakechatChannel(BaseChannel):
                 )
                 return
             if not self._is_authed(headers):
+                ok_af, _, retry_af = _check_rate_window(self._auth_fail_times, CHANNEL_AUTH_FAIL_LIMIT)
+                if not ok_af:
+                    await _write_http(writer, 429, "application/json", b'{"ok":false,"error":"too many failed auth attempts"}', extra=f"Retry-After: {retry_af}\r\n")
+                    return
                 await _write_http(writer, 401, "application/json", b'{"ok":false,"error":"channel secret required (?key= or X-Swax-Channel-Secret)"}')
                 return
+            rl_hdr = f"X-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: {rem_rl}\r\n"
             if method == "GET" and path == "/":
                 nonce = secrets.token_urlsafe(12)
                 csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
-                await _write_http(writer, 200, "text/html; charset=utf-8", _FAKECHAT_HTML.replace("@NONCE@", nonce).encode("utf-8"), csp=csp)
+                await _write_http(writer, 200, "text/html; charset=utf-8", _FAKECHAT_HTML.replace("@NONCE@", nonce).encode("utf-8"), csp=csp, extra=rl_hdr)
                 return
             if method == "GET" and path == "/messages":
                 raw = json.dumps({"ok": True, "messages": self.messages}).encode("utf-8")
-                await _write_http(writer, 200, "application/json; charset=utf-8", raw)
+                await _write_http(writer, 200, "application/json; charset=utf-8", raw, extra=rl_hdr)
                 return
             if method == "POST" and path == "/send":
-                data = json.loads(body) if body else {}
+                try:
+                    data = json.loads(body) if body else {}
+                except ValueError as exc:
+                    raise _HttpRejection(400, "invalid JSON") from exc
                 if not isinstance(data, dict):
-                    await _write_http(writer, 400, "application/json", b'{"ok":false,"error":"JSON object required"}')
-                    return
+                    raise _HttpRejection(400, "JSON object required")
                 sender_id = str(data.get("sender_id") or "dev-user").strip()
                 chat_id = str(data.get("chat_id") or sender_id).strip()
                 content = str(data.get("content") or data.get("text") or "").strip()
@@ -461,12 +507,19 @@ class FakechatChannel(BaseChannel):
                 res = await self.manager.handle_inbound(
                     self, sender_id=sender_id, chat_id=chat_id, content=content, meta=meta,
                 )
-                await _write_http(writer, 200, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
+                await _write_http(writer, 200, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"), extra=rl_hdr)
                 return
             await _write_http(writer, 404, "application/json", b'{"ok":false,"error":"not found"}')
-        except Exception as exc:
+        except _HttpRejection as rej:
             try:
-                await _write_http(writer, 400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                await _write_http(writer, rej.status, "application/json", json.dumps({"ok": False, "error": str(rej)}).encode("utf-8"))
+            except Exception:
+                pass
+        except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
+            pass
+        except Exception:
+            try:
+                await _write_http(writer, 500, "application/json", b'{"ok":false,"error":"internal channel error"}')
             except Exception:
                 pass
         finally:
@@ -486,13 +539,16 @@ class WebhookChannel(BaseChannel):
     kind = "webhook"
 
     def __init__(self, manager: ChannelManager, name: str = "webhook", *, port: int = DEFAULT_WEBHOOK_PORT,
-                 secret: str = "", permission_relay: bool = False):
+                 secret: str = "", permission_relay: bool = False, rate_limit: int = CHANNEL_RATE_LIMIT):
         super().__init__(manager, name, permission_relay=permission_relay)
         self.host = "127.0.0.1"
         self.port = port
         self.secret = secret or secrets.token_urlsafe(24)
+        self.rate_limit = max(1, int(rate_limit))
         self._server: asyncio.Server | None = None
         self._clients = 0
+        self._req_times: deque[float] = deque()
+        self._auth_fail_times: deque[float] = deque()
         self.outbox: list[dict[str, Any]] = []
 
     @property
@@ -535,6 +591,13 @@ class WebhookChannel(BaseChannel):
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
             method, target, headers, body = await within(_read_http(reader), 10.0)
+            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
+            if not ok_rl:
+                await _write_http(
+                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
+                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                )
+                return
             if bad := _check_localhost_and_origin(headers, require_json_for_post=True, method=method):
                 code = 415 if "Content-Type" in bad else 403
                 await _write_http(writer, code, "application/json", json.dumps({"ok": False, "error": bad}).encode("utf-8"))
@@ -544,12 +607,18 @@ class WebhookChannel(BaseChannel):
                 await _write_http(writer, 404, "application/json", b'{"ok":false,"error":"POST /event expected"}')
                 return
             if not self._verify_auth(headers, body):
+                ok_af, _, retry_af = _check_rate_window(self._auth_fail_times, CHANNEL_AUTH_FAIL_LIMIT)
+                if not ok_af:
+                    await _write_http(writer, 429, "application/json", b'{"ok":false,"error":"too many failed auth attempts"}', extra=f"Retry-After: {retry_af}\r\n")
+                    return
                 await _write_http(writer, 401, "application/json", b'{"ok":false,"error":"invalid webhook secret or signature"}')
                 return
-            data = json.loads(body) if body else {}
+            try:
+                data = json.loads(body) if body else {}
+            except ValueError as exc:
+                raise _HttpRejection(400, "invalid JSON") from exc
             if not isinstance(data, dict):
-                await _write_http(writer, 400, "application/json", b'{"ok":false,"error":"JSON object required"}')
-                return
+                raise _HttpRejection(400, "JSON object required")
             sender_id = str(data.get("sender_id") or data.get("source") or "webhook").strip()
             chat_id = str(data.get("chat_id") or sender_id).strip()
             content = str(data.get("content") or data.get("text") or json.dumps(data, ensure_ascii=False))
@@ -558,10 +627,18 @@ class WebhookChannel(BaseChannel):
                 self, sender_id=sender_id, chat_id=chat_id, content=content, meta=meta,
             )
             code = 202 if res.get("accepted") else 403
-            await _write_http(writer, code, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"))
-        except Exception as exc:
+            rl_hdr = f"X-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: {rem_rl}\r\n"
+            await _write_http(writer, code, "application/json; charset=utf-8", json.dumps(res).encode("utf-8"), extra=rl_hdr)
+        except _HttpRejection as rej:
             try:
-                await _write_http(writer, 400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                await _write_http(writer, rej.status, "application/json", json.dumps({"ok": False, "error": str(rej)}).encode("utf-8"))
+            except Exception:
+                pass
+        except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
+            pass
+        except Exception:
+            try:
+                await _write_http(writer, 500, "application/json", b'{"ok":false,"error":"internal webhook error"}')
             except Exception:
                 pass
         finally:
@@ -596,11 +673,18 @@ class TelegramChannel(BaseChannel):
         return "telegram-bot-api (long-polling)"
 
     def _api_call_sync(self, method: str, payload: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
+        parsed = urlsplit(self.api_base)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1")):
+            raise ValueError(f"Telegram api_base must use https:// (got {self.api_base!r})")
         url = f"{self.api_base}/bot{self.token}/{method}"
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(MAX_CHANNEL_BODY_BYTES + 1)
+            if len(raw) > MAX_CHANNEL_BODY_BYTES:
+                raise ValueError("Telegram API response exceeded size limit")
+            return json.loads(raw.decode("utf-8"))
 
     async def start(self) -> None:
         if not self.token:

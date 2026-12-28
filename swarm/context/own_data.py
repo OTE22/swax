@@ -101,13 +101,15 @@ def rules(code: str) -> set[tuple[str, tuple[str, ...]]]:
 def _broken(path: Path, wanted) -> list[str]:
     """Which of these rules the rows of a database break already."""
     say = []
+    q = lambda ident: '"' + ident.replace('"', '""') + '"'
     with closing(_open(path)) as con:
         for table, columns in sorted(wanted):
-            names = ", ".join(f'"{c}"' for c in columns)
-            some = " and ".join(f'"{c}" is not null' for c in columns)
+            qt = q(table)
+            names = ", ".join(q(c) for c in columns)
+            some = " and ".join(f"{q(c)} is not null" for c in columns)
             try:
-                have = {r[1].lower() for r in con.execute(f'pragma table_info("{table}")')}
-                if have and have >= set(columns) and (n := con.execute(f'select count(*) from (select 1 from "{table}" where {some} group by {names} having count(*) > 1)').fetchone()[0]):
+                have = {r[1].lower() for r in con.execute(f"pragma table_info({qt})")}
+                if have and have >= set(columns) and (n := con.execute(f"select count(*) from (select 1 from {qt} where {some} group by {names} having count(*) > 1)").fetchone()[0]):
                     say.append(f"{table} has {n} value{'s' if n > 1 else ''} of ({', '.join(columns)}) that stand{'' if n > 1 else 's'} there more than once")
             except sqlite3.Error:
                 continue

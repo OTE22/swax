@@ -436,12 +436,12 @@ def listed(root: str = "") -> list[dict[str, Any]]:
         while rest.startswith("["):                       # what may be left out
             rest = rest.partition("]")[2].strip()
         rows.append({"name": name, "about": summary.partition(": /")[0], "usage": usage, "when": when,
-                     "needs": rest.startswith("<") and name != "/find", "aliases": others.get(name, []),
+                     "needs": rest.startswith("<") and name != "/find", "aliases": others.get(name, []), "kind": "command",
                      "options": [list(o) for o in doc.get("options", [])]})
     for alias, (name, word) in _app.ARG_ALIASES.items():
         next(r for r in rows if r["name"] == name)["aliases"].append(alias)
     taken = {n for r in rows for n in (r["name"], *r["aliases"])}
-    rows += [{"name": f"/{name}", "about": about, "usage": f"/{name} [what to do]", "when": "any", "needs": False, "aliases": [], "options": []}
+    rows += [{"name": f"/{name}", "about": about, "usage": f"/{name} [what to do]", "when": "any", "needs": False, "aliases": [], "options": [], "kind": "skill"}
              for name, about in (skills.offered(root) if root else ()) if f"/{name}" not in taken]
     taken = {n for r in rows for n in (r["name"], *r["aliases"])}
     if root:
@@ -450,5 +450,5 @@ def listed(root: str = "") -> list[dict[str, Any]]:
             cname = f"/{wf_name}"
             if cname not in taken:
                 rows.append({"name": cname, "about": wf.description, "usage": f"{cname} {wf.argument_hint}".strip(),
-                             "when": "any", "needs": False, "aliases": [], "options": []})
+                             "when": "any", "needs": False, "aliases": [], "options": [], "kind": "project"})
     return rows

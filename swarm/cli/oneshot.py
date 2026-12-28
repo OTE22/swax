@@ -157,7 +157,9 @@ async def run_oneshot(
         if agent_spec.prompt:
             sys_parts.append(f"## Agent Profile ({agent_spec.name})\n{agent_spec.prompt.strip()}")
         if agent_spec.skills:
-            preloaded = _agents_def.load_preloaded_skills(agent_spec, resolved_root)
+            from swarm.hooks import HookManager
+            preloaded = await _agents_def.load_preloaded_skills(
+                agent_spec, resolved_root, permissions=perms, guardrails=gr, hooks=HookManager(resolved_root))
             if preloaded:
                 sys_parts.append(preloaded)
         if agent_spec.memory:

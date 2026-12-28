@@ -252,6 +252,11 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .pop .none { padding: 14px 12px; color: var(--dim); }
 .stats { padding: 12px 13px; overflow-y: auto; } .stats dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 14px; margin: 10px 0 0; } .stats dt { color: var(--dim); } .stats dd { margin: 0; text-align: end; } .stats .meter { width: 100%; height: 6px; margin-top: 7px; border-radius: 3px; } .stats .btn { margin-top: 12px; }
 .banner { display: flex; gap: 9px; align-items: center; padding: 6px 12px; font-size: .94em; border-bottom: 1px solid var(--line); background: var(--soft); } .banner span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* all commands */
+.pick.cmdpick { flex: none; }
+.pop.commands { max-height: min(640px, 76vh); } .pop.commands h4 { position: sticky; top: -5px; z-index: 1; display: flex; justify-content: space-between; background: var(--vscode-editorWidget-background, var(--field)); color: var(--honey); font-weight: 600; padding-top: 10px; } .pop.commands h4 .num { color: var(--dim); font-weight: 400; }
+.pop.commands .opt { align-items: flex-start; padding: 5px 8px; } .pop.commands .opt > svg { margin-top: 2px; } .pop.commands .opt .t small { white-space: normal; line-height: 1.35; } .pop.commands .aka { flex: none; margin-top: 1px; }
+.start.all small { margin-inline-start: auto; }
 /* tooltips */
 .tip { position: fixed; z-index: 50; max-width: min(270px, calc(100vw - 12px)); padding: 6px 10px; border-radius: 6px; background: var(--vscode-editorHoverWidget-background, var(--field)); color: var(--vscode-editorHoverWidget-foreground, var(--ink)); border: 1px solid var(--vscode-editorHoverWidget-border, var(--line)); box-shadow: 0 3px 12px rgba(0, 0, 0, .3); pointer-events: none; font-size: .94em; line-height: 1.4; overflow-wrap: anywhere; }
 .tip b { font-weight: 600; display: block; } .tip b:only-child { font-weight: 400; } .tip div { color: var(--dim); }
@@ -329,3 +334,7 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .term .fg14 { color: var(--vscode-terminal-ansiBrightCyan); }
 .term .fg15 { color: var(--vscode-terminal-ansiBrightWhite); }
 .question .why p { margin: 0 0 7px; color: var(--vscode-descriptionForeground); }
+@media (min-width: 640px) { .pop.commands .list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: max-content; align-content: start; column-gap: 8px; } .pop.commands .list h4, .pop.commands .list .none { grid-column: 1 / -1; } }
+/* a narrow side bar: the buttons take two lines, so that none is pushed out */
+@media (max-width: 520px) { .composer .tools { flex-wrap: wrap; row-gap: 2px; } .composer .tools .gapper { flex: 1 0 100%; height: 0; } .composer .tools .go { margin-inline-start: auto; } .pick.modelpick { max-width: calc(100vw - 290px); } }
+@media (max-width: 400px) { .pick.modelpick { max-width: calc(100vw - 225px); } }

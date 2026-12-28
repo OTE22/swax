@@ -431,6 +431,37 @@
     return { friend: (m[2] || '').split('#')[0], reach: far || /^wss:/i.test(m[1]) ? 'anywhere' : 'here', broken: !m[2] || (far && !/^iroh:\/\/[0-9a-f]{64}\/[\w-]{22}$/.test(m[1])) };
   }
 
-  const api = { ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
+  // ------------------------------------------------------------- commands ---
+
+  const COMMAND_GROUPS = [
+    ['Chat', 'clock', '/new /history /clear /resume /sessions /rename /export /rewind /compact /context /usage /cost /pending /steer /btw /followup /stop'],
+    ['Add to your message', 'plus', '/add /voice /find'],
+    ['Model', 'chip', '/model /list /provider /effort /cache'],
+    ['Code and project', 'edit', '/init /plan /review /diff /pr /autopilot /workflows /todos /memory /scratch /lsp'],
+    ['Helpers and teams', 'agent', '/spawn /agents /to /close /subagent /bg /view /swarm /team /board /merge'],
+    ['Safety and permissions', 'shield', '/mode /permissions /guardrails /sandbox /docker /mask /computer'],
+    ['Tools and add-ons', 'execute', '/tools /skills /mcp /hooks /artifact /channels /web'],
+    ['Swax Network', 'net', '/net /chat /peers /borrow'],
+    ['Settings, help and checks', 'list', '/help /settings /status /doctor /verbose /update /replay /eval /bench /opik /restart /exit'],
+  ].map(([title, icon, names]) => ({ title, icon, names: names.split(' ') }));
+  const OTHER_GROUPS = { skill: ['Skills', 'read'], project: ['Commands of this project', 'execute'] };
+
+  /** Every command once, in groups and in their order. `own`: what the editor does itself; `listed`: what swax can do. */
+  function commandGroups(own, listed) {
+    const mine = new Map(own.map((c) => [c.name, c])), rows = new Map();
+    for (const c of listed) rows.set(c.name, { usage: c.name, options: [], aliases: [], ...c });
+    for (const c of own) { const l = rows.get(c.name); rows.set(c.name, { usage: c.name, options: [], ...l, ...c, aliases: l ? l.aliases : [] }); }
+    const place = (c) => { const g = COMMAND_GROUPS.findIndex((x) => x.names.includes(c.name)); return c.kind in OTHER_GROUPS && !c.run ? [COMMAND_GROUPS.length + (c.kind === 'skill' ? 2 : 1), 0] : g < 0 ? [COMMAND_GROUPS.length, 0] : [g, COMMAND_GROUPS[g].names.indexOf(c.name)]; };
+    return [...rows.values()].map((c, i) => ({ c, i, at: place(c) })).sort((a, b) => a.at[0] - b.at[0] || a.at[1] - b.at[1] || a.i - b.i).map(({ c, at }) => {
+      const g = COMMAND_GROUPS[at[0]], [title, icon] = g ? [g.title, g.icon] : at[0] === COMMAND_GROUPS.length ? ['More commands', 'execute'] : OTHER_GROUPS[c.kind];
+      return { ...c, group: title, ic: c.ic || icon, aliases: c.aliases.filter((a) => a.startsWith('/') && !mine.has(a)) };
+    });
+  }
+  /** The first line is how it is written, then what it can be given. */
+  function commandTip(c) {
+    return [c.usage, c.about, ...c.options.slice(0, 6).map(([k, v]) => `${k}: ${v}`), ...(c.options.length > 6 ? ['…'] : []), ...(c.aliases.length ? [`Also ${c.aliases.join(', ')}`] : [])].join('\n');
+  }
+
+  const api = { commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

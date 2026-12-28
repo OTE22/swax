@@ -21,7 +21,7 @@ from swarm.channels import MCPChannel
 from swarm.cli.web import WebCockpit
 from swarm.context import skills as skills_mod
 from swarm.harness import Harness
-from swarm.hooks import HookManager, add_hook_entry, matches_if_expr, remove_hook_by_index
+from swarm.hooks import DEFAULT_HOOK_TIMEOUT, HookManager, add_hook_entry, matches_if_expr, remove_hook_by_index
 from swarm.hub import Hub
 from swarm.security import trust
 from swarm.security.guardrails import GuardrailEngine
@@ -863,10 +863,10 @@ def test_15_run_subagent_worktree_uses_worktree_as_guardrail_root(tmp_path: Path
     asyncio.run(_run())
 
 
-# ------------------------------------------------------------------ Item 16: malformed hook timeout ignored with warning
+# ------------------------------------------------------------------ Item 16: a malformed hook timeout gives a warning, and the hook still runs
 
 
-def test_16_hooks_invalid_timeout_ignored_with_warning(tmp_path: Path):
+def test_16_hooks_invalid_timeout_runs_with_default_and_warning(tmp_path: Path):
     proj = tmp_path / "proj"
     (proj / ".agent").mkdir(parents=True)
     (proj / ".agent" / "hooks.json").write_text(json.dumps({
@@ -885,8 +885,7 @@ def test_16_hooks_invalid_timeout_ignored_with_warning(tmp_path: Path):
         hm = HookManager(proj)
 
     pre = hm.hooks.get("PreToolUse", [])
-    assert len(pre) == 1
-    assert pre[0].command == "echo valid"
-    assert pre[0].timeout == 12.0
+    assert [s.command for s in pre] == ["echo null-timeout", "echo str-timeout", "echo valid"]
+    assert [s.timeout for s in pre] == [DEFAULT_HOOK_TIMEOUT, DEFAULT_HOOK_TIMEOUT, 12.0]
     assert len(caught) >= 2
     assert any("timeout" in str(w.message).lower() for w in caught)

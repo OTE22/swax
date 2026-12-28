@@ -221,14 +221,54 @@ def _git_head(cwd: Path) -> str:
         return ""
 
 
+# Ignored by git, and made again by the tool that made them. Anything else that git ignores (.env, a database,
+# results, a build) may exist only in this worktree, so it counts as work.
+_REMADE = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".tox", ".nox", ".eggs", ".venv", "venv",
+    "node_modules", ".parcel-cache", ".turbo", ".gradle", ".ds_store", "thumbs.db",
+})
+_OWN_NOTES = frozenset({"scratch", "worktrees", "pytest-tmp", "pytest-full.log", "history.txt", "permissions.json"})  # in .agent/
+
+
+def _is_remade(rel: str) -> bool:
+    parts = [p.lower() for p in rel.split("/") if p]
+    if any(p in _REMADE or p.endswith((".pyc", ".pyo", ".egg-info")) for p in parts):
+        return True
+    return len(parts) > 1 and parts[0] == ".agent" and parts[1] in _OWN_NOTES
+
+
+def ignored_work(wt_path: Path) -> list[str]:
+    """Files and folders in a worktree that git ignores and nobody can make again. They go with the folder, without a trace.
+    Raises when git can't tell."""
+    st = subprocess.run(["git", "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"], cwd=wt_path,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True)
+    found: list[str] = []
+    for entry in st.stdout.split("\0"):
+        if not entry.startswith("!! "):
+            continue
+        rel = entry[3:]
+        if _is_remade(rel):
+            continue
+        if rel.endswith("/"):                             # git names only the folder: look what is in it
+            top = wt_path / rel
+            inside = (f for f in top.rglob("*") if not f.is_dir())
+            if not any(not _is_remade(f.relative_to(wt_path).as_posix()) for f in inside):
+                continue
+        found.append(rel)
+    return found
+
+
 def _worktree_has_changes(wt_path: Path, base_head: str) -> bool:
-    """True if the worktree has uncommitted edits/untracked files, new commits beyond base_head,
-    or if git inspection fails (fail-safe: never treat git failure as 'clean')."""
+    """True if the worktree has uncommitted edits/untracked files, ignored files that can't be made again, new commits
+    beyond base_head, or if git inspection fails (fail-safe: never treat git failure as 'clean')."""
     try:
-        st = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, timeout=10)
+        st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=wt_path,
+                            capture_output=True, text=True, timeout=10)
         if st.returncode != 0:
             return True
         if st.stdout.strip():
+            return True
+        if ignored_work(wt_path):
             return True
         if base_head:
             rev = subprocess.run(
@@ -463,7 +503,8 @@ async def run_subagent(
     tb = build_subagent_toolbox(mode, commands=mode != "review" or free, agent_def=agent_def)
 
     preloaded_skills = (
-        _agents_def.load_preloaded_skills(agent_def, parent.workspace.root)
+        await _agents_def.load_preloaded_skills(
+            agent_def, parent.workspace.root, permissions=child_perms, guardrails=parent.guardrails, hooks=parent.hooks)
         if agent_def and agent_def.skills else ""
     )
     agent_memory = (

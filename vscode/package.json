@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, interactive artifacts, channels, hooks, agent teams, workflows, thinking, permissions, plans and token use.",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -26,6 +26,7 @@
     "commands": [
       { "command": "swax.open", "category": "swax", "title": "Open Chat" },
       { "command": "swax.newChat", "category": "swax", "title": "New Chat", "icon": "$(add)" },
+      { "command": "swax.commands", "category": "swax", "title": "All Commands", "icon": "$(list-flat)" },
       { "command": "swax.history", "category": "swax", "title": "Chat History", "icon": "$(history)" },
       { "command": "swax.network", "category": "swax", "title": "Swax Network", "icon": "$(broadcast)" },
       { "command": "swax.openInTab", "category": "swax", "title": "Open Chat in an Editor Tab", "icon": "$(link-external)" },
@@ -50,14 +51,16 @@
         { "command": "swax.newChat", "when": "view == swax.chat", "group": "navigation@1" },
         { "command": "swax.history", "when": "view == swax.chat", "group": "navigation@2" },
         { "command": "swax.network", "when": "view == swax.chat", "group": "navigation@3" },
-        { "command": "swax.openInTab", "when": "view == swax.chat", "group": "navigation@4" },
+        { "command": "swax.commands", "when": "view == swax.chat", "group": "navigation@4" },
+        { "command": "swax.openInTab", "when": "view == swax.chat", "group": "navigation@5" },
         { "command": "swax.setup", "when": "view == swax.chat", "group": "1_swax@1" },
         { "command": "swax.restart", "when": "view == swax.chat", "group": "1_swax@2" }
       ],
       "editor/title": [
         { "command": "swax.newChat", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@1" },
         { "command": "swax.history", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@2" },
-        { "command": "swax.network", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@3" }
+        { "command": "swax.network", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@3" },
+        { "command": "swax.commands", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@4" }
       ],
       "editor/context": [{ "command": "swax.open", "when": "editorHasSelection", "group": "1_chat@9" }]
     },

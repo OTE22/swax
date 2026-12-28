@@ -296,7 +296,10 @@ class Hub:
                 if agent_spec.prompt:
                     parts.append(f"## Agent Profile ({agent_spec.name})\n{agent_spec.prompt.strip()}")
                 if agent_spec.skills:
-                    preloaded = _agents_def.load_preloaded_skills(agent_spec, base_root_path)
+                    from swarm.hooks import HookManager
+                    preloaded = await _agents_def.load_preloaded_skills(
+                        agent_spec, base_root_path, permissions=permissions, guardrails=guardrails,
+                        hooks=HookManager(base_root_path))
                     if preloaded:
                         parts.append(preloaded)
                 if agent_spec.memory:
@@ -681,6 +684,16 @@ def diff_worktree(root: str | Path, name: str, *, max_lines: int = 300) -> dict[
     }
 
 
+def kept_for(res: dict[str, Any]) -> str:
+    """Why a merge left the worktree there, in words. Empty when it did not."""
+    unseen = res.get("ignored_files") or []
+    if not unseen or res.get("cleaned"):
+        return ""
+    more = f" and {len(unseen) - 5} more" if len(unseen) > 5 else ""
+    return (f" Its folder .agent/worktrees/{res['agent']} holds files that git ignores, so they were not merged: "
+            f"{', '.join(unseen[:5])}{more}.")
+
+
 def merge_worktree(
     root: str | Path,
     name: str,
@@ -713,8 +726,11 @@ def merge_worktree(
         ready()
 
     auto_committed = False
+    unseen: list[str] = []                  # ignored by git, so neither committed nor merged: the folder stays for them
     if wt_path.is_dir():
-        wt_dirty = [l for l in _run_git(["status", "--porcelain"], wt_path, check=False).stdout.splitlines() if l.strip()]
+        from swarm.tools.subagent import ignored_work
+        wt_dirty = [l for l in _run_git(["status", "--porcelain", "--untracked-files=normal"], wt_path).stdout.splitlines() if l.strip()]
+        unseen = ignored_work(wt_path)
         if wt_dirty:
             _run_git(["add", "-A"], wt_path)
             _run_git(
@@ -726,14 +742,14 @@ def merge_worktree(
     commits = [l for l in _run_git(["log", "--oneline", f"HEAD..{branch}"], top, check=False).stdout.splitlines() if l.strip()]
     if not commits:
         cleaned = False
-        if cleanup:
+        if cleanup and not unseen:
             if wt_path.is_dir():
                 _run_git(["worktree", "remove", "--force", str(wt_path)], top, check=False)
             _run_git(["branch", "-D", branch], top, check=False)
             cleaned = True
         return {
             "agent": clean, "branch": branch, "merged": False, "reason": "no new commits to merge",
-            "commits": [], "auto_committed": auto_committed, "cleaned": cleaned,
+            "commits": [], "auto_committed": auto_committed, "cleaned": cleaned, "ignored_files": unseen,
         }
 
     msg = (commit_message or "").strip() or f"Merge swax agent '{clean}' ({branch})"
@@ -753,7 +769,7 @@ def merge_worktree(
             raise RuntimeError(f"Merge conflict while merging {branch} (aborted cleanly): {(m.stderr or m.stdout).strip()}")
 
     cleaned = False
-    if cleanup:
+    if cleanup and not unseen:
         if wt_path.is_dir():
             _run_git(["worktree", "remove", "--force", str(wt_path)], top, check=False)
         _run_git(["branch", "-D", branch], top, check=False)
@@ -767,4 +783,5 @@ def merge_worktree(
         "commits": commits,
         "auto_committed": auto_committed,
         "cleaned": cleaned,
+        "ignored_files": unseen,
     }

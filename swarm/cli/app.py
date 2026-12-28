@@ -1150,17 +1150,18 @@ def cmd_merge(arg):
         ui.info("\n\n".join(lines))
         return
 
+    from swarm.hub import kept_for
     try:
         res = runner.merge_agent(name, squash=squash, cleanup=cleanup)
     except Exception as exc:
         ui.error(f"Merge failed: {exc}")
         return
     if not res["merged"]:
-        ui.info(f"Branch {res['branch']} had no new commits to merge." + (" Cleaned up." if res["cleaned"] else ""))
+        ui.info(f"Branch {res['branch']} had no new commits to merge." + (" Cleaned up." if res["cleaned"] else "") + ui.escape(kept_for(res)))
         return
     how = "Squashed" if res["squash"] else "Merged"
     tail = " (worktree + branch cleaned up)" if res["cleaned"] else f" (branch {res['branch']} kept)"
-    ui.ok(f"{how} {len(res['commits'])} commit(s) from {res['branch']} into main{tail}.")
+    ui.ok(f"{how} {len(res['commits'])} commit(s) from {res['branch']} into main{tail}.{ui.escape(kept_for(res))}")
 
 
 def cmd_board(arg):
@@ -3852,34 +3853,16 @@ def handle_command(line):
 
 # -------------------------------------------------------------------- main ---
 
-def tool_names():
-    names = []
-    for source in runner.harness.toolbox.describe():
-        names += source["tools"] if source["kind"] == "local" else [f"{source['name']}_* (MCP)"]
-    return names + ["search_skills", "read_skill", "write_todos"]
-
-
 def show_banner():
     removed = scratch.cleanup_old_sessions()
     if removed:
         ui.info(f"Removed {removed} old scratch folder(s); keeping the last {scratch.KEEP_SESSIONS}.")
-    node = runner.network
-    net_info = ({"address": node.identity.address, "role": node.role, "status": node.status}
-                if node is not None and node.connected else None)
-    helpers = sum(1 for s in runner.hub.sessions.values() if s.name != "main" and not s.sandboxed)
-    cat = skills.catalog()
     runner.harness._refit()
-    ui.banner(
-        runner.harness.model_name, os.getcwd(), tool_names(),
-        len(cat.skills), len(cat.listed),
-        branch=runner.ce.freshness.git_branch(),
-        budget=runner.ce.budget,
-        swarm=runner.swarm,
-        net_info=net_info,
-        helpers=helpers,
-        sandbox_backend=runner.sandbox.active_backend,
-        perm_mode=runner.permissions.mode,
-    )
+    try:
+        recent = [r for r in runner.list_sessions(all_projects=False) if r.session_id != runner.session_id]
+    except Exception:                               # a broken file there must not stop the start
+        recent = []
+    ui.banner(runner.harness.model_name, os.getcwd(), budget=runner.ce.budget, recent=recent)
 
 
 def pending_counts():
@@ -4465,11 +4448,18 @@ def main(argv=None):
             runner.wait(5)
         runner.close()
         if wt_cleanup_info is not None:
-            from swarm.tools.subagent import _cleanup_worktree, _worktree_has_changes
+            from swarm.tools.subagent import _cleanup_worktree, _worktree_has_changes, ignored_work
             orig_root, wt_path, wt_branch, base_head, created_branch = wt_cleanup_info
             os.chdir(orig_root)
             if _worktree_has_changes(wt_path, base_head):
                 ui.info(f"Worktree branch [bold cyan]{wt_branch}[/] preserved at {wt_path} (merge with `git merge {wt_branch}`).")
+                try:
+                    unseen = ignored_work(wt_path)
+                except Exception:
+                    unseen = []
+                if unseen:
+                    ui.info(f"Git ignores some files in it, a merge does not bring them along: {ui.escape(', '.join(unseen[:5]))}"
+                            + (f" and {len(unseen) - 5} more" if len(unseen) > 5 else ""))
             else:
                 _cleanup_worktree(orig_root, wt_path, wt_branch, delete_branch=created_branch)
                 ui.info(f"[dim]Cleaned up unmodified worktree {wt_branch}.[/]")

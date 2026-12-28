@@ -32,7 +32,8 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 | | |
 |---|---|
 | `@` | mention a file |
-| `/` | all commands. `Tab` completes, and a space after the name shows how to use it |
+| **Commands** next to the message box, or `swax: All Commands` | every command of swax in groups, with a search. Point at one to see how to write it |
+| `/` | the same list while you type. `Tab` completes, and a space after the name shows how to use it |
 | Select code | it is sent along with your message |
 | `+` | add files (texts, code, CSV, JSON, Word `.docx`, Excel `.xlsx`, PowerPoint `.pptx`, PDF, SQLite databases), pictures, voice or video, or search everything. Pasting and dropping work too (hold `Shift` when you drop from the Explorer) |
 | `Enter` while swax works | the message waits its turn. **Steer** tells swax now, **Edit** puts it back in the box, **Delete** drops it |

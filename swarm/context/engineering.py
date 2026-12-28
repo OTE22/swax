@@ -1193,8 +1193,9 @@ class ContextEngineering(AbstractCapability[Any]):
                     self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": why, **who})
                     return f"[Blocked by PreToolUse hook: {why}]"
                 if hr.updated_input:
+                    from swarm.hooks import own_input
                     valid_updates = {
-                        k: v for k, v in hr.updated_input.items()
+                        k: v for k, v in own_input(call.tool_name, hr.updated_input, args).items()
                         if (isinstance(schema_props, dict) and k in schema_props) or k in args
                     }
                     if valid_updates:
@@ -1572,20 +1573,6 @@ def search_skills(query: str, limit: int = 10) -> str:
         limit: Maximum number of skills to return.
     """
     return skills.search_skills(query, limit)
-
-
-def read_skill(name: str) -> str:
-    """Read a skill's full instructions. Call this before using a skill.
-
-    Args:
-        name: The skill name, exactly as listed.
-    """
-    try:
-        return skills.read_skill(name)
-    except KeyError:
-        return f"Error: Unknown skill: {name}. Find one with search_skills."
-    except OSError as exc:
-        return f"Error: {exc}"
 
 
 # ------------------------------------------------------- history helpers ---

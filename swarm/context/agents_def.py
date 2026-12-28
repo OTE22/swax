@@ -486,8 +486,17 @@ def catalog_prompt(root: str | Path | None = None) -> tuple[str, str]:
 
 # ------------------------------------------- preloaded skills & memory ---
 
-def load_preloaded_skills(spec: AgentDef, root: str | Path | None = None) -> str:
-    """Load `spec.skills` bodies directly for injection into a subagent's system prompt."""
+async def load_preloaded_skills(
+    spec: AgentDef,
+    root: str | Path | None = None,
+    *,
+    permissions: Any = None,
+    guardrails: Any = None,
+    hooks: Any = None,
+) -> str:
+    """Load `spec.skills` bodies directly for injection into a subagent's system prompt.
+
+    Commands in these skills (`` !`cmd` ``) pass the same permissions, guardrails and hooks as the agent's own commands."""
     if not spec.skills:
         return ""
     from contextlib import nullcontext
@@ -498,7 +507,7 @@ def load_preloaded_skills(spec: AgentDef, root: str | Path | None = None) -> str
     with ctx:
         for name in spec.skills:
             try:
-                body = _skills.read_skill(name)
+                body = await _skills.read_skill_async(name, permissions=permissions, guardrails=guardrails, hooks=hooks)
             except Exception:
                 continue
             if len(body) > MAX_PRELOADED_SKILL_CHARS:

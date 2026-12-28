@@ -48,6 +48,7 @@ import asyncio
 import contextvars
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -187,24 +188,51 @@ def _claude_tool_input(tool: str, args: dict[str, Any] | None, path: str = "") -
         cmd_val = out.get("cmd") or out.get("script")
         if cmd_val is not None:
             out["command"] = cmd_val
+    if tool == "str_replace":
+        out = _renamed(out, _CLAUDE_EDIT_NAMES)
+    elif tool == "multi_edit" and isinstance(out.get("edits"), list):
+        out["edits"] = [_renamed(e, _CLAUDE_EDIT_NAMES) if isinstance(e, dict) else e for e in out["edits"]]
     return out
 
 
-def _parse_timeout(raw: Any, default: float, *, source: str = "", event: str = "") -> float | None:
-    """Parse a positive finite timeout in seconds; return None (and warn) on invalid values like null or '30s'."""
+# What the text of an edit is called: swax's name -> Claude Code's name
+_CLAUDE_EDIT_NAMES = {"old": "old_string", "new": "new_string", "allow_multi_edit": "replace_all"}
+_SWAX_EDIT_NAMES = {theirs: ours for ours, theirs in _CLAUDE_EDIT_NAMES.items()}
+
+
+def _renamed(args: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    return {(k if names.get(k, k) in args else names[k]): v for k, v in args.items()}
+
+
+def own_input(tool: str, updated: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """A hook's `updatedInput` in swax's own argument names, so that a hook written for Claude Code can change an edit."""
+    out = dict(updated)
+    if tool == "str_replace":
+        out = _renamed(out, _SWAX_EDIT_NAMES)
+    elif tool == "multi_edit" and isinstance(out.get("edits"), list):
+        out["edits"] = [_renamed(e, _SWAX_EDIT_NAMES) if isinstance(e, dict) else e for e in out["edits"]]
+    # the payload has the file under both names; the one that was changed counts
+    for ours, theirs in (("path", "file_path"), ("file_path", "path")):
+        if ours in args and theirs not in args and theirs in out:
+            changed = out.pop(theirs)
+            if out.get(ours, args[ours]) == args[ours]:
+                out[ours] = changed
+    return out
+
+
+def _parse_timeout(raw: Any, default: float, *, source: str = "", event: str = "") -> float:
+    """A positive finite timeout in seconds. For anything else (null, '30s', 0) the hook runs with the default and a warning:
+    a safety hook must never be off because of a typing mistake."""
     if raw is _UNSET:
         return default
-    if raw is None or isinstance(raw, bool):
-        warnings.warn(f"Ignoring hook on {event} ({source}): invalid timeout {raw!r}", RuntimeWarning, stacklevel=3)
-        return None
     try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        warnings.warn(f"Ignoring hook on {event} ({source}): invalid timeout {raw!r}", RuntimeWarning, stacklevel=3)
-        return None
-    if val <= 0 or val != val:  # NaN or non-positive
-        warnings.warn(f"Ignoring hook on {event} ({source}): timeout must be > 0 (got {raw!r})", RuntimeWarning, stacklevel=3)
-        return None
+        val = math.nan if raw is None or isinstance(raw, bool) else float(raw)
+    except (TypeError, ValueError, OverflowError):
+        val = math.nan
+    if not math.isfinite(val) or val <= 0:
+        warnings.warn(f"Hook on {event} has an invalid timeout {raw!r}, so it runs with {default:g} seconds. "
+                      f"Write a number of seconds in {source}", RuntimeWarning, stacklevel=3)
+        return default
     return val
 
 
@@ -552,8 +580,6 @@ def _parse_entry(
         if not url:
             return []
         timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
-        if timeout is None:
-            return []
         headers = {str(k): str(v) for k, v in (item.get("headers") or {}).items()} if isinstance(item.get("headers"), dict) else None
         return [HookSpec(
             event=ev,
@@ -578,8 +604,6 @@ def _parse_entry(
             return []
         default_to = DEFAULT_AGENT_HOOK_TIMEOUT if raw_type == "agent" else DEFAULT_PROMPT_HOOK_TIMEOUT
         timeout = _parse_timeout(raw_to, default_to, source=source, event=ev)
-        if timeout is None:
-            return []
         return [HookSpec(
             event=ev,
             command=prompt_text[:80],
@@ -603,8 +627,6 @@ def _parse_entry(
         if not server or not tool_name:
             return []
         timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
-        if timeout is None:
-            return []
         mcp_args = dict(item["args"]) if isinstance(item.get("args"), dict) else None
         return [HookSpec(
             event=ev,
@@ -630,8 +652,6 @@ def _parse_entry(
     if not cmd:
         return []
     timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
-    if timeout is None:
-        return []
     return [HookSpec(
         event=ev,
         command=cmd,

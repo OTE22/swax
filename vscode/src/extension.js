@@ -64,6 +64,7 @@ class Swax {
     const command = (name, f) => context.subscriptions.push(vscode.commands.registerCommand(`swax.${name}`, f));
     command('open', () => this.show());
     command('newChat', async () => { await this.show(); await this.newChat(); });
+    command('commands', async () => { await this.show(); this.post({ t: 'show', what: 'commands' }); });
     command('history', async () => { await this.show(); this.post({ t: 'show', what: 'history' }); });
     command('model', async () => { await this.show(); this.post({ t: 'show', what: 'models' }); });
     command('network', () => this.network.open());

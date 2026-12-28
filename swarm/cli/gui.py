@@ -23,6 +23,7 @@ from rich import box
 from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.markup import escape
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.syntax import Syntax
@@ -368,175 +369,44 @@ _LOGO_LINES = [
 ]
 
 
-def _pill(label, style):
-    return Text.assemble((" ", ""), (f" {label} ", style))
+RECENT_SESSIONS = 4                 # shown at the start
 
 
-def _mini_node_map(model, swarm=False, net_info=None, helpers=0):
-    """Compact 54-col visual node graph: CLI -> main -> Swax Network + local tools & swarm."""
-    m = _fit(short_model(model), 12)
-    net_connected = bool(net_info and net_info.get("address"))
-    net_label = _fit(net_info["address"], 13) if net_connected else "offline, /net"
-    net_col = "bright_cyan" if net_connected else "dim"
-    net_dot = "●" if net_connected else "○"
-    swarm_label = f"{helpers} active" if helpers else ("coordinator" if swarm else "/spawn · /to")
-    swarm_col = "bright_magenta" if (swarm or helpers) else "dim"
-    link_col = "bright_cyan" if net_connected else "dim"
-    link_arrow = "━▶" if net_connected else "┄▶"
+def banner(model, cwd, *, budget=64000, recent=()):
+    """The start: the name, the model, the workspace, the context budget and the last chats in this folder. No frames;
+    network, sandbox and permissions are in the bar at the bottom. `recent`: saved sessions, newest first."""
+    from swarm.sessions import local_time
 
-    t = Text(no_wrap=True)
-    # Total width: 12 + 4 + 16 + 4 + 17 = 53 chars
-    t.append("╭──────────╮    ╭──────────────╮    ╭───────────────╮\n", style="dim")
-    t.append("│ ", style="dim")
-    t.append("● YOU   ", style="bold green")
-    t.append(" │ ", style="dim")
-    t.append("━▶", style="bold cyan")
-    t.append(" │ ", style="dim")
-    t.append("◆ main swax ", style="bold bright_magenta")
-    t.append(" │ ", style="dim")
-    t.append(link_arrow, style=f"bold {link_col}")
-    t.append(" │ ", style="dim")
-    t.append(f"{net_dot} Swax Net   ", style=f"bold {net_col}")
-    t.append(" │\n", style="dim")
-
-    t.append("│ ", style="dim")
-    t.append("/steer  ", style="dim")
-    t.append(" │    │ ", style="dim")
-    t.append(m.ljust(12), style="cyan")
-    t.append(" │", style="dim")
-    t.append("E2EE" if net_connected else "    ", style="bold green" if net_connected else "dim")
-    t.append("│ ", style="dim")
-    t.append(net_label.ljust(13), style=net_col)
-    t.append(" │\n", style="dim")
-
-    t.append("╰──────────╯    ╰──────┬───────╯    ╰───────────────╯\n", style="dim")
-    t.append("                       │\n", style="dim")
-    t.append("          ┌────────────┴────────────┐\n", style="dim")
-    t.append("          ▼                         ▼\n", style="dim")
-
-    t.append("  ╭───────────────╮         ╭───────────────╮\n", style="dim")
-    t.append("  │ ", style="dim")
-    t.append("◇ local tools ", style="bold blue")
-    t.append("│         │ ", style="dim")
-    t.append("◈ swarm nodes ", style=f"bold {swarm_col}")
-    t.append("│\n", style="dim")
-
-    t.append("  │ ", style="dim")
-    t.append("bash · files  ", style="dim")
-    t.append("│         │ ", style="dim")
-    t.append(swarm_label.ljust(13), style=swarm_col)
-    t.append(" │\n", style="dim")
-    t.append("  ╰───────────────╯         ╰───────────────╯", style="dim")
-    return t
-
-
-def banner(model, cwd, tools, skills_count, listed=None, *, branch="", budget=64000,
-           swarm=False, net_info=None, helpers=0, sandbox_backend="", perm_mode=""):
-    # Top brand header + status pills
-    logo = Text()
-    for i, (line, st) in enumerate(_LOGO_LINES):
-        logo.append(line, style=st)
-        if i < len(_LOGO_LINES) - 1:
-            logo.append("\n")
-
-    badges = Text()
-    badges.append(" SWARM CODING AGENT ", style="bold white on magenta")
-    if swarm:
-        badges.append("  ")
-        badges.append(" ● SWARM ON ", style="bold black on bright_cyan")
-    if net_info and net_info.get("address"):
-        badges.append("  ")
-        badges.append(f" ⬡ {net_info['address']} ", style="bold black on green")
+    logo = Text("\n", no_wrap=True).join(Text(line, style=style) for line, style in _LOGO_LINES)
+    side = console.width >= 84                            # next to the name, or below it
+    room = max(20, console.width - (54 if side else 15))
+    facts = Table.grid(padding=(0, 2))
+    facts.add_column(style="cyan", no_wrap=True)
+    facts.add_column(no_wrap=True, overflow="ellipsis")
+    facts.add_row("model", Text(short_model(model), style="bold"))
+    facts.add_row("workspace", Text(cwd if len(cwd) <= room else "…" + cwd[1 - room:]))      # its end says which one it is
+    facts.add_row("context", Text(f"{budget // 1000}k tokens"))
+    if side:
+        top = Table.grid(padding=(0, 4))
+        top.add_row(logo, Group(Text(), facts))
+        console.print(top)
     else:
-        badges.append("  ")
-        badges.append(" ○ NET OFFLINE ", style="dim on grey23")
-    if sandbox_backend:
-        sb_st = "bold black on green" if sandbox_backend != "off" else "bold white on red"
-        badges.append("  ")
-        badges.append(f" 🛡 {sandbox_backend} ", style=sb_st)
-    if perm_mode:
-        pm_st = "bold black on yellow" if perm_mode in ("default", "plan") else ("bold white on red" if perm_mode == "yolo" else "bold black on cyan")
-        badges.append("  ")
-        badges.append(f" 🔑 {perm_mode} ", style=pm_st)
-    if branch:
-        badges.append("  ")
-        badges.append(f" ⎇ {branch} ", style="bold cyan on grey19")
-
-    header = Table.grid(expand=True)
-    header.add_column(ratio=1)
-    header.add_column(justify="right", vertical="bottom")
-    header.add_row(logo, badges)
-
-    # Session info table
-    local_count = sum(1 for t in tools if t in (
-        "bash", "powershell", "bash_background", "bash_status", "bash_input", "bash_kill", "bash_list", "env_check",
-        "list_dir", "file_info", "read_file", "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
-        "grep", "glob", "git_status", "git_diff", "git_log", "http_request", "open_page",
-    ))
-    mcp_tools = [t for t in tools if "(MCP)" in t]
-    info_grid = Table.grid(padding=(0, 2))
-    info_grid.add_column(style="bold cyan", justify="right", no_wrap=True)
-    info_grid.add_column(overflow="fold")
-    info_grid.add_row("model", Text(short_model(model), style="bold white"))
-    info_grid.add_row("workspace", Text(_fit(cwd, 52), style="dim"))
-    tool_summary_txt = f"{local_count} local · send_message · list_peers · write_todos"
-    if swarm:
-        tool_summary_txt += " · 5 swarm"
-    if mcp_tools:
-        tool_summary_txt += f" · {len(mcp_tools)} MCP"
-    info_grid.add_row("tools", Text(tool_summary_txt, style="white"))
-    skills_txt = (f"{listed} in prompt · {skills_count - listed} via search_skills"
-                  if listed is not None and listed < skills_count else f"{skills_count} loaded")
-    info_grid.add_row("skills", Text(skills_txt, style="green"))
-    info_grid.add_row("context", Text(f"{budget // 1000}k budget · trim 60% · summary 80%", style="dim"))
-
-    info_card = Panel(info_grid, title="[bold cyan] ◆ Session [/]", title_align="left",
-                      border_style="grey37", box=box.ROUNDED, padding=(0, 1))
-
-    # Node topology card (auto-adapts to terminal width)
-    node_card = Panel(_mini_node_map(model, swarm=swarm, net_info=net_info, helpers=helpers),
-                      title="[bold bright_magenta] ⬡ Live Node Topology [/]",
-                      subtitle="[dim] /agents for live map [/]", subtitle_align="right",
-                      title_align="left", border_style="grey37", box=box.ROUNDED, padding=(0, 1))
-
-    # How to Ask Another Swax quick-start card
-    howto = Table.grid(padding=(0, 2), expand=True)
-    howto.add_column(style="bold bright_cyan", no_wrap=True)
-    howto.add_column()
-    howto.add_row("Start", Text.assemble(
-        ("/net host", "bold white"), (", then ", "dim"), ("/net on <your name>", "bold white"),
-        (", then ", "dim"), ("/net invite", "bold white"), (" gives a line for your friend", "dim")))
-    howto.add_row("Join", Text("Paste the line your friend sent you", style="dim"))
-    howto.add_row("Talk", Text.assemble(
-        ("/chat @friend", "bold white"), (", then just type. ", "dim"), ("@agent <question>", "bold green"),
-        (" asks their agent, and they approve the answer", "dim")))
-    howto_card = Panel(howto,
-                       title="[bold bright_cyan] ⬡ Work with a friend (Swax Network) [/]",
-                       title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
-
-    tip = Text.assemble(
-        ("  Live steering: ", "bold"),
-        ("/steer <msg>", "yellow"), (" redirect · ", "dim"),
-        ("/btw <msg>", "green"), (" note · ", "dim"),
-        ("/followup <msg>", "cyan"), (" next · ", "dim"),
-        ("/stop", "red"), (" cancel · ", "dim"),
-        ("/agents", "bright_cyan"), (" map · ", "dim"),
-        ("/help", "bold white"), (" commands", "dim"),
-    )
-
-    body = [header, Text()]
-    if console.width >= 112:
-        split = Table.grid(expand=True, padding=(0, 1))
-        split.add_column(ratio=4)
-        split.add_column(ratio=5)
-        split.add_row(info_card, node_card)
-        body.append(split)
-    else:
-        body.append(info_card)
-        body.append(node_card)
-    body.extend([howto_card, tip])
-
-    console.print(Panel(Group(*body), border_style="bright_magenta", box=box.ROUNDED, padding=(1, 2)))
+        console.print(logo)
+        console.print()
+        console.print(Padding(facts, (0, 0, 0, 1)))
+    console.print()
+    recent = list(recent)[:RECENT_SESSIONS]
+    if recent:
+        console.print(Text.assemble((" Recent sessions", "cyan"), ("  /resume opens one", "dim")))
+        rows = Table.grid(padding=(0, 2))
+        rows.add_column(style="dim", no_wrap=True, min_width=16)
+        rows.add_column(no_wrap=True)
+        for r in recent:
+            title = Text(" ".join((r.title or r.session_id).split()))
+            title.truncate(max(10, console.width - 21), overflow="ellipsis")
+            rows.add_row(local_time(r.updated_at), title)
+        console.print(Padding(rows, (0, 0, 0, 1)))
+        console.print()
 
 
 def show_nodes(local_sessions, net_info=None, peers=None):

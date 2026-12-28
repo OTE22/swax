@@ -7,6 +7,7 @@
   // ---------------------------------------------------------------- pieces ---
 
   const ICONS = {
+    slash: 'M2.2 2.8h11.600v10.400H2.200zM9.600 5.300l-3.200 5.400',
     sound: 'M3 6v4M5.500 3.500v9M8 5.500v5M10.500 2.500v11M13 6v4', video: 'M1.800 4h8.400v8H1.800zM10.200 7l4-2.300v6.600l-4-2.300',
     computer: 'M1.800 2.800h12.400v8.400H1.800zM8 11.200v2.300M5.200 13.500h5.600', computing: 'M14.200 6.500V2.800H1.800v8.400h4.700M4.500 13.500h2.700M8.200 6.800l5.900 2.300-2.500 1.100-1.100 2.600z',
     mic: 'M8 1.800a2 2 0 00-2 2v4a2 2 0 004 0v-4a2 2 0 00-2-2zM3.800 7.500a4.200 4.200 0 008.400 0M8 11.700v2.500M5.800 14.200h4.400',
@@ -109,10 +110,11 @@
   const dock = el('div.dock'), strips = el('div.strips'), askBox = el('div');
   const jump = el('button.jump', { title: 'Jump to the latest', 'aria-label': 'Jump to the latest', hidden: true, onclick: () => { stick = true; toEnd(); } }, icon('down'));
   const chips = el('div.chips'), maskBox = el('div.maskbox', { hidden: true });
-  const input = el('textarea', { rows: 1, dir: 'auto', placeholder: 'Ask swax to build, fix or explain…', 'aria-label': 'Message to swax' });
+  const input = el('textarea', { rows: 1, dir: 'auto', placeholder: 'Ask swax, or type / for commands', 'aria-label': 'Message to swax' });
   const addButton = el('button.pick.addpick', { 'aria-label': 'Add to your message', 'aria-haspopup': 'true', onclick: () => addMenu() }, icon('plus'));
+  const commandsButton = el('button.pick.cmdpick', { title: 'All commands\nEverything swax can do, with a search\nOr type / in the message box', 'aria-haspopup': 'true', onclick: () => commandsMenu() }, icon('slash'), el('span', null, 'Commands'));
   const modeButton = el('button.pick.mode', { onclick: () => modesMenu() });
-  const modelButton = el('button.pick', { onclick: () => modelsMenu() });
+  const modelButton = el('button.pick.modelpick', { onclick: () => modelsMenu() });
   const effortButton = el('button.pick.effortpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => effortMenu() });
   const computerButton = el('button.pick.maskpick', { hidden: true, onclick: () => send('computer') });
   const maskButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => maskMenu() });
@@ -121,7 +123,7 @@
   const cacheButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => cacheMenu() });
   const usageButton = el('button.pick.usage', { onclick: () => usageMenu() });
   const go = el('button.go', { onclick: () => (chat() && chat().busy && !hasDraft() ? send('stop') : submit()) });
-  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, modeButton, modelButton, effortButton, el('div.gapper'), computerButton, maskButton, netButton, cacheButton, usageButton, go));
+  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, commandsButton, modeButton, modelButton, effortButton, el('div.gapper'), computerButton, maskButton, netButton, cacheButton, usageButton, go));
   dock.append(jump, strips, askBox, maskBox, composer);
   $app.append(banner, scroll, dock);
   scroll.append(hello);
@@ -606,7 +608,7 @@
     const c = chat(), halt = Boolean(c && c.busy && !hasDraft()), q = openQuestion(), text = halt ? 'Stop (Esc)' : q ? 'Answer (Enter)' : c && c.busy ? 'Send when swax is done (Enter)' : 'Send (Enter)';
     go.className = 'go' + (halt ? ' halt' : ''); go.title = text; go.setAttribute('aria-label', text); go.disabled = !halt && (!hasDraft() || reading().length > 0);
     go.replaceChildren(icon(halt ? 'stop' : 'up'));
-    if (q) input.placeholder = 'Write your own answer…'; else if (state.selection && state.selection.lines) input.placeholder = 'Ask about the selected code…'; else input.placeholder = c && c.busy ? 'Add something for swax to do next…' : 'Ask swax to build, fix or explain…';
+    if (q) input.placeholder = 'Write your own answer…'; else if (state.selection && state.selection.lines) input.placeholder = 'Ask about the selected code…'; else input.placeholder = c && c.busy ? 'Add something for swax to do next…' : 'Ask swax, or type / for commands';
   }
 
   /** What masking does with a table that was just added, before it is sent. */
@@ -663,6 +665,7 @@
     if (!recent && state.ready) { recent = []; send('history'); }
     hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : early ? 'Starting swax… Your message goes as soon as it is ready.' : 'Starting swax…'),
       ...IDEAS.map(([i, text]) => el('button.start', { onclick: () => { input.value = text; changed(); input.focus(); } }, icon(i), el('span', null, text))),
+      el('button.start.all', { onclick: () => commandsMenu() }, icon('slash'), el('span', null, 'Show all commands'), el('small', null, canRun ? String(allCommands().length) : '')),
       ...(recent && recent.length ? [el('h2', null, 'Recent chats'), ...recent.slice(0, 4).map((r) => el('button.start', { onclick: () => send('open', { id: r.id }) }, icon('clock'), el('span', null, r.title), el('small', null, ago(r.at))))] : []));
     return undefined;
   }
@@ -678,18 +681,18 @@
   /** A list above the message box. `items`: [{group, title, note, side, icon, current, run, remove}] */
   function openPop({ items = [], find = '', tabs, empty = 'Nothing found', kind, head }) {
     closePop();
-    const list = el('div.list', { role: 'listbox' }), me = { kind, items, index: 0, tab: 0, box: el('div.pop' + (kind === 'slash' ? '.slash' : '')) };
+    const list = el('div.list', { role: 'listbox' }), me = { kind, items, index: 0, tab: 0, box: el('div.pop' + (kind === 'slash' || kind === 'commands' ? `.${kind}` : '')) };
     const search = find && el('input', { type: 'text', placeholder: find, 'aria-label': find });
     const tabBar = tabs && el('div.tabs', null, tabs.map(([name], i) => el('button', { 'aria-pressed': i === 0, onclick: () => { me.tab = i; me.index = 0; [...tabBar.children].forEach((x, j) => x.setAttribute('aria-pressed', i === j)); me.draw(); search.focus(); } }, name)));
     me.draw = () => {
       const q = search ? search.value.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
-      me.shown = me.items.filter((x) => q.every((w) => `${x.title} ${x.note || ''} ${x.group || ''}`.toLowerCase().includes(w)) && (!tabs || !tabs[me.tab][1] || tabs[me.tab][1](x))).slice(0, 300);
+      me.shown = me.items.filter((x) => q.every((w) => `${x.title} ${x.note || ''} ${x.group || ''} ${x.words || ''}`.toLowerCase().includes(w)) && (!tabs || !tabs[me.tab][1] || tabs[me.tab][1](x))).slice(0, 300);
       me.index = Math.max(0, Math.min(me.index, me.shown.length - 1));
       list.replaceChildren();
       let group = null;
       me.shown.forEach((x, i) => {
-        if (x.group && x.group !== group) { group = x.group; list.append(el('h4', null, group)); }
-        x.el = el('div.opt' + (i === me.index ? '.on' : ''), { role: 'option', 'aria-selected': i === me.index, onmousemove: () => me.move(i, true), onmousedown: (e) => e.preventDefault(), onclick: () => me.run(i) },
+        if (x.group && x.group !== group) { group = x.group; list.append(el('h4', null, group, kind === 'commands' && el('span.num', null, String(me.shown.filter((y) => y.group === group).length)))); }
+        x.el = el('div.opt' + (i === me.index ? '.on' : ''), { role: 'option', 'aria-selected': i === me.index, title: x.tip, onmousemove: () => me.move(i, true), onmousedown: (e) => e.preventDefault(), onclick: () => me.run(i) },
           x.icon && icon(x.icon), el('div.t', null, el('div', null, x.title), x.note && el('small', null, x.note)), x.side, x.current && icon('check', 'i cur'), x.remove && iconButton('delete', 'Delete', (e) => { e.stopPropagation(); x.remove(); }, '.del'));
         list.append(x.el);
       });
@@ -851,13 +854,27 @@
   // The rest comes from swax: all the commands of its terminal.
   let listed = [], canRun = false;
   const COMMAND = /^\/[a-z?][\w?-]*(\s|$)/i, isCommand = (text) => canRun && COMMAND.test(text.trim());
-  const showCommands = () => { input.value = '/'; changed(); input.focus(); };
+  /** Every command: the editor's own and swax's, in groups. */
+  const allCommands = () => L.commandGroups(COMMANDS.map(([name, about, ic, run]) => ({ name, about, ic, run })), listed);
+  function commandsMenu() {
+    if (pop && pop.kind === 'commands') { closePop(true); return; }
+    const items = () => allCommands().map((c) => ({ title: c.name, note: c.about, group: c.group, icon: c.ic, words: c.aliases.join(' '), tip: L.commandTip(c),
+      side: c.aliases.length ? el('small.aka', null, c.aliases.slice(0, 2).join(' ')) : undefined, run: () => pick(c) }));
+    openPop({ kind: 'commands', items: items(), find: `Search ${items().length} commands`, empty: 'No command like that',
+      head: canRun ? undefined : el('div.cachesay', { role: 'status' }, 'The commands of swax itself appear here as soon as it has started.') });
+  }
+  /** From the panel: what is already written in the message box stays. */
+  function pick(c) {
+    if (c.run) c.run();
+    else if (c.needs) { const draft = input.value.trim(); complete(c.name); if (draft) insertText(draft); }
+    else { stick = true; send('command', { line: c.name, columns: columns() }); }
+  }
+  const showCommands = () => { if (!pop || pop.kind !== 'commands') commandsMenu(); };
   function runCommand(line) { closePop(); input.value = ''; changed(); stick = true; send('command', { line, columns: columns() }); }
   function complete(name) { input.value = `${name} `; changed(); input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
   function commandItems(typed) {
-    const own = COMMANDS.filter((c) => c[0].startsWith(typed)), more = listed.filter((c) => c.name.startsWith(typed) && !COMMANDS.some((o) => o[0] === c.name));
-    const items = [...own.map(([name, note, ic, run]) => ({ name, note, ic, run: () => { input.value = ''; changed(); run(); } })),
-      ...more.map((c) => ({ name: c.name, note: c.about, ic: 'execute', group: typed === '/' ? 'More' : '', run: () => (c.needs ? complete(c.name) : runCommand(c.name)) }))];
+    const items = allCommands().filter((c) => c.name.startsWith(typed)).map((c) => ({ name: c.name, note: c.about, ic: c.ic, group: typed === '/' ? c.group : '',
+      run: () => { if (c.run) { input.value = ''; changed(); c.run(); } else if (c.needs) complete(c.name); else runCommand(c.name); } }));
     if (typed.length > 1) for (const c of listed) for (const a of c.aliases) if (a.startsWith(typed) && !items.some((x) => x.name === a || x.name === c.name)) items.push({ name: a, note: `Same as ${c.name}`, ic: 'execute', run: () => runCommand(a) });
     return items.map((x) => ({ title: x.name, icon: x.ic, group: x.group, side: el('small', null, x.note), run: x.run, complete: () => complete(x.name) }));
   }
@@ -988,7 +1005,7 @@
     else if (m.t === 'models') gotModels(m);
     else if (m.t === 'history') gotHistory(m);
     else if (m.t === 'sandbox') gotSandbox(m);
-    else if (m.t === 'commands') { listed = m.list; canRun = m.able; if (canRun) sendEarly(); }
+    else if (m.t === 'commands') { listed = m.list; canRun = m.able; if (pop && pop.kind === 'commands') { closePop(); commandsMenu(); } if (!feed.isConnected) drawState(); if (canRun) sendEarly(); }
     else if (m.t === 'files') gotFiles(m);
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }

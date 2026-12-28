@@ -236,7 +236,7 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
             dry_run: True to preview commits and diff without modifying main.
             commit_message: Optional custom commit message for the merge/squash commit.
         """
-        from swarm.hub import diff_worktree, merge_worktree
+        from swarm.hub import diff_worktree, kept_for, merge_worktree
 
         mine = hub.sessions[me]
         if dry_run:
@@ -274,10 +274,10 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
         if not res["merged"]:
             return f"Branch `{res['branch']}` had no new commits to merge." + (
                 " Cleaned up worktree and branch." if res["cleaned"] else ""
-            )
+            ) + kept_for(res)
         mode_s = "squashed" if res["squash"] else "merged"
         extra = " (worktree + branch cleaned up)" if res["cleaned"] else f" (branch `{res['branch']}` kept)"
-        return f"Successfully {mode_s} {len(res['commits'])} commit(s) from `{res['branch']}` into main{extra}."
+        return f"Successfully {mode_s} {len(res['commits'])} commit(s) from `{res['branch']}` into main{extra}.{kept_for(res)}"
 
     return FunctionToolset(
         [spawn_agent, message_agent, wait_for_agents, list_agents, close_agent, swarm_run, merge_agent],

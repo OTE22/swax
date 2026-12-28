@@ -135,13 +135,15 @@ def _expand_dynamic_commands(
     *,
     allow_exec: bool,
     cwd: Path,
+    arguments: str = "",
     permissions: Any = None,
     guardrails: Any = None,
 ) -> str:
     """Replace `` !`command` `` expressions from the skill file itself (never from user args),
-    enforcing PermissionPolicy (including plan mode & deny rules) and GuardrailEngine."""
+    enforcing PermissionPolicy (including plan mode & deny rules) and GuardrailEngine.
+    `arguments` goes into the words of the skill only: what a command printed stays as it is."""
     if "!`" not in text:
-        return text
+        return _substitute_skill_args(text, arguments=arguments)
     out_lines: list[str] = []
     in_fence = False
     fence_char = ""
@@ -153,10 +155,10 @@ def _expand_dynamic_commands(
                 in_fence, fence_char = True, ch
             elif ch == fence_char:
                 in_fence, fence_char = False, ""
-            out_lines.append(line)
+            out_lines.append(_substitute_skill_args(line, arguments=arguments))
             continue
         if in_fence or "!`" not in line:
-            out_lines.append(line)
+            out_lines.append(_substitute_skill_args(line, arguments=arguments))
             continue
 
         def _run_match(m: re.Match[str]) -> str:
@@ -173,7 +175,11 @@ def _expand_dynamic_commands(
                     return f"[dynamic command blocked by guardrail ({dec.layer}): {dec.reason}]"
             return _exec_dynamic_cmd_sync(cmd, cwd, guardrails=guardrails)
 
-        out_lines.append(_DYNAMIC_CMD_RE.sub(_run_match, line))
+        last = 0
+        for m in _DYNAMIC_CMD_RE.finditer(line):
+            out_lines += [_substitute_skill_args(line[last:m.start()], arguments=arguments), _run_match(m)]
+            last = m.end()
+        out_lines.append(_substitute_skill_args(line[last:], arguments=arguments))
     return "".join(out_lines)
 
 
@@ -182,6 +188,7 @@ async def _expand_dynamic_commands_async(
     *,
     allow_exec: bool,
     cwd: Path,
+    arguments: str = "",
     permissions: Any = None,
     guardrails: Any = None,
     hooks: Any = None,
@@ -190,7 +197,7 @@ async def _expand_dynamic_commands_async(
     import asyncio as _asyncio
 
     if "!`" not in text:
-        return text
+        return _substitute_skill_args(text, arguments=arguments)
     out_lines: list[str] = []
     in_fence = False
     fence_char = ""
@@ -202,16 +209,16 @@ async def _expand_dynamic_commands_async(
                 in_fence, fence_char = True, ch
             elif ch == fence_char:
                 in_fence, fence_char = False, ""
-            out_lines.append(line)
+            out_lines.append(_substitute_skill_args(line, arguments=arguments))
             continue
         if in_fence or "!`" not in line:
-            out_lines.append(line)
+            out_lines.append(_substitute_skill_args(line, arguments=arguments))
             continue
 
         pieces: list[str] = []
         last = 0
         for m in _DYNAMIC_CMD_RE.finditer(line):
-            pieces.append(line[last:m.start()])
+            pieces.append(_substitute_skill_args(line[last:m.start()], arguments=arguments))
             last = m.end()
             cmd = m.group(1).strip()
             if not allow_exec:
@@ -236,7 +243,7 @@ async def _expand_dynamic_commands_async(
                     continue
             out = await _asyncio.to_thread(_exec_dynamic_cmd_sync, cmd, cwd, guardrails=guardrails)
             pieces.append(out)
-        pieces.append(line[last:])
+        pieces.append(_substitute_skill_args(line[last:], arguments=arguments))
         out_lines.append("".join(pieces))
     return "".join(out_lines)
 
@@ -869,9 +876,10 @@ def read_skill(
         root = Path(workspace.current().root).resolve()
         allow_exec = (src == "mine") or (src == "project" and trust.trusted(root))
         text = _expand_dynamic_commands(
-            text, allow_exec=allow_exec, cwd=root, permissions=permissions, guardrails=guardrails,
+            text, allow_exec=allow_exec, cwd=root, arguments=effective_args, permissions=permissions, guardrails=guardrails,
         )
-    text = _substitute_skill_args(text, arguments=effective_args)
+    else:
+        text = _substitute_skill_args(text, arguments=effective_args)
     return text + _own_files(skill_file.parent)
 
 
@@ -892,10 +900,11 @@ async def read_skill_async(
         root = Path(workspace.current().root).resolve()
         allow_exec = (src == "mine") or (src == "project" and trust.trusted(root))
         text = await _expand_dynamic_commands_async(
-            text, allow_exec=allow_exec, cwd=root,
+            text, allow_exec=allow_exec, cwd=root, arguments=effective_args,
             permissions=permissions, guardrails=guardrails, hooks=hooks,
         )
-    text = _substitute_skill_args(text, arguments=effective_args)
+    else:
+        text = _substitute_skill_args(text, arguments=effective_args)
     return text + _own_files(skill_file.parent)
 
 

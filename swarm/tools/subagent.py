@@ -222,25 +222,59 @@ def _git_head(cwd: Path) -> str:
 
 
 def _worktree_has_changes(wt_path: Path, base_head: str) -> bool:
-    """True if the worktree has uncommitted edits/untracked files or new commits beyond base_head."""
+    """True if the worktree has uncommitted edits/untracked files, new commits beyond base_head,
+    or if git inspection fails (fail-safe: never treat git failure as 'clean')."""
     try:
         st = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, timeout=10)
-        if st.returncode == 0 and st.stdout.strip():
+        if st.returncode != 0:
+            return True
+        if st.stdout.strip():
             return True
         if base_head:
             rev = subprocess.run(
                 ["git", "rev-list", "--count", "HEAD", f"^{base_head}"],
                 cwd=wt_path, capture_output=True, text=True, timeout=10,
             )
-            if rev.returncode == 0 and int((rev.stdout.strip() or "0")) > 0:
+            if rev.returncode != 0:
+                return True
+            if int((rev.stdout.strip() or "0")) > 0:
                 return True
     except Exception:
         return True
     return False
 
 
-def _cleanup_worktree(repo_root: Path, wt_path: Path, branch: str) -> None:
-    """Remove an unused clean subagent worktree and its temporary branch."""
+def _branch_has_unique_commits(repo_root: Path, branch: str) -> bool:
+    """True if `branch` has commits not reachable from any other branch/tag/remote ref (or if git fails)."""
+    if not branch:
+        return False
+    full_ref = branch if branch.startswith("refs/") else f"refs/heads/{branch}"
+    try:
+        refs_res = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"],
+            cwd=repo_root, capture_output=True, text=True, timeout=10,
+        )
+        if refs_res.returncode != 0:
+            return True
+        all_refs = [r.strip() for r in refs_res.stdout.splitlines() if r.strip()]
+        if full_ref not in all_refs:
+            return False
+        other_refs = [r for r in all_refs if r != full_ref]
+        if not other_refs:
+            return True
+        rev = subprocess.run(
+            ["git", "rev-list", "--count", full_ref, "--not", *other_refs],
+            cwd=repo_root, capture_output=True, text=True, timeout=10,
+        )
+        if rev.returncode != 0:
+            return True
+        return int((rev.stdout.strip() or "0")) > 0
+    except Exception:
+        return True
+
+
+def _cleanup_worktree(repo_root: Path, wt_path: Path, branch: str, *, delete_branch: bool = True) -> None:
+    """Remove an unused clean worktree and (only if created in this run AND having no unique commits) its branch."""
     try:
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(wt_path)],
@@ -250,10 +284,10 @@ def _cleanup_worktree(repo_root: Path, wt_path: Path, branch: str) -> None:
         pass
     if wt_path.exists():
         shutil.rmtree(wt_path, ignore_errors=True)
-    if branch:
+    if branch and delete_branch and not _branch_has_unique_commits(repo_root, branch):
         try:
             subprocess.run(
-                ["git", "branch", "-D", branch],
+                ["git", "branch", "-d", branch],
                 cwd=repo_root, capture_output=True, text=True, timeout=15,
             )
         except Exception:
@@ -401,13 +435,15 @@ async def run_subagent(
     )
     work_root = resumed_root or parent.workspace.root
     created_worktree = False
+    created_branch = False
     worktree_branch = existing_branch
     base_head = ""
     if want_worktree and resumed_root is None:
-        from swarm.hub import make_worktree
+        from swarm.hub import make_worktree_info
         try:
-            work_root = await asyncio.to_thread(make_worktree, parent.workspace.root, sub_id)
-            created_worktree = True
+            work_root, created_worktree, created_branch = await asyncio.to_thread(
+                make_worktree_info, parent.workspace.root, sub_id
+            )
             worktree_branch = f"swax/{sub_id}"
             base_head = await asyncio.to_thread(_git_head, work_root)
         except Exception as exc:
@@ -492,10 +528,11 @@ async def run_subagent(
         max_steps=effective_max_turns,
         max_tool_concurrency=6,             # parallel read-only batches; mutating/shell tools serialize via _serial_lock
         permissions=child_perms,            # same or stricter PermissionPolicy: never a privilege escalation!
-        guardrails=parent.guardrails.clone_for_child() if parent.guardrails is not None else None,  # isolated turn counters!
+        guardrails=parent.guardrails.clone_for_child(root=work_root) if parent.guardrails is not None else None,  # isolated turn counters + worktree root!
         effort_override=agent_def.effort if agent_def else "",
         omit_memory=bool(agent_def.omit_memory) if agent_def else False,
         omit_git=bool(agent_def.omit_git) if agent_def else False,
+        is_helper=True,
     )
     if prior_history:
         child.history = prior_history
@@ -536,7 +573,9 @@ async def run_subagent(
         if dirty:
             kept_wt_path = str(work_root)
         else:
-            await asyncio.to_thread(_cleanup_worktree, parent.workspace.root, work_root, worktree_branch)
+            await asyncio.to_thread(
+                _cleanup_worktree, parent.workspace.root, work_root, worktree_branch, delete_branch=created_branch
+            )
             worktree_branch = ""
             work_root = parent.workspace.root
     elif worktree_branch and work_root.is_dir():
@@ -624,9 +663,16 @@ async def run_skill_fork(
             raise KeyError(f"Unknown skill: {skill_name}")
         cat = _skills.catalog(root)
         cat.called.add(sm.name)
-        skill_body = _skills.read_skill(sm.name, arguments=arguments)
+        base = _agents_def.get_agent(sm.agent, root) if sm.agent else None
+        skill_perms = restrict_permissions(parent.ce.permissions, base.permission_mode if base is not None else "")
+        skill_body = await _skills.read_skill_async(
+            sm.name,
+            arguments=arguments,
+            permissions=skill_perms,
+            guardrails=parent.guardrails,
+            hooks=parent.hooks,
+        )
 
-    base = _agents_def.get_agent(sm.agent, root) if sm.agent else None
     tools = sm.allowed_tools or (base.tools if base is not None else ())
     chosen_model = sm.model or (base.model if base is not None else "")
     chosen_effort = sm.effort or (base.effort if base is not None else "")

@@ -709,7 +709,7 @@ class GuardrailEngine:
         # Layer 2 (taint gate): if session was tainted by indirect prompt injection in strict mode
         if cfg.taint_escalate and tool in (
             "bash", "powershell", "bash_background", "write_file", "str_replace",
-            "multi_edit", "delete_path", "http_request", "open_page", "send_message",
+            "multi_edit", "delete_path", "http_request", "open_page", "send_message", "channel_reply",
         ):
             with self._shared.lock:
                 taint = self._shared.tainted_reason
@@ -719,6 +719,16 @@ class GuardrailEngine:
                               "reviews the untrusted output and runs `/guardrails clear-taint`.")
                     self._audit("taint", "block", {"tool": tool, "taint": taint})
                     return GuardrailDecision(allowed=False, reason=reason, layer="taint")
+
+        # Layer 4b: DLP secret exfiltration check on outbound channel replies
+        if tool == "channel_reply" and cfg.dlp_block_http:
+            reply_blob = f"{args.get('channel', '')}\n{args.get('chat_id', '')}\n{args.get('text', '')}"
+            sec_hits = DLPScanner.find_secrets(reply_blob)
+            if sec_hits:
+                self.violation_count += 1
+                reason = f"DLP blocked secret exfiltration in {tool} ({', '.join(sec_hits)})"
+                self._audit("dlp", "block", {"tool": tool, "secrets": sec_hits})
+                return GuardrailDecision(allowed=False, reason=reason, layer="dlp")
 
         # Layer 4: SSRF & network egress on http_request, web_fetch, and open_page
         raw_url = str(args.get("url", "")).strip()

@@ -60,10 +60,10 @@ READ_TOOLS = {
     "team_request_shutdown", "team_status", "team_cleanup", "team_mailbox",
     "team_submit_plan", "team_respond_shutdown",
     "publish_artifact", "list_artifacts", "rollback_artifact",
-    "channel_reply", "list_channels",
+    "list_channels",
 }
 WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
-EXEC_TOOLS = {"bash", "powershell", "run_tests", "bash_background", "bash_input", "bash_kill", "http_request", "open_page"}
+EXEC_TOOLS = {"bash", "powershell", "run_tests", "bash_background", "bash_input", "bash_kill", "http_request", "open_page", "channel_reply"}
 SWARM_TOOLS = {"spawn_agent", "message_agent", "close_agent", "send_message", "swarm_run", "merge_agent"}
 _OTHER_NAMES = (            # what people and other agents call our tools
     ({"shell", "run_shell", "run_command", "terminal", "sh", "exec", "cmd"}, "bash"),
@@ -263,6 +263,11 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         outside = (not _is_inside(src, root)) or (not _is_inside(dst, root))
         sensitive = _secret(src, root) or _secret(dst, root)
         suggested = tool
+    elif tool == "channel_reply":
+        ch = str(args.get("channel") or "").strip()
+        cid = str(args.get("chat_id") or "").strip()
+        target = f"{ch}:{cid}" if ch and cid else (ch or cid)
+        suggested = f"channel_reply:{ch}:*" if ch else "channel_reply"
     else:
         target = str(args.get("to") or args.get("name") or args.get("task_id") or "")
         suggested = tool

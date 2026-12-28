@@ -352,7 +352,11 @@ def board_toolset(board: SwarmBoard, me: str) -> FunctionToolset:
         except (KeyError, RuntimeError) as exc:
             raise ModelRetry(str(exc)) from exc
         if task is None:
-            return "No open unblocked tasks left on the swarm board."
+            snap = board.snapshot()
+            blocked_open = [t["task_id"] for t in snap["tasks"] if t["status"] == "open" and t.get("waiting_on")]
+            if blocked_open:
+                return f"No open tasks ready to claim right now (waiting on dependencies: {', '.join(blocked_open)})."
+            return "No open tasks left on the swarm board."
         desc = f"\nDetails: {task.description}" if task.description else ""
         return f"Claimed {task.task_id}: {task.title}{desc}"
 

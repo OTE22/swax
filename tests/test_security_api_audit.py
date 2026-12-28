@@ -221,8 +221,12 @@ def test_hooks_ssrf_dns_rebinding_redirects_and_deny_rule_precedence(tmp_path: P
     # HTTP 302 redirect to metadata IP is blocked by _NoRedirectHandler
     class _RedirectHandler(BaseHTTPRequestHandler):
         def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
             self.send_response(302)
             self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):

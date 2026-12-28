@@ -872,7 +872,28 @@ class ContextEngineering(AbstractCapability[Any]):
             return None
         tools: list[Any] = []
         if self.include_skills_tool:
-            tools.extend([search_skills, read_skill])
+            ce = self
+
+            async def _guarded_read_skill(name: str) -> str:
+                """Read a skill's full instructions. Call this before using a skill.
+
+                Args:
+                    name: The skill name, exactly as listed.
+                """
+                try:
+                    return await skills.read_skill_async(
+                        name,
+                        permissions=ce.permissions,
+                        guardrails=ce.guardrails,
+                        hooks=ce.hooks,
+                    )
+                except KeyError:
+                    return f"Error: Unknown skill: {name}. Find one with search_skills."
+                except OSError as exc:
+                    return f"Error: {exc}"
+
+            _guarded_read_skill.__name__ = "read_skill"
+            tools.extend([search_skills, _guarded_read_skill])
         if self.include_todos:
             ce = self
 
@@ -1280,7 +1301,17 @@ class ContextEngineering(AbstractCapability[Any]):
                 if kind == "steer":
                     self.inbox.skip_tools = True
                 return True
-            enqueue_id = run.enqueue(wrapped, priority=priority)
+            try:
+                enqueue_id = run.enqueue(wrapped, priority=priority)
+            except Exception:
+                # The underlying AgentRun already ended (e.g. while Stop hooks are running): buffer cleanly
+                if not self.inbox.accepting:
+                    return False
+                self.inbox.run = None
+                self.inbox.early.append((kind, text, wrapped, priority))
+                if kind == "steer":
+                    self.inbox.skip_tools = True
+                return True
             if enqueue_id:
                 self.inbox.queued[enqueue_id] = (kind, text)
                 self.inbox.wrapped[enqueue_id] = wrapped

@@ -33,6 +33,7 @@ MAX_FANOUT_ITEMS = 20
 DEFAULT_FANOUT_CONCURRENCY = 4
 _NAME_RE = re.compile(r"[^a-z0-9_-]+")
 _POS_ARG_RE = re.compile(r"\$([1-9]\d*)")
+_TEMPLATE_VAR_RE = re.compile(r"\$ARGUMENTS|\$([1-9]\d*)")
 
 
 @dataclass(frozen=True)
@@ -52,14 +53,15 @@ class WorkflowDef:
             pos = raw_args.split() if raw_args else []
 
         text = self.template
-        has_placeholder = "$ARGUMENTS" in text or bool(_POS_ARG_RE.search(text))
-        text = text.replace("$ARGUMENTS", raw_args)
+        has_placeholder = bool(_TEMPLATE_VAR_RE.search(text))
 
         def _repl(match: re.Match[str]) -> str:
+            if match.group(0) == "$ARGUMENTS":
+                return raw_args
             idx = int(match.group(1)) - 1
             return pos[idx] if 0 <= idx < len(pos) else ""
 
-        text = _POS_ARG_RE.sub(_repl, text).strip()
+        text = _TEMPLATE_VAR_RE.sub(_repl, text).strip()
         if raw_args and not has_placeholder:
             text = f"{text}\n\nTarget / Arguments: {raw_args}"
         return text

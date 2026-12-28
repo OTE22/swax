@@ -374,7 +374,7 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
 
             local_peers = [n for n, s in hub.sessions.items() if n != me and not s.sandboxed]
             hint = f"Hub agents: {', '.join(local_peers)}." if local_peers else "No other Hub agents running."
-            raise ModelRetry(f"No agent or local session named {target!r}. {hint} "
+            raise ModelRetry(f"No agent named {target!r} (or local session). {hint} "
                              "Call list_peers() to see other local swax terminals or Swax Network peers.")
 
         hub.events.publish(me, "peer_message", {"from": me, "to": target, "text": body,

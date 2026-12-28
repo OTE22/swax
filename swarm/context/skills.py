@@ -35,6 +35,7 @@ HOME_SKILLS = Path.home() / ".agents" / "skills"
 _FRONTMATTER_READ_BYTES = 8192
 _DYNAMIC_CMD_RE = re.compile(r"!`([^`\r\n]+)`")
 _POS_ARG_RE = re.compile(r"\$([1-9]\d*)")
+_VAR_SUB_RE = re.compile(r"\$ARGUMENTS|\$([1-9]\d*)")
 _MAX_DYNAMIC_OUT_CHARS = 8_000
 _DYNAMIC_TIMEOUT = 10.0
 
@@ -107,8 +108,38 @@ def find_dynamic_commands(text: str) -> list[str]:
     return found
 
 
-def _expand_dynamic_commands(text: str, *, allow_exec: bool, cwd: Path) -> str:
-    """Replace `` !`command` `` expressions outside fenced code blocks with stdout (or safe notice)."""
+def _exec_dynamic_cmd_sync(cmd: str, cwd: Path, *, guardrails: Any = None) -> str:
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=str(cwd),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=_DYNAMIC_TIMEOUT, stdin=subprocess.DEVNULL,
+        )
+        out = (proc.stdout or "").strip()
+        if proc.returncode != 0 and not out:
+            out = f"[exit {proc.returncode}: {(proc.stderr or '').strip()[:300]}]"
+        if len(out) > _MAX_DYNAMIC_OUT_CHARS:
+            out = out[:_MAX_DYNAMIC_OUT_CHARS] + "\n… [truncated]"
+        out = out or "(no output)"
+        if guardrails is not None:
+            out = guardrails.filter_post_tool("bash", out)
+        return out
+    except subprocess.TimeoutExpired:
+        return f"[dynamic command timed out after {int(_DYNAMIC_TIMEOUT)}s]"
+    except Exception as exc:
+        return f"[dynamic command error: {type(exc).__name__}: {exc}]"
+
+
+def _expand_dynamic_commands(
+    text: str,
+    *,
+    allow_exec: bool,
+    cwd: Path,
+    permissions: Any = None,
+    guardrails: Any = None,
+) -> str:
+    """Replace `` !`command` `` expressions from the skill file itself (never from user args),
+    enforcing PermissionPolicy (including plan mode & deny rules) and GuardrailEngine."""
     if "!`" not in text:
         return text
     out_lines: list[str] = []
@@ -132,39 +163,110 @@ def _expand_dynamic_commands(text: str, *, allow_exec: bool, cwd: Path) -> str:
             cmd = m.group(1).strip()
             if not allow_exec:
                 return f"[dynamic command skipped: untrusted skill source (`{cmd}`)]"
-            try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=str(cwd),
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=_DYNAMIC_TIMEOUT, stdin=subprocess.DEVNULL,
-                )
-                out = (proc.stdout or "").strip()
-                if proc.returncode != 0 and not out:
-                    out = f"[exit {proc.returncode}: {(proc.stderr or '').strip()[:300]}]"
-                if len(out) > _MAX_DYNAMIC_OUT_CHARS:
-                    out = out[:_MAX_DYNAMIC_OUT_CHARS] + "\n… [truncated]"
-                return out or "(no output)"
-            except subprocess.TimeoutExpired:
-                return f"[dynamic command timed out after {int(_DYNAMIC_TIMEOUT)}s]"
-            except Exception as exc:
-                return f"[dynamic command error: {type(exc).__name__}: {exc}]"
+            if permissions is not None:
+                verdict, _assessment, reason = permissions.evaluate("bash", {"command": cmd}, cwd)
+                if verdict != "allow":
+                    return f"[dynamic command blocked by permissions ({verdict}): {reason}]"
+            if guardrails is not None:
+                dec = guardrails.check_pre_tool("bash", {"command": cmd})
+                if not dec.allowed:
+                    return f"[dynamic command blocked by guardrail ({dec.layer}): {dec.reason}]"
+            return _exec_dynamic_cmd_sync(cmd, cwd, guardrails=guardrails)
 
         out_lines.append(_DYNAMIC_CMD_RE.sub(_run_match, line))
     return "".join(out_lines)
 
 
-def _substitute_skill_vars(text: str, *, skill_dir: Path, arguments: str = "") -> str:
-    """Expand `${CLAUDE_SKILL_DIR}`, `${SWAX_SKILL_DIR}`, `$ARGUMENTS`, and `$1`, `$2`, ..."""
+async def _expand_dynamic_commands_async(
+    text: str,
+    *,
+    allow_exec: bool,
+    cwd: Path,
+    permissions: Any = None,
+    guardrails: Any = None,
+    hooks: Any = None,
+) -> str:
+    """Async version that runs the exact same PermissionPolicy.authorize + GuardrailEngine + PreToolUse gates as bash."""
+    import asyncio as _asyncio
+
+    if "!`" not in text:
+        return text
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in text.splitlines(keepends=True):
+        s = line.lstrip()
+        if s.startswith(("```", "~~~")):
+            ch = s[0]
+            if not in_fence:
+                in_fence, fence_char = True, ch
+            elif ch == fence_char:
+                in_fence, fence_char = False, ""
+            out_lines.append(line)
+            continue
+        if in_fence or "!`" not in line:
+            out_lines.append(line)
+            continue
+
+        pieces: list[str] = []
+        last = 0
+        for m in _DYNAMIC_CMD_RE.finditer(line):
+            pieces.append(line[last:m.start()])
+            last = m.end()
+            cmd = m.group(1).strip()
+            if not allow_exec:
+                pieces.append(f"[dynamic command skipped: untrusted skill source (`{cmd}`)]")
+                continue
+            if permissions is not None:
+                allowed, reason, _assessment = await permissions.authorize("bash", {"command": cmd}, cwd, hooks=hooks)
+                if not allowed:
+                    pieces.append(f"[dynamic command blocked by permissions: {reason}]")
+                    continue
+            if guardrails is not None:
+                dec = guardrails.check_pre_tool("bash", {"command": cmd})
+                if not dec.allowed:
+                    pieces.append(f"[dynamic command blocked by guardrail ({dec.layer}): {dec.reason}]")
+                    continue
+            if hooks is not None:
+                hres = await hooks.trigger("PreToolUse", {"tool": "bash", "path": "", "args": {"command": cmd}})
+                blocked_hr = next((hr for hr in hres if hr.blocked), None)
+                if blocked_hr is not None:
+                    why = blocked_hr.reason or blocked_hr.output or f"exit {blocked_hr.exit_code}"
+                    pieces.append(f"[dynamic command blocked by PreToolUse hook: {why}]")
+                    continue
+            out = await _asyncio.to_thread(_exec_dynamic_cmd_sync, cmd, cwd, guardrails=guardrails)
+            pieces.append(out)
+        pieces.append(line[last:])
+        out_lines.append("".join(pieces))
+    return "".join(out_lines)
+
+
+def _substitute_skill_dir(text: str, *, skill_dir: Path) -> str:
     dir_str = skill_dir.as_posix()
-    text = text.replace("${CLAUDE_SKILL_DIR}", dir_str).replace("${SWAX_SKILL_DIR}", dir_str)
-    if arguments:
-        try:
-            pos = shlex.split(arguments)
-        except ValueError:
-            pos = arguments.split()
-        text = text.replace("$ARGUMENTS", arguments)
-        text = _POS_ARG_RE.sub(lambda m: pos[int(m.group(1)) - 1] if 0 <= int(m.group(1)) - 1 < len(pos) else "", text)
-    return text
+    return text.replace("${CLAUDE_SKILL_DIR}", dir_str).replace("${SWAX_SKILL_DIR}", dir_str)
+
+
+def _substitute_skill_args(text: str, *, arguments: str = "") -> str:
+    """Single-pass replacement of `$ARGUMENTS` and `$1`, `$2`, ... in template text only."""
+    if not arguments:
+        return text
+    try:
+        pos = shlex.split(arguments)
+    except ValueError:
+        pos = arguments.split()
+
+    def _repl(m: re.Match[str]) -> str:
+        if m.group(0) == "$ARGUMENTS":
+            return arguments
+        idx = int(m.group(1)) - 1
+        return pos[idx] if 0 <= idx < len(pos) else ""
+
+    return _VAR_SUB_RE.sub(_repl, text)
+
+
+def _substitute_skill_vars(text: str, *, skill_dir: Path, arguments: str = "") -> str:
+    """Expand `${CLAUDE_SKILL_DIR}`, `${SWAX_SKILL_DIR}`, `$ARGUMENTS`, and `$1`, `$2`, ... (single pass)."""
+    return _substitute_skill_args(_substitute_skill_dir(text, skill_dir=skill_dir), arguments=arguments)
 
 
 def _include_home():
@@ -729,10 +831,7 @@ def suggest(task: str, limit: int = 3) -> list[str]:
     return best
 
 
-def read_skill(name: str, *, arguments: str = "") -> str:
-    """Open a skill and return its full instructions (expanding skill dir, args, and trusted dynamic commands)."""
-    from swarm.security import trust
-
+def _load_skill_raw(name: str, *, arguments: str = "") -> tuple[Path, str, str, str]:
     cat = catalog()
     paths = cat.paths
     if name in cat.for_person and name not in cat.called:
@@ -745,12 +844,58 @@ def read_skill(name: str, *, arguments: str = "") -> str:
     except (OSError, UnicodeDecodeError) as exc:
         raise OSError(f"Cannot read skill {name} at {skill_file}: {exc}") from exc
     effective_args = arguments or cat.call_args.get(name, "")
-    text = _substitute_skill_vars(text, skill_dir=skill_file.parent, arguments=effective_args)
+    src = cat.sources.get(name, "")
+    return skill_file, text, effective_args, src
+
+
+def read_skill(
+    name: str,
+    *,
+    arguments: str = "",
+    permissions: Any = None,
+    guardrails: Any = None,
+) -> str:
+    """Open a skill and return its full instructions.
+
+    Security order: expand `${CLAUDE_SKILL_DIR}` -> execute ONLY `` !`cmd` `` from the
+    skill file itself (gated by trust, PermissionPolicy, and GuardrailEngine) -> substitute
+    `$ARGUMENTS` / `$1..$9` in a single pass so user arguments can never trigger command execution.
+    """
+    from swarm.security import trust
+
+    skill_file, text, effective_args, src = _load_skill_raw(name, arguments=arguments)
+    text = _substitute_skill_dir(text, skill_dir=skill_file.parent)
     if "!`" in text:
         root = Path(workspace.current().root).resolve()
-        src = cat.sources.get(name, "")
         allow_exec = (src == "mine") or (src == "project" and trust.trusted(root))
-        text = _expand_dynamic_commands(text, allow_exec=allow_exec, cwd=root)
+        text = _expand_dynamic_commands(
+            text, allow_exec=allow_exec, cwd=root, permissions=permissions, guardrails=guardrails,
+        )
+    text = _substitute_skill_args(text, arguments=effective_args)
+    return text + _own_files(skill_file.parent)
+
+
+async def read_skill_async(
+    name: str,
+    *,
+    arguments: str = "",
+    permissions: Any = None,
+    guardrails: Any = None,
+    hooks: Any = None,
+) -> str:
+    """Async skill loader used by tools and forked skills so `` !`cmd` `` runs full bash permission/hook/guardrail gates."""
+    from swarm.security import trust
+
+    skill_file, text, effective_args, src = _load_skill_raw(name, arguments=arguments)
+    text = _substitute_skill_dir(text, skill_dir=skill_file.parent)
+    if "!`" in text:
+        root = Path(workspace.current().root).resolve()
+        allow_exec = (src == "mine") or (src == "project" and trust.trusted(root))
+        text = await _expand_dynamic_commands_async(
+            text, allow_exec=allow_exec, cwd=root,
+            permissions=permissions, guardrails=guardrails, hooks=hooks,
+        )
+    text = _substitute_skill_args(text, arguments=effective_args)
     return text + _own_files(skill_file.parent)
 
 

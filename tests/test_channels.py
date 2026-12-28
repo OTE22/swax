@@ -115,6 +115,8 @@ def test_fakechat_pairing_two_way_reply_and_permission_relay(tmp_path: Path):
         hub = Hub()
         prompter = QueuePermissionPrompter(hub, timeout=10.0)
         policy = PermissionPolicy(mode="default", root=tmp_path, prompter=prompter)
+        # Allow channel_reply on fakechat for step 3 (two-way reply test); step 4 still tests bash permission relay.
+        policy.add_allow("channel_reply:fakechat:*", persist=False)
         hub.channels.bind_permission_decider(lambda rid, act: prompter.decide(rid, act))
 
         try:
@@ -268,7 +270,7 @@ for line in sys.stdin:
         send({
             "jsonrpc": "2.0",
             "method": "notifications/claude/channel/permission",
-            "params": {"request_id": req_id, "behavior": "allow"},
+            "params": {"request_id": req_id, "behavior": "allow", "meta": {"sender_id": "ci-bot"}},
         })
     elif method == "tools/call":
         send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "sent"}]}})
@@ -280,6 +282,8 @@ for line in sys.stdin:
         hub = Hub()
         prompter = QueuePermissionPrompter(hub, timeout=10.0)
         policy = PermissionPolicy(mode="default", root=tmp_path, prompter=prompter)
+        # Allow channel_reply on fakechat for step 3 (two-way reply test); step 4 still tests bash permission relay.
+        policy.add_allow("channel_reply:fakechat:*", persist=False)
         hub.channels.bind_permission_decider(lambda rid, act: prompter.decide(rid, act))
         seen_events: list[tuple[str, dict]] = []
         hub.events.subscribe(lambda ev: seen_events.append((ev.kind, ev.data)) if ev.session == "channels" else None)
@@ -287,13 +291,26 @@ for line in sys.stdin:
         try:
             await hub.spawn("main", FunctionModel(lambda m, i: ModelResponse(parts=[TextPart("handled")])), root=tmp_path, permissions=policy)
             hub.channels.allowlist.add("demo", "ci-bot")
+            # Default permission_relay=False must NOT be auto-enabled just because the server advertises it
+            ch_off = await hub.channels.start_channel(
+                "mcp",
+                name="demo_off",
+                command=[sys.executable, str(server_script)],
+                cwd=tmp_path,
+            )
+            assert ch_off.permission_relay is False
+            assert ch_off.server_supports_permission_relay is True
+            await hub.channels.stop_channel("demo_off")
+
+            # Explicitly opt in to permission_relay=True
             ch = await hub.channels.start_channel(
                 "mcp",
                 name="demo",
                 command=[sys.executable, str(server_script)],
                 cwd=tmp_path,
+                permission_relay=True,
             )
-            assert ch.permission_relay is True  # auto-detected from capabilities.experimental
+            assert ch.permission_relay is True
 
             # Inbound notification pushed from MCP server
             for _ in range(40):

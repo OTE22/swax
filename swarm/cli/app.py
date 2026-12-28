@@ -3795,7 +3795,8 @@ def handle_command(line):
         word, first = ARG_ALIASES[word.lower()]
         arg = f"{first} {arg}".strip()
     word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
-    ws_root = runner.harness.workspace.root if runner is not None else None
+    ws = getattr(getattr(runner, "harness", None), "workspace", None)
+    ws_root = ws.root if ws is not None else None
     if word not in COMMANDS and word.startswith("/") and runner is not None:
         sm = skills.meta(word[1:], ws_root)
         if sm is not None and sm.user_invocable and sm.context == "fork":
@@ -4194,17 +4195,18 @@ def main(argv=None):
     if args.session_worktree is not None and not args.relay and not args.agents_view and not args.bg_prompt:
         import uuid as _uuid
         from pathlib import Path
-        from swarm.hub import make_worktree
+        from swarm.hub import make_worktree_info
         from swarm.tools.subagent import _git_head
         orig_root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd().resolve()
         wt_name = (args.session_worktree or "").strip() or f"wt-{_uuid.uuid4().hex[:6]}"
         try:
-            wt_path = make_worktree(orig_root, wt_name)
+            wt_path, created_wt, created_branch = make_worktree_info(orig_root, wt_name)
             base_head = _git_head(wt_path)
             os.chdir(wt_path)
             if args.root:
                 args.root = str(wt_path)
-            wt_cleanup_info = (orig_root, wt_path, f"swax/{wt_name}", base_head)
+            if created_wt:
+                wt_cleanup_info = (orig_root, wt_path, f"swax/{wt_name}", base_head, created_branch)
         except Exception as exc:
             print(f"swax -w: could not create git worktree: {exc}", file=sys.stderr)
             sys.exit(1)
@@ -4464,12 +4466,12 @@ def main(argv=None):
         runner.close()
         if wt_cleanup_info is not None:
             from swarm.tools.subagent import _cleanup_worktree, _worktree_has_changes
-            orig_root, wt_path, wt_branch, base_head = wt_cleanup_info
+            orig_root, wt_path, wt_branch, base_head, created_branch = wt_cleanup_info
             os.chdir(orig_root)
             if _worktree_has_changes(wt_path, base_head):
                 ui.info(f"Worktree branch [bold cyan]{wt_branch}[/] preserved at {wt_path} (merge with `git merge {wt_branch}`).")
             else:
-                _cleanup_worktree(orig_root, wt_path, wt_branch)
+                _cleanup_worktree(orig_root, wt_path, wt_branch, delete_branch=created_branch)
                 ui.info(f"[dim]Cleaned up unmodified worktree {wt_branch}.[/]")
     ui.info("[magenta]Bye![/]")
 

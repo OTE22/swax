@@ -145,7 +145,8 @@ class Harness:
                  stand_ins: bool = True,
                  effort_override: str = "",
                  omit_memory: bool = False,
-                 omit_git: bool = False):
+                 omit_git: bool = False,
+                 is_helper: bool = False):
         """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
         self.listener = listener
         self.workspace = workspace or _workspace.current()
@@ -212,7 +213,7 @@ class Harness:
         self._subagent_sessions: dict[str, dict[str, Any]] = {}
         self.effort_override: str = (effort_override or "").strip().lower()
         self._stand_ins = stand_ins
-        self.is_helper = False                          # a subagent: it is done in minutes
+        self.is_helper = bool(is_helper)                # a subagent/helper: fires SubagentStart/Stop, not SessionStart/Stop/End
 
     def _emit(self, kind: str, data: dict) -> None:
         if kind == "tool_result":
@@ -222,7 +223,7 @@ class Harness:
 
     async def __aenter__(self):
         await self.agent.__aenter__()
-        if self.hooks is not None:
+        if self.hooks is not None and not self.is_helper:
             try:
                 await self.hooks.trigger("SessionStart", {"model": self.model_name, "root": str(self.workspace.root)})
             except Exception:
@@ -230,7 +231,7 @@ class Harness:
         return self
 
     async def __aexit__(self, *exc):
-        if self.hooks is not None:
+        if self.hooks is not None and not self.is_helper:
             try:
                 await self.hooks.trigger("SessionEnd", {"model": self.model_name, "root": str(self.workspace.root)})
             except Exception:
@@ -311,20 +312,28 @@ class Harness:
 
         output = None
         stop_blocks = 0
+        pending_followups: list[str] = []
         while prompt is not None:
             self._stop_hook_reason = ""
             output, left = await self._run(prompt, by_person, stop_hook_active=(stop_blocks > 0))
             by_person = False                       # a follow-up can be from another agent
+            if self.last_cancelled:
+                pending_followups.clear()
+            else:
+                pending_followups.extend(text for kind, text in left if kind == "followup")
             # Stop hook continuation (loop-guarded by MAX_STOP_HOOK_BLOCKS + stop_hook_active=True)
             if self._stop_hook_reason and not self.last_cancelled and stop_blocks < MAX_STOP_HOOK_BLOCKS:
                 stop_blocks += 1
                 prompt = f"[Stop hook requested continuation: {self._stop_hook_reason}]\nAddress this before finishing."
                 continue
             # after /stop nothing queued may start: the user was told it was dropped
-            followups = [] if self.last_cancelled else [text for kind, text in left if kind == "followup"]
-            prompt = "\n\n".join(followups) if followups else None
-            if prompt:
+            if pending_followups and not self.last_cancelled:
+                prompt = "\n\n".join(pending_followups)
+                pending_followups.clear()
+                stop_blocks = 0
                 self._emit("delivered", {"kind": "followup", "text": prompt})
+            else:
+                prompt = None
         return output
 
     async def _run(self, prompt: str, by_person: bool = True, *, stop_hook_active: bool = False):
@@ -434,6 +443,7 @@ class Harness:
                         step -= 1
                         ask, spent = None, {"usage": run.usage}
                         self.ce.keep_queued()
+            self.ce.keep_queued()  # AgentRun has ended; buffer any follow-ups/steers sent during Stop hooks
             self.history = run.result.all_messages()
             output = run.result.output
             self.last_usage = run.result.usage
@@ -448,7 +458,7 @@ class Harness:
                                 "steps": step,          # the one that answered, when another stood in
                                 "model": self.model_name if model.wrapped is self.model else model.model_name,
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
-            if self.hooks is not None:
+            if self.hooks is not None and not self.is_helper:
                 await self.hooks.trigger("OnTurnDone", {"steps": step, "model": self.model_name})
                 stop_res = await self.hooks.trigger("Stop", {
                     "steps": step, "model": self.model_name,

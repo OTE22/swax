@@ -370,7 +370,8 @@ class Hub:
                           effort_override=agent_spec.effort if agent_spec is not None else "",
                           omit_memory=bool(agent_spec.omit_memory) if agent_spec is not None and name != "main" else False,
                           omit_git=bool(agent_spec.omit_git) if agent_spec is not None and name != "main" else False,
-                          max_steps=(agent_spec.max_turns if agent_spec is not None and agent_spec.max_turns and name != "main" else None))
+                          max_steps=(agent_spec.max_turns if agent_spec is not None and agent_spec.max_turns and name != "main" else None),
+                          is_helper=(parent is not None))
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent
@@ -586,8 +587,12 @@ class Hub:
         await asyncio.gather(*waits, return_exceptions=True)
 
 
-def make_worktree(root: str | Path, name: str) -> Path:
-    """<repo>/.agent/worktrees/<name> on branch swax/<name>, from HEAD. Reused if it exists."""
+def make_worktree_info(root: str | Path, name: str) -> tuple[Path, bool, bool]:
+    """Create or reuse `<repo>/.agent/worktrees/<name>` on branch `swax/<name>`.
+
+    Returns `(worktree_path, created_worktree, created_branch)` so callers only clean up
+    worktrees and branches that they created in the current run.
+    """
     import subprocess
 
     def git(*args, cwd):
@@ -600,7 +605,7 @@ def make_worktree(root: str | Path, name: str) -> Path:
     top = Path(git("rev-parse", "--show-toplevel", cwd=root)).resolve()
     path = top / ".agent" / "worktrees" / name
     if (path / ".git").exists():
-        return path
+        return path, False, False
     branch = f"swax/{name}"
     exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=top,
                             capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
@@ -609,9 +614,14 @@ def make_worktree(root: str | Path, name: str) -> Path:
     subprocess.run(["git", "worktree", "prune"], cwd=top, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
     if exists:
         git("worktree", "add", str(path), branch, cwd=top)
-    else:
-        git("worktree", "add", "-b", branch, str(path), "HEAD", cwd=top)
-    return path
+        return path, True, False
+    git("worktree", "add", "-b", branch, str(path), "HEAD", cwd=top)
+    return path, True, True
+
+
+def make_worktree(root: str | Path, name: str) -> Path:
+    """<repo>/.agent/worktrees/<name> on branch swax/<name>, from HEAD. Reused if it exists."""
+    return make_worktree_info(root, name)[0]
 
 
 def _identity_args(cwd: str | Path) -> list[str]:

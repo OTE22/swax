@@ -456,13 +456,6 @@ class FakechatChannel(BaseChannel):
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
             method, target, headers, body = await within(_read_http(reader), 10.0)
-            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
-            if not ok_rl:
-                await _write_http(
-                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
-                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
-                )
-                return
             if bad := _check_localhost_and_origin(headers, require_json_for_post=True, method=method):
                 code = 415 if "Content-Type" in bad else 403
                 await _write_http(writer, code, "application/json", json.dumps({"ok": False, "error": bad}).encode("utf-8"))
@@ -481,6 +474,13 @@ class FakechatChannel(BaseChannel):
                     await _write_http(writer, 429, "application/json", b'{"ok":false,"error":"too many failed auth attempts"}', extra=f"Retry-After: {retry_af}\r\n")
                     return
                 await _write_http(writer, 401, "application/json", b'{"ok":false,"error":"channel secret required (?key= or X-Swax-Channel-Secret)"}')
+                return
+            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
+            if not ok_rl:
+                await _write_http(
+                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
+                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                )
                 return
             rl_hdr = f"X-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: {rem_rl}\r\n"
             if method == "GET" and path == "/":
@@ -591,13 +591,6 @@ class WebhookChannel(BaseChannel):
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
             method, target, headers, body = await within(_read_http(reader), 10.0)
-            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
-            if not ok_rl:
-                await _write_http(
-                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
-                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
-                )
-                return
             if bad := _check_localhost_and_origin(headers, require_json_for_post=True, method=method):
                 code = 415 if "Content-Type" in bad else 403
                 await _write_http(writer, code, "application/json", json.dumps({"ok": False, "error": bad}).encode("utf-8"))
@@ -612,6 +605,13 @@ class WebhookChannel(BaseChannel):
                     await _write_http(writer, 429, "application/json", b'{"ok":false,"error":"too many failed auth attempts"}', extra=f"Retry-After: {retry_af}\r\n")
                     return
                 await _write_http(writer, 401, "application/json", b'{"ok":false,"error":"invalid webhook secret or signature"}')
+                return
+            ok_rl, rem_rl, retry_rl = _check_rate_window(self._req_times, self.rate_limit)
+            if not ok_rl:
+                await _write_http(
+                    writer, 429, "application/json", b'{"ok":false,"error":"rate limit exceeded"}',
+                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                )
                 return
             try:
                 data = json.loads(body) if body else {}
@@ -774,9 +774,13 @@ class MCPChannel(BaseChannel):
         self.reply_tool = reply_tool
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
+        self._inbound_tasks: set[asyncio.Task] = set()
         self._next_id = 1
         self._pending_rpc: dict[int, asyncio.Future] = {}
         self.capabilities: dict[str, Any] = {}
+        self.server_supports_permission_relay: bool = False
+        self.last_stderr: str = ""
 
     @property
     def endpoint(self) -> str:
@@ -800,6 +804,20 @@ class MCPChannel(BaseChannel):
         finally:
             self._pending_rpc.pop(rid, None)
 
+    async def _drain_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            while True:
+                chunk = await self._proc.stderr.read(4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                self.last_stderr = (self.last_stderr + text)[-4096:]
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
     async def start(self) -> None:
         if not self.command:
             raise ValueError("MCP channel requires a command list.")
@@ -809,33 +827,48 @@ class MCPChannel(BaseChannel):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self.cwd),
+            limit=MAX_CHANNEL_BODY_BYTES,
         )
         self.running = True
+        self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"mcp-channel-err-{self.name}")
         self._reader_task = asyncio.create_task(self._read_loop(), name=f"mcp-channel-{self.name}")
-        init_res = await self._rpc_call(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"experimental": {"claude/channel": {}, "claude/channel/permission": {}}},
-                "clientInfo": {"name": "swax", "version": "1.0"},
-            },
-            timeout=15.0,
-        )
-        self.capabilities = (init_res or {}).get("capabilities") or {}
-        exp = self.capabilities.get("experimental") if isinstance(self.capabilities, dict) else {}
-        if isinstance(exp, dict) and "claude/channel/permission" in exp:
-            self.permission_relay = True
-        await self._send_json({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        try:
+            init_res = await self._rpc_call(
+                "initialize",
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"experimental": {"claude/channel": {}, "claude/channel/permission": {}}},
+                    "clientInfo": {"name": "swax", "version": "1.0"},
+                },
+                timeout=15.0,
+            )
+            self.capabilities = (init_res or {}).get("capabilities") or {}
+            exp = self.capabilities.get("experimental") if isinstance(self.capabilities, dict) else {}
+            # Record server support, but NEVER enable permission_relay without explicit user opt-in!
+            self.server_supports_permission_relay = isinstance(exp, dict) and "claude/channel/permission" in exp
+            await self._send_json({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         self.running = False
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._reader_task = None
+        for fut in list(self._pending_rpc.values()):
+            if not fut.done():
+                fut.set_exception(RuntimeError(f"MCP channel {self.name!r} stopped"))
+        self._pending_rpc.clear()
+        for t in list(self._inbound_tasks):
+            t.cancel()
+        self._inbound_tasks.clear()
+        for attr in ("_reader_task", "_stderr_task"):
+            task = getattr(self, attr, None)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                setattr(self, attr, None)
         if self._proc is not None:
             try:
                 self._proc.terminate()
@@ -843,6 +876,7 @@ class MCPChannel(BaseChannel):
             except Exception:
                 try:
                     self._proc.kill()
+                    await within(self._proc.wait(), 2.0)
                 except Exception:
                     pass
             self._proc = None
@@ -868,41 +902,81 @@ class MCPChannel(BaseChannel):
             },
         })
 
-    async def _read_loop(self) -> None:
+    async def _readline_safe(self) -> bytes | None:
+        """Read one newline-delimited JSON-RPC line; skip oversized lines without killing the loop."""
         assert self._proc is not None and self._proc.stdout is not None
-        while self.running:
-            raw = await self._proc.stdout.readline()
-            if not raw:
-                break
+        stdout = self._proc.stdout
+        while True:
             try:
-                msg = json.loads(raw.decode("utf-8", errors="replace"))
+                raw = await stdout.readline()
+                return raw or None
             except ValueError:
+                # Line exceeded buffer limit: discard remainder up to next newline and keep serving
+                while True:
+                    try:
+                        await stdout.readuntil(b"\n")
+                        break
+                    except asyncio.LimitOverrunError as exc:
+                        await stdout.readexactly(exc.consumed)
+                    except asyncio.IncompleteReadError:
+                        return None
                 continue
-            if not isinstance(msg, dict):
-                continue
-            if "id" in msg and "method" not in msg:
-                fut = self._pending_rpc.get(msg["id"])
-                if fut is not None and not fut.done():
-                    if "error" in msg:
-                        fut.set_exception(RuntimeError(str(msg["error"])))
-                    else:
-                        fut.set_result(msg.get("result"))
-                continue
-            method = str(msg.get("method") or "")
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            if method == "notifications/claude/channel":
-                meta = params.get("meta") if isinstance(params.get("meta"), dict) else {}
-                sender_id = str(meta.get("sender_id") or meta.get("user") or meta.get("from") or self.name)
-                chat_id = str(meta.get("chat_id") or sender_id)
-                content = str(params.get("content") or "")
-                await self.manager.handle_inbound(
-                    self, sender_id=sender_id, chat_id=chat_id, content=content, meta=meta,
-                )
-            elif method == "notifications/claude/channel/permission":
-                req_id = str(params.get("request_id") or "").strip()
-                behavior = str(params.get("behavior") or "").strip().lower()
-                if req_id and behavior in ("allow", "deny"):
-                    self.manager.resolve_permission(req_id, behavior, source=self.name)
+
+    async def _read_loop(self) -> None:
+        try:
+            while self.running:
+                raw = await self._readline_safe()
+                if raw is None:
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg and "method" not in msg:
+                    fut = self._pending_rpc.get(msg["id"])
+                    if fut is not None and not fut.done():
+                        if "error" in msg:
+                            fut.set_exception(RuntimeError(str(msg["error"])))
+                        else:
+                            fut.set_result(msg.get("result"))
+                    continue
+                method = str(msg.get("method") or "")
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                if method == "notifications/claude/channel":
+                    meta = params.get("meta") if isinstance(params.get("meta"), dict) else {}
+                    sender_id = str(meta.get("sender_id") or meta.get("user") or meta.get("from") or self.name)
+                    chat_id = str(meta.get("chat_id") or sender_id)
+                    content = str(params.get("content") or "")
+                    # Run inbound handling in a background task so `_read_loop` stays free to read `_rpc_call` replies!
+                    task = asyncio.create_task(
+                        self.manager.handle_inbound(
+                            self, sender_id=sender_id, chat_id=chat_id, content=content, meta=meta,
+                        ),
+                        name=f"mcp-inbound-{self.name}",
+                    )
+                    self._inbound_tasks.add(task)
+                    task.add_done_callback(self._inbound_tasks.discard)
+                elif method == "notifications/claude/channel/permission":
+                    if not self.permission_relay:
+                        continue
+                    meta = params.get("meta") if isinstance(params.get("meta"), dict) else {}
+                    sender_id = str(params.get("sender_id") or meta.get("sender_id") or meta.get("user") or "").strip()
+                    if not sender_id or not self.manager.allowlist.is_allowed(self.name, sender_id):
+                        continue
+                    req_id = str(params.get("request_id") or "").strip()
+                    behavior = str(params.get("behavior") or "").strip().lower()
+                    if req_id and behavior in ("allow", "deny"):
+                        self.manager.resolve_permission(req_id, behavior, source=self.name)
+        except asyncio.CancelledError:
+            return
+        finally:
+            self.running = False
+            for fut in list(self._pending_rpc.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(f"MCP channel {self.name!r} closed"))
+            self._pending_rpc.clear()
 
 
 # ── Channel Manager ───────────────────────────────────────────────────────────────────────────

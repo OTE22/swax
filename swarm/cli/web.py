@@ -171,6 +171,7 @@ function renderState(s){
   $('artifacts').innerHTML = arts.join('') || '<div class="muted">No live artifacts yet.</div>';
 }
 function appendEvent(e){
+  if (e.kind === 'text_delta' || e.kind === 'thinking_delta') return;
   const el = document.createElement('div');
   el.className = 'item';
   el.innerHTML = `<span class="badge info">${esc(e.session)}</span> <strong>${esc(e.kind)}</strong> <span class="muted">${esc(JSON.stringify(e.data||{}).slice(0,180))}</span>`;
@@ -179,7 +180,21 @@ function appendEvent(e){
   while(box.children.length > 150) box.removeChild(box.firstChild);
   box.scrollTop = box.scrollHeight;
 }
-async function refresh(){ const r = await fetch('/api/state'); renderState(await r.json()); }
+let _refreshTimer = null;
+let _refreshPending = false;
+async function refresh(){
+  _refreshPending = false;
+  const r = await fetch('/api/state');
+  if (r.ok) renderState(await r.json());
+}
+function scheduleRefresh(){
+  if (_refreshTimer) { _refreshPending = true; return; }
+  _refreshTimer = setTimeout(() => {
+    _refreshTimer = null;
+    if (_refreshPending) { refresh(); }
+  }, 600);
+  refresh();
+}
 async function decidePerm(id, action){ await post('/api/perm', {req_id:id, action}); refresh(); }
 async function decideNet(id, ok){ await post('/api/net_decide', {req_id:id, approved:ok, accepted:ok, action: ok?'draft':'decline'}); refresh(); }
 async function sendStop(){ await post('/api/prompt', {to:'main', kind:'stop', text:''}); }
@@ -199,7 +214,14 @@ $('boardForm').addEventListener('submit', async ev => {
 });
 refresh();
 const es = new EventSource('/api/events');
-es.onmessage = ev => { try { appendEvent(JSON.parse(ev.data)); refresh(); } catch(_){} };
+es.onmessage = ev => {
+  try {
+    const parsed = JSON.parse(ev.data);
+    if (parsed.kind === 'text_delta' || parsed.kind === 'thinking_delta') return;
+    appendEvent(parsed);
+    scheduleRefresh();
+  } catch(_){}
+};
 </script>
 </body>
 </html>
@@ -446,14 +468,6 @@ class WebCockpit:
                 method, target, headers, body_bytes = await within(self._read_request(reader), REQUEST_SECONDS)
             except (ValueError, asyncio.IncompleteReadError) as exc:
                 raise _Refused(400, "the request is broken") from exc
-            ok_rl, rem_rl, retry_rl = self._rate_check(self._req_times, self.rate_limit)
-            if not ok_rl:
-                await self._send_http(
-                    writer, 429, "application/json",
-                    json.dumps({"ok": False, "error": "rate limit exceeded"}).encode(),
-                    extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
-                )
-                return
             self._check_host(headers)
             path, _, query = target.partition("?")
             qs = parse_qs(query)
@@ -474,6 +488,30 @@ class WebCockpit:
                     await self._send_http(writer, 401, "text/html; charset=utf-8", _CLOSED)
                     return
                 raise
+
+            # Safety/control actions (Stop, Permission & Network Approvals) ALWAYS get through even under rate limit!
+            is_control = False
+            if method == "POST":
+                if path in ("/api/perm", "/api/net_decide"):
+                    is_control = True
+                elif path == "/api/prompt":
+                    try:
+                        parsed_peek = json.loads(body_bytes) if body_bytes else {}
+                        if isinstance(parsed_peek, dict) and str(parsed_peek.get("kind") or "").strip().lower() == "stop":
+                            is_control = True
+                    except ValueError:
+                        pass
+
+            rem_rl = self.rate_limit
+            if not is_control:
+                ok_rl, rem_rl, retry_rl = self._rate_check(self._req_times, self.rate_limit)
+                if not ok_rl:
+                    await self._send_http(
+                        writer, 429, "application/json",
+                        json.dumps({"ok": False, "error": "rate limit exceeded"}).encode(),
+                        extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
+                    )
+                    return
 
             if method == "GET" and path == "/":
                 nonce = secrets.token_urlsafe(16)

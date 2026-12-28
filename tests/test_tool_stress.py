@@ -463,14 +463,59 @@ def agent_steps(root, web):
     ]
 
 
+def artifact_steps(root, web):
+    return [
+        ("list_artifacts", {}, "No artifacts"),
+        ("publish_artifact", {"title": "Bad", "content": "x", "kind": "exe"}, "Error"),
+        ("publish_artifact", {"title": "BadJSON", "content": "{not json", "kind": "json"}, "Error"),
+        ("publish_artifact", {"title": "Report 🚀", "content": "<h1>Hello</h1><script>evil()</script>", "kind": "html", "artifact_id": "report-1"}, "Published artifact", "report-1", "v1"),
+        ("publish_artifact", {"title": "Report v2", "content": "# Updated\n- item", "kind": "markdown", "artifact_id": "report-1", "summary": "md update"}, "report-1", "v2"),
+        ("list_artifacts", {}, "report-1", "v2"),
+        ("rollback_artifact", {"artifact_id": "no-such", "version": 1}, "Error"),
+        ("rollback_artifact", {"artifact_id": "report-1", "version": 99}, "Error"),
+        ("rollback_artifact", {"artifact_id": "report-1", "version": 1}, "Rolled back", "v3"),
+    ]
+
+
+def channel_steps(root, web):
+    return [
+        ("list_channels", {}, "No active channels"),
+        ("channel_reply", {"channel": "ghost", "chat_id": "c1", "text": "hello"}, "Error", "not running"),
+        ("channel_reply", {"channel": "", "chat_id": "", "text": "hello"}, "Error"),
+    ]
+
+
+def team_steps(root, web):
+    return [
+        ("team_status", {}, '"active": false'),
+        ("team_cleanup", {}, "No active team"),
+        ("team_create", {"name": "stress-team", "delegate_mode": False, "auto_claim": False}, "Created Agent Team", "stress-team"),
+        ("team_broadcast", {"text": "nobody yet"}, "No active teammates"),
+        ("team_broadcast", {"text": "   "}, "empty"),
+        ("team_spawn_teammate", {"name": "main", "worktree": False}, "Error"),
+        ("team_spawn_teammate", {"name": "worker1", "role": "helper", "worktree": False, "require_plan": True}, "Spawned teammate", "worker1", "plan-approval"),
+        ("team_status", {}, "stress-team", "worker1"),
+        ("team_broadcast", {"text": "sync check 🚀"}, "Broadcast delivered", "worker1"),
+        ("team_mailbox", {"unread_only": True}, "no unread"),
+        ("team_mailbox", {"unread_only": False}, "mailbox empty"),
+        ("team_review_plan", {"plan_id": "P-000000", "decision": "approve"}, "Unknown plan ID"),
+        ("team_request_shutdown", {"member": "nobody"}, "No active teammate"),
+        ("team_request_shutdown", {"member": "main"}, "Cannot request shutdown"),
+        ("team_request_shutdown", {"member": "worker1", "reason": "wrap up"}, "Sent shutdown request", "worker1"),
+        ("team_cleanup", {"force": True}, "Cleaned up team", "stress-team"),
+    ]
+
+
 GROUPS = {"shell": shell_steps, "background": background_steps, "files": file_steps, "moves": move_steps, "search": search_steps, "git": git_steps,
-          "web": web_steps, "tests": suite_steps, "board": board_steps, "agents": agent_steps}
+          "web": web_steps, "tests": suite_steps, "board": board_steps, "agents": agent_steps,
+          "artifacts": artifact_steps, "channels": channel_steps, "teams": team_steps}
 CALLED: set[str] = set()
 
 
 @pytest.mark.parametrize("group", GROUPS)
 def test_stress(group, tmp_path, web, monkeypatch):
     monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "_swax_home"))
     root = tmp_path / "work space"
     root.mkdir()
     CALLED.update(s[0] for s in play(root, GROUPS[group](root, web), name=group))

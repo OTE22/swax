@@ -404,6 +404,15 @@ class TeamManager:
             self.plans[sub.plan_id] = sub
             if author in self.members:
                 self.members[author].plan_approved = False
+            # Submitting a new plan puts the teammate back in read-only plan mode until approved
+            sess = self._hub.sessions.get(author)
+            if sess is not None:
+                base_perms = self._member_base_perms.get(author)
+                if base_perms is None:
+                    base_perms = sess.harness.ce.permissions
+                    self._member_base_perms[author] = base_perms
+                if base_perms is not None:
+                    sess.harness.ce.permissions = restrict_permissions(base_perms, "plan")
             self._persist_config()
         self.send_mail(
             author,
@@ -443,6 +452,17 @@ class TeamManager:
             elif decision == "reject":
                 sub.status = "rejected"
                 sub.feedback = feedback.strip() or "Revise the plan and resubmit."
+                if sub.author in self.members:
+                    self.members[sub.author].plan_approved = False
+                # Re-lock teammate into read-only plan mode so rejected plans never leave write rights active
+                sess = self._hub.sessions.get(sub.author)
+                if sess is not None:
+                    base_perms = self._member_base_perms.get(sub.author)
+                    if base_perms is None:
+                        base_perms = sess.harness.ce.permissions
+                        self._member_base_perms[sub.author] = base_perms
+                    if base_perms is not None:
+                        sess.harness.ce.permissions = restrict_permissions(base_perms, "plan")
             else:
                 raise ValueError("Decision must be 'approve' or 'reject'.")
             self._persist_config()

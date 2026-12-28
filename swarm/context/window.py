@@ -82,9 +82,12 @@ async def view(h: Harness) -> dict[str, Any]:
          "items": items([(name, size, "") for name, size in tools.items() if name not in mcp])},
         {"id": "skills", "title": "Skills", "tokens": tokens(skill_chars), "note": "" if skill_chars else "None listed",
          "items": items([(name, len(line), "") for name, line in listed_skills])},
-        {"id": "agents", "title": "Custom subagents", "tokens": tokens(agents_chars),
-         "note": agents_warn or ("" if agents_chars else "None defined"),
-         "items": items([(name, len(line), "") for name, line in listed_agents])},
+        *(
+            [{"id": "agents", "title": "Custom subagents", "tokens": tokens(agents_chars),
+              "note": agents_warn or "",
+              "items": items([(name, len(line), "") for name, line in listed_agents])}]
+            if (agents_chars or agents_warn) else []
+        ),
         {"id": "mcp", "title": "MCP tools", "tokens": tokens(sum(tools[name] for name in mcp)),
          "note": "" if mcp else "The connected servers have none" if servers else "No server connected",
          "items": items([(name.removeprefix(server + "_"), tools[name], server) for name, server in mcp.items()])},

@@ -56,6 +56,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
@@ -150,10 +151,70 @@ def _matches_pattern(pattern: str, candidate: str) -> bool:
     return False
 
 
+# Canonical Claude Code tool name mapping for hook payloads (`tool_name` / `tool_input`)
+_CLAUDE_TOOL_NAME: dict[str, str] = {
+    "read_file": "Read",
+    "write_file": "Write",
+    "str_replace": "Edit",
+    "multi_edit": "MultiEdit",
+    "bash": "Bash",
+    "powershell": "Bash",
+    "bash_background": "Bash",
+    "grep": "Grep",
+    "glob": "Glob",
+    "list_dir": "LS",
+    "web_fetch": "WebFetch",
+    "web_search": "WebSearch",
+    "task": "Agent",
+}
+_SHELL_HOOK_TOOLS = frozenset({"bash", "powershell", "bash_background", "run_tests"})
+
+
+def _claude_tool_name(tool: str) -> str:
+    return _CLAUDE_TOOL_NAME.get(tool, tool)
+
+
+def _claude_tool_input(tool: str, args: dict[str, Any] | None, path: str = "") -> dict[str, Any]:
+    """Build Claude Code-compatible `tool_input` dict (ensuring `file_path`, `command`, etc.)."""
+    out = dict(args) if isinstance(args, dict) else {}
+    if path and "file_path" not in out:
+        out["file_path"] = path
+    if "path" in out and "file_path" not in out:
+        out["file_path"] = out["path"]
+    if "file_path" in out and "path" not in out:
+        out["path"] = out["file_path"]
+    if tool in _SHELL_HOOK_TOOLS and "command" not in out:
+        cmd_val = out.get("cmd") or out.get("script")
+        if cmd_val is not None:
+            out["command"] = cmd_val
+    return out
+
+
+def _parse_timeout(raw: Any, default: float, *, source: str = "", event: str = "") -> float | None:
+    """Parse a positive finite timeout in seconds; return None (and warn) on invalid values like null or '30s'."""
+    if raw is _UNSET:
+        return default
+    if raw is None or isinstance(raw, bool):
+        warnings.warn(f"Ignoring hook on {event} ({source}): invalid timeout {raw!r}", RuntimeWarning, stacklevel=3)
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        warnings.warn(f"Ignoring hook on {event} ({source}): invalid timeout {raw!r}", RuntimeWarning, stacklevel=3)
+        return None
+    if val <= 0 or val != val:  # NaN or non-positive
+        warnings.warn(f"Ignoring hook on {event} ({source}): timeout must be > 0 (got {raw!r})", RuntimeWarning, stacklevel=3)
+        return None
+    return val
+
+
+_UNSET = object()
+
+
 def _primary_target(tool: str, args: dict[str, Any] | None, path: str = "") -> str:
     a = args if isinstance(args, dict) else {}
-    if tool in ("bash", "powershell", "bash_background", "run_tests"):
-        return str(a.get("command") or a.get("cmd") or a.get("args") or path or "").strip()
+    if tool in _SHELL_HOOK_TOOLS:
+        return str(a.get("command") or a.get("cmd") or a.get("script") or a.get("args") or path or "").strip()
     if tool in ("web_fetch", "http_request", "open_page"):
         return str(a.get("url") or path or "").strip()
     if tool == "web_search":
@@ -162,7 +223,11 @@ def _primary_target(tool: str, args: dict[str, Any] | None, path: str = "") -> s
 
 
 def matches_if_expr(expr: str, *, tool: str = "", args: dict[str, Any] | None = None, path: str = "") -> bool:
-    """Evaluate Claude Code permission-rule `if` filter like `Bash(git *)` or `Edit(*.py)`."""
+    """Evaluate Claude Code permission-rule `if` filter like `Bash(git *)` or `Edit(*.py)`.
+
+    For shell tools, inspects every sub-command in compound/chained commands (`&&`, `;`, `|`, `sudo`, `env`)
+    so `Bash(rm *)` matches `cd a && rm -rf x`, `ls; rm x`, and `sudo rm x`.
+    """
     raw = (expr or "").strip()
     if not raw or raw == "*":
         return True
@@ -189,10 +254,15 @@ def matches_if_expr(expr: str, *, tool: str = "", args: dict[str, Any] | None = 
         return False
     if fnmatch(target, arg_pat) or fnmatch(target.replace("\\", "/"), arg_pat.replace("\\", "/")):
         return True
+    if tool in _SHELL_HOOK_TOOLS:
+        from swarm.security import commands as _commands
+        for sub in _commands.everything(target):
+            if fnmatch(sub, arg_pat):
+                return True
+        return False
     # Basename convenience match for file tools (`Edit(*.py)` matches `src/app.py`)
-    if tool not in ("bash", "powershell", "bash_background"):
-        if fnmatch(Path(target).name, arg_pat):
-            return True
+    if fnmatch(Path(target).name, arg_pat):
+        return True
     return False
 
 
@@ -433,11 +503,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"HTTP hook blocked redirect to {newurl}", headers, fp)
 
 
-def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = "") -> list[HookSpec]:
+def _is_claude_source(source: str) -> bool:
+    norm = source.replace("\\", "/").lower()
+    return "/.claude/settings" in norm
+
+
+def _parse_entry(
+    ev: str,
+    item: dict[str, Any],
+    source: str,
+    *,
+    scope_id: str = "",
+    claude_style: bool | None = None,
+) -> list[HookSpec]:
     """Parse either a flat swax hook entry OR a Claude nested `{matcher, hooks: [...]}` block."""
     if not isinstance(item, dict):
         return []
-    default_block = ev == "PreToolUse"
+    is_claude = _is_claude_source(source) if claude_style is None else claude_style
+    # Claude Code hooks (`.claude/settings*.json` or nested `{matcher, hooks: [...]}`) only block on exit 2 or JSON decision
+    default_block = False if is_claude else (ev == "PreToolUse")
     # Claude nested schema: {"matcher": "Write|Edit", "hooks": [{...}]}
     nested = item.get("hooks")
     if isinstance(nested, list):
@@ -452,7 +536,7 @@ def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = 
                 merged["matcher"] = outer_matcher
             if outer_if and "if" not in merged:
                 merged["if"] = outer_if
-            specs.extend(_parse_entry(ev, merged, source, scope_id=scope_id))
+            specs.extend(_parse_entry(ev, merged, source, scope_id=scope_id, claude_style=True))
         return specs
 
     raw_type = str(item.get("type") or "command").strip().lower()
@@ -461,17 +545,21 @@ def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = 
     if_expr = str(item.get("if") or "").strip()
     once = bool(item.get("once", False))
     status_message = str(item.get("statusMessage") or item.get("status_message") or "").strip()
+    raw_to = item.get("timeout", _UNSET)
 
     if raw_type == "http":
         url = str(item.get("url") or "").strip()
         if not url:
+            return []
+        timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
+        if timeout is None:
             return []
         headers = {str(k): str(v) for k, v in (item.get("headers") or {}).items()} if isinstance(item.get("headers"), dict) else None
         return [HookSpec(
             event=ev,
             command=url,
             matcher=matcher,
-            timeout=float(item.get("timeout", DEFAULT_HOOK_TIMEOUT)),
+            timeout=timeout,
             block_on_fail=bool(item.get("block_on_fail", False)),
             source=source,
             hook_type="http",
@@ -489,11 +577,14 @@ def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = 
         if not prompt_text:
             return []
         default_to = DEFAULT_AGENT_HOOK_TIMEOUT if raw_type == "agent" else DEFAULT_PROMPT_HOOK_TIMEOUT
+        timeout = _parse_timeout(raw_to, default_to, source=source, event=ev)
+        if timeout is None:
+            return []
         return [HookSpec(
             event=ev,
             command=prompt_text[:80],
             matcher=matcher,
-            timeout=float(item.get("timeout", default_to)),
+            timeout=timeout,
             block_on_fail=bool(item.get("block_on_fail", False)),
             source=source,
             hook_type=raw_type,  # type: ignore[arg-type]
@@ -511,12 +602,15 @@ def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = 
         tool_name = str(item.get("tool") or "").strip()
         if not server or not tool_name:
             return []
+        timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
+        if timeout is None:
+            return []
         mcp_args = dict(item["args"]) if isinstance(item.get("args"), dict) else None
         return [HookSpec(
             event=ev,
             command=f"mcp:{server}/{tool_name}",
             matcher=matcher,
-            timeout=float(item.get("timeout", DEFAULT_HOOK_TIMEOUT)),
+            timeout=timeout,
             block_on_fail=bool(item.get("block_on_fail", False)),
             source=source,
             hook_type="mcp_tool",
@@ -535,11 +629,14 @@ def _parse_entry(ev: str, item: dict[str, Any], source: str, *, scope_id: str = 
     cmd = str(item.get("command") or "").strip()
     if not cmd:
         return []
+    timeout = _parse_timeout(raw_to, DEFAULT_HOOK_TIMEOUT, source=source, event=ev)
+    if timeout is None:
+        return []
     return [HookSpec(
         event=ev,
         command=cmd,
         matcher=matcher,
-        timeout=float(item.get("timeout", DEFAULT_HOOK_TIMEOUT)),
+        timeout=timeout,
         block_on_fail=bool(item.get("block_on_fail", default_block)),
         source=source,
         hook_type="command",
@@ -979,7 +1076,11 @@ class HookManager:
         matched = [s for s in specs if s.matches(tool=tool, path=path, kind=kind, args=args)]
         if not matched:
             return []
-        full_payload = {"event": event, "hook_event_name": event, "cwd": str(self.root), **payload}
+        claude_extra: dict[str, Any] = {}
+        if tool:
+            claude_extra["tool_name"] = _claude_tool_name(tool)
+            claude_extra["tool_input"] = _claude_tool_input(tool, args, path)
+        full_payload = {"event": event, "hook_event_name": event, "cwd": str(self.root), **claude_extra, **payload}
         results: list[HookResult] = []
         for spec in matched:
             if spec.run_async and (event not in BLOCKING_EVENTS or not spec.block_on_fail):
@@ -1091,10 +1192,11 @@ def add_hook_entry(
     if target.is_file():
         try:
             loaded = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            data = {}
+        except ValueError as exc:
+            raise ValueError(f"Refusing to overwrite invalid JSON in {target}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Refusing to overwrite {target}: top-level JSON value must be an object.")
+        data = loaded
     hooks_obj = data.setdefault("hooks", {})
     if not isinstance(hooks_obj, dict):
         hooks_obj = {}
@@ -1141,7 +1243,7 @@ def remove_hook_by_index(hm: HookManager, index: int) -> dict[str, Any]:
     if not isinstance(ev_list, list):
         raise ValueError(f"Event {target_row['event']!r} not found in {src_path}")
 
-    # Match the Nth hook inside that (source, event)
+    # Match the Nth VALID parsed hook inside that (source, event) so invalid entries never shift indices
     same_pos = sum(
         1 for r in rows[:index - 1]
         if r["source"] == target_row["source"] and r["event"] == target_row["event"]
@@ -1149,26 +1251,43 @@ def remove_hook_by_index(hm: HookManager, index: int) -> dict[str, Any]:
     seen_pos = 0
     removed = False
     new_ev_list: list[Any] = []
+    ev_name = target_row["event"]
+    src_str = str(src_path)
     for item in ev_list:
         if removed or not isinstance(item, dict):
             new_ev_list.append(item)
             continue
         if isinstance(item.get("hooks"), list):
+            outer_matcher = str(item.get("matcher", "*"))
+            outer_if = str(item.get("if", "")).strip()
             kept_subs = []
             for sub in item["hooks"]:
+                merged = {**sub} if isinstance(sub, dict) else {}
+                if "matcher" not in merged:
+                    merged["matcher"] = outer_matcher
+                if outer_if and "if" not in merged:
+                    merged["if"] = outer_if
+                valid_count = len(_parse_entry(ev_name, merged, src_str, claude_style=True)) if isinstance(sub, dict) else 0
+                if valid_count == 0:
+                    kept_subs.append(sub)
+                    continue
                 if not removed and seen_pos == same_pos:
                     removed = True
                 else:
                     kept_subs.append(sub)
-                seen_pos += 1
+                seen_pos += valid_count
             if kept_subs:
                 new_ev_list.append({**item, "hooks": kept_subs})
         else:
+            valid_count = len(_parse_entry(ev_name, item, src_str))
+            if valid_count == 0:
+                new_ev_list.append(item)
+                continue
             if seen_pos == same_pos:
                 removed = True
             else:
                 new_ev_list.append(item)
-            seen_pos += 1
+            seen_pos += valid_count
     if not removed:
         raise LookupError(f"Could not locate hook #{index} inside {src_path}")
     hooks_obj[target_row["event"]] = new_ev_list

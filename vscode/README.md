@@ -15,6 +15,10 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor.
 - **Speak instead of typing.** A speech model on your own computer (optional download) puts the text into the box, so you can check it first.
 - **Prompt cache clock:** a countdown to when the next message costs full price again.
 - **Every command of the terminal** works in the chat, with the same result: type `/`.
+- **Live Interactive Artifacts** (`/artifact`): publish versioned HTML, Markdown (with diffs & checklists), SVG, offline Mermaid diagrams, and JSON dashboards with live SSE preview and sandboxed CSP isolation.
+- **Two-Way Push Channels** (`/channels`): connect Fakechat, authenticated Webhooks, Telegram, or Claude-compatible MCP channel servers with sender-ID pairing and remote Permission Relay.
+- **Lifecycle Hooks** (`/hooks`): `command`, `http`, `prompt`, `agent`, and `mcp_tool` handlers, conditional `if` rules, `once: true`, `PermissionRequest`, and `.claude/settings.json` support.
+- **Agent Teams, Custom Subagents & Workflows** (`/team`, `/agents`, `/workflows`, `/peers`, `/bg`, `/pr`): parallel teammates with dependency-aware task queues, isolated worktrees, `@file` expansion, `ultrathink`, and forked skills.
 - **Chats** are saved per folder and shared with swax in the terminal. Several can run at once.
 
 ## Start

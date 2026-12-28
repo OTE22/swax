@@ -142,7 +142,10 @@ class Harness:
                  max_tool_concurrency: int = 6,
                  permissions: Any = None, guardrails: Any = None,
                  status_provider: Callable[[], list[str]] | None = None,
-                 stand_ins: bool = True):
+                 stand_ins: bool = True,
+                 effort_override: str = "",
+                 omit_memory: bool = False,
+                 omit_git: bool = False):
         """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
         self.listener = listener
         self.workspace = workspace or _workspace.current()
@@ -169,12 +172,16 @@ class Harness:
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
                                           mcp_config=None if sandboxed else self.workspace.root / ".agent" / "mcp.json")
         self.hooks = None if sandboxed else HookManager(self.workspace.root)
+        if self.hooks is not None:
+            self.hooks.bind(harness=self, listener=self._emit)
         self.guardrails = None if sandboxed else (guardrails if guardrails is not None else GuardrailEngine(root=self.workspace.root))
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET") or size.UNKNOWN),
                                      summary_model=summary_model,
                                      sandboxed=sandboxed, include_skills_tool=include_skills_tool,
-                                     include_todos=include_todos, permissions=permissions,
+                                     include_todos=include_todos,
+                                     omit_memory=omit_memory, omit_git=omit_git,
+                                     permissions=permissions,
                                      guardrails=self.guardrails, hooks=self.hooks,
                                      status_provider=status_provider)
         # A number asked for stays the most there is; without one the budget follows the model, see _fit.
@@ -202,6 +209,8 @@ class Harness:
         self.last_cut: bool = False                     # the last answer ended at the model's length limit, not at its end
         self.last_cancelled: bool = False
         self._child_subagents: set[Harness] = set()
+        self._subagent_sessions: dict[str, dict[str, Any]] = {}
+        self.effort_override: str = (effort_override or "").strip().lower()
         self._stand_ins = stand_ins
         self.is_helper = False                          # a subagent: it is done in minutes
 
@@ -213,9 +222,19 @@ class Harness:
 
     async def __aenter__(self):
         await self.agent.__aenter__()
+        if self.hooks is not None:
+            try:
+                await self.hooks.trigger("SessionStart", {"model": self.model_name, "root": str(self.workspace.root)})
+            except Exception:
+                pass
         return self
 
     async def __aexit__(self, *exc):
+        if self.hooks is not None:
+            try:
+                await self.hooks.trigger("SessionEnd", {"model": self.model_name, "root": str(self.workspace.root)})
+            except Exception:
+                pass
         return await self.agent.__aexit__(*exc)
 
     def set_model(self, name: str) -> str:
@@ -288,10 +307,19 @@ class Harness:
     async def turn(self, prompt: str, *, by_person: bool = True) -> str | None:
         """One user turn. Follow-ups queued during it, and never delivered, run right after it.
         `by_person=False`: another agent wrote the prompt."""
+        from swarm.hooks import MAX_STOP_HOOK_BLOCKS
+
         output = None
+        stop_blocks = 0
         while prompt is not None:
-            output, left = await self._run(prompt, by_person)
+            self._stop_hook_reason = ""
+            output, left = await self._run(prompt, by_person, stop_hook_active=(stop_blocks > 0))
             by_person = False                       # a follow-up can be from another agent
+            # Stop hook continuation (loop-guarded by MAX_STOP_HOOK_BLOCKS + stop_hook_active=True)
+            if self._stop_hook_reason and not self.last_cancelled and stop_blocks < MAX_STOP_HOOK_BLOCKS:
+                stop_blocks += 1
+                prompt = f"[Stop hook requested continuation: {self._stop_hook_reason}]\nAddress this before finishing."
+                continue
             # after /stop nothing queued may start: the user was told it was dropped
             followups = [] if self.last_cancelled else [text for kind, text in left if kind == "followup"]
             prompt = "\n\n".join(followups) if followups else None
@@ -299,11 +327,11 @@ class Harness:
                 self._emit("delivered", {"kind": "followup", "text": prompt})
         return output
 
-    async def _run(self, prompt: str, by_person: bool = True):
+    async def _run(self, prompt: str, by_person: bool = True, *, stop_hook_active: bool = False):
         with _workspace.use(self.workspace):          # tools and hooks see this session's folder
-            return await self._run_in_workspace(prompt, by_person)
+            return await self._run_in_workspace(prompt, by_person, stop_hook_active=stop_hook_active)
 
-    async def _run_in_workspace(self, prompt: str, by_person: bool = True):
+    async def _run_in_workspace(self, prompt: str, by_person: bool = True, *, stop_hook_active: bool = False):
         started, step, output = time.perf_counter(), 0, None
         self.last_partial_text = ""
         self.last_steps = 0
@@ -315,13 +343,31 @@ class Harness:
         if self.guardrails is not None:
             self.guardrails.reset_turn(by_person=by_person)
         self.ce.begin_turn()
+        if self.hooks is not None and by_person:
+            up_results = await self.hooks.trigger("UserPromptSubmit", {"prompt": prompt, "model": self.model_name})
+            for hr in up_results:
+                if hr.additional_context:
+                    self.ce.add_hook_context(hr.additional_context)
+                if hr.blocked:
+                    why = hr.reason or hr.output or f"exit {hr.exit_code}"
+                    self._emit("hook_blocked", {"tool": "UserPromptSubmit", "command": hr.command, "output": why})
+                    self.ce.detach()
+                    return f"[Blocked by UserPromptSubmit hook: {why}]", []
         self.ce.review.asked(prompt, new=True)
         run_ref, counted = None, False
         try:
-            prompt_payload, attached_imgs = prompt, []
+            prompt_payload: Any = prompt
+            attached_imgs: list[str] = []
             if not self.sandboxed:              # there, the words are a stranger's: no file of this computer
+                from swarm.context.references import detect_ultrathink, expand_at_references
+                gate = None if by_person else self._may_attach
+                expanded_prompt, attached_refs = expand_at_references(prompt, self.workspace.root, allowed=gate)
+                if attached_refs:
+                    self._emit("refs_attached", {"refs": attached_refs})
                 prompt_payload, attached_imgs = parse_prompt_with_images(
-                    prompt, self.workspace.root, None if by_person else self._may_attach)
+                    expanded_prompt, self.workspace.root, gate)
+            else:
+                detect_ultrathink = lambda _p: False
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
@@ -331,7 +377,12 @@ class Harness:
                 window = None
             max_out = self._fit(int(fixed or ROOM), window)
             await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
-            thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out)
+            turn_effort = self.effort_override
+            if detect_ultrathink(prompt):
+                if boost := await asyncio.to_thread(effort.highest, self.model, self.model_name):
+                    turn_effort = boost
+                    self._emit("thinking_boost", {"level": boost, "trigger": "ultrathink"})
+            thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out, turn_effort)
             if more := thinks.get("max_tokens"):
                 thinks["max_tokens"] = self._fit(more, window)
             model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks,
@@ -399,6 +450,15 @@ class Harness:
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
             if self.hooks is not None:
                 await self.hooks.trigger("OnTurnDone", {"steps": step, "model": self.model_name})
+                stop_res = await self.hooks.trigger("Stop", {
+                    "steps": step, "model": self.model_name,
+                    "output": (output or "")[:1000],
+                    "stop_hook_active": stop_hook_active,
+                })
+                for hr in stop_res:
+                    if hr.blocked:
+                        self._stop_hook_reason = hr.reason or hr.output or f"exit {hr.exit_code}"
+                        break
         except RunCancelled as stopped:
             self.last_cancelled = True
             self.history = stopped.all_messages()       # complete: a new turn continues from it
@@ -412,7 +472,17 @@ class Harness:
         except Exception as exc:                        # rate limit, network
             if run_ref is not None and step > 1:        # after the first step there is work worth keeping
                 self._keep_work(run_ref)
-            self._emit("error", {"exc": without_keys(exc)})
+            safe_exc = without_keys(exc)
+            if self.hooks is not None:
+                try:
+                    await self.hooks.trigger("StopFailure", {
+                        "error": str(safe_exc)[:500],
+                        "error_type": type(exc).__name__,
+                        "model": self.model_name,
+                    })
+                except Exception:
+                    pass
+            self._emit("error", {"exc": safe_exc})
         finally:
             self.run_now = None
             if run_ref is not None and not counted and run_ref.usage.requests:       # stopped, paused or failed: paid for all the same

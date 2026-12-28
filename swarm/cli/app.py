@@ -395,6 +395,36 @@ def cmd_skills(arg):
     words = arg.split()
     if not words:
         ui.show_skills(skills.catalog())
+    elif words[0].lower() == "new" and len(words) >= 2:
+        name = words[1]
+        rest = words[2:]
+        is_proj, is_fork, agent_p, paths_list = False, False, "", []
+        desc_words: list[str] = []
+        i = 0
+        while i < len(rest):
+            w = rest[i]
+            if w == "--project":
+                is_proj = True
+            elif w == "--fork":
+                is_fork = True
+            elif w == "--agent" and i + 1 < len(rest):
+                agent_p = rest[i + 1]
+                i += 1
+            elif w == "--paths" and i + 1 < len(rest):
+                paths_list.extend(p.strip() for p in rest[i + 1].split(",") if p.strip())
+                i += 1
+            else:
+                desc_words.append(w)
+            i += 1
+        desc = " ".join(desc_words).strip() or f"Custom skill {name}."
+        try:
+            created = skills.create_skill_file(
+                name, desc, project=is_proj, fork=is_fork, agent=agent_p,
+                paths=paths_list or None, root=runner.harness.workspace.root,
+            )
+            ui.ok(f"Created skill `{created.parent.name}` at {created}")
+        except Exception as exc:
+            ui.error(f"Could not create skill: {exc}")
     elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
         _change_skill(words[0].lower(), [w for w in words[1:] if not w.startswith("--")], "--project" in words)
     else:
@@ -470,8 +500,97 @@ def cmd_spawn(arg):
     ui.ok(f"{session.name} is ready. Give it work with /to {session.name} <task>.")
 
 
-def cmd_agents(_):
-    """Every agent: local sessions as a node graph, plus Swax Network peers when connected."""
+def cmd_agents(arg):
+    """Live agent node map (`/agents`), or manage custom subagent definitions (`list`, `show`, `new`)."""
+    raw = (arg or "").strip()
+    if raw:
+        from swarm.context import agents_def as _agents_def
+        from swarm.security import trust as _trust
+
+        words = raw.split()
+        sub = words[0].lower()
+        root = runner.harness.workspace.root
+        if sub == "view":
+            cmd_view("")
+            return
+        if sub == "list":
+            found = _agents_def.discover_agents(root)
+            lines = []
+            for name in sorted(found):
+                a = found[name]
+                meta = [a.source]
+                if a.model:
+                    meta.append(f"model={a.model}")
+                if a.effort:
+                    meta.append(f"effort={a.effort}")
+                if a.memory:
+                    meta.append(f"memory={a.memory}")
+                if a.isolation:
+                    meta.append(f"isolation={a.isolation}")
+                if a.permission_mode:
+                    meta.append(f"perm={a.permission_mode}")
+                if a.tools:
+                    meta.append(f"tools={len(a.tools)}")
+                desc = (a.description or "").splitlines()[0][:100]
+                lines.append(f"• [bold]{a.name}[/] [dim]({', '.join(meta)})[/] — {desc}")
+            if not _trust.trusted(root):
+                from swarm import paths as _paths
+                untrusted = [p.stem for d in _paths.project_agent_dirs(root) if d.is_dir()
+                             for p in sorted(d.glob("*.md")) if p.is_file()]
+                if untrusted:
+                    lines.append(f"\n[yellow]Skipped untrusted project agent(s): {', '.join(untrusted)} (restart with --trust to load).[/]")
+            ui.info("\n".join(lines) if lines else "No agents found.")
+            return
+        if sub == "show" and len(words) >= 2:
+            target = words[1]
+            a = _agents_def.get_agent(target, root)
+            if a is None:
+                ui.warn(f"Unknown agent {target!r}. Use `/agents list` to see available agents.")
+                return
+            details = [
+                f"[bold]{a.name}[/] [dim]({a.source}{f' · {a.path}' if a.path else ''})[/]",
+                f"Description: {a.description}",
+                f"Model: {a.model or 'inherit'}  ·  Effort: {a.effort or 'default'}  ·  Max turns: {a.max_turns or 12}",
+                f"Tools: {', '.join(a.tools) if a.tools else 'all (minus disallowed)'}",
+            ]
+            if a.disallowed_tools:
+                details.append(f"Disallowed tools: {', '.join(a.disallowed_tools)}")
+            if a.permission_mode:
+                details.append(f"Permission mode: {a.permission_mode} (monotonic — can only restrict)")
+            if a.isolation:
+                details.append(f"Isolation: {a.isolation}")
+            if a.skills:
+                details.append(f"Preloaded skills: {', '.join(a.skills)}")
+            if a.memory:
+                details.append(f"Persistent memory: {a.memory}")
+            if a.omit_memory or a.omit_git:
+                details.append(f"Light startup: omit_memory={a.omit_memory}, omit_git={a.omit_git}")
+            if a.prompt:
+                details.append(f"\nPrompt:\n{a.prompt[:1200]}")
+            ui.info("\n".join(details))
+            return
+        if sub == "new" and len(words) >= 2:
+            name = words[1]
+            rest = words[2:]
+            scope = "user"
+            desc_words: list[str] = []
+            for w in rest:
+                if w == "--project":
+                    scope = "project"
+                elif w == "--user":
+                    scope = "user"
+                else:
+                    desc_words.append(w)
+            desc = " ".join(desc_words).strip() or f"Specialized {name} subagent."
+            try:
+                created = _agents_def.create_agent_file(name, desc, project=(scope == "project"), root=root)
+                ui.ok(f"Created agent `{created.stem}` at {created}")
+            except Exception as exc:
+                ui.error(f"Could not create agent: {exc}")
+            return
+        ui.warn("Usage: /agents [view | list | show <name> | new <name> [--project] <description>]")
+        return
+
     local_sessions = []
     for s in runner.team():
         if s.sandboxed:
@@ -498,6 +617,400 @@ def cmd_agents(_):
         except Exception:
             peers = []
     ui.show_nodes(local_sessions, net_info=net_info, peers=peers)
+
+
+def _dispatch_bg_in_hub(task: str, *, worktree: bool | str = "auto", agent: str = "", model: str | None = None) -> str:
+    """Spawn a background helper in the active Hub (auto-isolated in a git worktree) and dispatch `task`."""
+    import uuid as _uuid
+    from swarm import bg_agents
+
+    root = runner.harness.workspace.root
+    use_wt = bg_agents.is_git_repo(root) if worktree == "auto" else bool(worktree)
+    name = f"bg-{_uuid.uuid4().hex[:5]}"
+    sess = runner.spawn(name, model, use_wt, agent=agent)
+    runner.send_to(sess.name, "prompt", task)
+    where = f"worktree branch swax/{sess.name}" if use_wt else str(sess.workspace.root)
+    return f"Started background agent `{sess.name}` ({where}) -> {task[:70]}"
+
+
+def cmd_view(_):
+    """Open the interactive Agent View dashboard (Needs Input · Working · Completed)."""
+    from swarm.cli import agent_view
+
+    if not ui.INTERACTIVE:
+        items = agent_view.collect_items(runner)
+        agent_view.render_snapshot(items, console=ui.console)
+        return
+    result = agent_view.open_agent_view(runner, dispatch_cb=lambda t: _dispatch_bg_in_hub(t))
+    if result and result.get("action") == "attach":
+        it = result["item"]
+        body = "\n".join(it.peek_lines) if it.peek_lines else "(no output yet)"
+        ui.info(f"[bold cyan]Attached view: {it.id}[/] ({it.status_label})\n{body}")
+        if it.source == "hub" and not it.is_main:
+            ui.info(f"[dim]Send follow-ups with `/to {it.id} <msg>` or merge worktree with `/merge {it.id}`.[/]")
+
+
+def cmd_bg(arg):
+    """Dispatch a background agent (`/bg <task>`) or open Agent View (`/bg`)."""
+    from swarm import bg_agents
+    from swarm.cli import agent_view
+
+    raw = (arg or "").strip()
+    if not raw:
+        cmd_view("")
+        return
+    words = raw.split()
+    sub = words[0].lower()
+    if sub == "list":
+        agent_view.render_snapshot(agent_view.collect_items(runner), console=ui.console)
+        return
+    if sub == "prune":
+        n = bg_agents.prune_records()
+        ui.ok(f"Pruned {n} finished background agent record(s).")
+        return
+    if sub == "peek" and len(words) >= 2:
+        target = words[1]
+        items = agent_view.collect_items(runner)
+        hit = next((it for it in items if it.id == target), None)
+        if hit is None:
+            ui.warn(f"No active or background agent named {target!r}.")
+            return
+        ui.info(f"[bold cyan]{hit.id}[/] ({hit.status_label})\n" + "\n".join(hit.peek_lines))
+        return
+    if sub == "stop" and len(words) >= 2:
+        target = words[1]
+        if target in runner.hub.sessions and target != runner.name:
+            runner.send_to(target, "stop", "")
+            ui.ok(f"Sent stop to Hub agent `{target}`.")
+            return
+        rec = bg_agents.stop_record(target)
+        if rec is not None:
+            ui.ok(f"Stopped detached background agent `{target}`.")
+            return
+        ui.warn(f"No running agent named {target!r}.")
+        return
+
+    detach = False
+    worktree: bool | str = "auto"
+    agent_name = ""
+    model_spec: str | None = None
+    prompt_words: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "--detach":
+            detach = True
+        elif w == "--no-worktree":
+            worktree = False
+        elif w == "--worktree":
+            worktree = True
+        elif w == "--agent" and i + 1 < len(words):
+            agent_name = words[i + 1]
+            i += 1
+        elif w == "--model" and i + 1 < len(words):
+            model_spec = words[i + 1]
+            i += 1
+        else:
+            prompt_words.append(w)
+        i += 1
+    task = " ".join(prompt_words).strip()
+    if not task:
+        ui.warn("Usage: /bg [--detach] [--worktree|--no-worktree] [--agent <name>] [--model <spec>] <task>  |  /bg [list|peek <id>|stop <id>|prune]")
+        return
+    if model_spec and (problem := _check_model_spec(model_spec)):
+        ui.warn(problem)
+        return
+    model_spec = _parse_choice(model_spec) if model_spec else model_spec
+    try:
+        if detach:
+            rec = bg_agents.launch_detached(
+                task,
+                root=runner.harness.workspace.root,
+                model=model_spec or runner.harness.model_name,
+                agent=agent_name,
+                worktree=worktree,  # type: ignore[arg-type]
+                sandbox_mode=runner.sandbox.mode,
+                permission_mode=runner.permissions.mode,
+                guardrail_profile=runner.guardrails.config.profile,
+            )
+            wt = f" · branch `{rec.branch}`" if rec.branch else ""
+            ui.ok(f"Launched detached background agent `{rec.agent_id}` (pid {rec.pid}{wt}). Open `/view` or `swax agents` to monitor.")
+        else:
+            msg = _dispatch_bg_in_hub(task, worktree=worktree, agent=agent_name, model=model_spec)
+            ui.ok(msg + "  (open `/view` or press ← on an empty prompt to monitor)")
+    except Exception as exc:
+        ui.error(f"Could not launch background agent: {_exc_text(exc)}")
+
+
+def cmd_team(arg):
+    """Agent Teams: lead + autonomous teammates, shared task dependencies, mailboxes, plan approval, delegate mode & shutdown."""
+    tm = runner.hub.team
+    raw = (arg or "").strip()
+    words = raw.split()
+    sub = words[0].lower() if words else "status"
+
+    if sub in ("", "status"):
+        info = tm.status_summary()
+        if not info["active"]:
+            ui.info("No active Agent Team. Start one with `/team create <name> [--delegate] [--auto-claim]`.")
+            return
+        lines = [
+            f"[bold cyan]◆ Agent Team `{info['name']}`[/]  ·  lead=`{info['lead']}`"
+            + ("  [yellow][DELEGATE MODE][/]" if info["delegate_mode"] else "")
+            + ("  [green][auto-claim][/]" if info["auto_claim"] else ""),
+            f"  dir: [dim]{info['dir']}[/]",
+        ]
+        if info["lead_unread_mail"]:
+            lines.append(f"  [yellow]Unread lead mail: {info['lead_unread_mail']}[/] (`/team mail`)")
+        if info["members"]:
+            lines.append("  [bold]Teammates:[/]")
+            for m in info["members"]:
+                st = "working" if m["busy"] else ("idle" if m["online"] else "offline")
+                plan_tag = " [yellow][awaiting plan approval][/]" if (m["require_plan"] and not m["plan_approved"]) else ""
+                wt = f" · {m['branch']}" if m["branch"] else ""
+                lines.append(f"    • [bold]{m['name']}[/] ({st}, perm={m['perm_mode'] or '-'}){plan_tag}{wt} — {m['role'][:70]}")
+        else:
+            lines.append("  [dim]No teammates yet — add one with `/team spawn <name> [--plan] <role>`[/]")
+        if info["pending_plans"]:
+            lines.append("  [bold yellow]Pending Plans:[/]")
+            for p in info["pending_plans"]:
+                lines.append(f"    • [bold]{p['plan_id']}[/] by `{p['author']}`: {p['plan'][:110]}")
+                lines.append(f"      -> `/team approve {p['plan_id']}`  or  `/team reject {p['plan_id']} <feedback>`")
+        if info["pending_shutdowns"]:
+            lines.append("  [bold]Pending Shutdowns:[/]")
+            for s in info["pending_shutdowns"]:
+                lines.append(f"    • {s['req_id']} -> `{s['target']}` ({s['status']})")
+        tasks = (info.get("board") or {}).get("tasks") or []
+        if tasks:
+            lines.append("  [bold]Shared Tasks:[/]")
+            for t in tasks:
+                wait = f" [waiting on: {', '.join(t['waiting_on'])}]" if t.get("waiting_on") else ""
+                own = f" (@{t['owner']})" if t.get("owner") else ""
+                lines.append(f"    • {t['task_id']} [{t['status']}]{own}{wait} {t['title']}")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "create":
+        if len(words) < 2:
+            ui.warn("Usage: /team create <name> [--delegate] [--auto-claim]")
+            return
+        tname = words[1]
+        delegate = "--delegate" in words[2:]
+        auto_claim = "--auto-claim" in words[2:]
+        try:
+            tm.create(tname, lead=runner.name, delegate_mode=delegate, auto_claim=auto_claim)
+            ui.ok(f"Created Agent Team `{tm.name}`" + (" in Delegate Mode (lead coordination-only)" if delegate else "") + ".")
+        except Exception as exc:
+            ui.error(f"Could not create team: {exc}")
+        return
+
+    if sub == "spawn":
+        if len(words) < 2:
+            ui.warn("Usage: /team spawn <name> [--plan] [--no-worktree] [--agent <profile>] [--model <spec>] [role]")
+            return
+        mname = words[1]
+        req_plan, wt, agent_p, mspec = False, True, "", ""
+        role_words: list[str] = []
+        i = 2
+        while i < len(words):
+            w = words[i]
+            if w == "--plan":
+                req_plan = True
+            elif w == "--no-worktree":
+                wt = False
+            elif w == "--worktree":
+                wt = True
+            elif w == "--agent" and i + 1 < len(words):
+                agent_p = words[i + 1]
+                i += 1
+            elif w == "--model" and i + 1 < len(words):
+                mspec = words[i + 1]
+                i += 1
+            else:
+                role_words.append(w)
+            i += 1
+        role = " ".join(role_words).strip()
+        try:
+            m = runner.call(tm.spawn_teammate(
+                mname, role=role, agent=agent_p, model=mspec, worktree=wt, require_plan=req_plan,
+            ), timeout=120)
+            ui.ok(f"Spawned teammate `{m.name}`" + (f" ({m.branch})" if m.branch else "") + (" [plan approval required]" if m.require_plan else "") + ".")
+        except Exception as exc:
+            ui.error(f"Could not spawn teammate: {_exc_text(exc)}")
+        return
+
+    if sub == "task":
+        rest_words = words[1:]
+        deps: list[str] = []
+        title_words: list[str] = []
+        i = 0
+        while i < len(rest_words):
+            w = rest_words[i]
+            if w in ("--after", "--depends") and i + 1 < len(rest_words):
+                deps.extend(d.strip() for d in rest_words[i + 1].split(",") if d.strip())
+                i += 2
+                continue
+            title_words.append(w)
+            i += 1
+        title = " ".join(title_words).strip()
+        if not title:
+            ui.warn("Usage: /team task [--after T1,T2] <title>")
+            return
+        try:
+            t = runner.hub.board.add_task(title, created_by=runner.name, depends_on=deps)
+            dep_s = f" (after {', '.join(t.depends_on)})" if t.depends_on else ""
+            ui.ok(f"Added task `{t.task_id}`: {t.title}{dep_s}")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "broadcast":
+        msg = raw[len("broadcast"):].strip()
+        if not msg:
+            ui.warn("Usage: /team broadcast <message>")
+            return
+        targets = tm.broadcast(runner.name, msg, wake=True)
+        ui.ok(f"Broadcast delivered to: {', '.join(targets) or 'no active teammates'}.")
+        return
+
+    if sub == "mail":
+        msgs = tm.read_mailbox(runner.name, unread_only=False)
+        if not msgs:
+            ui.info("Lead mailbox is empty.")
+            return
+        for m in msgs[-15:]:
+            ui.info(f"[{m.msg_id} · {m.kind} · from {m.sender} · {m.created_at}]\n  {m.text}")
+        return
+
+    if sub == "delegate":
+        val = words[1].lower() if len(words) >= 2 else ("off" if tm.delegate_mode else "on")
+        if val not in ("on", "off"):
+            ui.warn("Usage: /team delegate [on | off]")
+            return
+        if not tm.active:
+            tm.create("default-team", lead=runner.name)
+        enabled = tm.set_delegate_mode(val == "on")
+        ui.ok(f"Lead Delegate Mode is now [bold]{'ON (coordination-only)' if enabled else 'OFF'}[/].")
+        return
+
+    if sub in ("approve", "reject"):
+        if len(words) < 2:
+            ui.warn(f"Usage: /team {sub} <plan_id> [feedback]")
+            return
+        pid = words[1]
+        fb = " ".join(words[2:]).strip()
+        try:
+            p = tm.review_plan(pid, sub, feedback=fb, reviewer=runner.name)  # type: ignore[arg-type]
+            ui.ok(f"Plan `{p.plan_id}` ({p.author}) marked {p.status}.")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "shutdown":
+        if len(words) < 2:
+            ui.warn("Usage: /team shutdown <member> [reason]")
+            return
+        target = words[1]
+        reason = " ".join(words[2:]).strip()
+        try:
+            req = tm.request_shutdown(target, reason=reason, sender=runner.name)
+            ui.ok(f"Sent graceful shutdown request `{req.req_id}` to `{target}`.")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    if sub == "cleanup":
+        force = "--force" in words[1:]
+        try:
+            res = runner.call(tm.cleanup(force=force), timeout=60)
+            if res["cleaned"]:
+                ui.ok(f"Cleaned up team `{res['team']}` (closed: {', '.join(res['closed']) or 'none'}).")
+            else:
+                ui.info("No active team to clean up.")
+        except Exception as exc:
+            ui.error(str(exc))
+        return
+
+    ui.warn("Usage: /team [status | create <name> [--delegate] | spawn <name> [--plan] <role> | task [--after T1] <title> | broadcast <msg> | mail | delegate [on|off] | approve|reject <plan_id> | shutdown <member> | cleanup [--force]]")
+
+
+def cmd_rename(arg):
+    """Rename this session for cross-session messaging (`/rename <name>`)."""
+    name = (arg or "").strip()
+    if not name:
+        bridge = getattr(runner.hub, "cross_session", None)
+        cur = bridge.name if bridge is not None else "(not registered)"
+        ui.info(f"Current cross-session name: [bold cyan]{cur}[/]. Rename with `/rename <new-name>`.")
+        return
+    try:
+        renamed = runner.rename_session(name)
+        ui.ok(f"Session renamed to [bold cyan]{renamed}[/]. Other local terminals can now reach it with `@{renamed}` or `send_message(to='{renamed}', ...)`.")
+    except Exception as exc:
+        ui.error(f"Could not rename session: {exc}")
+
+
+def cmd_peers(arg):
+    """List reachable local Hub agents, other `swax` terminals on this PC, and Swax Network peers (`/peers [send <session> <msg>]`)."""
+    from swarm.cross_session import discover_local_sessions, find_local_session, send_cross_session_message
+
+    raw = (arg or "").strip()
+    words = raw.split()
+    bridge = getattr(runner.hub, "cross_session", None)
+    my_inst = bridge.instance_id if bridge is not None else ""
+    my_name = bridge.name if bridge is not None else "main"
+
+    if words and words[0].lower() == "send":
+        if len(words) < 3:
+            ui.warn("Usage: /peers send <session> <message>")
+            return
+        target = words[1]
+        msg = raw[raw.lower().find(target.lower(), 4) + len(target):].strip()
+        peer = find_local_session(target, exclude_instance=my_inst)
+        if peer is None:
+            ui.warn(f"No live local swax session named {target!r}. Run `/peers` to list reachable sessions.")
+            return
+        try:
+            res = runner.call(
+                send_cross_session_message(
+                    peer, sender_name=my_name, sender_root=str(runner.harness.workspace.root),
+                    text=msg, wait=False,
+                ),
+                timeout=15,
+            )
+            if res.get("ok"):
+                ui.ok(f"Sent cross-session message to `{peer.name}` ({res.get('delivered', 'delivered')}).")
+            else:
+                ui.error(f"Delivery failed: {res.get('error')}")
+        except Exception as exc:
+            ui.error(f"Could not message `{peer.name}`: {exc}")
+        return
+
+    lines = [f"[bold cyan]This terminal:[/] `{my_name}` ({runner.harness.workspace.root})"]
+    helpers = [s for s in runner.team() if not s.sandboxed and s.name != runner.name]
+    if helpers:
+        lines.append("\n[bold]Hub helpers (this process):[/]")
+        for s in helpers:
+            st = "working" if s.busy else f"idle ({s.last_outcome or 'ready'})"
+            lines.append(f"  • [bold]{s.name}[/] ({st}) · {s.harness.model_name}")
+    others = discover_local_sessions(exclude_instance=my_inst)
+    lines.append("\n[bold]Other local swax sessions on this PC:[/]")
+    if not others:
+        lines.append("  [dim](none — start another `swax --name <name>` in a second terminal to message across sessions)[/]")
+    else:
+        for p in others:
+            lines.append(f"  • [bold]{p.name}[/] ({p.status}) · {p.model or 'model'} · {p.root}  [dim](`/peers send {p.name} <msg>` or `@{p.name}`)[/]")
+    node = runner.network
+    if node is not None and node.connected:
+        try:
+            net_peers = [p for p in runner.net_peers() if p.get("address") != node.identity.address]
+        except Exception:
+            net_peers = []
+        lines.append(f"\n[bold]Swax Network ({node.identity.address}):[/]")
+        if not net_peers:
+            lines.append("  [dim](no other developers online)[/]")
+        for p in net_peers:
+            lines.append(f"  • [bold]{p['address']}[/] ({p.get('status', 'online')}) · tags: {', '.join(p.get('tags') or []) or 'general'}")
+    ui.info("\n".join(lines))
 
 
 TO_KINDS = {"/steer": "steer", "/btw": "btw", "/followup": "followup", "/stop": "stop"}
@@ -772,27 +1285,207 @@ def cmd_memory(arg):
 
 
 def cmd_hooks(arg):
-    """Inspect or reload lifecycle hooks (.agent/hooks.json & ~/.swax/hooks.json)."""
+    """Inspect, add, remove, toggle, reload, scaffold, or test lifecycle hooks (.agent/hooks.json, .claude/settings.json, ~/.swax/hooks.json)."""
+    import shlex as _shlex
+    from swarm.hooks import (
+        BLOCKING_EVENTS,
+        VALID_EVENTS,
+        add_hook_entry,
+        init_hooks_file,
+        remove_hook_by_index,
+    )
+
     hm = runner.harness.hooks
     if hm is None:
         ui.info("Hooks are disabled in sandboxed mode.")
         return
-    sub = arg.strip().lower()
+    raw = (arg or "").strip()
+    try:
+        words = _shlex.split(raw) if raw else []
+    except ValueError:
+        words = raw.split()
+    sub = words[0].lower() if words else "list"
+
+    if sub == "off":
+        hm.disabled = True
+        ui.ok("Lifecycle hooks paused for this session (`/hooks on` to re-enable).")
+        return
+
+    if sub == "on":
+        hm.disabled = False
+        if hm.config_disabled:
+            ui.warn("Hooks re-enabled at runtime, but `disableAllHooks: true` is set in a config file.")
+        else:
+            ui.ok("Lifecycle hooks enabled.")
+        return
+
+    if sub == "events":
+        lines = ["[bold cyan]Lifecycle Hook Events:[/]"]
+        for ev in VALID_EVENTS:
+            blk = " [yellow](can block)[/]" if ev in BLOCKING_EVENTS else ""
+            lines.append(f"  • [bold]{ev}[/]{blk}")
+        ui.info("\n".join(lines))
+        return
+
     if sub == "reload":
+        try:
+            cc = runner.call(hm.trigger("ConfigChange", {"action": "reload", "source": "hooks"}), timeout=30)
+            for hr in cc:
+                if hr.blocked:
+                    ui.warn(f"ConfigChange hook blocked reload: {hr.reason or hr.output or f'exit {hr.exit_code}'}")
+                    return
+        except Exception:
+            pass
         n = hm.reload()
         ui.ok(f"Reloaded {n} lifecycle hook(s).")
         return
-    if sub not in ("", "list"):
-        ui.warn("Usage: /hooks [list | reload]")
+
+    if sub == "init":
+        global_scope = "--global" in words[1:]
+        try:
+            created = init_hooks_file(runner.harness.workspace.root, global_scope=global_scope)
+            ui.ok(f"Created starter hooks config at {created} (edit it, then run `/hooks reload`).")
+        except Exception as exc:
+            ui.error(f"Could not create hooks config: {exc}")
         return
+
+    if sub == "add":
+        if len(words) < 4:
+            ui.warn(
+                "Usage: /hooks add <Event> <matcher> <command|url|prompt> "
+                "[--type command|http|prompt|agent] [--if 'Bash(git *)'] [--once] [--async] [--status 'msg'] [--global]"
+            )
+            return
+        ev = words[1]
+        matcher = words[2]
+        hook_type, if_expr, status_msg = "command", "", ""
+        once = run_async = global_scope = False
+        target_parts: list[str] = []
+        i = 3
+        while i < len(words):
+            w = words[i]
+            if w == "--type" and i + 1 < len(words):
+                hook_type = words[i + 1].lower()
+                i += 2
+            elif w == "--if" and i + 1 < len(words):
+                if_expr = words[i + 1]
+                i += 2
+            elif w == "--status" and i + 1 < len(words):
+                status_msg = words[i + 1]
+                i += 2
+            elif w == "--once":
+                once = True
+                i += 1
+            elif w == "--async":
+                run_async = True
+                i += 1
+            elif w == "--global":
+                global_scope = True
+                i += 1
+            else:
+                target_parts.append(w)
+                i += 1
+        target = " ".join(target_parts).strip()
+        if not target:
+            ui.warn("Provide a command, URL, or prompt for the hook.")
+            return
+        try:
+            saved = add_hook_entry(
+                runner.harness.workspace.root,
+                event=ev,
+                matcher=matcher,
+                command=target if hook_type == "command" else "",
+                hook_type=hook_type,
+                url=target if hook_type == "http" else "",
+                prompt=target if hook_type in ("prompt", "agent") else "",
+                if_expr=if_expr,
+                once=once,
+                run_async=run_async,
+                status_message=status_msg,
+                global_scope=global_scope,
+            )
+            hm.reload()
+            ui.ok(f"Added {hook_type} hook on `{ev}` ({matcher}) -> {saved}")
+        except Exception as exc:
+            ui.error(f"Could not add hook: {exc}")
+        return
+
+    if sub in ("remove", "rm", "delete"):
+        if len(words) < 2 or not words[1].lstrip("#").isdigit():
+            ui.warn("Usage: /hooks remove <index>  (run `/hooks list` to see hook numbers)")
+            return
+        idx = int(words[1].lstrip("#"))
+        try:
+            removed = remove_hook_by_index(hm, idx)
+            ui.ok(f"Removed hook #{idx}: {removed['event']} ({removed['matcher']}) {removed['command']}")
+        except Exception as exc:
+            ui.error(f"Could not remove hook: {exc}")
+        return
+
+    if sub == "test":
+        if len(words) < 2:
+            ui.warn(f"Usage: /hooks test <event> [tool] [path_or_cmd]\nEvents: {', '.join(VALID_EVENTS)}")
+            return
+        ev = words[1]
+        tool = words[2] if len(words) >= 3 else ""
+        arg3 = words[3] if len(words) >= 4 else ""
+        is_shell = tool.lower() in ("bash", "powershell", "bash_background")
+        try:
+            results = runner.call(
+                hm.test_event(ev, tool=tool, path="" if is_shell else arg3, command_arg=arg3 if is_shell else ""),
+                timeout=60,
+            )
+        except Exception as exc:
+            ui.error(f"Hook test failed: {exc}")
+            return
+        if not results:
+            ui.info(f"No hooks matched event `{ev}`" + (f" (tool={tool!r}, target={arg3!r})" if tool or arg3 else "") + ".")
+            return
+        for hr in results:
+            tag = "[red]BLOCKED[/]" if hr.blocked else ("[cyan]ASYNC[/]" if hr.async_started else ("[green]OK[/]" if hr.ok else "[yellow]WARN[/]"))
+            extra = []
+            if hr.permission_decision:
+                extra.append(f"permissionDecision={hr.permission_decision}")
+            if hr.decision:
+                extra.append(f"decision={hr.decision}")
+            if hr.reason:
+                extra.append(f"reason={hr.reason[:120]}")
+            if hr.additional_context:
+                extra.append(f"additionalContext={hr.additional_context[:120]!r}")
+            if hr.system_message:
+                extra.append(f"systemMessage={hr.system_message[:120]!r}")
+            if hr.updated_input:
+                extra.append(f"updatedInput={hr.updated_input}")
+            suffix = (" · " + ", ".join(extra)) if extra else ""
+            ui.info(f"  {tag} exit={hr.exit_code} -> {hr.command}{suffix}")
+            if hr.output and not hr.reason and not hr.suppress_output:
+                ui.info(f"    [dim]{hr.output[:240]}[/]")
+        return
+
+    if sub not in ("", "list"):
+        ui.warn("Usage: /hooks [list | add ... | remove <idx> | on | off | events | reload | init [--global] | test <event> [tool] [path]]")
+        return
+
+    status_tag = (
+        "[red]OFF (disableAllHooks)[/]" if hm.config_disabled
+        else ("[yellow]PAUSED (/hooks on to resume)[/]" if hm.disabled else "[green]ACTIVE[/]")
+    )
     rows = hm.describe()
     if not rows:
-        ui.info("No lifecycle hooks configured. Add `.agent/hooks.json` or `~/.swax/hooks.json` "
-                "(events: PreToolUse, PostToolUse, PostEdit, OnTurnDone, OnSwarmDone, OnPoPVVerified).")
+        ui.info(
+            f"Hooks: {status_tag} · No lifecycle hooks configured. "
+            "Run `/hooks init`, `/hooks add <Event> <matcher> <cmd>`, or drop hooks in `.agent/hooks.json` / `.claude/settings.json`."
+        )
         return
+    ui.info(f"[bold cyan]Hooks ({len(rows)})[/] · status={status_tag}")
     for r in rows:
+        ht = r.get("type", "command")
+        kind = f"[magenta][{ht}][/] " if ht != "command" else ""
+        if_part = f" [dim]if={r['if']}[/]" if r.get("if") else ""
+        once_part = " [dim][once:done][/]" if (r.get("once") and r.get("fired_ok")) else (" [cyan][once][/]" if r.get("once") else "")
         blk = " [red][block][/]" if r["block_on_fail"] else ""
-        ui.info(f"  [bold cyan]{r['event']}[/] ({r['matcher']}){blk} -> {r['command']}")
+        asy = " [cyan][async][/]" if r.get("async") else ""
+        ui.info(f"  [dim]#{r['index']}[/] [bold cyan]{r['event']}[/] ({r['matcher']}){if_part} {kind}{r['command']}{once_part}{blk}{asy}")
 
 
 def cmd_web(arg):
@@ -824,6 +1517,429 @@ def cmd_web(arg):
         ui.ok(f"Web Mission Control live at {url}")
     except Exception as exc:
         ui.error(f"Could not start Web Mission Control: {exc}")
+
+
+def cmd_artifact(arg):
+    """Manage Live Interactive Artifacts: list, open in browser, create, history, rollback, export, or delete."""
+    from pathlib import Path
+    from swarm.artifacts import VALID_KINDS
+
+    store = runner.hub.artifacts
+    raw = (arg or "").strip()
+    words = raw.split()
+    sub = words[0].lower() if words else "list"
+
+    if sub in ("", "list", "ls"):
+        records = store.list_all()
+        if not records:
+            ui.info(
+                "No artifacts published yet. Ask the agent to publish a diagram, PR walkthrough, or dashboard, "
+                "or run `/artifact create markdown Title :: # Hello`."
+            )
+            return
+        wc = runner.web_cockpit
+        lines = [f"[bold cyan]✦ Live Artifacts ({len(records)})[/]"]
+        for r in records:
+            link = f"  [dim]{wc.artifact_link(r.artifact_id)}[/]" if wc is not None else ""
+            lines.append(
+                f"  • [bold]{r.artifact_id}[/]  [cyan]{r.kind}[/]  [green]v{r.current_version}[/]  "
+                f"{r.title}  [dim]({r.updated_at})[/]{link}"
+            )
+        if wc is None:
+            lines.append("  [dim]Tip: run `/artifact open <id>` to start the live browser preview.[/]")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "open":
+        target_id = words[1] if len(words) >= 2 else ""
+        records = store.list_all()
+        if not target_id:
+            if not records:
+                ui.warn("No artifacts exist yet. Publish one first.")
+                return
+            target_id = records[0].artifact_id
+        rec = store.get(target_id)
+        if rec is None:
+            ui.warn(f"Unknown artifact {target_id!r}. Run `/artifact list` to see available IDs.")
+            return
+        if runner.web_cockpit is None:
+            try:
+                runner.start_web(port=8787)
+            except Exception:
+                runner.start_web(port=0)
+        link = runner.web_cockpit.artifact_link(rec.artifact_id)
+        ui.ok(f"Live Artifact `{rec.artifact_id}` (v{rec.current_version}, {rec.kind}): {link}")
+        return
+
+    if sub in ("history", "versions", "log"):
+        if len(words) < 2:
+            ui.warn("Usage: /artifact history <artifact_id>")
+            return
+        rec = store.get(words[1])
+        if rec is None:
+            ui.warn(f"Unknown artifact {words[1]!r}.")
+            return
+        lines = [f"[bold cyan]✦ {rec.title}[/] (`{rec.artifact_id}`, current=v{rec.current_version})"]
+        for v in reversed(rec.versions):
+            cur = " [green]← current[/]" if v.version == rec.current_version else ""
+            rb = f" [yellow](rollback from v{v.rollback_from})[/]" if v.rollback_from else ""
+            note = f" — {v.summary}" if v.summary else ""
+            lines.append(f"  • v{v.version}  [{v.kind}]  {v.size_bytes:,} B  by {v.author}  {v.created_at}{rb}{note}{cur}")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "rollback":
+        if len(words) < 3 or not words[2].lstrip("vV").isdigit():
+            ui.warn("Usage: /artifact rollback <artifact_id> <version>")
+            return
+        aid = words[1]
+        ver_num = int(words[2].lstrip("vV"))
+        try:
+            rec = store.rollback(aid, ver_num, author="user")
+            ui.ok(f"Rolled back `{rec.artifact_id}` to v{ver_num} (published as v{rec.current_version}).")
+        except Exception as exc:
+            ui.error(f"Rollback failed: {exc}")
+        return
+
+    if sub == "export":
+        if len(words) < 2:
+            ui.warn("Usage: /artifact export <artifact_id> [output.html]")
+            return
+        aid = words[1]
+        dest = words[2] if len(words) >= 3 else None
+        try:
+            out = store.export_html(aid, dest)
+            ui.ok(f"Exported standalone HTML -> {out}")
+        except Exception as exc:
+            ui.error(f"Export failed: {exc}")
+        return
+
+    if sub in ("delete", "rm", "remove"):
+        if len(words) < 2:
+            ui.warn("Usage: /artifact delete <artifact_id>")
+            return
+        if store.delete(words[1]):
+            ui.ok(f"Deleted artifact `{words[1]}`.")
+        else:
+            ui.warn(f"Unknown artifact {words[1]!r}.")
+        return
+
+    if sub in ("create", "publish", "new"):
+        if len(words) < 3:
+            ui.warn(
+                "Usage: /artifact create <html|markdown|svg|mermaid|json> <title> :: <content>  "
+                "OR  /artifact create <kind> <path/to/file>"
+            )
+            return
+        kind = words[1]
+        rest_str = raw.split(None, 2)[2].strip()
+        if "::" in rest_str:
+            title_part, content_part = rest_str.split("::", 1)
+            title = title_part.strip()
+            content = content_part.strip()
+        else:
+            fpath = Path(rest_str).expanduser()
+            if not fpath.is_absolute():
+                fpath = (runner.harness.workspace.root / fpath).resolve()
+            if not fpath.is_file():
+                ui.warn(f"Provide inline content with `::` or an existing file path (not found: {rest_str}).")
+                return
+            title = fpath.stem.replace("_", " ").replace("-", " ").title()
+            content = fpath.read_text(encoding="utf-8", errors="replace")
+        try:
+            rec = store.publish(title=title, content=content, kind=kind, author="user")
+            wc = runner.web_cockpit
+            extra = f" -> {wc.artifact_link(rec.artifact_id)}" if wc is not None else f" (run `/artifact open {rec.artifact_id}`)"
+            ui.ok(f"Published artifact `{rec.artifact_id}` (v{rec.current_version}, {rec.kind}){extra}")
+        except Exception as exc:
+            ui.error(f"Could not publish artifact (kinds: {', '.join(VALID_KINDS)}): {exc}")
+        return
+
+    if sub in ("pr", "diagram", "report"):
+        topic = raw.split(None, 1)[1].strip() if len(words) > 1 else ""
+        if sub == "pr":
+            prompt = (
+                "Inspect the current git diff (`git_status` and `git_diff`) and publish a rich, interactive "
+                "PR Walkthrough artifact using `publish_artifact` (kind='markdown' or 'html', artifact_id='pr-walkthrough') "
+                "with change summary, annotated diffs, risk notes, and a verification checklist."
+            )
+        elif sub == "diagram":
+            prompt = (
+                f"Analyze the codebase architecture{(' focusing on ' + topic) if topic else ''} and publish a clean "
+                "Mermaid architecture diagram artifact using `publish_artifact` (kind='mermaid', artifact_id='architecture')."
+            )
+        else:
+            prompt = (
+                f"Create a structured visual report{(' on ' + topic) if topic else ''} and publish it via "
+                "`publish_artifact` (kind='html' or 'markdown')."
+            )
+        if busy():
+            COMMANDS["/followup"][0](prompt)
+        else:
+            start_task(prompt)
+        return
+
+    ui.warn("Usage: /artifact [list | open <id> | create <kind> <title> :: <content> | history <id> | rollback <id> <v> | export <id> [file] | delete <id> | pr | diagram | report]")
+
+
+def cmd_channels(arg):
+    """Manage Live Two-Way Channels (fakechat, webhook, telegram, MCP channels), pairing codes, allowlists & permission relay."""
+    import shlex as _shlex
+
+    mgr = runner.hub.channels
+    raw = (arg or "").strip()
+    try:
+        words = _shlex.split(raw) if raw else []
+    except ValueError:
+        words = raw.split()
+    sub = words[0].lower() if words else "status"
+
+    if sub in ("", "status", "list", "ls"):
+        rows = mgr.describe()
+        pending = mgr.list_pending_pairings()
+        if not rows and not pending:
+            ui.info(
+                "No active channels. Start one with `/channels start fakechat`, `/channels start webhook`, "
+                "`/channels start telegram`, or `/channels start mcp --name mych --cmd \"...\"`."
+            )
+            return
+        lines: list[str] = []
+        if rows:
+            lines.append(f"[bold cyan]📡 Active Channels ({len(rows)})[/]")
+            for r in rows:
+                relay = "[green]relay=ON[/]" if r["permission_relay"] else "[dim]relay=off[/]"
+                senders = ", ".join(r["paired_senders"]) or "none paired"
+                sec = f" · secret={r['secret_hint']}" if r.get("secret_hint") else ""
+                lines.append(f"  • [bold]{r['name']}[/] ({r['kind']}) {relay} · {r['endpoint']}{sec}")
+                lines.append(f"    paired senders: [cyan]{senders}[/]")
+        if pending:
+            lines.append("[bold yellow]🔑 Pending Pairing Requests:[/]")
+            for p in pending:
+                who = f"{p['sender_id']} ({p['display_name']})" if p.get("display_name") else p["sender_id"]
+                lines.append(f"  • `{p['channel']}` from {who} -> `/channels pair {p['channel']} {p['code']}`")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "start":
+        if len(words) < 2:
+            ui.warn("Usage: /channels start <fakechat|webhook|telegram|mcp> [--name N] [--port P] [--secret S] [--token T] [--relay] [--cmd '...']")
+            return
+        kind = words[1].lower()
+        name = secret = token = cmd_str = ""
+        port: int | None = None
+        relay = kind in ("fakechat", "telegram")
+        i = 2
+        while i < len(words):
+            w = words[i]
+            if w == "--name" and i + 1 < len(words):
+                name = words[i + 1]
+                i += 2
+            elif w == "--port" and i + 1 < len(words) and words[i + 1].isdigit():
+                port = int(words[i + 1])
+                i += 2
+            elif w == "--secret" and i + 1 < len(words):
+                secret = words[i + 1]
+                i += 2
+            elif w == "--token" and i + 1 < len(words):
+                token = words[i + 1]
+                i += 2
+            elif w == "--cmd" and i + 1 < len(words):
+                cmd_str = words[i + 1]
+                i += 2
+            elif w == "--relay":
+                relay = True
+                i += 1
+            elif w == "--no-relay":
+                relay = False
+                i += 1
+            else:
+                i += 1
+        cmd_list = _shlex.split(cmd_str) if cmd_str else []
+        try:
+            ch = runner.call(
+                mgr.start_channel(
+                    kind,
+                    name=name,
+                    port=port,
+                    secret=secret,
+                    token=token,
+                    command=cmd_list,
+                    permission_relay=relay,
+                    cwd=runner.harness.workspace.root,
+                ),
+                timeout=20,
+            )
+            extra = f" · secret=`{ch.secret}`" if hasattr(ch, "secret") and ch.kind == "webhook" else ""
+            shown_url = ch.link if hasattr(ch, "link") else ch.endpoint
+            ui.ok(f"Channel `{ch.name}` ({ch.kind}) live at {shown_url}{extra} (permission_relay={'ON' if ch.permission_relay else 'off'})")
+        except Exception as exc:
+            ui.error(f"Could not start channel: {exc}")
+        return
+
+    if sub == "stop":
+        if len(words) < 2:
+            ui.warn("Usage: /channels stop <name>")
+            return
+        stopped = runner.call(mgr.stop_channel(words[1]), timeout=10)
+        ui.ok(f"Stopped channel `{words[1]}`.") if stopped else ui.warn(f"Channel {words[1]!r} is not running.")
+        return
+
+    if sub == "pair":
+        if len(words) < 3:
+            ui.warn("Usage: /channels pair <channel> <code>")
+            return
+        try:
+            p = mgr.approve_pairing(words[1], words[2])
+            ui.ok(f"Paired sender `{p.sender_id}` on channel `{p.channel}` (saved to ~/.swax/channels/allowlist.json).")
+        except Exception as exc:
+            ui.error(f"Pairing failed: {exc}")
+        return
+
+    if sub == "allow":
+        if len(words) < 3:
+            ui.warn("Usage: /channels allow <channel> <sender_id>")
+            return
+        added = mgr.allowlist.add(words[1], words[2])
+        ui.ok(f"Allowlisted sender `{words[2]}` on `{words[1]}`." if added else f"`{words[2]}` is already allowlisted on `{words[1]}`.")
+        return
+
+    if sub in ("revoke", "disallow"):
+        if len(words) < 3:
+            ui.warn("Usage: /channels revoke <channel> <sender_id>")
+            return
+        removed = mgr.allowlist.remove(words[1], words[2])
+        ui.ok(f"Revoked sender `{words[2]}` from `{words[1]}`." if removed else f"`{words[2]}` was not on `{words[1]}` allowlist.")
+        return
+
+    if sub == "allowlist":
+        ch_filter = words[1] if len(words) >= 2 else None
+        data = mgr.allowlist.list_senders(ch_filter)
+        if not any(data.values()):
+            ui.info("Channel allowlist is empty.")
+            return
+        lines = ["[bold cyan]Channel Sender Allowlists:[/]"]
+        for ch_name, senders in sorted(data.items()):
+            lines.append(f"  • [bold]{ch_name}[/]: {', '.join(senders) or '(none)'}")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "relay":
+        if len(words) < 3 or words[2].lower() not in ("on", "off"):
+            ui.warn("Usage: /channels relay <channel> on|off")
+            return
+        ch = mgr.channels.get(words[1])
+        if ch is None:
+            ui.warn(f"Channel {words[1]!r} is not running.")
+            return
+        ch.permission_relay = words[2].lower() == "on"
+        ui.ok(f"Permission Relay for `{ch.name}` set to {'ON' if ch.permission_relay else 'OFF'}.")
+        return
+
+    if sub == "send":
+        if len(words) < 4:
+            ui.warn("Usage: /channels send <channel> <chat_id> <message>")
+            return
+        ch_name, chat_id = words[1], words[2]
+        msg = " ".join(words[3:])
+        try:
+            ok = runner.call(mgr.send_reply(ch_name, chat_id, msg), timeout=15)
+            ui.ok(f"Sent message to `{ch_name}` ({chat_id}).") if ok else ui.warn(f"Failed to send to `{ch_name}`.")
+        except Exception as exc:
+            ui.error(f"Could not send reply: {exc}")
+        return
+
+    ui.warn("Usage: /channels [status | start <kind> ... | stop <name> | pair <ch> <code> | allow <ch> <id> | revoke <ch> <id> | allowlist | relay <ch> on|off | send <ch> <chat> <msg>]")
+
+
+def cmd_workflows(arg):
+    """Discover, run, or scaffold workflow recipes and custom slash commands, or run parallel fan-out sweeps."""
+    from pathlib import Path
+    from swarm import workflows as _wf
+
+    raw = (arg or "").strip()
+    words = raw.split()
+    sub = words[0].lower() if words else "list"
+    root = runner.harness.workspace.root
+
+    if sub in ("", "list"):
+        found = _wf.discover_workflows(root)
+        custom = [w for w in found.values() if w.source != "builtin"]
+        builtins = [w for w in found.values() if w.source == "builtin"]
+        lines = ["[bold cyan]Built-in workflow recipes[/] (run via `/workflows run <name> [args]`):"]
+        for w in sorted(builtins, key=lambda x: x.name):
+            hint = f" {w.argument_hint}" if w.argument_hint else ""
+            lines.append(f"  • [bold]{w.name}[/][dim]{hint}[/] — {w.description}")
+        if custom:
+            lines.append("\n[bold magenta]Custom slash commands[/] (run directly as `/<name> [args]`):")
+            for w in sorted(custom, key=lambda x: x.name):
+                hint = f" {w.argument_hint}" if w.argument_hint else ""
+                lines.append(f"  • [bold]/{w.name}[/][dim]{hint} ({w.source})[/] — {w.description}")
+        else:
+            lines.append("\n[dim]No custom commands yet. Create one with `/workflows new <name> [--project] <description>`.[/]")
+        ui.info("\n".join(lines))
+        return
+
+    if sub == "run" and len(words) >= 2:
+        name = words[1]
+        rest = raw[raw.lower().find(name.lower(), 3) + len(name):].strip()
+        wf = _wf.get_workflow(name, root)
+        if wf is None:
+            ui.warn(f"Unknown workflow {name!r}. Run `/workflows` to see available recipes and custom commands.")
+            return
+        rendered = wf.render(rest)
+        COMMANDS["/followup"][0](rendered) if busy() else start_task(rendered)
+        return
+
+    if sub == "new" and len(words) >= 2:
+        name = words[1]
+        rest = words[2:]
+        is_proj = "--project" in rest
+        desc = " ".join(w for w in rest if w not in ("--project", "--user")).strip() or f"Custom workflow /{name}"
+        try:
+            created = _wf.create_command_file(name, desc, project=is_proj, root=root)
+            ui.ok(f"Created custom slash command `/{created.stem}` at {created}")
+        except Exception as exc:
+            ui.error(f"Could not create workflow command: {exc}")
+        return
+
+    if sub == "fanout":
+        body = raw[len("fanout"):].strip()
+        if "::" not in body:
+            ui.warn("Usage: /workflows fanout <glob-pattern> :: <instruction>")
+            return
+        glob_pat, _, instr = body.partition("::")
+        glob_pat, instr = glob_pat.strip(), instr.strip()
+        matches = sorted(
+            p.relative_to(root).as_posix()
+            for p in Path(root).glob(glob_pat)
+            if p.is_file()
+        )
+        if not matches:
+            ui.warn(f"No files matched `{glob_pat}` inside {root}.")
+            return
+        ui.set_status(f"Running fan-out workflow across {min(len(matches), _wf.MAX_FANOUT_ITEMS)} file(s)…")
+        try:
+            report = runner.call(_wf.run_fanout(runner.harness, matches, instr), timeout=900)
+            ui.info(report["summary"])
+        except Exception as exc:
+            ui.error(f"Fan-out workflow failed: {exc}")
+        finally:
+            ui.set_status(None)
+        return
+
+    ui.warn("Usage: /workflows [list | run <name> [args] | new <name> [--project] <desc> | fanout <glob> :: <instruction>]")
+
+
+def cmd_pr(arg):
+    """Run the built-in Pull Request summary workflow (`/pr [base-branch]`)."""
+    from swarm import workflows as _wf
+
+    wf = _wf.get_workflow("pr", runner.harness.workspace.root)
+    if wf is None:
+        ui.error("PR workflow unavailable.")
+        return
+    rendered = wf.render((arg or "").strip() or "main")
+    COMMANDS["/followup"][0](rendered) if busy() else start_task(rendered)
 
 
 def cmd_autopilot(arg):
@@ -2060,14 +3176,40 @@ def cmd_mcp(arg):
 def cmd_subagent(arg):
     words = arg.split()
     keep, mode, model_spec = False, "explore", None
+    agent_name, resume_id, isolation = None, None, None
     prompt_words: list[str] = []
     i = 0
     while i < len(words):
         w = words[i]
+        if w == "--list":
+            from swarm.context import agents_def as _agents_def
+            found = _agents_def.discover_agents(runner.harness.workspace.root)
+            lines = ["[bold]Available subagents:[/]"]
+            for name in sorted(found):
+                a = found[name]
+                lines.append(f"  • [bold]{a.name}[/] [dim]({a.source})[/] — {(a.description or '').splitlines()[0][:90]}")
+            resumable = getattr(runner.harness, "_subagent_sessions", {})
+            if resumable:
+                lines.append("\n[bold]Resumable subagent sessions:[/]")
+                for sid, meta in resumable.items():
+                    wt = f" · worktree={meta['worktree_branch']}" if meta.get("worktree_branch") else ""
+                    lines.append(f"  • [bold]{sid}[/] [dim]({meta.get('agent_name') or meta.get('mode')}, {len(meta.get('history') or [])} msgs{wt})[/]")
+            ui.info("\n".join(lines))
+            return
         if w == "--keep":
             keep = True
         elif w == "--verify":
             mode = "verify"
+        elif w == "--plan":
+            mode = "plan"
+        elif w == "--worktree":
+            isolation = "worktree"
+        elif w == "--agent" and i + 1 < len(words):
+            agent_name = words[i + 1]
+            i += 1
+        elif w == "--resume" and i + 1 < len(words):
+            resume_id = words[i + 1]
+            i += 1
         elif w == "--model" and i + 1 < len(words):
             model_spec = words[i + 1]
             i += 1
@@ -2076,17 +3218,23 @@ def cmd_subagent(arg):
         i += 1
     question = " ".join(prompt_words).strip()
     if not question:
-        ui.warn("Usage: /subagent [--keep] [--verify] [--model <spec>] <question>")
+        ui.warn("Usage: /subagent [--agent <name>] [--resume <sub-id>] [--worktree] [--plan|--verify] [--keep] [--model <spec>] <question>  |  /subagent --list")
         return
     if model_spec and (problem := _check_model_spec(model_spec)):
         ui.warn(problem)
         return
     model_spec = _parse_choice(model_spec) if model_spec else model_spec
-    ui.set_status(f"Subagent ({mode}) exploring…")
+    label = agent_name or mode
+    ui.set_status(f"Subagent ({label}) working…")
     try:
-        res = runner.run_subagent(question, mode=mode, model=model_spec, keep=keep)
-        ui.show_subagent_report(res.sub_id, res.mode, res.model_name, res.steps, res.seconds,
+        res = runner.run_subagent(
+            question, mode=mode, agent=agent_name, resume=resume_id,
+            isolation=isolation, model=model_spec, keep=keep,
+        )
+        ui.show_subagent_report(res.sub_id, res.agent_name or res.mode, res.model_name, res.steps, res.seconds,
                                 res.report, partial=res.partial, kept=keep)
+        if res.worktree_branch:
+            ui.info(f"Subagent modified files in worktree branch [bold]{res.worktree_branch}[/] ({res.worktree_path}).")
     except Exception as exc:
         ui.error(f"Subagent failed: {exc}")
     finally:
@@ -2568,15 +3716,24 @@ COMMANDS = {
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window. /context 200k: use less of it",      ANY),
     "/autopilot":    (cmd_autopilot,   "Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal>", IDLE),
+    "/workflows":    (cmd_workflows,   "Workflow recipes, custom /commands & parallel fan-out: /workflows [list|run|new|fanout]", ANY),
+    "/pr":           (cmd_pr,          "Draft a structured Pull Request summary from branch diff: /pr [base]", IDLE),
     "/swarm":        (cmd_swarm,       "Parallel fan-out: /swarm [--worktree] [--model M] <task1> | <task2> | ...", ANY),
+    "/team":         (cmd_team,        "Agent Teams: /team [create|spawn|task|broadcast|mail|delegate|approve|reject|shutdown|cleanup]", ANY),
     "/merge":        (cmd_merge,       "Preview or merge a worker worktree: /merge <agent> [--diff|--squash|--keep]", IDLE),
     "/board":        (cmd_board,       "Shared Swarm Blackboard: /board [add <title> | post <topic> <note> | clear]", ANY),
     "/rewind":       (cmd_rewind,      "Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]", IDLE),
     "/memory":       (cmd_memory,      "Saved rules: /memory [list | add [--global] <rule> | forget <idx|text> | path]", ANY),
     "/hooks":        (cmd_hooks,       "Lifecycle hooks (.agent/hooks.json): /hooks [list | reload]", ANY),
     "/web":          (cmd_web,         "Live Web Mission Control Cockpit: /web [start [port] | stop | status]", ANY),
+    "/artifact":     (cmd_artifact,    "Live interactive artifacts (HTML/MD/SVG/Mermaid/JSON): /artifact [list|open|create|history|rollback|export]", ANY),
+    "/channels":     (cmd_channels,    "Two-way push channels (fakechat/webhook/telegram/mcp), pairing & permission relay: /channels [status|start|pair]", ANY),
     "/spawn":    (cmd_spawn,    "Start a helper agent: /spawn <name> [model] [--worktree]",  ANY),
-    "/agents":   (cmd_agents,   "Every agent as a node graph: model, state, folder, network peers", ANY),
+    "/agents":   (cmd_agents,   "Every agent as a node graph, or /agents [view|list|show|new]", ANY),
+    "/view":     (cmd_view,     "Interactive Agent View dashboard (Needs Input · Working · Completed; also ←)", ANY),
+    "/bg":       (cmd_bg,       "Run a background agent in an isolated worktree: /bg [--detach] <task> | list | peek | stop", ANY),
+    "/peers":    (cmd_peers,    "Reachable local swax terminals & network peers: /peers [send <session> <msg>]", ANY),
+    "/rename":   (cmd_rename,   "Rename this session for cross-session messaging: /rename <name>", ANY),
     "/subagent":     (cmd_subagent,    "Run a throwaway explorer subagent: /subagent [--keep] [--verify] <question>", ANY),
     "/to":           (cmd_to,          "Talk to a helper: /to <name> <task> (or /steer, /btw ...)", ANY),
     "/close":    (cmd_close,    "End a helper (its worktree stays): /close <name>",       ANY),
@@ -2602,9 +3759,10 @@ COMMANDS = {
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
 ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/nodes": "/agents", "/graph": "/agents", "/map": "/agents",
+           "/dashboard": "/view", "/av": "/view", "/list-agents": "/peers",
            "/usage": "/cost", "/perm": "/permissions", "/guard": "/guardrails", "/sb": "/sandbox",
            "/sub": "/subagent", "/explore": "/subagent", "/upgrade": "/update", "/diag": "/doctor", "/health": "/doctor",
-           "/models": "/list", "/providers": "/provider",
+           "/models": "/list", "/providers": "/provider", "/artifacts": "/artifact", "/channel": "/channels",
            "/quit": "/exit", "exit": "/exit", "quit": "/exit", "/?": "/help", "/fu": "/followup"}
 # Shortcuts that are another command plus its first word: /remember x  ->  /memory add x
 ARG_ALIASES = {"/remember": ("/memory", "add"), "/connect": ("/provider", "connect"), "/login": ("/provider", "connect"),
@@ -2637,9 +3795,29 @@ def handle_command(line):
         word, first = ARG_ALIASES[word.lower()]
         arg = f"{first} {arg}".strip()
     word = ALIASES.get(word.lower(), ARG_ALIASES.get(word.lower(), (word.lower(),))[0])
+    ws_root = runner.harness.workspace.root if runner is not None else None
+    if word not in COMMANDS and word.startswith("/") and runner is not None:
+        sm = skills.meta(word[1:], ws_root)
+        if sm is not None and sm.user_invocable and sm.context == "fork":
+            from swarm.tools.subagent import LONGEST, run_skill_fork
+            ui.set_status(f"Running forked skill /{sm.name}…")
+            try:
+                res = runner.call(run_skill_fork(runner.harness, sm.name, arg.strip()), timeout=LONGEST + 30)
+                ui.show_subagent_report(res.sub_id, f"skill:{sm.name}", res.model_name, res.steps, res.seconds,
+                                        res.report, partial=res.partial, kept=False)
+            except Exception as exc:
+                ui.error(f"Forked skill /{sm.name} failed: {exc}")
+            finally:
+                ui.set_status(None)
+            return
     if word not in COMMANDS and (message := skills.call(word[1:], arg.strip())):       # /skill-name, as in Claude Code
         COMMANDS["/followup"][0](message) if busy() else start_task(message)
         return
+    if word not in COMMANDS and word.startswith("/"):
+        from swarm import workflows as _wf
+        if rendered_cmd := _wf.render_custom_command(word[1:], arg.strip(), ws_root):
+            COMMANDS["/followup"][0](rendered_cmd) if busy() else start_task(rendered_cmd)
+            return
     if word not in COMMANDS:
         from difflib import get_close_matches
         near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
@@ -2803,6 +3981,24 @@ def parse_args(argv):
                         help="most model calls in one turn before swax stops (default: no fixed number, or SWAX_MAX_STEPS)")
     parser.add_argument("--swarm", action="store_true",
                         help="main becomes a coordinator: it can spawn helper agents and delegate to them")
+    parser.add_argument("--team", default=None, metavar="NAME",
+                        help="launch directly as an Agent Team lead with team NAME (mailboxes, task dependencies, plan approval)")
+    parser.add_argument("--name", dest="session_name", default=None, metavar="NAME",
+                        help="session name for cross-session messaging between local swax terminals (default: folder name)")
+    parser.add_argument("-w", "--worktree", dest="session_worktree", nargs="?", const="", default=None, metavar="NAME",
+                        help="run this entire session inside an isolated git worktree (`swax/<name>`)")
+    parser.add_argument("--delegate", action="store_true",
+                        help="with --team: restrict the lead session to coordination-only Delegate Mode")
+    parser.add_argument("--bg", dest="bg_prompt", default=None, metavar="TASK",
+                        help="launch a detached background agent (auto-isolated in a git worktree) and return immediately")
+    parser.add_argument("--no-worktree", dest="no_worktree", action="store_true",
+                        help="with --bg: run in the current folder instead of creating a git worktree")
+    parser.add_argument("--view", dest="agents_view", action="store_true",
+                        help="open the standalone Agent View dashboard (same as `swax agents`)")
+    parser.add_argument("--agent", default=None, metavar="NAME",
+                        help="run this session with a custom or built-in agent profile (~/.swax/agents/, .agent/agents/, .claude/agents/)")
+    parser.add_argument("--agents", default=None, metavar="JSON_OR_FILE",
+                        help="inline JSON object or path to a JSON file defining custom subagents for this session (highest priority)")
     parser.add_argument("--headless", action="store_true",
                         help="no screen: JSON commands on stdin, JSON events and replies on stdout")
     parser.add_argument("--acp", action="store_true",
@@ -2811,6 +4007,10 @@ def parse_args(argv):
                         help="launch the Live Web Mission Control Cockpit alongside the terminal CLI")
     parser.add_argument("--web-port", type=int, default=8787,
                         help="port for --web Mission Control Cockpit (default: 8787)")
+    parser.add_argument("--channels", action="append", default=[], metavar="SPEC",
+                        help="enable live push channels at startup (e.g. --channels fakechat,webhook:8792,telegram)")
+    parser.add_argument("--channel-relay", action="store_true",
+                        help="enable remote Permission Relay for channels started via --channels")
     parser.add_argument("--root", help="headless: the folder the main session works in (default: here)")
     parser.add_argument("--events", help="headless: only these event kinds, comma separated")
     parser.add_argument("--relay", action="store_true",
@@ -2975,11 +4175,49 @@ def main(argv=None):
     if args.relay:
         from swarm.net import relay
         sys.exit(relay.main(args.host, args.port))
+    # Standalone Agent View (`swax agents` or `swax --view`)
+    if args.agents_view or (args.model == "agents" and args.model_option is None and args.print_prompt is None and not args.bg_prompt):
+        from swarm.cli import agent_view
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            res = agent_view.open_agent_view(None)
+            if res and res.get("action") == "attach":
+                it = res["item"]
+                ui.info(f"[bold cyan]{it.id}[/] ({it.status_label})\n" + "\n".join(it.peek_lines))
+        else:
+            agent_view.render_snapshot(agent_view.collect_items(None), console=ui.console)
+        sys.exit(0)
     from swarm import updater as _updater
     if hint := _updater.repair_hint():
         print(f"swax: {hint}", file=sys.stderr)
+    # Optional isolated session git worktree (`swax -w [name]`)
+    wt_cleanup_info = None
+    if args.session_worktree is not None and not args.relay and not args.agents_view and not args.bg_prompt:
+        import uuid as _uuid
+        from pathlib import Path
+        from swarm.hub import make_worktree
+        from swarm.tools.subagent import _git_head
+        orig_root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd().resolve()
+        wt_name = (args.session_worktree or "").strip() or f"wt-{_uuid.uuid4().hex[:6]}"
+        try:
+            wt_path = make_worktree(orig_root, wt_name)
+            base_head = _git_head(wt_path)
+            os.chdir(wt_path)
+            if args.root:
+                args.root = str(wt_path)
+            wt_cleanup_info = (orig_root, wt_path, f"swax/{wt_name}", base_head)
+        except Exception as exc:
+            print(f"swax -w: could not create git worktree: {exc}", file=sys.stderr)
+            sys.exit(1)
+
     if not args.acp:                                # an editor says by itself what it trusts
         _ask_trust(args)
+    from swarm.context import agents_def as _agents_def
+    if args.agents:
+        try:
+            _agents_def.set_cli_agents(args.agents)
+        except ValueError as exc:
+            print(f"swax: invalid --agents definition: {exc}", file=sys.stderr)
+            sys.exit(2)
     from swarm import auth as _auth
     if args.max_steps is not None:
         if args.max_steps < 1:
@@ -2988,6 +4226,41 @@ def main(argv=None):
         os.environ["SWAX_MAX_STEPS"] = str(args.max_steps)
     chosen_model = args.model or _auth.load_default_model() or "super-vl"
     perm_mode = "yolo" if args.yolo else args.permissions
+    if args.bg_prompt is not None:
+        from swarm import bg_agents
+        if problem := _auth.unknown_provider(chosen_model):
+            print(f"swax: {problem}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            rec = bg_agents.launch_detached(
+                args.bg_prompt,
+                root=args.root,
+                model=chosen_model,
+                agent=args.agent or "",
+                worktree=False if args.no_worktree else "auto",
+                sandbox_mode=args.sandbox,
+                permission_mode=perm_mode,
+                guardrail_profile=args.guardrails,
+            )
+        except Exception as exc:
+            print(f"swax --bg: {exc}", file=sys.stderr)
+            sys.exit(1)
+        wt = f" · branch {rec.branch}" if rec.branch else ""
+        print(f"Launched background agent {rec.agent_id} (pid {rec.pid}{wt})")
+        print(f"  root: {rec.root}")
+        print(f"  log:  {rec.log_path}")
+        print("  view: swax agents")
+        sys.exit(0)
+    if args.agent:
+        from pathlib import Path
+        agent_root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd()
+        agent_spec = _agents_def.get_agent(args.agent, agent_root)
+        if agent_spec is None:
+            avail = ", ".join(sorted(_agents_def.discover_agents(agent_root)))
+            print(f"swax: unknown --agent {args.agent!r}. Available: {avail}", file=sys.stderr)
+            sys.exit(2)
+        if not args.model and agent_spec.model and agent_spec.model.lower() not in ("inherit", "fast"):
+            chosen_model = agent_spec.model
     resume_target = args.resume if args.resume is not None else ("latest" if args.continue_last else None)
     if args.print_prompt is not None:
         from swarm.cli import oneshot
@@ -3014,6 +4287,7 @@ def main(argv=None):
             resume=resume_target,
             session_id=args.session_id,
             opik_url=(args.opik_url or "") if args.use_opik or os.environ.get("OPIK_ENABLED", "0") == "1" else None,
+            agent=args.agent or "",
         ))
     if args.run_bench:
         from swarm import bench as _bench
@@ -3097,7 +4371,10 @@ def main(argv=None):
             ui.error(f"No API key configured for `{chosen_model}`. Run `swax --setup` to choose a provider/model and paste your API key.")
             sys.exit(1)
     runner = _start_runner(chosen_model, swarm=args.swarm, sandbox_mode=args.sandbox,
-                           permission_mode=perm_mode, guardrail_profile=args.guardrails)
+                           permission_mode=perm_mode, guardrail_profile=args.guardrails,
+                           agent=args.agent or "", team_name=args.team or "",
+                           delegate_mode=bool(args.delegate),
+                           session_name_label=args.session_name or "")
     try:
         net_warn = None
         resume_note = None
@@ -3130,6 +4407,27 @@ def main(argv=None):
                 web_note = f"Web Mission Control live at {web_url}"
             except Exception as exc:
                 net_warn = f"Could not start Web Mission Control: {exc}"
+        channel_notes: list[str] = []
+        for raw_spec in (args.channels or []):
+            for item in str(raw_spec).split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                kind_s, _, port_s = item.partition(":")
+                port_v = int(port_s) if port_s.isdigit() else None
+                try:
+                    ch = runner.call(
+                        runner.hub.channels.start_channel(
+                            kind_s.strip(),
+                            port=port_v,
+                            permission_relay=bool(args.channel_relay or kind_s.strip() in ("fakechat", "telegram")),
+                            cwd=runner.harness.workspace.root,
+                        ),
+                        timeout=15,
+                    )
+                    channel_notes.append(f"Channel `{ch.name}` ({ch.kind}) live at {ch.endpoint}")
+                except Exception as exc:
+                    net_warn = (net_warn + " | " if net_warn else "") + f"Channel {item}: {exc}"
         opik_note = None
         if args.use_opik or os.environ.get("OPIK_ENABLED", "0") == "1":
             ores = runner.opik_start(args.opik_url)
@@ -3140,6 +4438,8 @@ def main(argv=None):
         show_banner()
         if web_note:
             ui.ok(web_note)
+        for cn in channel_notes:
+            ui.ok(cn)
         if opik_note:
             ui.ok(opik_note)
         if resume_note:
@@ -3162,6 +4462,15 @@ def main(argv=None):
             runner.send("stop")
             runner.wait(5)
         runner.close()
+        if wt_cleanup_info is not None:
+            from swarm.tools.subagent import _cleanup_worktree, _worktree_has_changes
+            orig_root, wt_path, wt_branch, base_head = wt_cleanup_info
+            os.chdir(orig_root)
+            if _worktree_has_changes(wt_path, base_head):
+                ui.info(f"Worktree branch [bold cyan]{wt_branch}[/] preserved at {wt_path} (merge with `git merge {wt_branch}`).")
+            else:
+                _cleanup_worktree(orig_root, wt_path, wt_branch)
+                ui.info(f"[dim]Cleaned up unmodified worktree {wt_branch}.[/]")
     ui.info("[magenta]Bye![/]")
 
 

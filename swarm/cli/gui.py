@@ -2012,7 +2012,16 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
             if not chatting() and not (questions and questions.now):        # private messages don't belong in the prompt history on disk
                 super().store_string(string)
 
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.key_binding import KeyBindings
     from swarm.context import skills
+
+    kb = KeyBindings()
+    empty_main = Condition(lambda: not session.default_buffer.text and not chatting() and not (questions and questions.now))
+
+    @kb.add("left", filter=empty_main)
+    def _open_agent_view(event):
+        event.app.exit(result="/view")
 
     hist_file = _history_file()
     hist_file.parent.mkdir(parents=True, exist_ok=True)
@@ -2023,6 +2032,7 @@ def make_prompt(command_names, is_busy, is_command, pending_counts, hud_info=Non
         complete_while_typing=True,
         validator=Check(),
         validate_while_typing=False,
+        key_bindings=kb,
         bottom_toolbar=lambda: [(style, plain(text)) for style, text in _toolbar(pending_counts, hud_info)],
         refresh_interval=0.2,       # keeps the spinner, timer and live tool output moving
         # The default toolbar is reverse-video; plain looks better for the live tool box.

@@ -18,16 +18,153 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import threading
 import warnings
-from pathlib import Path
+from dataclasses import dataclass
+from fnmatch import fnmatch
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from swarm import paths as _paths
 from swarm import workspace
 
 HOME_SKILLS = Path.home() / ".agents" / "skills"
 _FRONTMATTER_READ_BYTES = 8192
+_DYNAMIC_CMD_RE = re.compile(r"!`([^`\r\n]+)`")
+_POS_ARG_RE = re.compile(r"\$([1-9]\d*)")
+_MAX_DYNAMIC_OUT_CHARS = 8_000
+_DYNAMIC_TIMEOUT = 10.0
+
+
+@dataclass(frozen=True)
+class SkillMeta:
+    name: str
+    description: str
+    source: str
+    path: Path
+    context: str = ""                 # "" or "fork"
+    agent: str = ""                   # e.g. "explore", "verify", "plan", or custom agent name
+    model: str = ""
+    effort: str = ""
+    allowed_tools: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+    argument_hint: str = ""
+    disable_model_invocation: bool = False
+    user_invocable: bool = True
+
+
+def _parse_str_list(val: Any) -> tuple[str, ...]:
+    if val is None or val == "":
+        return ()
+    if isinstance(val, str):
+        items = [x.strip() for x in re.split(r"[,\n]+", val) if x.strip()]
+    elif isinstance(val, (list, tuple)):
+        items = [str(x).strip() for x in val if str(x).strip()]
+    else:
+        return ()
+    return tuple(dict.fromkeys(items))
+
+
+def _expand_allowed_tools(raw: tuple[str, ...]) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    from swarm.context.agents_def import TOOL_ALIASES
+    out: list[str] = []
+    for item in raw:
+        key = item.strip().lower().replace("-", "_")
+        if key in TOOL_ALIASES:
+            out.extend(TOOL_ALIASES[key])
+        else:
+            out.append(item.strip())
+    return tuple(dict.fromkeys(out))
+
+
+def find_dynamic_commands(text: str) -> list[str]:
+    """Return every `` !`command` `` expression outside fenced code blocks."""
+    if "!`" not in text:
+        return []
+    found: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in text.splitlines():
+        s = line.lstrip()
+        if s.startswith(("```", "~~~")):
+            ch = s[0]
+            if not in_fence:
+                in_fence, fence_char = True, ch
+            elif ch == fence_char:
+                in_fence, fence_char = False, ""
+            continue
+        if in_fence:
+            continue
+        for m in _DYNAMIC_CMD_RE.finditer(line):
+            cmd = m.group(1).strip()
+            if cmd:
+                found.append(cmd)
+    return found
+
+
+def _expand_dynamic_commands(text: str, *, allow_exec: bool, cwd: Path) -> str:
+    """Replace `` !`command` `` expressions outside fenced code blocks with stdout (or safe notice)."""
+    if "!`" not in text:
+        return text
+    out_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in text.splitlines(keepends=True):
+        s = line.lstrip()
+        if s.startswith(("```", "~~~")):
+            ch = s[0]
+            if not in_fence:
+                in_fence, fence_char = True, ch
+            elif ch == fence_char:
+                in_fence, fence_char = False, ""
+            out_lines.append(line)
+            continue
+        if in_fence or "!`" not in line:
+            out_lines.append(line)
+            continue
+
+        def _run_match(m: re.Match[str]) -> str:
+            cmd = m.group(1).strip()
+            if not allow_exec:
+                return f"[dynamic command skipped: untrusted skill source (`{cmd}`)]"
+            try:
+                proc = subprocess.run(
+                    cmd, shell=True, cwd=str(cwd),
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=_DYNAMIC_TIMEOUT, stdin=subprocess.DEVNULL,
+                )
+                out = (proc.stdout or "").strip()
+                if proc.returncode != 0 and not out:
+                    out = f"[exit {proc.returncode}: {(proc.stderr or '').strip()[:300]}]"
+                if len(out) > _MAX_DYNAMIC_OUT_CHARS:
+                    out = out[:_MAX_DYNAMIC_OUT_CHARS] + "\n… [truncated]"
+                return out or "(no output)"
+            except subprocess.TimeoutExpired:
+                return f"[dynamic command timed out after {int(_DYNAMIC_TIMEOUT)}s]"
+            except Exception as exc:
+                return f"[dynamic command error: {type(exc).__name__}: {exc}]"
+
+        out_lines.append(_DYNAMIC_CMD_RE.sub(_run_match, line))
+    return "".join(out_lines)
+
+
+def _substitute_skill_vars(text: str, *, skill_dir: Path, arguments: str = "") -> str:
+    """Expand `${CLAUDE_SKILL_DIR}`, `${SWAX_SKILL_DIR}`, `$ARGUMENTS`, and `$1`, `$2`, ..."""
+    dir_str = skill_dir.as_posix()
+    text = text.replace("${CLAUDE_SKILL_DIR}", dir_str).replace("${SWAX_SKILL_DIR}", dir_str)
+    if arguments:
+        try:
+            pos = shlex.split(arguments)
+        except ValueError:
+            pos = arguments.split()
+        text = text.replace("$ARGUMENTS", arguments)
+        text = _POS_ARG_RE.sub(lambda m: pos[int(m.group(1)) - 1] if 0 <= int(m.group(1)) - 1 < len(pos) else "", text)
+    return text
 
 
 def _include_home():
@@ -191,9 +328,17 @@ class Catalog:
                     self.skills[name], self.paths[name], self.sources[name] = data, path, source
         self.for_person = {n for n, d in self.skills.items() if _says(d, "disable-model-invocation")}
         self.for_model = {n for n, d in self.skills.items() if _says(d, "user-invocable") is False}
+        self.path_scoped = {
+            n: globs for n, d in self.skills.items()
+            if (globs := _parse_str_list(d.get("paths")))
+        }
         self.called = set()                        # for_person skills the person called: the model may read them now
+        self.call_args: dict[str, str] = {}        # name -> latest /name <args> string for $ARGUMENTS / $1 substitution
         self.project = self.of("project")
-        self.listed = [n for n in self.of("mine") + self.project if n not in self.for_person]
+        self.listed = [
+            n for n in self.of("mine") + self.project
+            if n not in self.for_person and n not in self.path_scoped
+        ]
         self.index = {}                            # name -> (name words, description words), on first search
         self.suggested = ("", [])                  # the last task and the skills that fit it
 
@@ -295,8 +440,110 @@ def add(name: str, *, project: bool = False) -> Path:
 def offered(root=None) -> list[tuple[str, str]]:
     """(name, what it does) of the skills shown while a person types "/": their own and the project's."""
     cat = catalog(root)
-    return [(n, " ".join(str(cat.skills[n].get("description", "")).split())[:200])
-            for n in cat.of("mine") + cat.project if n not in cat.for_model]
+    out: list[tuple[str, str]] = []
+    for n in cat.of("mine") + cat.project:
+        if n in cat.for_model:
+            continue
+        data = cat.skills[n]
+        hint = str(data.get("argument-hint") or data.get("argument_hint") or "").strip()
+        desc = " ".join(str(data.get("description", "")).split())[:200]
+        label = f"[{hint}] {desc}".strip() if hint else desc
+        out.append((n, label))
+    return out
+
+
+def meta(name: str, root=None) -> SkillMeta | None:
+    """Return structured Claude-compatible metadata for skill `name` (case-insensitive)."""
+    cat = catalog(root)
+    resolved = next((n for n in cat.skills if n.lower() == (name or "").strip().lower()), "")
+    if not resolved:
+        return None
+    d = cat.skills[resolved]
+    ctx = str(d.get("context") or "").strip().lower()
+    if ctx != "fork":
+        ctx = ""
+    effort = str(d.get("effort") or "").strip().lower()
+    if effort in ("default", "auto"):
+        effort = ""
+    return SkillMeta(
+        name=resolved,
+        description=" ".join(str(d.get("description") or "").split()),
+        source=cat.sources[resolved],
+        path=cat.paths[resolved],
+        context=ctx,
+        agent=str(d.get("agent") or "").strip(),
+        model=str(d.get("model") or "").strip(),
+        effort=effort,
+        allowed_tools=_expand_allowed_tools(_parse_str_list(d.get("allowed-tools") or d.get("allowed_tools"))),
+        paths=_parse_str_list(d.get("paths")),
+        argument_hint=str(d.get("argument-hint") or d.get("argument_hint") or "").strip(),
+        disable_model_invocation=resolved in cat.for_person,
+        user_invocable=resolved not in cat.for_model,
+    )
+
+
+def for_paths(file_paths: list[str] | set[str], root=None) -> list[str]:
+    """Return path-scoped skills (`paths:` frontmatter) matching any of `file_paths`."""
+    if not file_paths:
+        return []
+    cat = catalog(root)
+    if not cat.path_scoped:
+        return []
+    norm_files = [str(p).replace("\\", "/").lstrip("./") for p in file_paths if p]
+    matched: list[str] = []
+    for name, globs in cat.path_scoped.items():
+        if name in cat.for_person:
+            continue
+        hit = False
+        for f in norm_files:
+            pf = PurePosixPath(f)
+            for pat in globs:
+                norm_pat = pat.replace("\\", "/").lstrip("./")
+                if fnmatch(f, norm_pat) or fnmatch(pf.name, norm_pat) or pf.match(norm_pat):
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            matched.append(name)
+    return matched
+
+
+def create_skill_file(
+    name: str,
+    description: str,
+    body: str = "",
+    *,
+    project: bool = False,
+    fork: bool = False,
+    agent: str = "",
+    paths: list[str] | None = None,
+    root=None,
+) -> Path:
+    """Scaffold a new `SKILL.md` folder in `~/.swax/skills/<name>/` or `<root>/.agent/skills/<name>/`."""
+    clean = re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower()).strip("-")
+    if not clean or len(clean) > 40:
+        raise ValueError(f"Skill name {name!r} must use 1-40 lowercase letters, digits, '-' or '_'.")
+    r = Path(root or workspace.current().root).resolve()
+    base = (r / ".agent" / "skills") if project else _paths.own_skills_dir()
+    folder = base / clean
+    target = folder / "SKILL.md"
+    if target.exists():
+        raise FileExistsError(str(target))
+    folder.mkdir(parents=True, exist_ok=True)
+    desc = " ".join((description or f"Custom skill {clean}.").split())
+    front = ["---", f"name: {clean}", f"description: {json.dumps(desc, ensure_ascii=False)}"]
+    if fork:
+        front.append("context: fork")
+    if agent:
+        front.append(f"agent: {agent}")
+    if paths:
+        front.append(f"paths: {json.dumps(list(paths))}")
+    front.append("---")
+    content = (body or f"# {clean}\n\n{desc}\n\nFollow these steps for `$ARGUMENTS`:\n1. Inspect relevant files.\n2. Apply minimal, verified changes.").strip()
+    target.write_text("\n".join(front) + "\n\n" + content + "\n", encoding="utf-8")
+    reset_cache()
+    return target
 
 
 def call(name: str, words: str) -> str | None:
@@ -306,6 +553,10 @@ def call(name: str, words: str) -> str | None:
     if not name or name in cat.for_model:
         return None
     cat.called.add(name)
+    if words:
+        cat.call_args[name] = words
+    else:
+        cat.call_args.pop(name, None)
     text = f'Use the skill "{name}": load it with read_skill first and follow it.'
     return f"{text} Where it says $ARGUMENTS, these are meant:\n\n{words}" if words else text
 
@@ -478,8 +729,10 @@ def suggest(task: str, limit: int = 3) -> list[str]:
     return best
 
 
-def read_skill(name: str) -> str:
-    """Open a skill and return its full instructions."""
+def read_skill(name: str, *, arguments: str = "") -> str:
+    """Open a skill and return its full instructions (expanding skill dir, args, and trusted dynamic commands)."""
+    from swarm.security import trust
+
     cat = catalog()
     paths = cat.paths
     if name in cat.for_person and name not in cat.called:
@@ -491,6 +744,13 @@ def read_skill(name: str) -> str:
         text = skill_file.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise OSError(f"Cannot read skill {name} at {skill_file}: {exc}") from exc
+    effective_args = arguments or cat.call_args.get(name, "")
+    text = _substitute_skill_vars(text, skill_dir=skill_file.parent, arguments=effective_args)
+    if "!`" in text:
+        root = Path(workspace.current().root).resolve()
+        src = cat.sources.get(name, "")
+        allow_exec = (src == "mine") or (src == "project" and trust.trusted(root))
+        text = _expand_dynamic_commands(text, allow_exec=allow_exec, cwd=root)
     return text + _own_files(skill_file.parent)
 
 

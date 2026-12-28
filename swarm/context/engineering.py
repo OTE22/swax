@@ -627,6 +627,8 @@ class ContextEngineering(AbstractCapability[Any]):
     sandboxed: bool = False                   # True for Swax Network consultant: zero git/repo/scratch leakage
     include_skills_tool: bool = True
     include_todos: bool = True                # False for ephemeral subagents: write_todos structurally withheld
+    omit_memory: bool = False                 # True for lightweight subagents (explore/plan): skip SWAX.md/CLAUDE.md
+    omit_git: bool = False                    # True for lightweight subagents (explore/plan): skip git branch lookup
     permissions: Any = None                   # optional swarm.security.permissions.PermissionPolicy
     guardrails: Any = None                    # optional swarm.security.guardrails.GuardrailEngine
     hooks: Any = None                         # optional swarm.hooks.HookManager
@@ -653,6 +655,7 @@ class ContextEngineering(AbstractCapability[Any]):
     _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
     _left_out: dict[str, str] = field(default_factory=dict)         # arguments a reading tool does not have
+    _hook_context: list[str] = field(default_factory=list)         # additionalContext injected by lifecycle hooks
     circles: Circles | None = None            # only where a person can be asked
     edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
@@ -669,6 +672,15 @@ class ContextEngineering(AbstractCapability[Any]):
     def keep_tokens(self) -> int:
         return self.budget // 4
 
+    def add_hook_context(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if clean not in self._hook_context:
+            self._hook_context.append(clean[:4_000])
+            if len(self._hook_context) > 8:
+                self._hook_context = self._hook_context[-8:]
+
     def _emit(self, kind: str, data: dict) -> None:
         if self.listener:
             try:
@@ -680,18 +692,21 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def system_prompt(self) -> str:
         """Stable text: the agent's rules, project memory, task/todo protocol, scratchpad, and project skills."""
+        from swarm.context import agents_def as _agents_def
         from swarm.context import memory as _memory
 
         if self.sandboxed:
             return self.base_prompt.strip()
-        mem_block = _memory.load_memory_prompt(workspace.current().root)
+        root = workspace.current().root
+        mem_block = "" if self.omit_memory else _memory.load_memory_prompt(root)
         if not self.include_todos:
-            # Ephemeral subagent: compact focused prompt + project memory + skills only
+            # Ephemeral subagent: compact focused prompt + optional project memory + skills only
             return "\n\n".join(filter(None, [
                 self.base_prompt.strip(),
                 mem_block,
                 "Available skills:\n" + skills.skills_prompt() if self.include_skills_tool else "",
             ]))
+        agents_block, _ = _agents_def.catalog_prompt(root)
         return "\n\n".join(filter(None, [
             self.base_prompt.strip(),
             mem_block,
@@ -717,6 +732,7 @@ class ContextEngineering(AbstractCapability[Any]):
             "- Before using any skill, call `read_skill` with its exact name and follow its instructions. If none of the project skills listed below fits, call `search_skills` with keywords first.",
             scratch.prompt_text(),
             "Available skills:\n" + skills.skills_prompt(),
+            agents_block,
         ]))
 
     def get_instructions(self):
@@ -735,7 +751,7 @@ class ContextEngineering(AbstractCapability[Any]):
             if context_line:
                 lines.append(f"context: {context_line}")
             return neutralize_tags("\n".join(lines))
-        if branch := self.freshness.git_branch():
+        if not self.omit_git and (branch := self.freshness.git_branch()):
             lines.append(f"git branch: {branch}")
         ws = workspace.current()
         env_bits: list[str] = []
@@ -784,6 +800,12 @@ class ContextEngineering(AbstractCapability[Any]):
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
         if self._fitting:
             lines.append("skills that may fit this task (read_skill first if one does): " + ", ".join(self._fitting))
+        if self.include_skills_tool and self.freshness.seen:
+            path_skills = [s for s in skills.for_paths(list(self.freshness.seen.keys())) if s not in self._fitting]
+            if path_skills:
+                lines.append("path-scoped skills matching active files (read_skill first if relevant): " + ", ".join(path_skills[:6]))
+        if self._hook_context:
+            lines.append("hook context:\n" + "\n".join(self._hook_context))
         if self.todos:
             done = sum(1 for t in self.todos.items if t.status == "done")
             total = len(self.todos.items)
@@ -948,10 +970,27 @@ class ContextEngineering(AbstractCapability[Any]):
                 out += await asyncio.to_thread(self.own_data.changed, workspace.current().root)
         if self.hooks is not None:
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
-            payload = {"tool": call.tool_name, "path": path_arg, "args": _plain_args(args)}
-            await self.hooks.trigger("PostToolUse", payload)
-            if call.tool_name in ("write_file", "str_replace", "multi_edit", "move_path", "delete_path"):
-                await self.hooks.trigger("PostEdit", payload)
+            out_snippet = out[:1000] if isinstance(out, str) else ""
+            is_failure = isinstance(out, str) and (
+                out.startswith(("[Error", "Error:", "[Blocked", "[Permission denied", "[Guardrail blocked", "Exit code "))
+                or any(out.startswith(p) for p in FAILED)
+            )
+            payload = {"tool": call.tool_name, "path": path_arg, "args": _plain_args(args), "output": out_snippet}
+            hook_notes: list[str] = []
+            if is_failure:
+                for hr in await self.hooks.trigger("PostToolUseFailure", {**payload, "error": out_snippet}):
+                    if hr.additional_context:
+                        hook_notes.append(hr.additional_context)
+            else:
+                for hr in await self.hooks.trigger("PostToolUse", payload):
+                    if hr.additional_context:
+                        hook_notes.append(hr.additional_context)
+                if call.tool_name in ("write_file", "str_replace", "multi_edit", "move_path", "delete_path"):
+                    for hr in await self.hooks.trigger("PostEdit", payload):
+                        if hr.additional_context:
+                            hook_notes.append(hr.additional_context)
+            if hook_notes and isinstance(out, str):
+                out += "\n[Hook context]\n" + "\n".join(hook_notes)
         return out
 
     # ========================================================== 5. INJECT ===
@@ -1103,7 +1142,7 @@ class ContextEngineering(AbstractCapability[Any]):
         reason = ""
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
-                call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "")
+                call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "", hooks=self.hooks)
             if not allowed:
                 self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason, **who})
                 return f"[Permission denied: {reason}]"
@@ -1120,10 +1159,46 @@ class ContextEngineering(AbstractCapability[Any]):
             h_results = await self.hooks.trigger("PreToolUse", {
                 "tool": call.tool_name, "path": path_arg, "args": _plain_args(args),
             })
+            mutated = False
+            schema_props = (
+                (getattr(tool_def, "parameters_json_schema", None) or {}).get("properties")
+                if tool_def is not None else None
+            )
             for hr in h_results:
+                if hr.additional_context:
+                    self.add_hook_context(hr.additional_context)
                 if hr.blocked:
-                    self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": hr.output, **who})
-                    return f"[Blocked by PreToolUse hook: {hr.output or f'exit {hr.exit_code}'}]"
+                    why = hr.reason or hr.output or f"exit {hr.exit_code}"
+                    self._emit("hook_blocked", {"tool": call.tool_name, "command": hr.command, "output": why, **who})
+                    return f"[Blocked by PreToolUse hook: {why}]"
+                if hr.updated_input:
+                    valid_updates = {
+                        k: v for k, v in hr.updated_input.items()
+                        if (isinstance(schema_props, dict) and k in schema_props) or k in args
+                    }
+                    if valid_updates:
+                        args = {**args, **valid_updates}
+                        mutated = True
+            if mutated:
+                # Re-verify permissions and guardrails on hook-rewritten arguments (hooks can never bypass security!)
+                if self.permissions is not None:
+                    allowed, reason, assessment = await self.permissions.authorize(
+                        call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "", hooks=self.hooks)
+                    if not allowed:
+                        self._emit("perm_denied", {"tool": call.tool_name, "target": assessment.target, "reason": reason, **who})
+                        msg = f"[Permission denied: {reason}]"
+                        fail_notes = [
+                            hr.additional_context for hr in await self.hooks.trigger("PostToolUseFailure", {
+                                "tool": call.tool_name, "path": str(args.get("file_path") or args.get("path") or ""),
+                                "args": _plain_args(args), "error": msg,
+                            }) if hr.additional_context
+                        ]
+                        return msg + ("\n[Hook context]\n" + "\n".join(fail_notes) if fail_notes else "")
+                if self.guardrails is not None:
+                    dec = self.guardrails.check_pre_tool(call.tool_name, args)
+                    if not dec.allowed:
+                        self._emit("guardrail_blocked", {"tool": call.tool_name, "layer": dec.layer, "reason": dec.reason, **who})
+                        return f"[Guardrail blocked ({dec.layer}): {dec.reason}]"
         if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
@@ -1146,6 +1221,7 @@ class ContextEngineering(AbstractCapability[Any]):
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
         self._instructions = None
         self._cut = (0, 0)
+        self._hook_context.clear()
         self.proof.new_turn()
         self.review.new_turn()
         self.own_data.new_turn()
@@ -1336,6 +1412,17 @@ class ContextEngineering(AbstractCapability[Any]):
             self._emit("compacted", report)
             return None
 
+        if self.hooks is not None:
+            pre_res = await self.hooks.trigger("PreCompact", {
+                "before_tokens": before, "forced": force, "focus": request.focus, "messages": len(messages),
+            })
+            for hr in pre_res:
+                if hr.blocked:
+                    report["error"] = f"blocked by PreCompact hook: {hr.reason or hr.output or f'exit {hr.exit_code}'}"
+                    self.last_report = report
+                    self._emit("compacted", report)
+                    return None
+
         head, tail = messages[:cut], messages[cut:]
         self._emit("compacting", {"on": True})      # the model may need a while
         try:
@@ -1357,6 +1444,14 @@ class ContextEngineering(AbstractCapability[Any]):
         result = [ModelRequest(parts=[*lead, part]), *tail]
         report.update(summarized=len(head), after=self.meter.tokens(result), summary=summary)
         self.last_report = report
+        if self.hooks is not None:
+            post_res = await self.hooks.trigger("PostCompact", {
+                "before_tokens": before, "after_tokens": report["after"],
+                "summarized": len(head), "forced": force,
+            })
+            for hr in post_res:
+                if hr.additional_context:
+                    self.add_hook_context(hr.additional_context)
         self._emit("compacted", report)
         return CompactionResult(messages=result, part=part, handler="swarm_summary", usage=usage,
                                 kept_from=1, metadata={"summarized_messages": len(head)})

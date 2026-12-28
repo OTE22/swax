@@ -74,6 +74,11 @@ class Swax {
     command('add', async () => { await this.show(); await this.find.pick(); });
     command('find', async (text) => { if (!this.client) await this.start(); await this.find.open(typeof text === 'string' ? text : ''); });
     command('voice', async () => { await this.show(); await this.voice.press(); });
+    command('artifacts', async () => { await this.show(); await this.commands.run('/artifact list', 80); });
+    command('channels', async () => { await this.show(); await this.commands.run('/channels status', 80); });
+    command('hooks', async () => { await this.show(); await this.commands.run('/hooks list', 80); });
+    command('teams', async () => { await this.show(); await this.commands.run('/team status', 80); });
+    command('workflows', async () => { await this.show(); await this.commands.run('/workflows list', 80); });
     command('setup', () => this.providers.open());
     command('restart', () => this.restart());
     command('fix', async (text) => { await this.show(); await this.send({ text }); });

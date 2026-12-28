@@ -74,7 +74,7 @@ def ensure_home_dirs() -> Path:
     """Ensure the standard ~/.swax directory skeleton exists (best-effort; never crashes)."""
     home = swax_home()
     new = not home.exists()
-    for sub in ("skills", "sessions", "bin"):
+    for sub in ("skills", "agents", "commands", "sessions", "artifacts", "channels", "bg-agents", "teams", "peers", "bin"):
         try:
             (home / sub).mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -179,6 +179,59 @@ def project_skill_dirs(root: Path) -> list[Path]:
             (".agent/skills", ".skills", ".claude/skills", ".agents/skills", ".codex/skills")]
 
 
+def own_commands_dir() -> Path:
+    return swax_home() / "commands"
+
+
+def global_command_dirs() -> list[Path]:
+    home = user_home()
+    return [own_commands_dir(), home / ".agent" / "commands", home / ".claude" / "commands"]
+
+
+def project_command_dirs(root: str | Path) -> list[Path]:
+    r = Path(root).resolve()
+    return [r / ".agent" / "commands", r / ".claude" / "commands"]
+
+
+def own_agents_dir() -> Path:
+    """Custom subagents this person gave swax, for all projects."""
+    return swax_home() / "agents"
+
+
+def global_agent_dirs() -> list[Path]:
+    """Ordered list of user-level custom subagent folders (first wins on duplicate names)."""
+    uh = user_home()
+    candidates = [
+        own_agents_dir(),
+        uh / ".agent" / "agents",
+        uh / ".claude" / "agents",
+    ]
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for p in candidates:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+    return out
+
+
+def project_agent_dirs(root: Path) -> list[Path]:
+    """Project-local custom subagent folders (.agent/agents and .claude/agents)."""
+    r = Path(root).resolve()
+    if r == user_home():
+        return []
+    return [r / ".agent" / "agents", r / ".claude" / "agents"]
+
+
+def agent_memory_file(name: str, scope: str, root: Path) -> Path:
+    """Persistent MEMORY.md path for a custom subagent (`scope`: 'user' or 'project')."""
+    clean = _SLUG_RE.sub("-", (name or "").strip().lower()).strip("-") or "agent"
+    if scope == "project":
+        return Path(root).resolve() / ".agent" / "agent-memory" / clean / "MEMORY.md"
+    return swax_home() / "agent-memory" / clean / "MEMORY.md"
+
+
 def global_mcp_paths() -> list[Path]:
     """Candidate global MCP config files (merged before project .agent/mcp.json)."""
     sh = swax_home()
@@ -227,6 +280,20 @@ def project_sessions_dir(root: str | Path) -> Path:
     return sessions_root() / project_key(root)
 
 
+def artifacts_root() -> Path:
+    """Root directory where persistent interactive artifacts are stored on this PC."""
+    return swax_home() / "artifacts"
+
+
+def project_artifacts_dir(root: str | Path) -> Path:
+    return artifacts_root() / project_key(root)
+
+
+def channels_dir() -> Path:
+    """Global directory storing persistent channel allowlists and config (`~/.swax/channels/`)."""
+    return swax_home() / "channels"
+
+
 def global_bin_dirs() -> list[Path]:
     """User-level bin folders checked for sandbox binaries (bwrap, runsc, firecracker...)."""
     sh = swax_home()
@@ -244,6 +311,8 @@ def describe_paths(root: str | Path | None = None) -> dict[str, object]:
         "project_sessions_dir": str(project_sessions_dir(r)),
         "global_skills": [str(p) for p in global_skill_dirs()],
         "project_skills": [str(p) for p in project_skill_dirs(r)],
+        "global_agents": [str(p) for p in global_agent_dirs()],
+        "project_agents": [str(p) for p in project_agent_dirs(r)],
         "global_mcp": [str(p) for p in global_mcp_paths()],
         "project_mcp": str(r / ".agent" / "mcp.json"),
         "global_permissions": [str(p) for p in global_permissions_paths()],

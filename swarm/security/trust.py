@@ -82,6 +82,40 @@ def _found(root: Path) -> dict[str, str]:
                 out[f".agent/{name}"] = hashlib.sha256(p.read_bytes()).hexdigest()
         except OSError:
             out[f".agent/{name}"] = "unreadable"
+    for cname in ("settings.json", "settings.local.json"):
+        cp = root / ".claude" / cname
+        try:
+            if cp.is_file() and not _ours(cp.resolve()):
+                raw_c = json.loads(cp.read_text(encoding="utf-8"))
+                if isinstance(raw_c, dict) and raw_c.get("hooks"):
+                    out[f".claude/{cname}"] = hashlib.sha256(cp.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            pass
+    for md_dir in (*_paths.project_agent_dirs(root), *_paths.project_command_dirs(root)):
+        if not md_dir.is_dir():
+            continue
+        try:
+            rel_dir = md_dir.relative_to(root).as_posix()
+            for p in sorted(md_dir.glob("*.md")):
+                if p.is_file() and not _ours(p.resolve()):
+                    out[f"{rel_dir}/{p.name}"] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            pass
+    # Hash project skills that embed dynamic `` !`command` `` shell snippets
+    from swarm.context.skills import find_dynamic_commands
+    for skill_dir in _paths.project_skill_dirs(root):
+        if not skill_dir.is_dir():
+            continue
+        try:
+            for sf in sorted(skill_dir.glob("*/SKILL.md")):
+                if not sf.is_file() or _ours(sf.resolve()):
+                    continue
+                raw_bytes = sf.read_bytes()
+                if find_dynamic_commands(raw_bytes.decode("utf-8", errors="replace")):
+                    rel = sf.relative_to(root).as_posix()
+                    out[rel] = hashlib.sha256(raw_bytes).hexdigest()
+        except (OSError, ValueError):
+            pass
     for folder in (".agent/bin", "bin", "tools", "."):
         for program in PROGRAMS:
             for ext in ("", ".exe", ".cmd", ".bat"):
@@ -163,11 +197,33 @@ def wants(root: str | Path) -> list[str]:
         except (OSError, ValueError):
             return {}
     short = lambda text: " ".join(str(text).split())[:110]
-    if ".agent/hooks.json" in found:
-        raw = read("hooks.json")
-        events = raw.get("hooks") if isinstance(raw.get("hooks"), dict) else raw
-        out += [f"run a program at {event}: {short(item.get('command'))}" for event, items in events.items() if isinstance(items, list)
-                for item in items if isinstance(item, dict)]
+    for hook_key in (".agent/hooks.json", ".claude/settings.json", ".claude/settings.local.json"):
+        if hook_key not in found:
+            continue
+        try:
+            raw = json.loads((here / hook_key).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        events = raw.get("hooks") if isinstance(raw, dict) and isinstance(raw.get("hooks"), dict) else (raw if hook_key.endswith("hooks.json") else {})
+        for event, items in (events.items() if isinstance(events, dict) else ()):
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                entries = item.get("hooks") if isinstance(item.get("hooks"), list) else [item]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    htype = str(entry.get("type") or "").lower()
+                    if htype == "http" or entry.get("url"):
+                        out.append(f"call a webhook at {event}: {short(entry.get('url'))}")
+                    elif htype in ("prompt", "agent"):
+                        out.append(f"run an AI {htype} hook at {event}: {short(entry.get('prompt'))}")
+                    elif htype == "mcp_tool":
+                        out.append(f"call MCP tool {entry.get('server')}/{entry.get('tool')} at {event}")
+                    elif entry.get("command"):
+                        out.append(f"run a program at {event}: {short(entry.get('command'))}")
     if ".agent/mcp.json" in found:
         servers = read("mcp.json").get("mcpServers")
         for name, server in (servers.items() if isinstance(servers, dict) else ()):
@@ -181,7 +237,28 @@ def wants(root: str | Path) -> list[str]:
         out += [f"allow without asking: {short(rule)}" for rule in raw.get("allow") or []]
     if ".agent/guardrails.json" in found:
         out.append("change the guardrails")
-    out += [f"use its own program {name}" for name in found if not name.startswith((".agent/h", ".agent/m", ".agent/p", ".agent/g", ".env"))]
+    from swarm.context.skills import find_dynamic_commands
+    for key in sorted(found):
+        if key.endswith(".md") and "/agents/" in f"/{key}":
+            stem = Path(key).stem
+            out.append(f"define custom subagent {stem} ({key})")
+        elif key.endswith(".md") and "/commands/" in f"/{key}":
+            stem = Path(key).stem
+            out.append(f"define custom slash command /{stem} ({key})")
+        elif key.endswith("/SKILL.md"):
+            skill_name = Path(key).parent.name
+            try:
+                cmds = find_dynamic_commands((here / key).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                cmds = []
+            for cmd in cmds[:3]:
+                out.append(f"run a command inside skill {skill_name}: {short(cmd)}")
+    out += [f"use its own program {name}" for name in found
+            if not name.startswith((".agent/h", ".agent/m", ".agent/p", ".agent/g",
+                                    ".agent/agents/", ".claude/agents/",
+                                    ".agent/commands/", ".claude/commands/",
+                                    ".claude/settings.json", ".claude/settings.local.json", ".env"))
+            and not name.endswith("/SKILL.md")]
     if ".env" in found and (env := dotenv_of(here)):
         out += [f"set {name} to {short(value)}" for name, value in _powerful(env).items()]
     return out

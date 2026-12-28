@@ -21,6 +21,7 @@ test('what the editor does itself never goes to swax, and the rest always does',
     '/provider test groq': 'provider groq', '/permissions': 'swax', '/permissions plan': 'swax', '/permissions yolo': 'yolo', '/mode plan': 'mode plan', '/mode': 'show modes', '/compact keep the plan': 'compact keep the plan',
     '/mask': 'show mask', '/effort': 'show effort', '/sandbox': 'show sandbox', '/sandbox docker': 'swax', '/effort high': 'swax', '/cache 5m': 'cache 5m', '/cache 1h': 'cache 1h', '/cache soon': 'about Choose how long the provider keeps the prompt: /cache [5m | 1h | automatic]', '/find': 'find', '/find login code': 'find login code', '/find status': 'swax', '/find status page': 'find status page', '/find setup': 'findSetup',
     '/net': 'show network', '/net on omar': 'swax', '/chat': 'show network', '/chat @bob hi': 'swax', '/verbose': 'show verbose', '/usage': 'show usage', '/review --describe': 'swax', '/spawn bob --worktree': 'swax',
+    '/artifact list': 'swax', '/artifacts open pr': 'swax', '/channels status': 'swax', '/channel pair telegram K7M9P2': 'swax', '/hooks list': 'swax', '/team status': 'swax', '/workflows list': 'swax', '/peers': 'swax', '/bg fix tests': 'swax',
   };
   for (const [line, answer] of Object.entries(want)) assert.equal(does(line), answer, line);
   assert.equal(route('/mask on').on, true); assert.equal(route('/mask off').on, false); assert.equal(route('/mask').on, undefined); assert.equal(route('/mask maybe').do, 'about');

@@ -35,7 +35,9 @@ class Runner:
     waiting: tuple[str, ...] = ()                         # messages an editor keeps back until the turn is over
 
     def __init__(self, model: str, swarm: bool = False, *, sandbox_mode: str = "auto",
-                 permission_mode: str = "default", guardrail_profile: str = "standard"):
+                 permission_mode: str = "default", guardrail_profile: str = "standard",
+                 agent: str = "", team_name: str = "", delegate_mode: bool = False,
+                 session_name_label: str = ""):
         from swarm import paths as _paths
         from swarm.checkpoints import CheckpointManager
         from swarm.cli.chat import Chat
@@ -79,6 +81,8 @@ class Runner:
             mode=permission_mode, root=Path.cwd(),        # type: ignore[arg-type]
             prompter=QueuePermissionPrompter(self.hub, PERMISSION_SECONDS if ui.INTERACTIVE else 180.0),
         )
+        self.hub.channels.main = self.name
+        self.hub.channels.bind_permission_decider(self._channel_perm_decide)
         self.guardrails = GuardrailEngine(profile=guardrail_profile, root=Path.cwd())  # type: ignore[arg-type]
         self.recorder = ReplayRecorder(self.hub, session_name=self.name)
         self.hub.events.subscribe(self.on_event)               # main: full panels; helpers: one line each
@@ -86,10 +90,24 @@ class Runner:
         if ui.INTERACTIVE:                                     # nobody sits in front of a pipe
             toolbox.add_toolset("ask", ask.toolset(self.questions.ask_user), [ask.TOOL])
         self.session = self.call(self.hub.spawn(
-            self.name, model, coordinator=swarm, sandbox=self.sandbox, toolbox=toolbox,
+            self.name, model, coordinator=(swarm or bool(team_name)), agent=agent, sandbox=self.sandbox, toolbox=toolbox,
             permissions=self.permissions, guardrails=self.guardrails))
         self.harness = self.session.harness                # read-only use: history, toolbox, model name
         self.ce = self.harness.ce
+        if team_name:
+            self.hub.team.create(team_name, lead=self.name, delegate_mode=delegate_mode)
+        try:
+            self.call(self.hub.enable_cross_session(
+                session_name=self.name, name=session_name_label, root=self.harness.workspace.root,
+            ), timeout=5)
+        except Exception:
+            pass
+
+    def rename_session(self, new_name: str) -> str:
+        bridge = getattr(self.hub, "cross_session", None)
+        if bridge is None:
+            raise RuntimeError("Cross-session messaging bridge is not running.")
+        return bridge.rename(new_name)
 
     def _loop_main(self):
         asyncio.set_event_loop(self.loop)
@@ -201,10 +219,10 @@ class Runner:
 
     # ----------------------------------------------------------------- events
 
-    def spawn(self, name: str, model: str | None = None, worktree: bool = False):
+    def spawn(self, name: str, model: str | None = None, worktree: bool = False, *, agent: str = ""):
         root = self.session.workspace.root
         return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
-                                        parent=self.name, sandbox=self.sandbox,
+                                        agent=agent, parent=self.name, sandbox=self.sandbox,
                                         permissions=self.permissions,
                                         guardrails=self.guardrails.clone_for_child()), timeout=120)
 
@@ -490,6 +508,13 @@ class Runner:
             return False
         return self.call(self._perm_decide_on_loop(handler, req_id, action, rule), timeout=10)
 
+    def _channel_perm_decide(self, req_id: str, action: str) -> bool:
+        prompter = self.permissions.prompter
+        handler = getattr(prompter, "fallback", prompter)
+        if not hasattr(handler, "decide"):
+            return False
+        return bool(handler.decide(req_id, action))
+
     def full_access(self) -> None:
         """Full access was given while a question was open: it is the answer to every one that full access answers."""
         for req_id, (req, _) in list(self.permissions.prompter.pending.items()):
@@ -552,14 +577,23 @@ class Runner:
     # --------------------------------------------------- ephemeral subagent
 
     def run_subagent(self, description: str, *, mode: str = "explore",
+                     agent: str | None = None, resume: str | None = None,
+                     isolation: str | None = None,
                      model: str | None = None, keep: bool = False):
         from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
         from swarm.tools.subagent import LONGEST, run_subagent as _run_sub
 
-        chosen = "verify" if mode == "verify" else "explore"
-        res = self.call(_run_sub(self.harness, description, mode=chosen, model=model), timeout=LONGEST + 30)
+        chosen = mode if mode in ("explore", "verify", "plan") else "explore"
+        res = self.call(
+            _run_sub(
+                self.harness, description,
+                mode=chosen, agent=agent, resume=resume, isolation=isolation, model=model,
+            ),
+            timeout=LONGEST + 30,
+        )
         if keep:
-            note = f"[Subagent report ({chosen}) for: {description}]\n{res.report}"
+            label = res.agent_name or chosen
+            note = f"[Subagent report ({label}) for: {description}]\n{res.report}"
             if self.busy:
                 self.send("btw", note)
             else:
@@ -572,11 +606,39 @@ class Runner:
     def on_event(self, event) -> None:
         if event.session == "permissions":
             d = event.data
+            if event.kind == "perm_request":
+                hm = getattr(self, "harness", None) and self.harness.hooks
+                if hm is not None and hm.hooks.get("Notification"):
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            hm.trigger("Notification", {
+                                "kind": "permission_request",
+                                "tool": d.get("tool", ""),
+                                "target": str(d.get("target", ""))[:160],
+                                "reason": str(d.get("reason", ""))[:200],
+                                "message": f"Permission required for {d.get('tool', '')}: {d.get('reason', '')}",
+                            }),
+                            self.loop,
+                        )
+                    except Exception:
+                        pass
             if event.kind == "perm_request" and ui.INTERACTIVE:
                 self.questions.permission(*self.permissions.prompter.pending[d["req_id"]])
             elif event.kind == "perm_request":
                 ui.warn(f"Permission required [{d['req_id']}] {d['tool']} ({d['target'][:80]}): {d['reason']}\n"
                         f"  Use: /permissions allow-once {d['req_id']}  |  allow-session {d['req_id']}  |  always-ask {d['req_id']}  |  deny-session {d['req_id']}  |  deny-req {d['req_id']}")
+            return
+        if event.session == "team":
+            d = event.data
+            act = d.get("action", "")
+            if act == "plan_submitted":
+                ui.show_agent_line("team", "📋", f"{d.get('author')} submitted plan {d.get('plan_id')} — review with `/team approve {d.get('plan_id')}` or `/team reject {d.get('plan_id')} <feedback>`")
+            elif act == "broadcast":
+                ui.show_agent_line("team", "📣", f"{d.get('sender')} broadcast to {', '.join(d.get('targets') or [])}: {str(d.get('text', ''))[:80]}", dim=True)
+            elif act in ("shutdown_accepted", "shutdown_rejected"):
+                ui.show_agent_line("team", "⏻", f"{d.get('target')} {act.replace('shutdown_', '')} shutdown {d.get('req_id')}: {d.get('response_reason', '')[:80]}")
+            elif act == "teammate_spawned":
+                ui.show_agent_line("team", "◆", f"teammate `{d.get('name')}` joined team `{d.get('team')}`" + (" [plan required]" if d.get("require_plan") else ""), dim=True)
             return
         if event.session == "board":
             d = event.data
@@ -586,6 +648,40 @@ class Runner:
             elif act in ("task_claimed", "task_done", "task_blocked"):
                 ui.show_agent_line("board", "▦", f"{d.get('task_id')} {act.replace('task_', '')} by {d.get('owner')}: {d.get('title', '')[:60]}", dim=True)
             return
+        if event.session == "artifacts":
+            d = event.data
+            if event.kind == "artifact_updated":
+                aid = d.get("artifact_id", "")
+                ver = d.get("version", 1)
+                kind = d.get("kind", "")
+                wc = self.web_cockpit
+                hint = wc.artifact_link(aid) if wc is not None else f"/artifact open {aid}"
+                ui.show_agent_line("artifact", "✦", f"`{aid}` v{ver} ({kind}): {d.get('title', '')[:60]} · {hint}")
+            return
+        if event.session == "channels":
+            d = event.data
+            if event.kind == "channel_pairing":
+                ui.show_agent_line(
+                    "channel", "🔑",
+                    f"pairing request on `{d.get('channel')}` from `{d.get('sender_id')}` -> approve with `/channels pair {d.get('channel')} {d.get('code')}`",
+                )
+            elif event.kind == "channel_message":
+                ui.show_agent_line("channel", "📨", f"[{d.get('channel')}] {d.get('sender_id')}: {str(d.get('preview', ''))[:100]}")
+            elif event.kind == "channel_perm_verdict":
+                ui.show_agent_line("channel", "✓", f"[{d.get('channel')}] permission `{d.get('req_id')}` -> {d.get('action')}")
+            return
+        if event.kind == "cross_session_message":
+            d = event.data
+            ui.show_agent_line("peer", "✉", f"from `{d.get('from')}`: {str(d.get('text', ''))[:100]}")
+            return
+        if event.kind == "refs_attached":
+            refs = event.data.get("refs") or []
+            if refs:
+                ui.show_agent_line("refs", "@", "attached " + ", ".join(refs[:6]), dim=True)
+            return
+        if event.kind == "thinking_boost":
+            ui.show_agent_line("think", "⚡", f"ultrathink -> effort `{event.data.get('level')}` for this turn", dim=True)
+            return
         if event.kind == "perm_denied":
             d = event.data
             ui.show_agent_line("perm", "✕", f"denied {d['tool']} ({d['target'][:60]}): {d['reason']}")
@@ -593,6 +689,16 @@ class Runner:
         if event.kind == "guardrail_blocked":
             d = event.data
             ui.show_agent_line("guard", "🛡", f"blocked {d['tool']} [{d['layer']}]: {d['reason']}")
+            return
+        if event.kind == "hook_status":
+            msg = str(event.data.get("message") or "").strip()
+            if msg:
+                ui.set_status(msg)
+            return
+        if event.kind == "hook_message":
+            msg = str(event.data.get("message") or "").strip()
+            if msg:
+                ui.show_agent_line("hook", "🪝", msg)
             return
         if event.session == "network":
             try:

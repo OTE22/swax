@@ -154,26 +154,34 @@ class Headless:
                 session = await self.hub.spawn(msg["name"], msg.get("model", "super-vl"), root=msg.get("root"),
                                                budget=msg.get("budget"), worktree=bool(msg.get("worktree")),
                                                coordinator=bool(msg.get("coordinator")), role=msg.get("role", ""),
+                                               agent=str(msg.get("agent") or ""),
                                                sandbox=self.sandbox, permissions=self.permissions,
                                                guardrails=child_gr)
                 self.reply(rid, {"name": session.name, "model": session.harness.model_name,
                                  "root": str(session.workspace.root)})
                 return None
             if kind == "subagent":
-                from swarm.tools.subagent import MAX_TURNS, run_subagent
+                from swarm.tools.subagent import run_subagent
 
                 sess = self.hub.sessions.get(msg.get("to", "main"))
                 if sess is None:
                     raise KeyError(f"no session named {msg.get('to', 'main')!r}")
-                mode = "verify" if msg.get("mode") == "verify" else "explore"
+                raw_mode = msg.get("mode", "explore")
+                mode = raw_mode if raw_mode in ("explore", "verify", "plan") else "explore"
+                max_turns = int(msg["max_turns"]) if msg.get("max_turns") is not None else None
                 res = await run_subagent(
-                    sess.harness, str(msg["text"]), mode=mode, model=msg.get("model"),
-                    max_turns=int(msg.get("max_turns", MAX_TURNS)),
+                    sess.harness, str(msg["text"]), mode=mode,
+                    agent=msg.get("agent") or None,
+                    resume=msg.get("resume") or None,
+                    isolation=msg.get("isolation") or None,
+                    model=msg.get("model"),
+                    max_turns=max_turns,
                 )
                 self.reply(rid, {
-                    "id": res.sub_id, "mode": res.mode, "model": res.model_name,
+                    "id": res.sub_id, "mode": res.mode, "agent": res.agent_name, "model": res.model_name,
                     "steps": res.steps, "seconds": round(res.seconds, 2),
                     "partial": res.partial, "report": res.report,
+                    "worktree_branch": res.worktree_branch,
                 })
                 return None
             if kind == "swarm_run":

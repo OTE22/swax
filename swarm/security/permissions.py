@@ -56,6 +56,11 @@ READ_TOOLS = {
     "search_skills", "read_skill", "write_todos", "task",
     "list_agents", "list_peers", "wait_for_agents",
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
+    "team_create", "team_spawn_teammate", "team_broadcast", "team_review_plan",
+    "team_request_shutdown", "team_status", "team_cleanup", "team_mailbox",
+    "team_submit_plan", "team_respond_shutdown",
+    "publish_artifact", "list_artifacts", "rollback_artifact",
+    "channel_reply", "list_channels",
 }
 WRITE_TOOLS = {"write_file", "str_replace", "multi_edit", "move_path", "delete_path"}
 EXEC_TOOLS = {"bash", "powershell", "run_tests", "bash_background", "bash_input", "bash_kill", "http_request", "open_page"}
@@ -84,6 +89,7 @@ class ToolAssessment:
     outside_workspace: bool = False
     sensitive_file: bool = False
     dangerous_reason: str = ""
+    redirect_reason: str = ""           # shell redirection targeting outside/protected/dynamic path
     question: str = ""                  # how to ask for it, when the tool and its target don't say enough
     note: str = ""
     once: bool = False                  # a yes is for this very call: it can't be given for the whole chat
@@ -177,21 +183,48 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     outside = False
     sensitive = False
     dangerous = ""
+    redirect_reason = ""
+
+    def _inspect_redirections(cmd_text: str) -> None:
+        nonlocal outside, sensitive, redirect_reason
+        for redir in _commands.redirections(cmd_text):
+            if _secret(redir.target, root):
+                sensitive = True
+            if redir.dynamic:
+                if redir.target.startswith("~"):
+                    outside = True
+                if not redirect_reason:
+                    kind_lbl = "output" if redir.direction == "out" else "input"
+                    redirect_reason = f"{kind_lbl} redirection uses ~, wildcard, or variable expansion: {redir.target}"
+                continue
+            if not _is_inside(redir.target, root):
+                outside = True
+                if not redirect_reason:
+                    kind_lbl = "output" if redir.direction == "out" else "input"
+                    redirect_reason = f"{kind_lbl} redirection targets path outside workspace: {redir.target}"
+                continue
+            if redir.direction == "out" and _commands.is_protected_config(redir.target, root):
+                if not redirect_reason:
+                    redirect_reason = f"output redirection targets protected config path: {redir.target}"
 
     if tool in ("bash", "bash_background"):
         target = str(args.get("command", "")).strip()
         dangerous = detect_dangerous_command(target)
         sensitive = bool(_commands.names_secret(target))
+        _inspect_redirections(target)
         suggested = _command_prefix_rule(tool, target, root)
     elif tool == "powershell":
         target = str(args.get("script") or args.get("command") or "").strip()      # the tool takes either name
         dangerous = detect_dangerous_command(target)
         sensitive = bool(_commands.names_secret(target))
+        _inspect_redirections(target)
         suggested = _command_prefix_rule(tool, target, root)
     elif tool == "bash_input":                  # what is typed can be a command for a running shell
-        target = f"{args.get('task_id', '')} <- {args.get('text', '')}".strip()
-        dangerous = detect_dangerous_command(str(args.get("text", "")))
-        sensitive = bool(_commands.names_secret(str(args.get("text", ""))))
+        typed = str(args.get("text", ""))
+        target = f"{args.get('task_id', '')} <- {typed}".strip()
+        dangerous = detect_dangerous_command(typed)
+        sensitive = bool(_commands.names_secret(typed))
+        _inspect_redirections(typed)
         suggested = f"{tool}:{args.get('task_id', '')} <- *"
     elif tool == "http_request":
         target = f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}".strip()
@@ -239,6 +272,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         tool=tool, category=category, target=target, rule_key=rule_key,
         suggested_rule=suggested, outside_workspace=outside,
         sensitive_file=sensitive, dangerous_reason=dangerous,
+        redirect_reason=redirect_reason,
     )
 
 
@@ -541,27 +575,66 @@ class PermissionPolicy:
         self.session_policy = p  # type: ignore[assignment]
         return self.session_policy
 
+    def _redirection_file_assessments(self, tool: str, args: dict[str, Any], root: Path) -> list[tuple[Literal["in", "out"], str, list[ToolAssessment]]]:
+        """Synthetic file-tool assessments for every shell redirection target so file deny/ask rules apply."""
+        if tool in ("bash", "bash_background"):
+            cmd_text = str(args.get("command", "")).strip()
+        elif tool == "powershell":
+            cmd_text = str(args.get("script") or args.get("command") or "").strip()
+        elif tool == "bash_input":
+            cmd_text = str(args.get("text", "")).strip()
+        else:
+            return []
+        checks: list[tuple[Literal["in", "out"], str, list[ToolAssessment]]] = []
+        for redir in _commands.redirections(cmd_text):
+            if redir.direction == "out":
+                # Output redirections must honor both write_file and str_replace (Edit/Write) rules
+                checks.append((
+                    "out",
+                    redir.target,
+                    [
+                        assess_tool("write_file", {"file_path": redir.target}, root),
+                        assess_tool("str_replace", {"path": redir.target}, root),
+                    ],
+                ))
+            else:
+                checks.append((
+                    "in",
+                    redir.target,
+                    [assess_tool("read_file", {"file_path": redir.target}, root)],
+                ))
+        return checks
+
     def evaluate(self, tool: str, args: dict[str, Any], root: Path) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
         """Pure synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
         a = assess_tool(tool, args, root)
         if a.step is not None:
             return self._evaluate_computer(a, a.step)
+        redir_checks = self._redirection_file_assessments(tool, args, root)
 
         # 1. Explicit DENY rules always win (even in yolo or session-approved mode)
         for rule in (*self.deny_rules, *self.session_deny):
             if matches_rule(rule, a, root):
                 return "deny", a, f"blocked by deny rule {rule!r}"
+            for direction, redir_target, synth_list in redir_checks:
+                if any(matches_rule(rule, synth, root) for synth in synth_list):
+                    kind_lbl = "output" if direction == "out" else "input"
+                    return "deny", a, f"{kind_lbl} redirection ({redir_target}) blocked by deny rule {rule!r}"
 
         # 2. Plan mode: strictly read-only
         if self.mode == "plan":
             if a.category == "read" and not a.sensitive_file and not a.outside_workspace:
                 return "allow", a, "read-only allowed in plan mode"
-            return "deny", a, f"blocked in read-only 'plan' mode (switch with /permissions default)"
+            return "deny", a, "blocked in read-only 'plan' mode (switch with /permissions default)"
 
         # 3. Explicit ALWAYS-ASK rules force confirmation every time
         for rule in (*self.ask_rules, *self.session_ask):
             if matches_rule(rule, a, root):
                 return "ask", a, f"always-ask rule {rule!r} requires confirmation"
+            for direction, redir_target, synth_list in redir_checks:
+                if any(matches_rule(rule, synth, root) for synth in synth_list):
+                    kind_lbl = "output" if direction == "out" else "input"
+                    return "ask", a, f"{kind_lbl} redirection ({redir_target}) requires confirmation (always-ask rule {rule!r})"
 
         # 4. Session-wide execution control (approved | always-ask | deny)
         is_safe_read = a.category == "read" and not a.sensitive_file and not a.outside_workspace
@@ -579,6 +652,8 @@ class PermissionPolicy:
             return "ask", a, f"DANGEROUS operation detected: {a.dangerous_reason}"
         if a.sensitive_file:
             return "ask", a, f"accesses sensitive credential/secret file: {a.target}"
+        if a.redirect_reason:
+            return "ask", a, a.redirect_reason
         if a.outside_workspace:
             return "ask", a, f"path resolves outside workspace root: {a.target}"
 
@@ -635,23 +710,54 @@ class PermissionPolicy:
         return "ask", a, f"swax has not used {step.app_name} in this chat yet"
 
     async def authorize(self, tool: str, args: dict[str, Any], root: Path, *,
-                        call_id: str = "") -> tuple[bool, str, ToolAssessment]:
-        """Authorize a tool call, invoking `prompter` when the verdict is 'ask'."""
+                        call_id: str = "", hooks: Any = None) -> tuple[bool, str, ToolAssessment]:
+        """Authorize a tool call, invoking `PermissionRequest` hooks and `prompter` when the verdict is 'ask'."""
         if tool not in _computer.TOOLS:
-            return await self._authorize(tool, args, root, self.evaluate(tool, args, root), call_id)
-        judged = await asyncio.to_thread(self.evaluate, tool, args, root)       # it looks at the screen
-        _computer.remember(call_id, judged[1].step, granted=False)              # its words, for the chat
-        allowed, reason, assessment = await self._authorize(tool, args, root, judged, call_id)
-        if allowed:
-            _computer.remember(call_id, judged[1].step, granted=True)
+            allowed, reason, assessment = await self._authorize(tool, args, root, self.evaluate(tool, args, root), call_id, hooks=hooks)
+        else:
+            judged = await asyncio.to_thread(self.evaluate, tool, args, root)       # it looks at the screen
+            _computer.remember(call_id, judged[1].step, granted=False)              # its words, for the chat
+            allowed, reason, assessment = await self._authorize(tool, args, root, judged, call_id, hooks=hooks)
+            if allowed:
+                _computer.remember(call_id, judged[1].step, granted=True)
+        if not allowed and hooks is not None:
+            try:
+                await hooks.trigger("PermissionDenied", {
+                    "tool": tool,
+                    "path": assessment.target,
+                    "args": args,
+                    "reason": reason,
+                    "category": assessment.category,
+                })
+            except Exception:
+                pass
         return allowed, reason, assessment
 
-    async def _authorize(self, tool: str, args: dict[str, Any], root: Path, judged: tuple, call_id: str) -> tuple[bool, str, ToolAssessment]:
+    async def _authorize(self, tool: str, args: dict[str, Any], root: Path, judged: tuple, call_id: str,
+                         *, hooks: Any = None) -> tuple[bool, str, ToolAssessment]:
         verdict, assessment, reason = judged
         if verdict == "allow":
             return True, reason, assessment
         if verdict == "deny":
             return False, reason, assessment
+
+        if hooks is not None:
+            try:
+                pr_results = await hooks.trigger("PermissionRequest", {
+                    "tool": tool,
+                    "path": assessment.target,
+                    "args": args,
+                    "reason": reason,
+                    "category": assessment.category,
+                })
+            except Exception:
+                pr_results = []
+            for hr in pr_results:
+                if hr.permission_decision == "allow":
+                    return True, hr.reason or "approved by PermissionRequest hook", assessment
+                if hr.permission_decision == "deny" or hr.blocked:
+                    return False, hr.reason or hr.output or "denied by PermissionRequest hook", assessment
+
         if self.prompter is None:
             return False, f"no permission prompter configured ({reason})", assessment
 

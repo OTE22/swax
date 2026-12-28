@@ -84,16 +84,29 @@ async def run_oneshot(
     resume: str | None = None,
     session_id: str | None = None,
     opik_url: str | None = None,
+    agent: str = "",
 ) -> dict[str, Any]:
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, session_id, guardrail_blocks}`."""
+    from swarm.context import agents_def as _agents_def
     from swarm.harness import base_prompt
     from swarm.sessions import SessionStore
     from swarm.tools import processes
+    from swarm.tools.subagent import restrict_permissions
+    from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
+    from pydantic_ai.toolsets import FunctionToolset
 
     _paths.ensure_home_dirs()
     resolved_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    agent_spec = None
+    if agent:
+        agent_spec = _agents_def.get_agent(agent, resolved_root)
+        if agent_spec is None:
+            avail = ", ".join(sorted(_agents_def.discover_agents(resolved_root)))
+            raise ValueError(f"Unknown agent {agent!r}. Available agents: {avail}")
     sb = Sandbox(mode=sandbox_mode, workspace_root=resolved_root, lazy=True)  # type: ignore[arg-type]
     perms = PermissionPolicy(mode=permission_mode, root=resolved_root)      # type: ignore[arg-type]
+    if agent_spec is not None and agent_spec.permission_mode:
+        perms = restrict_permissions(perms, agent_spec.permission_mode)
     gr = GuardrailEngine(profile=guardrail_profile, root=resolved_root)     # type: ignore[arg-type]
     ws = Workspace(root=resolved_root, name="oneshot", sandbox=sb)
 
@@ -138,13 +151,37 @@ async def run_oneshot(
                 except Exception:
                     pass
 
+    sys_parts = [base_prompt(resolved_root)]
+    custom_tb = None
+    if agent_spec is not None:
+        if agent_spec.prompt:
+            sys_parts.append(f"## Agent Profile ({agent_spec.name})\n{agent_spec.prompt.strip()}")
+        if agent_spec.skills:
+            preloaded = _agents_def.load_preloaded_skills(agent_spec, resolved_root)
+            if preloaded:
+                sys_parts.append(preloaded)
+        if agent_spec.memory:
+            amem = _agents_def.load_agent_memory(agent_spec, resolved_root)
+            if amem:
+                sys_parts.append(amem)
+        if agent_spec.tools or agent_spec.disallowed_tools:
+            allowed_local = set(agent_spec.tools) if agent_spec.tools else {fn.__name__ for fn in LOCAL_TOOLS}
+            allowed_local -= set(agent_spec.disallowed_tools)
+            selected = [fn for fn in LOCAL_TOOLS if fn.__name__ in allowed_local]
+            custom_tb = Toolbox(local=False, mcp_config=resolved_root / ".agent" / "mcp.json")
+            custom_tb.add_toolset("local", FunctionToolset(selected, id="local"), [fn.__name__ for fn in selected])
+
     h = Harness(
         model,
         workspace=ws,
-        prompt=base_prompt(resolved_root) + _ONESHOT_SUFFIX,
+        toolbox=custom_tb,
+        prompt="\n\n".join(filter(None, sys_parts)) + _ONESHOT_SUFFIX,
         listener=_on_event,
         permissions=perms,
         guardrails=gr,
+        effort_override=agent_spec.effort if agent_spec is not None else "",
+        omit_memory=bool(agent_spec.omit_memory) if agent_spec is not None else False,
+        omit_git=bool(agent_spec.omit_git) if agent_spec is not None else False,
     )
 
     store = SessionStore()
@@ -293,6 +330,7 @@ def main(
     resume: str | None = None,
     session_id: str | None = None,
     opik_url: str | None = None,
+    agent: str = "",
 ) -> int:
     import warnings
 
@@ -322,6 +360,7 @@ def main(
             resume=resume,
             session_id=session_id,
             opik_url=opik_url,
+            agent=agent,
         ))
     except KeyboardInterrupt:
         return 130

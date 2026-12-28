@@ -153,10 +153,16 @@ def choose(spec: str, level: str) -> None:
     auth._write_json_secure(auth.config_path(), config)
 
 
-def settings(model: Any, spec: str, room: int = 0) -> dict[str, Any]:
+def highest(model: Any, spec: str) -> str:
+    """The highest reasoning effort level this model supports (for single-turn `ultrathink`), or ''."""
+    levels = choices(model, spec).levels
+    return levels[-1] if levels else ""
+
+
+def settings(model: Any, spec: str, room: int = 0, override: str = "") -> dict[str, Any]:
     """The model settings for the chosen level; {} if none was chosen, or the model no longer has it. `room`: how many tokens
     an answer may have. Thinking counts too, so the highest levels get twice that if the model is known to allow it."""
-    level = chosen(spec)
+    level = (override or "").strip().lower() or chosen(spec)
     if not level or level not in choices(model, spec).levels:
         return {}
     provider, id = resolve(spec)

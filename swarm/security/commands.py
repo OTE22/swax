@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import Literal
 
 _SPLIT = re.compile(r"&&|\|\||[;|&\n\r]")
-_HARMLESS_REDIRECT = re.compile(r"\d?>&\d|&?\d?>>?\s*(?:/dev/null|\$null|nul(?![./\\:-]))\b", re.I)
+_HARMLESS_REDIRECT = re.compile(
+    r"(?:(?<![\w/\\.-])\d)?(?:>&\d|<&\d|>&-|<&-)|"
+    r"(?:&|\*|\d)?(?:>>?\||>>?|<)\s*(?:/dev/null(?![./\\:-])|\$null(?![\w./\\:-])|nul(?![\w./\\:-]))",
+    re.I,
+)
 _QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 _SHORTENS = re.compile(r"(?:(?:head|tail)(?:\s+-(?:\d+|[nc]\s*\d+))?|wc(?:\s+-[lwc])?)")       # of what comes through the pipe: no file is named
 _CD = re.compile(r"cd\s+(?:/d\s+)?(\"[^\"]*\"|'[^']*'|\S+)")
@@ -21,6 +27,126 @@ _SECRET = re.compile(
     r"\.htpasswd|\.vault-token|token\.json|client_secret[^\\/]*\.json|service[-_]?account[^\\/]*\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|"
     r".*\.(?:pem|key|p12|pfx|ppk|jks|keystore|kdbx))")
 _SECRET_IN = re.compile(r"(?i)(?:^|/)(?:\.kube/config|\.docker/config\.json|\.aws/(?:config|credentials)|\.gnupg/.+|\.ssh/(?!known_hosts|.*\.pub$).+)$")
+_PROTECTED_CONFIG_DIR = re.compile(r"(?i)(?:^|/)(?:\.agent|\.claude|\.git)(?:/|$)")
+_REDIR_OP = re.compile(
+    r"<<<|<<-?|<\(|>\(|"                                    # skipped: heredocs, herestrings, process substitutions
+    r"(?P<rw><>)|"                                          # read+write redirection
+    r"(?P<out>(?:&|\*|(?<![\w/\\.-])\d)?(?:>>|>\||>))|"     # output redirection (>, >>, >|, 2>, &>, *>)
+    r"(?P<in>(?:(?<![\w/\\.-])\d)?<)"                       # input redirection (<, 0<)
+)
+_DYNAMIC_UNQUOTED = re.compile(r"[*?\[\]$`]")
+_DYNAMIC_DQUOTED = re.compile(r"[$`]")
+
+
+@dataclass(frozen=True)
+class Redirection:
+    direction: Literal["in", "out"]
+    target: str
+    dynamic: bool = False
+
+
+def is_protected_config(path: str, root: Path) -> bool:
+    """True when `path` targets sensitive repo/agent control files (.agent/, .claude/, .git/) inside `root`."""
+    if not path:
+        return False
+    from swarm.workspace import Workspace
+
+    cleaned = clean_name(path).removeprefix("./")
+    candidates = [cleaned]
+    try:
+        full = Workspace(root=root).path(cleaned).resolve()
+        candidates.append(full.relative_to(root.resolve()).as_posix())
+    except (OSError, ValueError):
+        pass
+    return any(_PROTECTED_CONFIG_DIR.search(c) for c in candidates)
+
+
+_HEREDOC_DELIM = re.compile(r"(?<!<)<<(-?)\s*(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|\\?([A-Za-z_][\w.-]*))")
+
+
+def _blank_heredoc_bodies(command: str, blank: str) -> str:
+    """Replace heredoc body lines in `blank` with spaces so data lines like `a > b` aren't parsed as redirections."""
+    if "<<" not in blank or "\n" not in blank:
+        return blank
+    cmd_lines = command.splitlines(keepends=True)
+    blk_lines = blank.splitlines(keepends=True)
+    out: list[str] = []
+    pending: list[tuple[str, bool]] = []      # (delimiter, strip_tabs)
+    for cline, bline in zip(cmd_lines, blk_lines, strict=False):
+        if pending:
+            delim, strip_tabs = pending[0]
+            content = cline.rstrip("\r\n")
+            if strip_tabs:
+                content = content.lstrip("\t")
+            out.append(" " * len(bline))
+            if content == delim:
+                pending.pop(0)
+            continue
+        out.append(bline)
+        if "<<" in bline:
+            for m in _HEREDOC_DELIM.finditer(cline):
+                # Verify this `<<` was unquoted in `bline`
+                if bline[m.start():m.start() + 2] != "<<":
+                    continue
+                if m.end() > m.start() + 2 and bline[m.start() + 2:m.start() + 3] == "<":
+                    continue                  # herestring `<<<`
+                delim = m.group(2) or m.group(3) or m.group(4) or ""
+                if delim:
+                    pending.append((delim, bool(m.group(1))))
+    return "".join(out)
+
+
+def redirections(command: str) -> list[Redirection]:
+    """Extract file redirection targets (`>`, `>>`, `>|`, `2>`, `&>`, `*>`, `<`, `<>`) in linear time.
+
+    Quoted operators (e.g. `echo "a > b"`), FD duplications (`2>&1`), null sinks (`/dev/null`, `$null`, `nul`),
+    heredocs (`<<EOF` and their bodies), and process substitutions (`<(...)`) are excluded.
+    Targets starting with `~` or containing unquoted globs/variables (`*`, `?`, `[`, `$`, `` ` ``) are marked `dynamic=True`.
+    """
+    if not command or (">" not in command and "<" not in command):
+        return []
+    blank = _blank_heredoc_bodies(command, _blank(command))
+    blank = _HARMLESS_REDIRECT.sub(lambda m: " " * len(m[0]), blank)
+    n = len(command)
+    out: list[Redirection] = []
+    for m in _REDIR_OP.finditer(blank):
+        is_rw = m.group("rw") is not None
+        is_out = m.group("out") is not None
+        is_in = m.group("in") is not None
+        if not (is_rw or is_out or is_in):
+            continue
+        pos = m.end()
+        while pos < n and blank[pos] in " \t":
+            pos += 1
+        if pos >= n or blank[pos] in ";|&\n\r<>()":
+            continue
+        if blank[pos] == "&":                               # e.g. 2>&$fd or &> already handled
+            continue
+        # Scan target token using blank (where quoted interiors are '_') so quoted spaces stay intact
+        start = pos
+        while pos < n and blank[pos] not in " \t\r\n;|&<>()":
+            pos += 1
+        raw_token = command[start:pos]
+        if not raw_token:
+            continue
+        quote = raw_token[0] if len(raw_token) >= 2 and raw_token[0] in ("'", '"') and raw_token[-1] == raw_token[0] else ""
+        target = raw_token[1:-1] if quote else raw_token
+        if not target:
+            continue
+        if quote == "'":
+            dynamic = False
+        elif quote == '"':
+            dynamic = bool(_DYNAMIC_DQUOTED.search(target))
+        else:
+            dynamic = target.startswith("~") or bool(_DYNAMIC_UNQUOTED.search(target))
+        if is_rw:
+            out.append(Redirection("in", target, dynamic))
+            out.append(Redirection("out", target, dynamic))
+        elif is_out:
+            out.append(Redirection("out", target, dynamic))
+        else:
+            out.append(Redirection("in", target, dynamic))
+    return out
 
 
 def clean_name(path: str) -> str:
@@ -88,9 +214,9 @@ def parts(command: str) -> list[str]:
 
 
 def plain(command: str) -> bool:
-    """No substitution, no writing into a file, nothing that starts another command inside."""
+    """No substitution, no file redirection, nothing that starts another command inside."""
     blank = _HARMLESS_REDIRECT.sub(" ", _blank(command))
-    return not re.search(r"\$\(|`|<\(|>\(|>|<<|[(){}]", blank)
+    return not re.search(r"\$\(|`|<\(|>\(|>|<|[(){}]", blank)
 
 
 def everything(command: str) -> Iterator[str]:

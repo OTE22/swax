@@ -23,8 +23,13 @@ import re
 import secrets
 from collections import deque
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
+from swarm.artifacts import (
+    render_artifact_document,
+    render_gallery_html,
+    render_viewer_shell,
+)
 from swarm.bus import _plain
 from swarm.within import within
 
@@ -111,6 +116,8 @@ _DASHBOARD_HTML = """<!doctype html>
       <input id="boardInput" placeholder="Add shared board task..." autocomplete="off" />
       <button type="submit" class="sec">Add</button>
     </form>
+    <h2>✦ Live Artifacts <a href="/artifacts" style="float:right;color:var(--cyan);font-size:11px;text-decoration:none">Gallery →</a></h2>
+    <div id="artifacts"></div>
   </section>
 </main>
 <script nonce="@NONCE@">
@@ -155,6 +162,8 @@ function renderState(s){
   const tasks = (s.board?.tasks||[]).map(t => `<div class="item"><strong>${esc(t.task_id)}</strong> <span class="badge info">${esc(t.status)}</span> ${esc(t.title)} <span class="muted">${esc(t.owner?'@'+t.owner:'')}</span></div>`);
   const finds = (s.board?.findings||[]).map(f => `<div class="item"><strong>${esc(f.finding_id)}</strong> [${esc(f.topic)}] ${esc(f.content)}</div>`);
   $('board').innerHTML = [...tasks, ...finds].join('') || '<div class="muted">Board is empty.</div>';
+  const arts = (s.artifacts||[]).map(a => `<div class="item"><a href="/artifacts/${encodeURIComponent(a.artifact_id)}" style="color:var(--cyan);text-decoration:none"><strong>${esc(a.title)}</strong></a> <span class="badge info">${esc(a.kind)}</span> <span class="badge ok">v${esc(a.current_version)}</span></div>`);
+  $('artifacts').innerHTML = arts.join('') || '<div class="muted">No live artifacts yet.</div>';
 }
 function appendEvent(e){
   const el = document.createElement('div');
@@ -228,6 +237,10 @@ class WebCockpit:
         """What the person opens: the address with the key."""
         return f"{self.url}/?key={self._key}"
 
+    def artifact_link(self, artifact_id: str) -> str:
+        """Authenticated direct link to a live interactive artifact."""
+        return f"{self.url}/artifacts/{quote(artifact_id, safe='')}?key={self._key}"
+
     @staticmethod
     def _offer(q: asyncio.Queue[str], data: str) -> None:
         if q.full():                    # a page that doesn't keep up loses the oldest lines
@@ -288,6 +301,7 @@ class WebCockpit:
         return {
             "sessions": sessions,
             "board": self.hub.board.snapshot(),
+            "artifacts": [a.to_dict() for a in self.hub.artifacts.list_all()],
             "sandbox": self.sandbox.describe() if self.sandbox is not None else None,
             "permissions": self.permissions.describe() if self.permissions is not None else None,
             "network": net_info,
@@ -301,9 +315,12 @@ class WebCockpit:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
+        self.hub.web_cockpit = self
         return self
 
     async def close(self) -> None:
+        if getattr(self.hub, "web_cockpit", None) is self:
+            self.hub.web_cockpit = None
         if self._unsub:
             self._unsub()
             self._unsub = None
@@ -326,15 +343,19 @@ class WebCockpit:
         body: bytes,
         extra: str = "",
         nonce: str = "",
+        csp: str | None = None,
+        frame_options: str = "DENY",
     ) -> None:
-        own = f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; " if nonce else ""
+        if csp is None:
+            own = f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; " if nonce else ""
+            csp = f"default-src 'none'; {own}base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         headers = (
             f"HTTP/1.1 {status} {_REASONS[status]}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
-            f"Content-Security-Policy: default-src 'none'; {own}base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+            f"Content-Security-Policy: {csp}\r\n"
             "X-Content-Type-Options: nosniff\r\n"
-            "X-Frame-Options: DENY\r\n"
+            f"X-Frame-Options: {frame_options}\r\n"
             "Referrer-Policy: no-referrer\r\n"
             f"{extra}"
             "Cache-Control: no-store\r\n"
@@ -402,15 +423,21 @@ class WebCockpit:
                 raise _Refused(400, "the request is broken") from exc
             self._check_host(headers)
             path, _, query = target.partition("?")
-            given = parse_qs(query).get("key", [""])[0]
-            if method == "GET" and path == "/" and self._is_key(given):      # out of the address, into a cookie
+            qs = parse_qs(query)
+            given = qs.get("key", [""])[0]
+            _login_ok = (
+                path == "/"
+                or path == "/artifacts"
+                or bool(re.fullmatch(r"/artifacts/[a-z0-9_-]+", path))
+            )
+            if method == "GET" and _login_ok and self._is_key(given):      # out of the address, into a cookie
                 await self._send_http(writer, 303, "text/plain", b"", extra=(
-                    f"Location: /\r\nSet-Cookie: {self._cookie}={self._key}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+                    f"Location: {path}\r\nSet-Cookie: {self._cookie}={self._key}; HttpOnly; SameSite=Strict; Path=/\r\n"))
                 return
             try:
                 self._check(method, headers)
             except _Refused as exc:
-                if exc.status == 401 and method == "GET" and path == "/":
+                if exc.status == 401 and method == "GET" and _login_ok:
                     await self._send_http(writer, 401, "text/html; charset=utf-8", _CLOSED)
                     return
                 raise
@@ -419,6 +446,88 @@ class WebCockpit:
                 nonce = secrets.token_urlsafe(16)
                 await self._send_http(writer, 200, "text/html; charset=utf-8",
                                       _DASHBOARD_HTML.replace("@NONCE@", nonce).encode("utf-8"), nonce=nonce)
+                return
+            if method == "GET" and path == "/artifacts":
+                nonce = secrets.token_urlsafe(16)
+                page = render_gallery_html(self.hub.artifacts.list_all(), nonce=nonce)
+                await self._send_http(writer, 200, "text/html; charset=utf-8", page.encode("utf-8"), nonce=nonce)
+                return
+            if method == "GET" and (m_art := re.fullmatch(r"/artifacts/([a-z0-9_-]+)", path)):
+                aid = m_art.group(1)
+                rec = self.hub.artifacts.get(aid)
+                if rec is None:
+                    await self._send_http(writer, 404, "text/plain; charset=utf-8", b"Artifact not found")
+                    return
+                v_param = qs.get("v", [""])[0]
+                ver_num = int(v_param) if v_param.isdigit() else rec.current_version
+                try:
+                    rec.version_info(ver_num)
+                except KeyError:
+                    ver_num = rec.current_version
+                nonce = secrets.token_urlsafe(16)
+                page = render_viewer_shell(rec, ver_num, nonce=nonce)
+                shell_csp = (
+                    f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                    f"connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                )
+                await self._send_http(writer, 200, "text/html; charset=utf-8", page.encode("utf-8"), csp=shell_csp)
+                return
+            if method == "GET" and (m_frame := re.fullmatch(r"/artifacts/([a-z0-9_-]+)/frame", path)):
+                aid = m_frame.group(1)
+                v_param = qs.get("v", [""])[0]
+                ver_arg = int(v_param) if v_param.isdigit() else None
+                try:
+                    rec, ver, content = self.hub.artifacts.read_content(aid, version=ver_arg)
+                except (LookupError, KeyError):
+                    await self._send_http(writer, 404, "text/plain; charset=utf-8", b"Artifact version not found")
+                    return
+                doc = render_artifact_document(rec, ver, content)
+                # Strict opaque-origin sandbox CSP: artifact JS can run locally but NEVER access cockpit cookies or APIs
+                frame_csp = (
+                    "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; img-src data: blob:; font-src data:; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                )
+                await self._send_http(
+                    writer,
+                    200,
+                    "text/html; charset=utf-8",
+                    doc.encode("utf-8"),
+                    csp=frame_csp,
+                    frame_options="SAMEORIGIN",
+                )
+                return
+            if method == "GET" and path == "/api/artifacts":
+                raw = json.dumps(
+                    {"ok": True, "artifacts": [a.to_dict() for a in self.hub.artifacts.list_all()]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
+                return
+            if method == "GET" and (m_api := re.fullmatch(r"/api/artifacts/([a-z0-9_-]+)", path)):
+                rec = self.hub.artifacts.get(m_api.group(1))
+                if rec is None:
+                    await self._send_http(writer, 404, "application/json", b'{"ok":false,"error":"artifact not found"}')
+                    return
+                raw = json.dumps({"ok": True, "artifact": rec.to_dict()}, ensure_ascii=False).encode("utf-8")
+                await self._send_http(writer, 200, "application/json; charset=utf-8", raw)
+                return
+            if method == "GET" and (m_exp := re.fullmatch(r"/api/artifacts/([a-z0-9_-]+)/export", path)):
+                aid = m_exp.group(1)
+                v_param = qs.get("v", [""])[0]
+                ver_arg = int(v_param) if v_param.isdigit() else None
+                try:
+                    rec, ver, content = self.hub.artifacts.read_content(aid, version=ver_arg)
+                except (LookupError, KeyError):
+                    await self._send_http(writer, 404, "application/json", b'{"ok":false,"error":"artifact not found"}')
+                    return
+                doc = render_artifact_document(rec, ver, content)
+                disp = f'Content-Disposition: attachment; filename="{rec.artifact_id}-v{ver.version}.html"\r\n'
+                exp_csp = (
+                    "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; frame-ancestors 'none'"
+                )
+                await self._send_http(writer, 200, "text/html; charset=utf-8", doc.encode("utf-8"), extra=disp, csp=exp_csp)
                 return
             if method == "GET" and path == "/api/state":
                 raw = json.dumps(_plain(self.state_snapshot()), ensure_ascii=False).encode("utf-8")
@@ -515,4 +624,18 @@ class WebCockpit:
             if action == "clear":
                 self.hub.board.clear()
                 return {"ok": True}
+        if path == "/api/artifacts":
+            rec = self.hub.artifacts.publish(
+                title=str(body.get("title") or "Untitled Artifact"),
+                content=str(body.get("content") or ""),
+                kind=str(body.get("kind") or "html"),
+                artifact_id=str(body.get("artifact_id") or ""),
+                summary=str(body.get("summary") or ""),
+                author="web",
+            )
+            return {"ok": True, "artifact": rec.to_dict()}
+        if m_rb := re.fullmatch(r"/api/artifacts/([a-z0-9_-]+)/rollback", path):
+            ver = int(body["version"])
+            rec = self.hub.artifacts.rollback(m_rb.group(1), ver, author="web")
+            return {"ok": True, "artifact": rec.to_dict()}
         return {"ok": False, "error": f"unknown endpoint {path}"}

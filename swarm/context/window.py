@@ -43,16 +43,18 @@ async def _sent(h: Harness) -> tuple[dict[str, int], int]:
 async def view(h: Harness) -> dict[str, Any]:
     """{window, limit, used, size, free, trim_at, summarize_at, parts: [{id, title, tokens, note, items: [{title, tokens, group}]}]}"""
     from swarm import catalog
-    from swarm.context import memory, size, skills
+    from swarm.context import agents_def, memory, size, skills
 
     h._refit()
     ce, meter = h.ce, h.ce.meter
     tools, rules = await _sent(h)
     prompt = ce.system_prompt()
-    remembered = [] if ce.sandboxed else memory.sections(h.workspace.root)
+    remembered = [] if ce.sandboxed or ce.omit_memory else memory.sections(h.workspace.root)
     memory_chars = len(memory.load_memory_prompt(h.workspace.root)) if remembered else 0
     listed = "Available skills:\n" + skills.skills_prompt()
     skill_chars = len(listed) if listed in prompt else 0
+    agents_block, agents_warn = ("", "") if ce.sandboxed or not ce.include_todos else agents_def.catalog_prompt(h.workspace.root)
+    agents_chars = len(agents_block) if agents_block and agents_block in prompt else 0
     mcp = {name: route[0] for name, route in h.toolbox.mcp._routes.items() if name in tools}
 
     # The ring in the editor and the automatic summary use the same numbers.
@@ -72,6 +74,7 @@ async def view(h: Harness) -> dict[str, Any]:
     said = ce.breakdown(h.history)
     messages = [{"title": title, "tokens": said[key]} for key, title in _MESSAGES.items() if said[key]]
     listed_skills = skills.listed_lines() if skill_chars else []
+    listed_agents = agents_def.catalog_lines(h.workspace.root)[0] if agents_chars else []
     servers = [c for c in h.toolbox.mcp.clients.values() if c.connected]
     parts = [
         {"id": "messages", "title": "Messages", "tokens": sum(m["tokens"] for m in messages), "items": messages},
@@ -79,10 +82,13 @@ async def view(h: Harness) -> dict[str, Any]:
          "items": items([(name, size, "") for name, size in tools.items() if name not in mcp])},
         {"id": "skills", "title": "Skills", "tokens": tokens(skill_chars), "note": "" if skill_chars else "None listed",
          "items": items([(name, len(line), "") for name, line in listed_skills])},
+        {"id": "agents", "title": "Custom subagents", "tokens": tokens(agents_chars),
+         "note": agents_warn or ("" if agents_chars else "None defined"),
+         "items": items([(name, len(line), "") for name, line in listed_agents])},
         {"id": "mcp", "title": "MCP tools", "tokens": tokens(sum(tools[name] for name in mcp)),
          "note": "" if mcp else "The connected servers have none" if servers else "No server connected",
          "items": items([(name.removeprefix(server + "_"), tools[name], server) for name, server in mcp.items()])},
-        {"id": "prompt", "title": "System prompt", "tokens": tokens(meter.prompt_chars - memory_chars - skill_chars), "items": []},
+        {"id": "prompt", "title": "System prompt", "tokens": tokens(max(0, meter.prompt_chars - memory_chars - skill_chars - agents_chars)), "items": []},
         # Pydantic AI leaves them out unless asked: a server writes them itself, and the model would obey them like swax's own rules.
         {"id": "mcp_instructions", "title": "MCP server instructions", "tokens": 0, "note": "Not sent to the model, for safety", "items": []},
         {"id": "memory", "title": "Memory files", "tokens": tokens(memory_chars),

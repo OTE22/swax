@@ -1,14 +1,17 @@
-"""Ephemeral Subagents (`task`): exploration & verification that happens in a disposable context.
+"""Ephemeral & Custom Subagents (`task`): exploration, verification, planning, and specialized workers.
 
 Four structural rules:
-  1. Empty history         — born on call, discarded on return (only the final report crosses back).
-  2. Structural WITHHELD   — no `task` (no recursion), no `write_todos` (never touches main's plan),
-                             no file-editing/write/delete/swarm/network tools.
-  3. Same engine & guards  — reuses Harness + ContextEngineering + parent Workspace root + Sandbox
-                             + PermissionPolicy (never a privilege or sandbox escape).
-  4. Production safeguards — MAX_TURNS=12 with graceful partial-findings fallback, a timeout,
-                             cancellation propagation from parent.stop(), report length cap,
-                             and token usage rollup into the parent's session totals.
+  1. Isolated history      — born empty on call (or explicitly resumed via `resume=<sub_id>`),
+                             only the concise final report crosses back to the lead agent.
+  2. Structural safety     — `NEVER_IN_SUBAGENT` (no `task` recursion, no `write_todos`, no swarm
+                             spawning/messaging) is structurally withheld from every subagent.
+                             Built-in `explore`/`verify`/`plan`/`review` further withhold all write tools.
+  3. Same engine & guards  — reuses Harness + ContextEngineering + parent Workspace root (or isolated
+                             git worktree) + Sandbox + monotonic PermissionPolicy (a subagent can only
+                             restrict permissions relative to its parent, never escalate).
+  4. Production safeguards — MAX_TURNS=12 (or per-agent `maxTurns`) with graceful partial-findings
+                             fallback, timeout with sign-of-life rescheduling, cancellation propagation
+                             from parent.stop(), report length cap, and token usage rollup.
 """
 
 from __future__ import annotations
@@ -16,19 +19,23 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
+from swarm.context import agents_def as _agents_def
 from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
 from swarm.workspace import Workspace
 
 if TYPE_CHECKING:
+    from swarm.context.agents_def import AgentDef
     from swarm.harness import Harness
 
 MAX_TURNS = 12
@@ -36,6 +43,7 @@ SUBAGENT_BUDGET = 32_000
 DEFAULT_TIMEOUT = 180.0          # seconds without any sign of life: a slow or busy model is not a stuck one
 LONGEST = 900.0                  # seconds in all
 MAX_REPORT_CHARS = 6_000
+MAX_RESUMABLE_SESSIONS = 10
 TOOL_NAMES = ["task"]
 
 # Structural tool sets (disjoint from WITHHELD)
@@ -45,7 +53,7 @@ EXPLORE_TOOL_NAMES = frozenset({
 })
 VERIFY_TOOL_NAMES = EXPLORE_TOOL_NAMES | frozenset({"bash", "powershell", "run_tests"})
 
-# Structurally withheld from every ephemeral subagent (cannot recurse, cannot edit, cannot touch todos)
+# Structurally withheld from built-in read-only/verify ephemeral subagents (cannot recurse, cannot edit, cannot touch todos)
 WITHHELD = frozenset({
     "task", "write_todos",
     "write_file", "str_replace", "multi_edit", "move_path", "delete_path",
@@ -55,17 +63,76 @@ WITHHELD = frozenset({
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 })
 
-
-Mode = Literal["explore", "verify", "review"]
+Mode = Literal["explore", "verify", "review", "plan"]
 REVIEW_TURNS = 24
 
 
-def subagent_prompt(root, mode: Mode = "explore") -> str:
-    if mode == "review":
+def restrict_permissions(parent_perms: Any, requested_mode: str) -> Any:
+    """Monotonically narrow a parent's PermissionPolicy for a subagent/worker.
+
+    A subagent's `permissionMode` can ONLY restrict permissions relative to its parent
+    (e.g. parent `auto-edit` -> subagent `plan` or `default`). Requesting a wider mode
+    (e.g. `yolo` under a `default` parent) is silently ignored and the parent policy is kept.
+    """
+    if parent_perms is None or not requested_mode:
+        return parent_perms
+    req = requested_mode.strip().lower()
+    parent_mode = getattr(parent_perms, "mode", "default")
+    if _agents_def.PERMISSION_RANK.get(req, 99) >= _agents_def.PERMISSION_RANK.get(parent_mode, 1):
+        return parent_perms
+    from swarm.security.permissions import PermissionPolicy
+    clone = PermissionPolicy(
+        mode=req,  # type: ignore[arg-type]
+        session_policy=getattr(parent_perms, "session_policy", "default"),
+        root=None,  # skip re-loading disk config so it cannot override the restricted mode
+        prompter=getattr(parent_perms, "prompter", None),
+        allow_rules=list(getattr(parent_perms, "allow_rules", ())),
+        deny_rules=list(getattr(parent_perms, "deny_rules", ())),
+        ask_rules=list(getattr(parent_perms, "ask_rules", ())),
+        session_allow=list(getattr(parent_perms, "session_allow", ())),
+        session_deny=list(getattr(parent_perms, "session_deny", ())),
+        session_ask=list(getattr(parent_perms, "session_ask", ())),
+    )
+    clone.root = getattr(parent_perms, "root", None)
+    return clone
+
+
+def subagent_prompt(
+    root: Any,
+    mode: Mode = "explore",
+    *,
+    agent_def: "AgentDef | None" = None,
+    preloaded_skills: str = "",
+    agent_memory: str = "",
+    memory_path: Path | None = None,
+) -> str:
+    if agent_def is not None and agent_def.prompt and agent_def.source != "builtin":
+        role_block = agent_def.prompt.strip()
+        base = (
+            f"{role_block}\n\n"
+            "You cannot see the conversation that spawned you, and the lead agent cannot see your "
+            "intermediate tool calls. Only your final message crosses back, so it must stand on its own.\n\n"
+            f"You are working in {root}. Work inside it. Never scan / or the home directory.\n\n"
+            "Keep your final report concise and actionable: file paths with line numbers, concrete findings, "
+            "and plain statements of anything you could not verify."
+        )
+    elif mode == "review":
         role = "You are a reviewer. You read a change somebody else made for a user, and find out whether it does what the user asked for."
         how = ("- Read the changed functions whole, and who calls them, with read_file and grep.\n"
                "- If you can run commands: run the tests once, and small commands for what you doubt. If you can't, work it out from the code.\n"
                "- You never change a file of the project, its data or its settings.")
+        base = _builtin_envelope(role, how, root)
+    elif mode == "plan":
+        role = (
+            "You are a software architect and planning subagent. You were given a goal by a lead agent "
+            "to inspect the relevant code and return a concrete, file-backed implementation plan."
+        )
+        how = (
+            "- Use list_dir, glob, grep, file_info, read_file, git_status/diff/log to understand the exact code.\n"
+            "- You are strictly read-only: never modify files.\n"
+            "- Return ordered implementation steps with exact file paths, symbol names, edge cases, and verification steps."
+        )
+        base = _builtin_envelope(role, how, root)
     elif mode == "verify":
         role = (
             "You are a verification subagent. You were given a self-contained check/test task "
@@ -76,6 +143,7 @@ def subagent_prompt(root, mode: Mode = "explore") -> str:
             "to reproduce or verify behavior.\n"
             "- Never modify source files; report failures with exact test names, error lines, and root cause."
         )
+        base = _builtin_envelope(role, how, root)
     else:
         role = (
             "You are an exploration subagent. You were given one question by a lead agent "
@@ -86,6 +154,22 @@ def subagent_prompt(root, mode: Mode = "explore") -> str:
             "to find out what is actually true.\n"
             "- You are strictly read-only: read and report, never try to edit anything."
         )
+        base = _builtin_envelope(role, how, root)
+
+    extras = [base]
+    if preloaded_skills:
+        extras.append(preloaded_skills)
+    if agent_memory:
+        extras.append(agent_memory)
+    if memory_path is not None:
+        extras.append(
+            f"## Persistent Agent Memory Path\n"
+            f"Your persistent memory file is `{memory_path}` (loaded automatically on future runs)."
+        )
+    return "\n\n".join(filter(None, extras))
+
+
+def _builtin_envelope(role: str, how: str, root: Any) -> str:
     return (
         f"{role}\n\n"
         "You cannot see the conversation that spawned you, and the lead agent cannot see your "
@@ -100,15 +184,80 @@ def subagent_prompt(root, mode: Mode = "explore") -> str:
     )
 
 
-def build_subagent_toolbox(mode: Mode = "explore", commands: bool = True) -> Toolbox:
-    """Build a structurally restricted Toolbox holding ONLY allowed read-only (or verify) tools."""
-    allowed = EXPLORE_TOOL_NAMES if mode == "explore" or not commands else VERIFY_TOOL_NAMES
-    assert not (allowed & WITHHELD), "Subagent allowed set must remain disjoint from WITHHELD"
+def build_subagent_toolbox(
+    mode: Mode = "explore",
+    commands: bool = True,
+    *,
+    agent_def: "AgentDef | None" = None,
+) -> Toolbox:
+    """Build a structurally restricted Toolbox for a built-in or custom subagent."""
+    if agent_def is None or (agent_def.source == "builtin" and not agent_def.disallowed_tools):
+        allowed = EXPLORE_TOOL_NAMES if mode in ("explore", "plan") or not commands else VERIFY_TOOL_NAMES
+        assert not (allowed & WITHHELD), "Subagent allowed set must remain disjoint from WITHHELD"
+    else:
+        if agent_def.tools:
+            allowed_set = set(agent_def.tools)
+        else:
+            allowed_set = {fn.__name__ for fn in LOCAL_TOOLS}
+        allowed_set -= _agents_def.NEVER_IN_SUBAGENT
+        allowed_set -= set(agent_def.disallowed_tools)
+        if mode == "review" and not commands:
+            allowed_set -= {"bash", "powershell", "run_tests"}
+        allowed = frozenset(allowed_set)
+        assert not (allowed & _agents_def.NEVER_IN_SUBAGENT), "Subagent allowed set must remain disjoint from NEVER_IN_SUBAGENT"
+
     selected = [fn for fn in LOCAL_TOOLS if fn.__name__ in allowed]
     tb = Toolbox(local=False, mcp_config=None, enable_mcp=False)
     tb.add_toolset("subagent_local", FunctionToolset(selected, id="subagent_local"),
                    [fn.__name__ for fn in selected])
     return tb
+
+
+def _git_head(cwd: Path) -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _worktree_has_changes(wt_path: Path, base_head: str) -> bool:
+    """True if the worktree has uncommitted edits/untracked files or new commits beyond base_head."""
+    try:
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=wt_path, capture_output=True, text=True, timeout=10)
+        if st.returncode == 0 and st.stdout.strip():
+            return True
+        if base_head:
+            rev = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD", f"^{base_head}"],
+                cwd=wt_path, capture_output=True, text=True, timeout=10,
+            )
+            if rev.returncode == 0 and int((rev.stdout.strip() or "0")) > 0:
+                return True
+    except Exception:
+        return True
+    return False
+
+
+def _cleanup_worktree(repo_root: Path, wt_path: Path, branch: str) -> None:
+    """Remove an unused clean subagent worktree and its temporary branch."""
+    try:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_path)],
+            cwd=repo_root, capture_output=True, text=True, timeout=20,
+        )
+    except Exception:
+        pass
+    if wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+    if branch:
+        try:
+            subprocess.run(
+                ["git", "branch", "-D", branch],
+                cwd=repo_root, capture_output=True, text=True, timeout=15,
+            )
+        except Exception:
+            pass
 
 
 @dataclass
@@ -124,6 +273,9 @@ class SubagentResult:
     cancelled: bool = False
     timed_out: bool = False
     error: str = ""                 # why it broke off
+    agent_name: str = ""
+    worktree_branch: str = ""
+    worktree_path: str = ""
 
 
 def _cap_report(text: str) -> str:
@@ -133,38 +285,162 @@ def _cap_report(text: str) -> str:
     return clean[:MAX_REPORT_CHARS] + f"\n… [subagent report capped at {MAX_REPORT_CHARS} chars]"
 
 
+def _resolve_subagent_model(
+    parent: "Harness",
+    *,
+    explicit_model: str | object | None,
+    agent_def: "AgentDef | None",
+    mode: str,
+) -> str | object:
+    if explicit_model is not None:
+        return explicit_model
+    borrowing = parent.model is not getattr(parent, "own_model", parent.model)
+    if borrowing:
+        return parent.model
+    from swarm.providers import fast_model_spec
+    if agent_def is not None and agent_def.model and agent_def.model.lower() != "inherit":
+        if agent_def.model.lower() == "fast":
+            return fast_model_spec(getattr(parent, "model_spec", None)) or parent.model
+        return agent_def.model
+    env_sub = (os.environ.get("SWAX_SUBAGENT_MODEL") or "").strip()
+    if env_sub:
+        return env_sub
+    if mode in ("explore", "plan"):
+        fast_sub = fast_model_spec(getattr(parent, "model_spec", None))
+        if fast_sub:
+            return fast_sub
+    return parent.model
+
+
+def _store_resumable(parent: "Harness", sub_id: str, entry: dict[str, Any]) -> None:
+    sessions = getattr(parent, "_subagent_sessions", None)
+    if not isinstance(sessions, dict):
+        return
+    sessions.pop(sub_id, None)
+    sessions[sub_id] = entry
+    while len(sessions) > MAX_RESUMABLE_SESSIONS:
+        oldest = next(iter(sessions))
+        sessions.pop(oldest, None)
+
+
 async def run_subagent(
     parent: "Harness",
     description: str,
     *,
     mode: Mode = "explore",
+    agent: str | None = None,
+    agent_def_override: "AgentDef | None" = None,
+    resume: str | None = None,
+    isolation: str | None = None,
     model: str | object | None = None,
-    max_turns: int = MAX_TURNS,
+    max_turns: int | None = None,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> SubagentResult:
-    """Run an ephemeral subagent in the parent's workspace root & security context, discarding its history."""
+    """Run an ephemeral or custom subagent in the parent's workspace (or an isolated worktree)."""
+    from swarm import paths as _paths
     from swarm.harness import Harness
 
-    sub_id = f"sub-{uuid.uuid4().hex[:6]}"
     started = time.perf_counter()
-    if model is not None:
-        resolved_model = model
-    else:
-        from swarm.providers import fast_model_spec
-        env_sub = (os.environ.get("SWAX_SUBAGENT_MODEL") or "").strip()
-        fast_sub = fast_model_spec(getattr(parent, "model_spec", None)) if mode == "explore" else None
-        borrowing = parent.model is not getattr(parent, "own_model", parent.model)
-        resolved_model = parent.model if borrowing else env_sub or fast_sub or parent.model
+    prior_history: list[Any] = []
+    resumed_root: Path | None = None
+    existing_branch = ""
 
-    # Inherits parent's root & OS/Docker sandbox, with an isolated disposable scratch folder
-    sub_ws = Workspace(root=parent.workspace.root, name=sub_id, sandbox=parent.workspace.sandbox)
+    if resume:
+        sessions = getattr(parent, "_subagent_sessions", {})
+        saved = sessions.get(resume) if isinstance(sessions, dict) else None
+        if not saved:
+            msg = f"(cannot resume: unknown or expired subagent session {resume!r}.)"
+            return SubagentResult(
+                sub_id=resume, mode=mode, model_name=parent.model_name,
+                report=msg, steps=0, seconds=0.0, error=f"Unknown subagent session {resume!r}",
+            )
+        sub_id = resume
+        prior_history = list(saved.get("history") or [])
+        if not agent and saved.get("agent_name"):
+            agent = saved["agent_name"]
+        if saved.get("mode") in ("explore", "verify", "review", "plan"):
+            mode = saved["mode"]
+        saved_root = saved.get("root")
+        if saved_root and Path(saved_root).is_dir():
+            resumed_root = Path(saved_root)
+        existing_branch = str(saved.get("worktree_branch") or "")
+    else:
+        sub_id = f"sub-{uuid.uuid4().hex[:6]}"
+
+    # Resolve custom or built-in AgentDef
+    agent_def: AgentDef | None = agent_def_override
+    if agent_def is not None:
+        if agent_def.name in ("explore", "verify", "review", "plan"):
+            mode = agent_def.name  # type: ignore[assignment]
+    elif agent:
+        agent_def = _agents_def.get_agent(agent, parent.workspace.root)
+        if agent_def is None:
+            avail = ", ".join(sorted(_agents_def.discover_agents(parent.workspace.root)))
+            msg = f"(unknown subagent {agent!r}. Available agents: {avail})"
+            return SubagentResult(
+                sub_id=sub_id, mode=mode, model_name=parent.model_name,
+                report=msg, steps=0, seconds=0.0, error=f"Unknown subagent {agent!r}",
+            )
+        if agent_def.name in ("explore", "verify", "review", "plan"):
+            mode = agent_def.name  # type: ignore[assignment]
+    else:
+        agent_def = _agents_def.get_agent(mode, parent.workspace.root)
+
+    effective_agent_name = agent_def.name if agent_def is not None else mode
+    effective_max_turns = max_turns if max_turns is not None else (
+        agent_def.max_turns if agent_def and agent_def.max_turns else MAX_TURNS
+    )
+    resolved_model = _resolve_subagent_model(
+        parent, explicit_model=model, agent_def=agent_def, mode=mode,
+    )
+
+    # Worktree isolation (explicit param or agent frontmatter `isolation: worktree`)
+    want_worktree = (
+        (isolation or "").strip().lower() == "worktree"
+        or (agent_def is not None and agent_def.isolation == "worktree")
+    )
+    work_root = resumed_root or parent.workspace.root
+    created_worktree = False
+    worktree_branch = existing_branch
+    base_head = ""
+    if want_worktree and resumed_root is None:
+        from swarm.hub import make_worktree
+        try:
+            work_root = await asyncio.to_thread(make_worktree, parent.workspace.root, sub_id)
+            created_worktree = True
+            worktree_branch = f"swax/{sub_id}"
+            base_head = await asyncio.to_thread(_git_head, work_root)
+        except Exception as exc:
+            msg = f"(worktree isolation unavailable: {exc})"
+            return SubagentResult(
+                sub_id=sub_id, mode=mode, model_name=parent.model_name,
+                report=msg, steps=0, seconds=time.perf_counter() - started,
+                error=str(exc), agent_name=effective_agent_name,
+            )
+
+    # Inherits parent's root (or isolated worktree) & OS/Docker sandbox, with an isolated disposable scratch folder
+    sub_ws = Workspace(root=work_root, name=sub_id, sandbox=parent.workspace.sandbox)
+    # Monotonic permission narrowing: a subagent can only restrict, never widen parent permissions
+    child_perms = restrict_permissions(parent.ce.permissions, agent_def.permission_mode if agent_def else "")
     # nobody asked for the review, so it must not ask the user for each of its commands: there it only reads
-    free = getattr(parent.ce.permissions, "mode", "yolo") == "yolo"
-    tb = build_subagent_toolbox(mode, commands=mode != "review" or free)
+    free = getattr(child_perms, "mode", "yolo") == "yolo"
+    tb = build_subagent_toolbox(mode, commands=mode != "review" or free, agent_def=agent_def)
+
+    preloaded_skills = (
+        _agents_def.load_preloaded_skills(agent_def, parent.workspace.root)
+        if agent_def and agent_def.skills else ""
+    )
+    agent_memory = (
+        _agents_def.load_agent_memory(agent_def, parent.workspace.root)
+        if agent_def and agent_def.memory else ""
+    )
+    mem_path = (
+        _paths.agent_memory_file(agent_def.name, agent_def.memory, parent.workspace.root)
+        if agent_def and agent_def.memory else None
+    )
 
     limit: asyncio.Timeout | None = None
     loop, end = asyncio.get_running_loop(), 0.0
-
     broke = ""
 
     def _on_child_event(kind: str, data: dict) -> None:
@@ -177,31 +453,61 @@ async def run_subagent(
             except RuntimeError:                        # it is just ending
                 pass
         if kind == "tool_start":
-            parent._emit("subagent_tool", {"id": sub_id, "mode": mode, "tool": data["tool"], "args": data["args"]})
+            parent._emit("subagent_tool", {
+                "id": sub_id, "mode": mode, "agent": effective_agent_name,
+                "tool": data["tool"], "args": data["args"],
+            })
 
     quiet = max(0.05, float(timeout))
+    hook_extra = ""
+    if parent.hooks is not None:
+        sub_start_res = await parent.hooks.trigger("SubagentStart", {
+            "sub_id": sub_id, "mode": mode, "agent": effective_agent_name,
+            "model": str(resolved_model), "description": description[:500],
+        })
+        ctx_parts = [hr.additional_context for hr in sub_start_res if hr.additional_context]
+        if ctx_parts:
+            hook_extra = "## Hook Context\n" + "\n".join(ctx_parts)
+
+    base_sub_prompt = subagent_prompt(
+        sub_ws.root, mode,
+        agent_def=agent_def,
+        preloaded_skills=preloaded_skills,
+        agent_memory=agent_memory,
+        memory_path=mem_path,
+    )
+    if hook_extra:
+        base_sub_prompt = f"{base_sub_prompt}\n\n{hook_extra}"
+
     child = Harness(
         resolved_model,
         budget=min(max(SUBAGENT_BUDGET, parent.ce.budget // 4), parent.ce.budget),
         toolbox=tb,
         listener=_on_child_event,
         workspace=sub_ws,
-        prompt=subagent_prompt(sub_ws.root, mode),
+        prompt=base_sub_prompt,
         sandboxed=False,
         include_skills_tool=True,
         include_todos=False,                # structurally withholds write_todos!
-        max_steps=max_turns,
+        max_steps=effective_max_turns,
         max_tool_concurrency=6,             # parallel read-only batches; mutating/shell tools serialize via _serial_lock
-        permissions=parent.ce.permissions,  # same PermissionPolicy: never a privilege escalation!
+        permissions=child_perms,            # same or stricter PermissionPolicy: never a privilege escalation!
         guardrails=parent.guardrails.clone_for_child() if parent.guardrails is not None else None,  # isolated turn counters!
+        effort_override=agent_def.effort if agent_def else "",
+        omit_memory=bool(agent_def.omit_memory) if agent_def else False,
+        omit_git=bool(agent_def.omit_git) if agent_def else False,
     )
+    if prior_history:
+        child.history = prior_history
 
     child.is_helper = True
     if resolved_model is parent.model:
         child.model_name = parent.model_name            # with its provider, so it gets the same effort
     parent._emit("subagent_start", {
-        "id": sub_id, "mode": mode, "model": child.model_name,
-        "description": "Read the change with fresh eyes, and try it" if mode == "review" else description})
+        "id": sub_id, "mode": mode, "agent": effective_agent_name, "model": child.model_name,
+        "resumed": bool(resume), "worktree": bool(worktree_branch),
+        "description": "Read the change with fresh eyes, and try it" if mode == "review" else description,
+    })
     parent._child_subagents.add(child)
 
     timed_out = False
@@ -223,6 +529,30 @@ async def run_subagent(
         if sub_ws._scratch is not None and sub_ws._scratch.is_dir():
             shutil.rmtree(sub_ws._scratch, ignore_errors=True)
 
+    # Worktree lifecycle: clean up automatically if no files/commits changed; keep branch if modified
+    kept_wt_path = ""
+    if created_worktree:
+        dirty = await asyncio.to_thread(_worktree_has_changes, work_root, base_head)
+        if dirty:
+            kept_wt_path = str(work_root)
+        else:
+            await asyncio.to_thread(_cleanup_worktree, parent.workspace.root, work_root, worktree_branch)
+            worktree_branch = ""
+            work_root = parent.workspace.root
+    elif worktree_branch and work_root.is_dir():
+        kept_wt_path = str(work_root)
+
+    # Save session for optional follow-up resume
+    if child.history and mode != "review":
+        _store_resumable(parent, sub_id, {
+            "history": list(child.history),
+            "agent_name": effective_agent_name,
+            "mode": mode,
+            "root": str(work_root),
+            "worktree_branch": worktree_branch,
+            "model_name": child.model_name,
+        })
+
     seconds = time.perf_counter() - started
     partial = False
     cancelled = child.last_cancelled
@@ -242,10 +572,10 @@ async def run_subagent(
     elif child.last_hit_limit:
         partial = True
         if child.last_partial_text:
-            report = (f"(stopped after {max_turns} turns, before finishing. Partial findings below — "
+            report = (f"(stopped after {effective_max_turns} turns, before finishing. Partial findings below — "
                       f"narrow the question and ask again.)\n\n{child.last_partial_text}")
         else:
-            report = f"(stopped after {max_turns} turns with nothing to report.)"
+            report = f"(stopped after {effective_max_turns} turns with nothing to report.)"
     elif broke:
         partial = bool(child.last_partial_text)
         report = f"(the subagent broke off: {broke})" + (f"\n\nWhat it had so far:\n\n{child.last_partial_text}" if partial else "")
@@ -257,13 +587,80 @@ async def run_subagent(
         sub_id=sub_id, mode=mode, model_name=child.model_name, report=report,
         steps=child.last_steps, seconds=seconds, usage=child.last_usage,
         partial=partial, cancelled=cancelled, timed_out=timed_out, error=broke,
+        agent_name=effective_agent_name, worktree_branch=worktree_branch, worktree_path=kept_wt_path,
     )
     parent._emit("subagent_done", {
-        "id": sub_id, "mode": mode, "model": child.model_name,
+        "id": sub_id, "mode": mode, "agent": effective_agent_name, "model": child.model_name,
         "steps": result.steps, "seconds": seconds, "usage": result.usage,
         "partial": partial, "cancelled": cancelled, "timed_out": timed_out,
+        "worktree_branch": worktree_branch,
     })
+    if parent.hooks is not None:
+        await parent.hooks.trigger("SubagentStop", {
+            "sub_id": sub_id, "mode": mode, "agent": effective_agent_name,
+            "steps": result.steps, "seconds": round(seconds, 2),
+            "partial": partial, "cancelled": cancelled, "timed_out": timed_out,
+            "worktree_branch": worktree_branch,
+        })
     return result
+
+
+async def run_skill_fork(
+    parent: "Harness",
+    skill_name: str,
+    arguments: str = "",
+    *,
+    model: str | object | None = None,
+    max_turns: int | None = None,
+) -> SubagentResult:
+    """Execute a `context: fork` skill inside an isolated subagent honoring its agent, model, effort, and allowed-tools."""
+    from swarm import workspace as _ws
+    from swarm.context import skills as _skills
+
+    root = parent.workspace.root
+    with _ws.use(parent.workspace):
+        sm = _skills.meta(skill_name, root)
+        if sm is None:
+            raise KeyError(f"Unknown skill: {skill_name}")
+        cat = _skills.catalog(root)
+        cat.called.add(sm.name)
+        skill_body = _skills.read_skill(sm.name, arguments=arguments)
+
+    base = _agents_def.get_agent(sm.agent, root) if sm.agent else None
+    tools = sm.allowed_tools or (base.tools if base is not None else ())
+    chosen_model = sm.model or (base.model if base is not None else "")
+    chosen_effort = sm.effort or (base.effort if base is not None else "")
+    combined_prompt = "\n\n".join(filter(None, [
+        base.prompt if base is not None else "",
+        f"## Skill Instructions ({sm.name})\n{skill_body}",
+    ]))
+    spec = _agents_def.AgentDef(
+        name=f"skill-{sm.name}",
+        description=sm.description or f"Forked skill {sm.name}",
+        prompt=combined_prompt,
+        tools=tools,
+        disallowed_tools=base.disallowed_tools if base is not None else (),
+        model=chosen_model,
+        effort=chosen_effort,
+        max_turns=base.max_turns if base is not None else MAX_TURNS,
+        permission_mode=base.permission_mode if base is not None else "",
+        isolation=base.isolation if base is not None else "",
+        omit_memory=base.omit_memory if base is not None else False,
+        omit_git=base.omit_git if base is not None else False,
+        source="user",
+    )
+    task_text = (
+        f"Execute skill `{sm.name}` with arguments: {arguments}"
+        if arguments else f"Execute skill `{sm.name}` according to your instructions."
+    )
+    mode: Mode = sm.agent if sm.agent in ("explore", "verify", "plan") else "explore"  # type: ignore[assignment]
+    return await run_subagent(
+        parent, task_text,
+        mode=mode,
+        agent_def_override=spec,
+        model=model,
+        max_turns=max_turns,
+    )
 
 
 def reviewer(parent: "Harness") -> Callable[[str], Any]:
@@ -282,29 +679,52 @@ def reviewer(parent: "Harness") -> Callable[[str], Any]:
 
 
 def subagent_toolset(get_parent: Callable[[], "Harness"]) -> FunctionToolset:
-    """Expose `task(description, mode)` to a lead agent (never attached to subagents themselves)."""
+    """Expose `task(description, mode, agent, resume, isolation)` to a lead agent (never attached to subagents)."""
 
-    async def task(description: str, mode: Literal["explore", "verify"] = "explore") -> str:
-        """Hand a self-contained exploration or verification question to a fresh subagent with its own
-        disposable context window (MAX_TURNS=12), and get back only its concise findings report.
+    async def task(
+        description: str,
+        mode: Literal["explore", "verify", "plan"] = "explore",
+        agent: str = "",
+        resume: str = "",
+        isolation: Literal["", "worktree"] = "",
+    ) -> str:
+        """Hand a self-contained exploration, planning, verification, or custom-agent task to a subagent
+        with its own context window, and get back only its concise findings report.
 
-        Use this to locate where features live, trace behavior across 3+ files, survey modules,
-        or run noisy test suites (`mode='verify'`) without filling your main context with dozens
-        of tool results. It cannot see your conversation, so include every detail it needs.
-        It never edits files; do your own editing.
+        Use this to locate where features live, trace behavior across 3+ files, design a plan
+        (`mode='plan'`), run noisy test suites (`mode='verify'`), or invoke a specialized custom
+        subagent by name (`agent='<name>'`) without filling your main context with dozens of tool results.
+        Pass `resume='<sub-id>'` from a previous `task` result to continue that subagent with its prior
+        context intact, or `isolation='worktree'` to isolate edits on a temporary git branch.
 
         Args:
-            description: Standalone question: what to find out, where to start looking, and what to report.
-            mode: 'explore' (default, strictly read-only) or 'verify' (also allows bash/powershell checks).
+            description: Standalone question or task: what to find/do, where to look, and what to report.
+            mode: Built-in mode: 'explore' (default, fast read-only), 'verify' (adds sandboxed shell/tests),
+                or 'plan' (fast read-only architect). Ignored when `agent` names a custom subagent.
+            agent: Optional custom (or built-in) subagent name from `~/.swax/agents/`, `.agent/agents/`,
+                or `.claude/agents/` (e.g. 'security-reviewer').
+            resume: Optional subagent ID (`sub-...`) from a prior `task` call to continue its conversation.
+            isolation: Optional `'worktree'` to run the subagent in a temporary isolated git worktree.
         """
         desc = (description or "").strip()
         if not desc:
             raise ModelRetry("Provide a clear, standalone `description` for the subagent.")
-        chosen: Literal["explore", "verify"] = "verify" if mode == "verify" else "explore"
+        chosen: Mode = mode if mode in ("explore", "verify", "plan") else "explore"
         parent = get_parent()
         try:
-            res = await run_subagent(parent, desc, mode=chosen)
-            return res.report
+            res = await run_subagent(
+                parent, desc,
+                mode=chosen,
+                agent=(agent or "").strip() or None,
+                resume=(resume or "").strip() or None,
+                isolation=(isolation or "").strip() or None,
+            )
+            meta = [f"subagent: {res.sub_id}"]
+            if res.agent_name and res.agent_name != chosen:
+                meta.append(f"agent: {res.agent_name}")
+            if res.worktree_branch:
+                meta.append(f"worktree: {res.worktree_branch}")
+            return f"{res.report}\n\n[{' | '.join(meta)}]"
         except Exception as exc:
             return f"Error running subagent: {type(exc).__name__}: {exc}"
 

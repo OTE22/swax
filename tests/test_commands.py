@@ -114,8 +114,8 @@ def test_long_commands_are_read_quickly():
     import time
     t = time.process_time()
     for text in ("a;" * 20000, "'" * 40001, "$(" * 20000, "curl " * 8000, "git -C . " * 5000, "x=1 " * 10000 + "y",
-                 "curl a;" * 6000, "curl " + "|a" * 20000, "dd " * 13000):
-        commands.destroys(text), list(commands.everything(text)), commands.names_secret(text), commands.allowed(text, ["a*"], lambda p: True)
+                 "curl a;" * 6000, "curl " + "|a" * 20000, "dd " * 13000, ">" * 20000, "<" * 20000):
+        commands.destroys(text), list(commands.everything(text)), commands.names_secret(text), commands.allowed(text, ["a*"], lambda p: True), commands.redirections(text)
     assert time.process_time() - t < 6
 
 
@@ -148,3 +148,103 @@ def test_allow_for_this_chat_covers_the_command_it_was_asked_for(tmp_path, comma
     "uv run x | tail .env", "uv run x | tail -20 ../x", "uv run x | tail -f a", "uv run x | head -5 a", "uv run x | tee y", "uv run x | wc a", "tail -5", "uv run x | xargs del", "cd .. && uv run x | tail -5"])
 def test_only_a_plain_tail_is_free(tmp_path, command):
     assert _verdict(tmp_path, command, "bash:uv run*") == "ask"
+
+
+# ------------------------------------------------------------------ Redirections
+
+
+def test_redirections_parser_handles_operators_quotes_and_harmless_sinks():
+    assert commands.redirections("git status 2>&1") == []
+    assert commands.redirections("git status 2>/dev/null") == []
+    assert commands.redirections("cmd < /dev/null") == []
+    assert commands.redirections("cmd *>$null") == []
+    assert commands.redirections("cmd > nul") == []
+    assert commands.redirections('echo "a > b" && grep \'x < y\' app.py') == []
+    assert commands.redirections("cat <<EOF\nhi > x\nEOF") == []
+    assert commands.redirections("cat <<EOF > out.txt\nhi > x\nEOF") == [commands.Redirection("out", "out.txt", False)]
+    assert commands.redirections('tr a-z A-Z <<< "hello"') == []
+
+    # Null lookalikes are real files, not null sinks
+    assert commands.redirections("echo x > null.txt") == [commands.Redirection("out", "null.txt", False)]
+    assert commands.redirections("echo x > /dev/null.txt") == [commands.Redirection("out", "/dev/null.txt", False)]
+
+    # Output, input, read-write, quoted, and dynamic targets
+    assert commands.redirections("cmd 2>>err.log < in.txt") == [
+        commands.Redirection("out", "err.log", False),
+        commands.Redirection("in", "in.txt", False),
+    ]
+    assert commands.redirections("cmd <> rw.txt") == [
+        commands.Redirection("in", "rw.txt", False),
+        commands.Redirection("out", "rw.txt", False),
+    ]
+    assert commands.redirections('echo hi > "my out.txt"') == [commands.Redirection("out", "my out.txt", False)]
+    assert commands.redirections("echo hi > ~/out.txt") == [commands.Redirection("out", "~/out.txt", True)]
+    assert commands.redirections("echo hi > *.py") == [commands.Redirection("out", "*.py", True)]
+    assert commands.redirections("echo hi > $OUT") == [commands.Redirection("out", "$OUT", True)]
+    assert commands.redirections('echo hi > "$OUT"') == [commands.Redirection("out", "$OUT", True)]
+
+
+def test_input_redirection_is_not_silently_allowed_by_command_rule(tmp_path):
+    assert _verdict(tmp_path, "grep foo < /dev/null", "bash:grep*") == "allow"
+    assert _verdict(tmp_path, "grep foo < data.txt", "bash:grep*") == "ask"
+    assert _verdict(tmp_path, "grep foo < /etc/passwd", "bash:grep*") == "ask"
+    assert _verdict(tmp_path, "grep foo < ../outside.txt", "bash:grep*") == "ask"
+
+
+def test_file_deny_and_ask_rules_apply_to_shell_redirections(tmp_path):
+    # Deny rules win even in yolo mode!
+    yolo = PermissionPolicy(root=tmp_path, mode="yolo")
+    yolo.add_deny("write_file:config.py")
+    yolo.add_deny("str_replace:src/*")
+    yolo.add_deny("read_file:secrets.txt")
+
+    assert yolo.evaluate("bash", {"command": "echo hacked > config.py"}, tmp_path)[0] == "deny"
+    assert yolo.evaluate("bash", {"command": "echo hacked >> ./sub/../config.py"}, tmp_path)[0] == "deny"
+    assert yolo.evaluate("powershell", {"command": "echo hacked *> config.py"}, tmp_path)[0] == "deny"
+    assert yolo.evaluate("bash", {"command": "cmd 2> src/app.py"}, tmp_path)[0] == "deny"
+    assert yolo.evaluate("bash", {"command": "cmd <> config.py"}, tmp_path)[0] == "deny"
+    assert yolo.evaluate("bash", {"command": "wc -l < secrets.txt"}, tmp_path)[0] == "deny"
+
+    # Direction specificity: write deny doesn't block read redirection; read deny doesn't block write redirection
+    assert yolo.evaluate("bash", {"command": "wc -l < config.py"}, tmp_path)[0] == "allow"
+    assert yolo.evaluate("bash", {"command": "echo ok > secrets.txt"}, tmp_path)[0] == "allow"
+
+    # Always-ask rules on files trigger confirmation on redirections even in yolo / session-approved
+    p_ask = PermissionPolicy(root=tmp_path, mode="yolo")
+    p_ask.add_ask("write_file:deploy/*")
+    p_ask.add_ask("read_file:audit.log")
+    assert p_ask.evaluate("bash", {"command": "echo x > deploy/prod.yml"}, tmp_path)[0] == "ask"
+    assert p_ask.evaluate("bash", {"command": "grep err < audit.log"}, tmp_path)[0] == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "echo x > ../outside.txt",
+    "echo x > ~/evil.txt",
+    "echo x > *.py",
+    "echo x > $OUT",
+    "cat < ../outside.txt",
+    "cat < ~/notes.txt",
+    "cat < *.env",
+    "echo '{}' > .agent/permissions.json",
+    "echo x > .claude/agents/evil.md",
+    "echo x > .git/config",
+    "echo x > sub/../.agent/hooks.json",
+])
+def test_outside_dynamic_and_protected_redirections_always_ask(tmp_path, command):
+    # Even under session_policy="approved" or broad bash allow rule, risky redirections must ask!
+    p_sess = PermissionPolicy(root=tmp_path)
+    p_sess.set_session_policy("approved")
+    assert p_sess.evaluate("bash", {"command": command}, tmp_path)[0] == "ask"
+
+    p_allow = PermissionPolicy(root=tmp_path)
+    p_allow.add_allow("bash")
+    assert p_allow.evaluate("bash", {"command": command}, tmp_path)[0] == "ask"
+
+
+def test_worktree_ordinary_redirection_is_not_falsely_flagged_as_protected(tmp_path):
+    wt = tmp_path / ".agent" / "worktrees" / "worker1"
+    wt.mkdir(parents=True)
+    p = PermissionPolicy(root=wt)
+    p.set_session_policy("approved")
+    assert p.evaluate("bash", {"command": "echo ok > out.txt"}, wt)[0] == "allow"
+    assert p.evaluate("bash", {"command": "echo x > .agent/hooks.json"}, wt)[0] == "ask"

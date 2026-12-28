@@ -443,4 +443,12 @@ def listed(root: str = "") -> list[dict[str, Any]]:
     taken = {n for r in rows for n in (r["name"], *r["aliases"])}
     rows += [{"name": f"/{name}", "about": about, "usage": f"/{name} [what to do]", "when": "any", "needs": False, "aliases": [], "options": []}
              for name, about in (skills.offered(root) if root else ()) if f"/{name}" not in taken]
+    taken = {n for r in rows for n in (r["name"], *r["aliases"])}
+    if root:
+        from swarm import workflows as _wf
+        for wf_name, wf in _wf.discover_custom_commands(root).items():
+            cname = f"/{wf_name}"
+            if cname not in taken:
+                rows.append({"name": cname, "about": wf.description, "usage": f"{cname} {wf.argument_hint}".strip(),
+                             "when": "any", "needs": False, "aliases": [], "options": []})
     return rows

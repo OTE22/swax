@@ -32,6 +32,9 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from swarm import artifacts as _artifacts
+from swarm import channels as _channels
+from swarm import teams as _teams
 from swarm.bus import Command, EventBus, MessageBus
 from swarm.harness import Harness, base_prompt
 from swarm.meaning import client as meaning
@@ -132,6 +135,11 @@ class Session:
         self.publish("turn_start", {"prompt": prompt, "sender": sender})
         try:
             output = await self.harness.turn(prompt, by_person=sender in PEOPLE)
+            while not self.harness.last_cancelled and self.hub.team.active and self.name in self.hub.team.members:
+                follow = await self.hub.team.on_teammate_idle(self.name)
+                if not follow:
+                    break
+                output = await self.harness.turn(follow, by_person=False)
             if not future.done():
                 future.set_result(output)
         except BaseException as exc:          # the harness reports its own errors; this is a bug or a cancel
@@ -167,11 +175,34 @@ class Hub:
         self.messages = MessageBus()
         self.sessions: dict[str, Session] = {}
         self.board = swarm_board.SwarmBoard(self)
+        self.team = _teams.TeamManager(self)
+        self.artifacts = _artifacts.ArtifactStore(hub=self)
+        self.channels = _channels.ChannelManager(self)
+        self.web_cockpit: Any = None                  # optional WebCockpit attached while running
+        self.cross_session: Any = None                # optional CrossSessionBridge (swarm.cross_session)
         self.network: Any = None                      # optional SwaxNode attached via swarm.net.node
+
+    async def enable_cross_session(self, *, session_name: str = "main", name: str = "", root: str | Path | None = None):
+        """Start the authenticated local cross-session loopback bridge for this Hub."""
+        from swarm.cross_session import CrossSessionBridge
+
+        if self.cross_session is not None:
+            return self.cross_session
+        bridge = CrossSessionBridge(self, session_name=session_name, name=name, root=root)
+        await bridge.start()
+        self.cross_session = bridge
+
+        def _on_status(ev):
+            if ev.session == session_name and ev.kind in ("turn_start", "idle"):
+                bridge.refresh_status()
+
+        self.events.subscribe(_on_status)
+        return bridge
 
     async def spawn(self, name: str, model: str | object = "super-vl", *, root: str | Path | None = None,
                     budget: int | None = None, toolbox: Toolbox | None = None, prompt: str | None = None,
                     worktree: bool = False, coordinator: bool = False, role: str = "",
+                    agent: str = "",
                     parent: str | None = None, allow_messaging: bool = True,
                     allow_subagent: bool = True, allow_board: bool = True, sandboxed: bool = False,
                     include_skills_tool: bool = True, sandbox: Any = None,
@@ -180,8 +211,15 @@ class Hub:
 
         root=None works in the process's working directory. worktree=True works in a new git
         worktree of the repo at root instead. coordinator=True adds the agent tools.
+        agent=<name> applies a custom or built-in AgentDef (prompt, tools, effort, memory, isolation).
         sandboxed=True creates a locked-down consultant session (no local tools, no messaging).
         """
+        from swarm import paths as _paths
+        from swarm.context import agents_def as _agents_def
+        from swarm.providers import fast_model_spec
+        from swarm.tools.toolbox import LOCAL_TOOLS
+        from pydantic_ai.toolsets import FunctionToolset
+
         name = Workspace(name=name).name                  # the same normalized name everywhere
         if name in self.sessions:
             raise ValueError(f"a session named {name!r} already exists")
@@ -191,8 +229,34 @@ class Hub:
             allow_messaging = False
             allow_subagent = False
             allow_board = False
+            agent = ""
+
+        base_root_path = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        if not self.sessions or name == "main":
+            self.artifacts.root = base_root_path
+        agent_spec = None
+        if agent:
+            agent_spec = _agents_def.get_agent(agent, base_root_path)
+            if agent_spec is None:
+                avail = ", ".join(sorted(_agents_def.discover_agents(base_root_path)))
+                raise ValueError(f"Unknown agent {agent!r}. Available agents: {avail}")
+            if agent_spec.isolation == "worktree":
+                worktree = True
+            if agent_spec.permission_mode:
+                permissions = subagent.restrict_permissions(permissions, agent_spec.permission_mode)
+
         if worktree:
             root = await asyncio.to_thread(make_worktree, root or Path.cwd(), name)
+            lead_sess = self.sessions.get("main") or (self.sessions.get(parent) if parent else None)
+            if lead_sess is not None and lead_sess.harness.hooks is not None:
+                try:
+                    await lead_sess.harness.hooks.trigger("WorktreeCreate", {
+                        "name": name,
+                        "branch": f"swax/{name}",
+                        "worktree_path": str(root),
+                    })
+                except Exception:
+                    pass
         ws = Workspace(root, name, sandbox=sandbox)
         if guardrails is not None and getattr(guardrails, "_is_child", False):
             guardrails.root = ws.root.resolve()
@@ -201,9 +265,19 @@ class Hub:
             toolbox = toolbox or Toolbox(local=False, mcp_config=None, enable_mcp=False)
         else:
             toolbox = toolbox or Toolbox(mcp_config=ws.root / ".agent" / "mcp.json")
+        if agent_spec is not None and (agent_spec.tools or agent_spec.disallowed_tools):
+            allowed_local = set(agent_spec.tools) if agent_spec.tools else {fn.__name__ for fn in LOCAL_TOOLS}
+            allowed_local -= set(agent_spec.disallowed_tools)
+            if name != "main":
+                allowed_local -= _agents_def.NEVER_IN_SUBAGENT
+            selected = [fn for fn in LOCAL_TOOLS if fn.__name__ in allowed_local]
+            toolbox.sources.pop("local", None)
+            toolbox.add_toolset("local", FunctionToolset(selected, id="local"), [fn.__name__ for fn in selected])
         holder: list[Session] = []
         if coordinator:
             toolbox.add_toolset("agents", agents.agent_toolset(self, name), agents.TOOL_NAMES)
+            if "team_lead" not in toolbox.sources:
+                toolbox.add_toolset("team_lead", _teams.team_lead_toolset(self, name), _teams.TEAM_LEAD_TOOL_NAMES)
         if allow_messaging and "messaging" not in toolbox.sources:
             toolbox.add_toolset("messaging", agents.messaging_toolset(self, name), agents.MESSAGING_TOOL_NAMES)
         if allow_subagent and "subagent" not in toolbox.sources:
@@ -212,9 +286,40 @@ class Hub:
             toolbox.add_toolset("meaning", meaning.toolset(), [meaning.TOOL])           # shown to the model once the user has set it up
         if allow_board and "swarm_board" not in toolbox.sources:
             toolbox.add_toolset("swarm_board", swarm_board.board_toolset(self.board, name), swarm_board.BOARD_TOOL_NAMES)
-        if prompt is None and not sandboxed and (role or coordinator):
-            prompt = "\n\n".join(filter(None, [base_prompt(ws.root), role and f"Your role: {role}",
-                                                 coordinator and agents.COORDINATOR_PROMPT]))
+        if not sandboxed and agent_spec is None and "artifacts" not in toolbox.sources:
+            toolbox.add_toolset("artifacts", _artifacts.artifact_toolset(self.artifacts, self, name), _artifacts.ARTIFACT_TOOL_NAMES)
+        if not sandboxed and agent_spec is None and "channels" not in toolbox.sources:
+            toolbox.add_toolset("channels", _channels.channel_toolset(self.channels), _channels.CHANNEL_TOOL_NAMES)
+        if prompt is None and not sandboxed and (role or coordinator or agent_spec is not None):
+            parts = [base_prompt(ws.root)]
+            if agent_spec is not None:
+                if agent_spec.prompt:
+                    parts.append(f"## Agent Profile ({agent_spec.name})\n{agent_spec.prompt.strip()}")
+                if agent_spec.skills:
+                    preloaded = _agents_def.load_preloaded_skills(agent_spec, base_root_path)
+                    if preloaded:
+                        parts.append(preloaded)
+                if agent_spec.memory:
+                    amem = _agents_def.load_agent_memory(agent_spec, base_root_path)
+                    if amem:
+                        parts.append(amem)
+                    mpath = _paths.agent_memory_file(agent_spec.name, agent_spec.memory, base_root_path)
+                    parts.append(f"## Persistent Agent Memory Path\nYour persistent memory file is `{mpath}`.")
+            if role:
+                parts.append(f"Your role: {role}")
+            if coordinator:
+                parts.append(agents.COORDINATOR_PROMPT)
+                parts.append(_teams.TEAM_LEAD_PROMPT)
+            prompt = "\n\n".join(filter(None, parts))
+
+        if agent_spec is not None and agent_spec.model and agent_spec.model.lower() != "inherit" and (model is None or model == ""):
+            if agent_spec.model.lower() == "fast":
+                parent_spec = getattr(self.sessions.get(parent).harness, "model_spec", None) if parent and parent in self.sessions else None
+                model = fast_model_spec(parent_spec) or "super-vl"
+            else:
+                model = agent_spec.model
+        if model is None or model == "":
+            model = "super-vl"
 
         def listener(kind, data):
             if kind in OUTCOMES and holder:
@@ -231,8 +336,19 @@ class Hub:
                     st = f"working: {act}" if act else ("working" if s.busy else "idle")
                     parts.append(f"{s.name} ({st})")
                 lines.append("sibling agents: " + ", ".join(parts))
+            if team_line := self.team.live_summary(name):
+                lines.append(team_line)
             if board_line := self.board.live_summary():
                 lines.append(board_line)
+            if self.cross_session is not None:
+                from swarm.cross_session import discover_local_sessions
+                try:
+                    other_terms = discover_local_sessions(exclude_instance=self.cross_session.instance_id)
+                except Exception:
+                    other_terms = []
+                if other_terms:
+                    summary = ", ".join(f"{p.name} ({Path(p.root).name}, {p.status})" for p in other_terms[:6])
+                    lines.append(f"other local swax sessions (this session is `{self.cross_session.name}`): {summary}")
             if toolbox.mcp.clients:
                 mcps = [f"{c.spec.name} ({c.status}" + (f", {len(c.tool_names)} tools)" if c.connected else ")")
                         for c in toolbox.mcp.clients.values()]
@@ -241,12 +357,20 @@ class Hub:
             if net is not None and net.connected:
                 tags_s = f" · tags: {', '.join(net.tags)}" if net.tags else ""
                 lines.append(f"swax network: online as {net.identity.address} ({net.role}, {net.status}{tags_s})")
+            if self.channels.channels:
+                ch_parts = [f"{c.name} ({c.kind}{', relay' if c.permission_relay else ''})" for c in self.channels.channels.values() if c.running]
+                if ch_parts:
+                    lines.append("active channels (reply via `channel_reply`): " + ", ".join(ch_parts))
             return lines
 
         harness = Harness(model, budget=budget, toolbox=toolbox, workspace=ws, prompt=prompt,
                           listener=listener, sandboxed=sandboxed, include_skills_tool=include_skills_tool,
                           permissions=permissions, guardrails=guardrails,
-                          status_provider=None if sandboxed else status_provider)
+                          status_provider=None if sandboxed else status_provider,
+                          effort_override=agent_spec.effort if agent_spec is not None else "",
+                          omit_memory=bool(agent_spec.omit_memory) if agent_spec is not None and name != "main" else False,
+                          omit_git=bool(agent_spec.omit_git) if agent_spec is not None and name != "main" else False,
+                          max_steps=(agent_spec.max_turns if agent_spec is not None and agent_spec.max_turns and name != "main" else None))
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent
@@ -255,6 +379,7 @@ class Hub:
         session.serving = asyncio.create_task(session.serve(), name=f"serve-{name}")
         self.events.publish(name, "spawned", {"model": harness.model_name, "root": str(ws.root),
                                               "worktree": worktree, "coordinator": coordinator,
+                                              "agent": agent_spec.name if agent_spec is not None else "",
                                               "parent": parent, "sandboxed": sandboxed})
         return session
 
@@ -309,6 +434,8 @@ class Hub:
             used_names.add(cand)
             return cand
 
+        from swarm.context import agents_def as _agents_def
+        from swarm.providers import fast_model_spec
         specs: list[dict[str, Any]] = []
         for idx, item in enumerate(tasks, 1):
             if isinstance(item, str):
@@ -316,13 +443,25 @@ class Hub:
             prompt_text = str(item.get("task") or item.get("prompt") or "").strip()
             if not prompt_text:
                 raise ValueError(f"Worker {idx} has no `task`.")
-            w_name = _pick_name(str(item.get("name", "")), idx)
-            w_wt = bool(item["worktree"]) if "worktree" in item else bool(worktree)
+            w_agent = str(item.get("agent") or "").strip()
+            w_spec = _agents_def.get_agent(w_agent, base_root) if w_agent else None
+            w_name = _pick_name(str(item.get("name", "") or w_agent), idx)
+            w_wt = bool(item["worktree"]) if "worktree" in item else (
+                True if (w_spec is not None and w_spec.isolation == "worktree") else bool(worktree)
+            )
+            w_model = item.get("model")
+            if not w_model and w_spec is not None and w_spec.model and w_spec.model.lower() != "inherit":
+                if w_spec.model.lower() == "fast":
+                    parent_spec = getattr(parent_sess.harness, "model_spec", None) if parent_sess is not None else None
+                    w_model = fast_model_spec(parent_spec) or base_model
+                else:
+                    w_model = w_spec.model
             specs.append({
                 "name": w_name,
                 "task": prompt_text,
                 "role": str(item.get("role") or item.get("task_role") or "").strip(),
-                "model": item.get("model") or base_model,
+                "agent": w_agent,
+                "model": w_model or base_model,
                 "worktree": w_wt,
             })
 
@@ -339,6 +478,7 @@ class Hub:
                     root=base_root,
                     worktree=spec["worktree"],
                     role=spec["role"],
+                    agent=spec["agent"],
                     parent=parent,
                     sandbox=base_sandbox,
                     permissions=base_perms,
@@ -408,14 +548,33 @@ class Hub:
                         pass
 
         results = list(await asyncio.gather(*(_run_one(s) for s in specs)))
+        succeeded = sum(1 for r in results if r["outcome"] == "done")
         self.events.publish(parent, "swarm_done", {
             "count": len(results),
-            "succeeded": sum(1 for r in results if r["outcome"] == "done"),
+            "succeeded": succeeded,
         })
+        if parent_sess is not None and parent_sess.harness.hooks is not None:
+            await parent_sess.harness.hooks.trigger("OnSwarmDone", {
+                "count": len(results),
+                "succeeded": succeeded,
+                "worktree": worktree,
+                "outcomes": [r["outcome"] for r in results],
+            })
         return results
 
     async def close(self, name: str | None = None) -> None:
-        """Close one session, or all of them (and disconnect the Swax Network when closing all)."""
+        """Close one session, or all of them (and disconnect the Swax Network & cross-session bridge when closing all)."""
+        if name is None and self.cross_session is not None:
+            try:
+                await self.cross_session.stop()
+            except Exception:
+                pass
+            self.cross_session = None
+        if name is None:
+            try:
+                await self.channels.close()
+            except Exception:
+                pass
         if name is None and self.network is not None:
             try:
                 await self.network.disconnect()

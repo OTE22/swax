@@ -86,24 +86,11 @@ def restrict_permissions(parent_perms: Any, requested_mode: str) -> Any:
     if parent_perms is None or not requested_mode:
         return parent_perms
     req = requested_mode.strip().lower()
-    parent_mode = getattr(parent_perms, "mode", "default")
-    if _agents_def.PERMISSION_RANK.get(req, 99) >= _agents_def.PERMISSION_RANK.get(parent_mode, 1):
+    rank = _agents_def.PERMISSION_RANK
+    if rank.get(req, 99) > rank.get(getattr(parent_perms, "mode", "default"), 1):
         return parent_perms
-    from swarm.security.permissions import PermissionPolicy
-    clone = PermissionPolicy(
-        mode=req,  # type: ignore[arg-type]
-        session_policy=getattr(parent_perms, "session_policy", "default"),
-        root=None,  # skip re-loading disk config so it cannot override the restricted mode
-        prompter=getattr(parent_perms, "prompter", None),
-        allow_rules=list(getattr(parent_perms, "allow_rules", ())),
-        deny_rules=list(getattr(parent_perms, "deny_rules", ())),
-        ask_rules=list(getattr(parent_perms, "ask_rules", ())),
-        session_allow=list(getattr(parent_perms, "session_allow", ())),
-        session_deny=list(getattr(parent_perms, "session_deny", ())),
-        session_ask=list(getattr(parent_perms, "session_ask", ())),
-    )
-    clone.root = getattr(parent_perms, "root", None)
-    return clone
+    from swarm.security.permissions import NarrowedPolicy
+    return NarrowedPolicy(parent_perms, req)
 
 
 def subagent_prompt(

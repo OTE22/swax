@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
+from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm import paths as _paths
@@ -1216,6 +1217,8 @@ def artifact_toolset(store: ArtifactStore, hub: Hub, author: str = "main") -> Fu
             artifact_id: Optional stable slug (e.g. 'pr-walkthrough') to update in place.
             summary: Short changelog note describing what changed in this version.
         """
+        if not content.strip():
+            raise ModelRetry("The content is empty. Pass the whole document, also when you update an artifact.")
         try:
             record = store.publish(
                 title=title,

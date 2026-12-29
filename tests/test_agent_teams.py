@@ -364,3 +364,47 @@ def test_cli_team_and_delegate_flags():
     args = parse_args(["--team", "core-refactor", "--delegate"])
     assert args.team == "core-refactor"
     assert args.delegate is True
+
+
+def test_delegate_mode_and_the_commands_speak_of_the_same_permissions(tmp_path, monkeypatch, capsys):
+    """`/permissions deny` was shown as saved and did not hold for the lead, and "always allow" of the lead wiped the saved file."""
+    from pydantic_ai.models.test import TestModel
+
+    from swarm.cli import app
+    from swarm.cli.runner import Runner
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    r = Runner(TestModel(), permission_mode="yolo")
+    try:
+        monkeypatch.setattr(app, "runner", r)
+        started = []
+        monkeypatch.setattr(app, "start_task", started.append)
+        lead, team = (lambda tool, **args: r.harness.ce.permissions.evaluate(tool, args, project)[0]), r.hub.team.base_working_permissions
+        app.handle_command("/team create t --delegate")
+        assert lead("write_file", file_path="a.py", content="x") == "deny" and team().mode == "yolo"
+        app.handle_command("/permissions deny web_fetch")
+        app.handle_command("/permissions session always-ask")
+        assert lead("web_fetch", url="https://example.com") == "deny" and r.harness.ce.permissions.session_policy == "always-ask"
+        app.handle_command("/permissions session reset")
+        capsys.readouterr()
+        for line in ("/permissions", "/status", "/plan on", "/plan off", "/plan"):
+            app.handle_command(line)
+            said = " ".join(capsys.readouterr().out.split())
+            assert "the lead only reads" in said, line
+            assert team().mode == "yolo", f"{line} is no order to the teammates"
+        assert app.hud_info()["perm"] == "plan"
+        app.handle_command("/plan a new login")
+        assert len(started) == 1 and team().mode == "yolo"
+
+        r.harness.ce.permissions.add_allow("bash:npm test", persist=True)          # the lead's question, answered with "always"
+        saved = json.loads((project / ".agent" / "permissions.json").read_text(encoding="utf-8"))
+        assert saved == {"mode": "yolo", "allow": ["bash:npm test"], "deny": ["web_fetch"], "ask": []}
+        app.handle_command("/permissions auto-edit")
+        assert team().mode == "auto-edit" and r.harness.ce.permissions.mode == "plan"
+        app.handle_command("/team delegate off")
+        assert r.harness.ce.permissions is r.permissions and lead("write_file", file_path="a.py", content="x") == "allow"
+        assert lead("web_fetch", url="https://example.com") == "deny"
+    finally:
+        r.close() if hasattr(r, "close") else None

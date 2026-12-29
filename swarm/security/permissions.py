@@ -94,6 +94,7 @@ class ToolAssessment:
     note: str = ""
     once: bool = False                  # a yes is for this very call: it can't be given for the whole chat
     step: _computer.Step | None = None
+    no_way_back: str = ""               # asked for with full access too
 
 
 @dataclass
@@ -272,12 +273,15 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         target = str(args.get("to") or args.get("name") or args.get("task_id") or "")
         suggested = tool
 
+    typed = target.partition("<- ")[2] if tool == "bash_input" else target if tool in _SHELLS else ""
+    lost = _commands.loses_history(typed, root) if typed else ""
+
     rule_key = f"{tool}:{target}" if target else tool
     return ToolAssessment(
         tool=tool, category=category, target=target, rule_key=rule_key,
         suggested_rule=suggested, outside_workspace=outside,
-        sensitive_file=sensitive, dangerous_reason=dangerous,
-        redirect_reason=redirect_reason,
+        sensitive_file=sensitive, dangerous_reason=dangerous or lost,
+        redirect_reason=redirect_reason, once=bool(lost), no_way_back=lost,
     )
 
 
@@ -650,6 +654,8 @@ class PermissionPolicy:
             return "ask", a, "session execution policy 'always-ask' requires confirmation"
 
         # 5. YOLO mode: auto-allow everything not explicitly denied or marked always-ask
+        if a.no_way_back:
+            return "ask", a, f"it {a.no_way_back}"
         if self.mode == "yolo":
             return "allow", a, "yolo mode"
 
@@ -818,3 +824,43 @@ class PermissionPolicy:
             "session_ask": list(self.session_ask),
             "config_path": str(self.config_path) if self.config_path else None,
         }
+
+
+class NarrowedPolicy(PermissionPolicy):
+    """The permissions of another agent in a stricter mode: a lead that only coordinates, a helper that only reads.
+
+    The rules are not copied. A rule the user adds, or an "always allow", holds for both at once and is saved with the other's
+    own mode, and when the user makes the other one stricter, this one follows."""
+
+    def __init__(self, base: PermissionPolicy, mode: str):
+        self.__dict__.update(base=base, _mode=mode, _prompter=None)
+
+    @property
+    def mode(self) -> str:                                      # type: ignore[override]
+        return min(self._mode, self.base.mode, key=_MODES_BY_POWER.index)
+
+    @mode.setter
+    def mode(self, mode: str) -> None:
+        self.__dict__["_mode"] = mode
+
+    @property
+    def prompter(self) -> PermissionPrompter | None:            # type: ignore[override]
+        return self._prompter or self.base.prompter
+
+    @prompter.setter
+    def prompter(self, prompter: PermissionPrompter | None) -> None:
+        self.__dict__["_prompter"] = prompter
+
+    def save(self, *, global_scope: bool = False) -> Path | None:
+        return self.base.save(global_scope=global_scope)
+
+
+_MODES_BY_POWER = ("plan", "default", "auto-edit", "yolo")
+
+
+def _of_the_base(name: str) -> property:
+    return property(lambda self: getattr(self.base, name), lambda self, value: setattr(self.base, name, value))
+
+
+for _name in ("session_policy", "root", "allow_rules", "deny_rules", "ask_rules", "session_allow", "session_deny", "session_ask", "_mode_of_file", "_refused"):
+    setattr(NarrowedPolicy, _name, _of_the_base(_name))

@@ -96,7 +96,7 @@ MODES = [
     {"id": "default", "name": "Ask first", "description": "Asks before it edits files or runs commands"},
     {"id": "auto-edit", "name": "Auto-edit", "description": "Edits files by itself, asks before commands"},
     {"id": "plan", "name": "Plan", "description": "Reads and plans only, changes nothing"},
-    {"id": "yolo", "name": "Full access", "description": "Asks nothing, except before it sends, deletes or pays in an app. Use it only in a folder you can afford to lose"},
+    {"id": "yolo", "name": "Full access", "description": "Asks nothing, except before it sends, deletes or pays in an app, or deletes the git history. Use it only in a folder you can afford to lose"},
 ]
 EDIT_TOOLS = ("write_file", "str_replace", "multi_edit", "delete_path")
 SAVE_EVERY = 20                 # seconds: a running turn is saved no more often than this

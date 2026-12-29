@@ -339,7 +339,7 @@ docs/                          getting-started.md (walk-through), commands.md (e
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
   - A server started in a container with `/sandbox net on` can be reached at `127.0.0.1` on the ports its command names, only from this computer.
 - **Permissions (`--permissions` / `/permissions`):**
-  - `default`, `auto-edit`, `plan` (read-only), `yolo` (full access: asks nothing, except your own always-ask rules and, in VS Code, before it sends, deletes or pays in an app).
+  - `default`, `auto-edit`, `plan` (read-only), `yolo` (full access: asks nothing, except your own always-ask rules, before a command deletes the git history (`.git`, or the whole project with it), and, in VS Code, before it sends, deletes or pays in an app).
   - swax asks above the input line: `y` once, `a` until swax closes, `s` always in this project, `n` no. It opens no windows. In a `/chat` with a friend, put a `/` in front.
   - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
 - **6-Layer AI Guardrails (`--guardrails` / `/guardrails`):**

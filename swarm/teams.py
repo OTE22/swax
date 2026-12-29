@@ -252,6 +252,10 @@ class TeamManager:
         self._emit("delegate_mode", {"enabled": self.delegate_mode})
         return self.delegate_mode
 
+    def leads_only(self, name: str) -> bool:
+        """Whether this chat is a lead in Delegate Mode: it reads and coordinates, whatever mode is chosen."""
+        return self.active and self.delegate_mode and name == self.lead
+
     def base_working_permissions(self) -> Any:
         """Permissions teammates inherit (always the lead's full working policy, even when lead is in Delegate Mode)."""
         if self._lead_base_perms is not None:

@@ -252,3 +252,63 @@ def test_worktree_ordinary_redirection_is_not_falsely_flagged_as_protected(tmp_p
     p.set_session_policy("approved")
     assert p.evaluate("bash", {"command": "echo ok > out.txt"}, wt)[0] == "allow"
     assert p.evaluate("bash", {"command": "echo x > .agent/hooks.json"}, wt)[0] == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf .git", "rm -rf ./.git/", 'rm -r -f ".git"', "cd app && rm -rf .git", "sudo rm -rf .git", "rm -rf node_modules .git dist", "rm -rf .git/objects", "rm .git/HEAD", "rm -rf .*",
+    "rm -rf sub/.git", "rmdir /s /q .git", "cmd /c rd /s /q .git", 'cmd /c "rd /s /q .git"', "Remove-Item -Recurse -Force .git", "Remove-Item .\\.git -Recurse -Force", "Remove-Item * -Recurse -Force", "rm -rf .GIT",
+    "find . -name .git -exec rm -rf {} +", "find . -name .git -type d | xargs rm -rf", "find . -mindepth 1 -delete", "python -c \"import shutil; shutil.rmtree('.git')\"", "node -e \"fs.rmSync('.git',{recursive:true})\"",
+    'bash -c "rm -rf .git"', "rm -rf .", "rm -rf ../shop", "rm -rf {root}", "echo start\nrm -rf .git",
+])
+def test_deleting_the_history_of_the_project_is_asked_for_also_with_full_access(tmp_path, command):
+    """It can't be brought back. In a test with full access `rm -rf .git` ran without a word, with strict guardrails too."""
+    root = tmp_path / "shop"
+    (root / ".git").mkdir(parents=True)
+    command = command.replace("{root}", root.as_posix())
+    for tool, arg in (("bash", "command"), ("powershell", "script"), ("bash_background", "command")):
+        verdict, a, why = PermissionPolicy(mode="yolo", root=root).evaluate(tool, {arg: command}, root)
+        assert verdict == "ask" and a.once and "history" in why, (tool, why)
+        assert PermissionPolicy(mode="default", root=root).evaluate(tool, {arg: command}, root)[0] == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "rm -rf node_modules dist", "rm -rf .github", "rm .gitignore", "git rm old.py", "rm .git/index.lock", "rm -f .git/refs/heads/main.lock", "ls -la .git", "cat .git/HEAD", "rm -rf *", "rm -rf ./*",
+    "rm -rf /tmp/clone/.git", "rm -rf ../other", "git commit -m 'remove .git handling'", "find . -name '*.pyc' -delete", "find . -name __pycache__ | xargs rm -rf", "git status && rm -rf build",
+    "Remove-Item build -Recurse -Force", "Remove-Item *.log -Force", "grep -rn .git docs", "rm -rf .venv .pytest_cache", "git clean -fd", "cp -r .git ../backup",
+])
+def test_full_access_asks_nothing_else(tmp_path, command):
+    root = tmp_path / "shop"
+    (root / ".git").mkdir(parents=True)
+    assert PermissionPolicy(mode="yolo", root=root).evaluate("bash", {"command": command}, root)[0] == "allow"
+
+
+def test_a_yes_to_losing_the_history_is_for_that_one_time(tmp_path):
+    import asyncio
+
+    from swarm.security.permissions import PermissionDecision
+    asked = []
+
+    class User:
+        async def ask_permission(self, req):
+            asked.append(req.reason)
+            return PermissionDecision(action="allow_always")
+    p = PermissionPolicy(mode="yolo", root=tmp_path)
+    p.prompter = User()
+    for _ in range(2):
+        assert asyncio.run(p.authorize("bash", {"command": "rm -rf .git"}, tmp_path))[0]
+    assert len(asked) == 2 and not p.allow_rules and not p.session_allow
+    p.prompter = None
+    assert not asyncio.run(p.authorize("bash", {"command": "rm -rf .git"}, tmp_path))[0]         # nobody there to ask: it does not happen
+
+
+def test_a_folder_without_a_history_can_not_lose_one(tmp_path):
+    root = tmp_path / "shop"
+    (root / "app").mkdir(parents=True)
+
+    def asks(command, where=root):
+        return PermissionPolicy(mode="yolo", root=where).evaluate("bash", {"command": command}, where)[0] == "ask"
+    whole = ("rm -rf /", "rm -rf ../shop", f"rm -rf {root.as_posix()}", "Remove-Item * -Recurse -Force", "find . -delete")
+    assert not any(asks(c) for c in whole)
+    (root / ".git").mkdir()
+    assert all(asks(c) for c in whole)
+    assert asks("rm -rf ..", root / "app") and not asks("rm -rf ../app", root / "app")       # swax was started in a folder of the repository

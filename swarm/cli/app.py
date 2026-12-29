@@ -2928,6 +2928,14 @@ def cmd_resume(arg):
         ui.show_todos(runner.harness.ce.todos.to_dicts())
 
 
+DELEGATING = "Delegate Mode is on: the lead only reads and coordinates. `/team delegate off` ends that."
+
+
+def _delegating() -> bool:
+    team = getattr(runner.hub, "team", None)
+    return team is not None and team.leads_only(runner.name)
+
+
 def cmd_permissions(arg):
     from swarm.security.permissions import rule_gap, rule_problem
 
@@ -2935,12 +2943,16 @@ def cmd_permissions(arg):
     pm = runner.permissions
     if not words:
         ui.show_permissions(pm.describe())
+        if _delegating():
+            ui.info(f"{DELEGATING} The mode above is that of its teammates; the rules hold for all.")
         return
     sub = words[0].lower()
     rest = " ".join(words[1:]).strip()
     if sub in ("default", "auto-edit", "plan", "yolo"):
         pm.set_mode(sub)
-        ui.ok(f"Permission mode set to {sub}.")
+        ui.ok(f"Permission mode set to {sub}{' for the teammates' if _delegating() else ''}.")
+        if _delegating():
+            ui.info(DELEGATING)
         if sub == "yolo" and hasattr(runner, "full_access"):
             runner.full_access()
         return
@@ -3479,13 +3491,16 @@ def cmd_plan(arg):
     goal = arg.strip()
     pm = runner.permissions
     before = getattr(runner, "mode_before_plan", "default")
+    if _delegating() and goal.lower() in ("", "on", "off"):         # the mode is the one of the teammates now
+        ui.info(DELEGATING)
+        return
     if goal.lower() in ("on", "off"):                     # the word is not a goal
         if (goal.lower() == "on") == (pm.mode == "plan"):
             ui.ok("Plan Mode is on already." if pm.mode == "plan" else f"Plan Mode is off already (permissions: `{pm.mode}`).")
             return
         goal = ""
     if goal:
-        if pm.mode != "plan":
+        if pm.mode != "plan" and not _delegating():
             runner.mode_before_plan = pm.mode
             pm.set_mode("plan")
         ui.ok("Plan Mode ON (read-only) — designing plan without modifying files.")
@@ -3564,7 +3579,7 @@ def cmd_status(_):
     tbl.add_row("Session ID", runner.session_id or "(unsaved until first turn)")
     tbl.add_row("Workspace / Git", f"{ws_root}  ·  branch={branch if rc == 0 else 'n/a'}")
     tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={runner.sandbox.network}")
-    tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode} · guardrails={runner.guardrails.profile}")
+    tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode}{' (teammates; the lead only reads)' if _delegating() else ''} · guardrails={runner.guardrails.profile}")
     tbl.add_row("Swarm / MCP / Net", f"helpers={helpers} · mcp={len(mcp_rows)} · swax-net={net_s}")
     tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · {c['spend']} (saved ${c['cache_saved_usd']:.4f})")
     ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
@@ -3929,7 +3944,7 @@ def hud_info():
         "net_addr": node.identity.address if (node is not None and node.connected) else None,
         "net_status": node.status if (node is not None and node.connected) else "",
         "sandbox": runner.sandbox.active_backend,
-        "perm": runner.permissions.mode,
+        "perm": "plan" if _delegating() else runner.permissions.mode,
         "unread": sum(runner.chat.unread.values()),
         "chat": runner.chat.name,
     }

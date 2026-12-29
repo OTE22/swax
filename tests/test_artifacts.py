@@ -385,3 +385,17 @@ def test_cli_updates_an_artifact_in_place(tmp_path, isolated_swax_home, monkeypa
     assert "Usage: /artifact update" in said[-1][1]
     cli_app.cmd_artifact("update release-notes missing.md")
     assert "missing.md" in said[-1][1] and len(store.list_all()) == 1
+
+
+def test_an_empty_artifact_is_not_published(tmp_path):
+    from types import SimpleNamespace
+
+    from pydantic_ai.exceptions import ModelRetry
+
+    from swarm import artifacts
+    store = artifacts.ArtifactStore(tmp_path)
+    tool = artifacts.artifact_toolset(store, hub=SimpleNamespace(), author="main").tools["publish_artifact"].function
+    for nothing in ("", "  \n"):
+        with pytest.raises(ModelRetry, match="empty"):
+            asyncio.run(tool("Report", nothing))
+    assert not store.list_all()

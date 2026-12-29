@@ -6,6 +6,7 @@ told for sure, it counts as another command, and the user is asked.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -320,6 +321,54 @@ def destroys(command: str) -> str:
                 return "throw away changes that are not committed"
             if does == "stash" and any(w in ("drop", "clear") for w in rest) or does == "branch" and "-D" in words:
                 return "throw away work kept in git"
+    return ""
+
+
+_HISTORY = re.compile(r"(?i)(?:^|/)\.git(?:/|$)")
+_HISTORY_IN_CODE = re.compile(r"(?i)[\"'/\\]\.git(?![\w.-])")
+_RUNS_ANOTHER = {"cmd", "powershell", "pwsh", "bash", "sh", "xargs", "find"}
+_ONLY_SOME = ("-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex")
+
+
+def loses_history(command: str, root: Path) -> str:
+    """Whether it deletes a .git, or a folder with the .git of the project in it: what nobody can bring back. "" if not."""
+    why = "deletes the git history (.git): all commits and branches that are nowhere else"
+    script = next(pattern for label, pattern in _WHOLE if label == "delete files from a script")
+    if script.search(command) and _HISTORY_IN_CODE.search(command):
+        return why
+    top = os.path.normcase(os.path.abspath(root))
+    kept = next((d for d in (Path(top), *Path(top).parents) if (d / ".git").exists()), None)      # the folder with the history, if there is one
+    kept = os.path.normcase(kept) if kept else ""
+
+    def is_history(word: str, forced: bool) -> bool:
+        name = clean_name(word).replace("\\", "/")
+        if not name or name.startswith("-") or _THROWAWAY.search(name) and not os.path.isabs(name) or name.startswith("/tmp/") or name.endswith(".lock"):
+            return False
+        last = name.rstrip("/").rsplit("/", 1)[-1]
+        if _HISTORY.search(name) or last.startswith(".") and re.search(r"[*?\[]", last) and fnmatch(".git", last):
+            return True
+        if not kept:
+            return False
+        if forced and name in ("*", "./*"):
+            return kept == top
+        at = os.path.normcase(os.path.abspath(os.path.join(root, os.path.expanduser(name))))
+        return kept == at or kept.startswith(at.rstrip("\\/") + os.sep)
+
+    found = [w for w in re.split(r"[\s|]+", command) if _HISTORY.search(clean_name(w).replace("\\", "/"))] if "xargs" in command else []
+    for p in everything(command):
+        words = p.split()
+        names = [w.strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") for w in words]
+        if not names:
+            continue
+        low = [w.lower() for w in words]
+        if names[0] == "find" and "-delete" in low and not any(w in _ONLY_SOME for w in low) and is_history(words[1], False):
+            return why
+        at = 0 if names[0] in _DELETE else next((n for n, w in enumerate(names) if w in _DELETE), -1) if names[0] in _RUNS_ANOTHER else -1
+        if at < 0:
+            continue
+        forced = any(re.fullmatch(r"-fo(?:rce)?", w) for w in low)
+        if any(is_history(w, forced) for w in words[at + 1:]) or names[0] == "xargs" and found or names[0] == "find" and any(_HISTORY.search(clean_name(w)) for w in words):
+            return why
     return ""
 
 

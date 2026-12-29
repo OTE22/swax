@@ -545,3 +545,19 @@ def test_a_subagent_asked_for_as_a_skill_is_named_as_what_it_is(tmp_path, monkey
     assert 'task(agent="bug-reader"' in read("bug-reader") and "search_skills" not in read("bug-reader")
     assert "Unknown skill" in read("nothing-like-it") and "task(" not in read("nothing-like-it")
     assert "task(" not in read("bug-reader", include_todos=False)        # a helper has no helpers
+
+
+def test_a_helpers_stricter_mode_shares_the_rules_and_never_gets_wider(tmp_path):
+    user = PermissionPolicy(mode="yolo", root=tmp_path)
+    helper = restrict_permissions(user, "auto-edit")
+    user.add_deny("bash:git push*")
+    assert helper.evaluate("bash", {"command": "git push origin"}, tmp_path)[0] == "deny"
+    user.set_mode("default")
+    assert helper.mode == "default" and not helper.full_access            # the user became careful: the helper too
+    user.set_mode("yolo")
+    assert helper.mode == "auto-edit"
+    asked = object()
+    helper.prompter = asked
+    assert user.prompter is None and helper.prompter is asked
+    helper.add_allow("bash:npm test", persist=True)
+    assert json.loads((tmp_path / ".agent" / "permissions.json").read_text(encoding="utf-8"))["mode"] == "yolo"

@@ -71,7 +71,8 @@ from swarm.context.proof import Proof
 from swarm.context.review import Review
 from swarm.context.todos import Todo, TodoList
 from swarm.security.permissions import WRITE_TOOLS
-from swarm.tools import computer as _computer
+from swarm.tools import browser, computer as _computer
+from swarm.tools.web_tools import REFUSED_START
 from swarm.tools.ask import FAILED, TOO_MANY, TOOL as ASK_USER, Circles
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
@@ -664,6 +665,7 @@ class ContextEngineering(AbstractCapability[Any]):
     _planned: bool = False                                         # Plan Mode was on earlier in this chat
     _hook_context: list[str] = field(default_factory=list)         # additionalContext injected by lifecycle hooks
     circles: Circles | None = None            # only where a person can be asked
+    search_elsewhere: _computer.Elsewhere | None = None     # asks the user to let a refused search go on in their browser
     edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
@@ -711,7 +713,7 @@ class ContextEngineering(AbstractCapability[Any]):
             return "\n\n".join(filter(None, [
                 self.base_prompt.strip(),
                 mem_block,
-                "Available skills:\n" + skills.skills_prompt() if self.include_skills_tool else "",
+                "Available skills:\n" + skills.skills_prompt(self.budget) if self.include_skills_tool else "",
             ]))
         agents_block, _ = _agents_def.catalog_prompt(root)
         return "\n\n".join(filter(None, [
@@ -738,7 +740,7 @@ class ContextEngineering(AbstractCapability[Any]):
             "- If the user sends a `/steer` message mid-turn, previously queued tools are skipped — follow the new direction immediately and adjust your todos.\n"
             "- Before using any skill, call `read_skill` with its exact name and follow its instructions. If none of the project skills listed below fits, call `search_skills` with keywords first.",
             scratch.prompt_text(),
-            "Available skills:\n" + skills.skills_prompt(),
+            "Available skills:\n" + skills.skills_prompt(self.budget),
             agents_block,
         ]))
 
@@ -853,6 +855,7 @@ class ContextEngineering(AbstractCapability[Any]):
             for i in done:
                 self.inbox.wrapped.pop(i, None)
         for _, (kind, text) in items:
+            self._user_spoke()
             self._emit("delivered", {"kind": kind, "text": text})
 
     async def before_model_request(self, ctx: RunContext[Any], request_context):
@@ -899,6 +902,9 @@ class ContextEngineering(AbstractCapability[Any]):
                         hooks=ce.hooks,
                     )
                 except KeyError:
+                    from swarm.context import agents_def as _agents_def
+                    if ce.include_todos and name in _agents_def.discover_agents():
+                        return f'Error: {name} is not a skill but a subagent. Give it its job with task(agent="{name}", description=...).'
                     return f"Error: Unknown skill: {name}. Find one with search_skills."
                 except OSError as exc:
                     return f"Error: {exc}"
@@ -938,6 +944,8 @@ class ContextEngineering(AbstractCapability[Any]):
         elif name != "write_todos":
             self._explore_streak = 0
         self.track_files(name, args, result)
+        if name == ASK_USER:
+            self._user_spoke()
         text = result if isinstance(result, str) else _as_text(result)
         self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text, "id": call_id})   # the screen gets it all
         content, info = scratch.offload(
@@ -1171,7 +1179,14 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.edits is not None and (known := self.edits.hold(call.tool_name, args)):
             self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
             return known
+        if call.tool_name in ("open_page", "http_request") and (
+                why := await asyncio.to_thread(browser.no_use, str(args.get("url") or ""), call.tool_name)):       # before the user is asked about it
+            self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+            return f"Error: {why}"
         reason = ""
+        if self.permissions is not None and (no := await asyncio.to_thread(self.permissions.said_no, call.tool_name, args, workspace.current().root)):
+            self._emit("perm_denied", {"tool": call.tool_name, "target": "", "reason": no, **who})
+            return f"[Permission denied: {no}]"
         if self.permissions is not None:
             allowed, reason, assessment = await self.permissions.authorize(
                 call.tool_name, args, workspace.current().root, call_id=call.tool_call_id or "", hooks=self.hooks)
@@ -1238,9 +1253,13 @@ class ContextEngineering(AbstractCapability[Any]):
         if call.tool_name not in ("bash", "powershell", "run_tests"):
             around = await asyncio.to_thread(self.freshness.folders, args) if call.tool_name in WRITE_TOOLS else []
             try:
-                return await run_tool(args)
+                result = await run_tool(args)
             finally:
                 self.freshness.note_folders(around)
+            if call.tool_name == "web_search" and self.search_elsewhere is not None and str(result).startswith(REFUSED_START):
+                said = await self.search_elsewhere(str(args.get("query") or ""), ctx.run_id, call.tool_call_id or "")
+                return said if said.startswith(_computer.ELSEWHERE) else f"{result} {said}".rstrip()
+            return result
         before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
         try:
             return await run_tool(args)
@@ -1250,10 +1269,15 @@ class ContextEngineering(AbstractCapability[Any]):
             for path in command_paths(cmd_text):
                 self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
 
+    def _user_spoke(self) -> None:
+        if self.permissions is not None:
+            self.permissions.forget_refusals()
+
     def begin_turn(self) -> None:
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
         self._instructions = None
         self._cut = (0, 0)
+        self._user_spoke()
         self._hook_context.clear()
         self.proof.new_turn()
         self.review.new_turn()
@@ -1363,6 +1387,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 item = self.inbox.queued.pop(event.enqueue_id, None)
                 self.inbox.wrapped.pop(event.enqueue_id, None)
             if item:
+                self._user_spoke()
                 self._emit("delivered", {"kind": item[0], "text": item[1]})
 
     def listens_to(self, event) -> bool:

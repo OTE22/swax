@@ -61,6 +61,8 @@ def _stamp(path: Path) -> tuple:
     for p in (path, Path(f"{path}-wal")):
         try:
             out += [p.stat().st_mtime_ns, p.stat().st_size]
+            with p.open("rb") as f:             # two changes within a few milliseconds leave the same time: SQLite counts them in the file
+                out.append(f.read(28)[24:])
         except OSError:
             out += [0, 0]
     return tuple(out)

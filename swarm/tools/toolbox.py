@@ -322,7 +322,7 @@ def open_page(url: str, steps: Annotated[list[str] | None, BeforeValidator(_as_l
 
     Use it to try what you built, before you say it works. It returns what the page shows, errors in the page, requests that failed,
     what each click changed and sent, and clicks that did nothing (a dead button). The steps of one call follow each other in the same page, so a login stays;
-    the next call begins again without it. A line with ⚠ or FAILED is a finding about the app: look for its cause in the code.
+    the next call begins again without it. It is not for the internet (web_search, web_fetch) and not a way into the user's own browser. A line with ⚠ or FAILED is a finding about the app: look for its cause in the code.
 
     Args:
         url: http://127.0.0.1:PORT/... of the running app (start it with bash_background first), or an .html file of the project.

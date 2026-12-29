@@ -112,11 +112,18 @@ def test_when_the_last_free_model_is_gone_the_overloaded_ones_are_waited_for(lab
     """Seen with a helper: two models were overloaded for a minute, the third did not exist any more, and it gave up."""
     gone, busy = Flaky("gone:free", [ModelHTTPError(404, "gone:free")] * 9), Flaky("busy:free")
     monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [gone, busy])
-    lab.resilience._down_until["busy:free"] = time.time() + 0.4
+    lab.resilience._down_until["busy:free"] = time.time() + 5_000
+    ask = gone.request_stream
+
+    def when_asked(*args, **kwargs):            # however long this computer took to get here
+        lab.resilience._down_until["busy:free"] = time.time() + 0.4
+        return ask(*args, **kwargs)
+    gone.request_stream = when_asked
     h, events = lab.make(busy)
     assert asyncio.run(h.turn("hi")) == "hello"
     assert kinds(events) == ["model_switched", "model_wait", "model_switched", "done"] and gone.requests == 1
 
+    gone.request_stream = ask
     lab.resilience._down_until["busy:free"] = time.time() + 5_000      # hours are not waited for
     lab.resilience._down_until.pop("gone:free")
     h, events = lab.make(busy)

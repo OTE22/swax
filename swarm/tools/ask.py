@@ -41,6 +41,7 @@ class Question:
     text: str
     options: tuple[str, ...] = ()
     call_id: str = ""
+    note: str = ""              # what the user should know before they answer
 
 
 Ask = Callable[[Question], Awaitable[str | None]]       # the answer; None when the user skipped it

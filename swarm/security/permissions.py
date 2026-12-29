@@ -168,7 +168,7 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     """Classify a tool call's risk category, target, workspace boundary, and suggested allow-rule."""
     if tool in _computer.TOOLS:
         return _assess_computer(tool, args)
-    if tool in READ_TOOLS or tool == ASK_USER:
+    if tool in READ_TOOLS or tool in (ASK_USER, _computer.TURN_ON):         # these two are questions to the user themselves
         category: Literal["read", "write", "exec", "swarm", "mcp"] = "read"
     elif tool in WRITE_TOOLS:
         category = "write"
@@ -434,6 +434,7 @@ class PermissionPolicy:
 
     def __post_init__(self) -> None:
         self._mode_of_file = False
+        self._refused: set[tuple[str, str]] = set()  # the steps the user has said no to since they last wrote something
         if self.root is not None:
             self.load()
 
@@ -684,6 +685,22 @@ class PermissionPolicy:
 
         return "ask", a, f"{a.category} tool requires approval in '{self.mode}' mode"
 
+    @staticmethod
+    def _step(tool: str, args: dict[str, Any]) -> tuple[str, str]:
+        return tool, json.dumps(args, sort_keys=True, default=str)
+
+    def said_no(self, tool: str, args: dict[str, Any], root: Path) -> str:
+        """For a model that repeats a step: what it is told instead of a second question about the same thing. "" for a new step,
+        and for one that needs no question any more, for example because the user has chosen full access since."""
+        if self._step(tool, args) not in self._refused or self.evaluate(tool, args, root)[0] != "ask":
+            return ""
+        return ("the user has already said no to this in this turn, so they were not asked again. "
+                "Don't repeat it: do something else, or say what you can't do without it")
+
+    def forget_refusals(self) -> None:
+        """The user has said something new: what they refused before may be asked again."""
+        self._refused.clear()
+
     def may_use(self, app: str) -> bool:
         """Whether the user has allowed this program in this chat. A rule in a file never does: the project may have brought it."""
         if self.full_access:
@@ -786,6 +803,7 @@ class PermissionPolicy:
         if decision.action == "deny_session":
             self.add_deny(rule, persist=False)
             return False, f"denied for session ({rule})", assessment
+        self._refused.add(self._step(tool, args))
         return False, decision.reason or "denied by user", assessment
 
     def describe(self) -> dict[str, Any]:

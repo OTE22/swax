@@ -76,3 +76,22 @@ test('the Computer button explains itself in the chat, once', async () => {
   await h.toggleComputer(false); await h.toggleComputer(true);
   assert.equal(h.computing, true); assert.equal(s.questions.size, 0); assert.deepEqual(windows, []);
 });
+
+test('Computer that is turned on in a card of the chat shows on the button, and in that chat', () => {
+  const { h, s } = make(), other = chat('s2'); let drawn = 0;
+  h.sessions.set('s2', other); h.refresh = () => { drawn++; };
+  for (const x of [s, other]) x.log.push({ k: 'user' });
+  h.heard('_swax/computer', { on: true, sessionId: 's2' });
+  assert.equal(h.computing, true); assert.equal(drawn, 1);
+  assert.match(other.log.at(-1).text, /^Computer is on/); assert.equal(s.log.length, 1);
+});
+
+test('what swax wants Computer for is on the card, and turning it off says that swax will ask', async () => {
+  const { h, s } = make(); s.log.push({ k: 'user' });
+  h.visible = () => true;
+  let said; h.asked('_swax/ask', { sessionId: 's1', toolCallId: 'c', question: 'Turn Computer on?', options: ['Turn it on', 'Not now'], note: 'What for: your mail' }, (r) => { said = r; });
+  assert.equal(card(s).note, 'What for: your mail');
+  await press(s, 'Turn it on'); assert.deepEqual(said, { answer: 'Turn it on' });
+  h.computing = true; await h.toggleComputer(false);
+  assert.match(s.log.at(-1).text, /off.*it asks you/);
+});

@@ -531,3 +531,17 @@ def test_cli_parse_args_agent_and_agents_flags(tmp_path):
     loaded = agents_def.set_cli_agents(args.agents)
     assert "tester" in loaded
     assert set(loaded["tester"].tools) == {"read_file", "bash", "powershell"}
+
+
+def test_a_subagent_asked_for_as_a_skill_is_named_as_what_it_is(tmp_path, monkeypatch):
+    """Seen with a real model: "use the bug-reader helper" -> read_skill("bug-reader") -> "unknown skill, search again" -> another helper."""
+    from swarm.context.engineering import ContextEngineering
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / ".swax"))
+    agents_def.create_agent_file("bug-reader", "Lists real bugs")
+
+    def read(name, **who):
+        tool = ContextEngineering(base_prompt="x", **who).get_toolset().tools["read_skill"]
+        return asyncio.run(tool.function(name))
+    assert 'task(agent="bug-reader"' in read("bug-reader") and "search_skills" not in read("bug-reader")
+    assert "Unknown skill" in read("nothing-like-it") and "task(" not in read("nothing-like-it")
+    assert "task(" not in read("bug-reader", include_todos=False)        # a helper has no helpers

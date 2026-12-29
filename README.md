@@ -96,14 +96,15 @@ You can also use environment variables or `.env` files. Real environment variabl
 - `SWAX_SUBAGENT_MODEL=<spec>`: override model specifically for ephemeral subagents.
 - `SWAX_PROMPT_CACHE=5m` or `1h`: asks the provider to keep the prompt that long, where it offers a choice (Claude, some OpenAI and OpenRouter models). Unset, swax asks for nothing. Costs count the higher price of writing to a cache.
 - `INCLUDE_HOME_SKILLS=0`: leave out the skills of Claude Code, Codex and others on this computer; yours, the project's and those of swax stay.
-- **Skills work as in Claude Code.** 81 come with swax (Python, FastAPI, Django, React, Vue, Go, Rust, Java, databases, Docker, Kubernetes, tests, CI, designing web apps, web performance, API security, pen tests of your own app, PDF and more), in the terminal and in VS Code. When one fits your task, swax tells the model its name; the text is only loaded when it is used. Or start one yourself: `/docker-patterns write a compose file`.
+- **Skills work as in Claude Code.** 82 come with swax (Python, FastAPI, Django, React, Vue, Go, Rust, Java, databases, Docker, Kubernetes, tests, CI, research on the web, designing web apps, web performance, API security, pen tests of your own app, PDF and more), in the terminal and in VS Code. When one fits your task, swax tells the model its name; the text is only loaded when it is used. Or start one yourself: `/docker-patterns write a compose file`.
   - Yours, for all projects: `~/.swax/skills/<name>/SKILL.md`. A project's: `.agent/skills/<name>/SKILL.md`, and `.claude/skills` too. With the same name yours wins, then the project's, then the one of swax.
+  - The model decides which one it needs: it always sees the names of yours and the project's with a short description, and loads the text of one when it wants it. That list gets 1% of the model's window, at most about 2,000 tokens; with many skills the descriptions are cut. The others it finds by searching.
   - `/skills` shows them, `/skills <words>` searches, `/skills add <name> [--project]` copies one so that you can change it, `/skills off <name>` (or `off shipped`) turns it off.
-  - All but one were written by others under MIT and Apache-2.0: see [swarm/bundled_skills/THIRD_PARTY.md](swarm/bundled_skills/THIRD_PARTY.md).
+  - All but two were written by others under MIT and Apache-2.0: see [swarm/bundled_skills/THIRD_PARTY.md](swarm/bundled_skills/THIRD_PARTY.md).
 - **Every file swax writes is laid out and checked before anything is run**, with language servers (LSP) for about 30 languages. In VS Code the editor's own servers and formatters do it; in the terminal those that are on this computer, or the language's own formatter and syntax check. `/lsp` shows them, `/lsp install typescript` gets one into `~/.swax/servers`.
   - The style is the project's: its `.editorconfig`, its formatter settings, its other files. Of a file that was there only the changed lines are touched.
   - A run that can only fail, because a changed file still has a syntax error or does not compile, is held back once, with the errors. `SWAX_LSP=off` turns all of it off. swax never starts a server that lies in the project.
-- `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`: auto-upgrades `web_search` from the built-in zero-key DuckDuckGo backend.
+- `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`: makes `web_search` reliable. Without a key it uses DuckDuckGo, which often refuses programs; swax then says so, and in VS Code it asks "Search in your browser instead?". All three have free plans; put the key in `~/.swax/.env`.
 
 ---
 

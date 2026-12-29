@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,54 @@ def address(url: str) -> str:
     if not path.is_file():
         raise ValueError(f"there is no file {url}")
     return path.as_uri()
+
+
+STARTING = 2.5                  # seconds that a server which has just been started gets to answer
+
+
+def _answers(host: str, port: int, seconds: float) -> bool:
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            socket.create_connection((host, port), timeout=0.5).close()
+            return True
+        except (OSError, ValueError):
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.1)
+
+
+def _controls_a_browser(host: str, port: int) -> bool:
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://{'[::1]' if host == '::1' else host}:{port}/json/version", timeout=1.5) as r:
+            return b"webSocketDebuggerUrl" in r.read(20_000)
+    except Exception:                                       # not HTTP, or no such page: an ordinary program
+        return False
+
+
+def no_use(url: str, tool: str = "open_page") -> str:
+    """Why this address can't be opened, "" when it can. Asked before the user is: a question about an address where nothing
+    answers helps nobody. And never the remote control of a browser: it shows all tabs, also those where the user is signed in,
+    and is a way around the Computer button and its questions."""
+    url = (url or "").strip()
+    if tool == "open_page":
+        try:
+            url = address(url)
+        except ValueError as exc:
+            return str(exc)
+    try:
+        at = urlparse(url if "://" in url else f"http://{url}")
+        host, port = (at.hostname or "").lower(), at.port or (443 if at.scheme == "https" else 80)
+    except ValueError:
+        return ""                                           # the tool itself says what is wrong with it
+    if at.scheme not in ("http", "https") or host not in LOCAL:
+        return ""
+    if tool == "open_page" and not _answers(host, port, STARTING):
+        return (f"nothing answers at {host}:{port}, so it does not open and the user was not asked. Is the server running? open_page is for an app that you have started yourself: "
+                "start it with bash_background and wait until it answers. For the internet use web_search or web_fetch. The user's own browser can be used only with the Computer button.")
+    if (re.match(r"/(?:json|devtools)(?:/|$)", at.path) or 9222 <= port <= 9229) and _controls_a_browser(host, port):
+        return "this is the remote control of a browser. swax never uses it: the user's own browser can be used only with the Computer button."
+    return ""
 
 
 _QUOTED = re.compile(r"""(?<!\w)(["'])(.+?)\1(?!\w)""", re.S)

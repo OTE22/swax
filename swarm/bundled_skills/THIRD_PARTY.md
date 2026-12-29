@@ -11,7 +11,7 @@ swax reads one only when a task needs it. Your own skill with the same name is u
 | [cybersecurity-skills](https://github.com/briiirussell/cybersecurity-skills) at `b198754`, (c) 2026 Bri Russell | MIT, `LICENSES/cybersecurity-skills-MIT.txt` | api-audit, business-logic-testing, dependency-audit, owasp-audit, web-pentest |
 | [web-quality-skills](https://github.com/addyosmani/web-quality-skills) at `afa8da9`, Addy Osmani | MIT, `LICENSES/web-quality-skills-MIT.txt` | core-web-vitals, web-best-practices, web-performance, web-quality-audit |
 | [garden-skills](https://github.com/ConardLi/garden-skills) at `bd5d426`, ConardLi | MIT, `LICENSES/garden-skills-MIT.txt` | web-design-engineer |
-| swax itself | as swax | web-app-design |
+| swax itself | as swax | web-app-design, web-research |
 
 Changed for swax: paths of Codex became "the folder of this skill" (jupyter-notebook, playwright); the part about
 ECC's own installer is left out (docker-patterns); mentions of other ECC files are left out (coding-standards,

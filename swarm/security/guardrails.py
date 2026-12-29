@@ -146,7 +146,7 @@ PROJECT_OUTPUT_TOOLS = {"read_file", "grep", "git_diff", "git_log", "bash", "pow
 def _from_strangers(tool: str) -> bool:
     """Whether a stranger may have written what this tool returns: the web, MCP servers, the user's apps (a page, a mail)."""
     from swarm.context.engineering import LOCAL_TOOLS
-    return tool in UNTRUSTED_OUTPUT_TOOLS or "_" in tool and tool not in LOCAL_TOOLS and tool != "ask_user"
+    return tool in UNTRUSTED_OUTPUT_TOOLS or "_" in tool and tool not in LOCAL_TOOLS and tool not in ("ask_user", "computer_turn_on")
 
 
 class InjectionScanner:

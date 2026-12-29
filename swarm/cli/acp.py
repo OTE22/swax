@@ -161,6 +161,7 @@ TOOL_KINDS: dict[str, str] = {
     "list_peers": "read",
     **dict.fromkeys(_computer.TOOLS, "other"),
     _ask.TOOL: "other",
+    _computer.TURN_ON: "other",
 }
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_write_tokens", "cache_write_1h_tokens", "llm_calls")
@@ -206,6 +207,8 @@ def replayed_diffs(cwd: Path, name: str, args: dict[str, Any]) -> list[dict[str,
 def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
     if name == _ask.TOOL:
         return str(args.get("question") or "A question")[:160]
+    if name == _computer.TURN_ON:
+        return "Ask to turn Computer on"
     if name in _computer.TOOLS:                 # a ref such as e12 says nothing to a person
         verb = {"look": "Look at", "type": "Type into", "wait": "Wait for"}.get(name[9:], name[9:].capitalize())
         return _computer.shown(call_id) or f"{verb} {args.get('window') or args.get('target') or args.get('name') or 'the open windows'}"
@@ -237,7 +240,7 @@ def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
     if name == "glob":
         return f"glob {args.get('pattern', '')}"
     if name == "task":
-        return f"subagent [{args.get('mode', 'explore')}]: {str(args.get('description', ''))[:80]}"
+        return f"subagent [{args.get('agent') or args.get('mode', 'explore')}]: {str(args.get('description', ''))[:80]}"
     if name == "swarm_run":
         return f"swarm_run ({len(args.get('tasks') or [])} workers)"
     return name
@@ -447,7 +450,7 @@ class ACPQuestions:
         server, chat = self.server, self.server.chats.get(self.chat_id)
         if chat is None or chat.cancelled:
             return None
-        call = {"sessionId": self.chat_id, "toolCallId": q.call_id, "question": q.text, "options": list(q.options)}
+        call = {"sessionId": self.chat_id, "toolCallId": q.call_id, "question": q.text, "options": list(q.options), **({"note": q.note} if q.note else {})}
         try:
             if server.swax_client:
                 answer = (await server.conn.request("_swax/ask", call, timeout=PERMISSION_TIMEOUT) or {}).get("answer")
@@ -562,6 +565,7 @@ class ACPServer:
         self.permission_mode = permission_mode
         self.swax_client = False                # our own extension: it understands _swax/event
         self.asks = False                       # and _swax/ask
+        self.computer_follows = False           # its Computer button shows it when the chat has turned Computer on
         self.checks = self.tidies = False       # and _swax/problems, _swax/tidy
 
         _paths.ensure_home_dirs()
@@ -854,6 +858,7 @@ class ACPServer:
     async def initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         client = (params.get("clientCapabilities") or {}).get("_meta") or {}
         self.swax_client, self.asks = bool(client.get("swax")), bool(client.get("swaxAsk"))
+        self.computer_follows = bool(client.get("swaxComputer"))
         self.checks, self.tidies = bool(client.get("swaxProblems")), bool(client.get("swaxTidy"))
         return {
             "protocolVersion": PROTOCOL_VERSION,
@@ -898,8 +903,13 @@ class ACPServer:
         tb = Toolbox(mcp_config=cwd / ".agent" / "mcp.json", enable_mcp=True)
         for spec in parse_acp_mcp_servers(mcp_entries):
             tb.mcp.register(spec, replace=True)
+        elsewhere = None
         if _computer.supported():               # there, but not shown to the model while the Computer button is off
             tb.add_toolset("computer", _computer.toolset(perms.may_use), list(_computer.TOOLS))
+            if self.asks and self.computer_follows:
+                told = lambda: self.conn.notify("_swax/computer", {"on": True, "sessionId": chat_id})      # noqa: E731
+                tb.add_toolset("computer-off", _computer.switch(ACPQuestions(self, chat_id), told), [_computer.TURN_ON])
+                elsewhere = _computer.search_in_browser(ACPQuestions(self, chat_id), told, perms)
         if self.asks or not self.swax_client:   # an older extension has no card for it
             tb.add_toolset("ask", _ask.toolset(ACPQuestions(self, chat_id)), [_ask.TOOL])
 
@@ -924,6 +934,7 @@ class ACPServer:
         perms.prompter = ACPPermissionPrompter(self.conn, chat)
         self.chats[chat.id] = chat
         self._by_hub_name[session.name] = chat
+        session.harness.ce.search_elsewhere = elsewhere
         if self.checks and session.harness.ce.edits is not None:
             session.harness.ce.edits.editor = EditorCare(self.conn, chat_id, self.tidies)
         if self.swax_client:

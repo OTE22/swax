@@ -179,6 +179,19 @@ def parse_ddg_html(raw_html: str, max_results: int = 5) -> list[dict[str, str]]:
     return items
 
 
+class SearchRefused(Exception):
+    """The search engine wants a person to solve a puzzle. swax does not get around that."""
+
+
+REFUSED_START = "Error: DuckDuckGo did not search:"
+REFUSED = (REFUSED_START + " it asks for a check that only a person can do. This does not mean that there are no results. "
+           "Don't search again in this turn: read a page you know with web_fetch, or answer from what you know and say so. "
+           "These answer programs, with web_fetch: https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srsearch=WORDS, https://hn.algolia.com/api/v1/search?query=WORDS, "
+           "https://api.stackexchange.com/2.3/search/advanced?site=stackoverflow&q=WORDS, https://api.github.com/search/repositories?q=WORDS, https://pypi.org/pypi/NAME/json, "
+           "https://registry.npmjs.org/-/v1/search?text=WORDS. More in the skill web-research. "
+           "Tell the user once how to make searching reliable: a free key of Tavily, Brave or Exa, saved as TAVILY_API_KEY, BRAVE_API_KEY or EXA_API_KEY in {env}.")
+
+
 def _search_ddg(query: str, max_results: int) -> list[dict[str, str]]:
     qs = urllib.parse.urlencode({"q": query})
     req = urllib.request.Request(
@@ -187,7 +200,10 @@ def _search_ddg(query: str, max_results: int) -> list[dict[str, str]]:
     )
     with urllib.request.urlopen(req, timeout=15.0) as resp:
         raw = resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace")
-    return parse_ddg_html(raw, max_results=max_results)
+    found = parse_ddg_html(raw, max_results=max_results)
+    if not found and re.search(r"anomaly\.js|challenge-form|anomaly-modal", raw):
+        raise SearchRefused
+    return found
 
 
 def web_search(query: str, max_results: int = 5) -> str:
@@ -203,7 +219,11 @@ def web_search(query: str, max_results: int = 5) -> str:
         return _format_results(q, "brave", _search_brave(q, limit, key))
     if key := os.environ.get("EXA_API_KEY", "").strip():
         return _format_results(q, "exa", _search_exa(q, limit, key))
-    return _format_results(q, "duckduckgo", _search_ddg(q, limit))
+    try:
+        return _format_results(q, "duckduckgo", _search_ddg(q, limit))
+    except SearchRefused:
+        from swarm import paths
+        return REFUSED.format(env=paths.swax_home() / ".env")
 
 
 def web_fetch(url: str, max_chars: int = DEFAULT_FETCH_CHARS, timeout: int = 15) -> str:

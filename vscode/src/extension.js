@@ -206,7 +206,7 @@ class Swax {
       try {
         const hello = await client.request('initialize', {
           protocolVersion: 1, clientInfo: { name: 'swax-vscode', version: this.context.extension.packageJSON.version },
-          clientCapabilities: { _meta: { swax: true, swaxAsk: true, swaxProblems: true, swaxTidy: true } },
+          clientCapabilities: { _meta: { swax: true, swaxAsk: true, swaxProblems: true, swaxTidy: true, swaxComputer: true } },
         });
         const caps = hello.agentCapabilities || {};
         this.old = !(caps._meta && caps._meta.swax);
@@ -314,9 +314,12 @@ class Swax {
     if (!client) return;
     const now = (await client.request('_swax/computer', { on })).on;
     if (this.client !== client) return;
-    this.computing = now;
-    if (this.active && this.active.log.length) {
-      this.active.add({ k: 'note', text: now ? 'Computer is on. swax can use your apps, and asks before each new one (not with full access). Press Esc twice to stop it.' : 'Computer is off. swax can no longer see or use your apps.' });
+    this.showComputer(now, this.active);
+  }
+  showComputer(on, s) {
+    this.computing = on;
+    if (s && s.log.length) {
+      s.add({ k: 'note', text: on ? 'Computer is on. swax can use your apps, and asks before each new one (not with full access). Press Esc twice to stop it.' : 'Computer is off. swax can no longer see or use your apps and your browser. When it needs them, it asks you.' });
     }
     this.refresh();
   }
@@ -372,6 +375,7 @@ class Swax {
     if (method === '_swax/net') { this.network.heard(p); return; }
     if (method === '_swax/find') { this.find.heard(p); return; }
     if (method === '_swax/voice') { this.voice.heard(p); return; }
+    if (method === '_swax/computer') { this.showComputer(Boolean(p.on), this.sessions.get(p.sessionId)); return; }       // turned on in a card of the chat
     const s = this.sessions.get(p.sessionId);
     if (!s) return;
     if (method === 'session/update') {

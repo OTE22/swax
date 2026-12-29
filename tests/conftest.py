@@ -38,6 +38,14 @@ def key_store(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_skills_of_this_person(monkeypatch):
+    """The real ~/.swax/skills would be in the prompt of every test. A test with a home folder of its own has its own."""
+    from swarm import paths
+    real, asked = Path.home() / ".swax" / "skills", paths.own_skills_dir
+    monkeypatch.setattr(paths, "own_skills_dir", lambda: real / "not-in-tests" if asked() == real else asked())
+
+
+@pytest.fixture(autouse=True)
 def no_provider_is_asked(monkeypatch):
     """A test that saves an invented key must not send it to the real provider. test_adapters.py has its own server."""
     from swarm import adapters, catalog

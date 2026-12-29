@@ -200,7 +200,27 @@ def test_a_project_with_very_many_skills_does_not_fill_the_prompt(pc):
     for i in range(60):
         put(pc.root / ".claude" / "skills", f"big-{i:02}", "word " * 600)
     text = skills.skills_prompt()
-    assert len(text) < skills.MOST_LISTED + 3_000 and all(f"- big-{i:02}" in text for i in range(60))
+    assert len(text) < skills.MOST_LISTED + 300 and all(f"- big-{i:02}: word" in text for i in range(60))
+
+
+def test_the_list_of_skills_gets_a_hundredth_of_the_model(pc):
+    """77 skills of one person cost 6,200 tokens in every request, also with a small model."""
+    for i in range(77):
+        put(pc.home / ".swax" / "skills", f"own-skill-{i:02}", f"Number {i}. " + "Use it when something special is wanted. " * 9)
+    put(pc.home / ".swax" / "skills", "short", "Says hello")
+    small, usual, large = (skills.skills_prompt(n) for n in (32_000, 200_000, 1_000_000))
+    for text in (small, usual, large):
+        assert all(f"- own-skill-{i:02}" in text for i in range(77))        # the model can still choose each of them
+    assert len(small) < 2_500 and len(usual) < 8_300 and usual == large
+    assert "- own-skill-05: Number 5. Use it" in usual and "- short: Says hello\n" in usual and "…" in usual
+    assert "wanted. " * 9 not in usual and "special is wanted. Use it" in skills.read_skill("own-skill-05")       # the whole text only then
+
+
+def test_a_few_skills_are_listed_in_full(pc):
+    long = "Use it when something special is wanted. " * 9
+    for i in range(5):
+        put(pc.root / ".claude" / "skills", f"mine-{i}", long)
+    assert skills.skills_prompt(200_000).count(long.strip()) == 5
 
 
 def test_the_commands(pc, monkeypatch, capsys):
@@ -293,3 +313,14 @@ def test_what_a_shipped_skill_points_to_is_there():
                                     "web-quality-audit", "web-design-engineer") and not (file.parent / link).exists():
                 gone.append(f"{file.parent.name}: {link}")
     assert not gone
+
+
+@pytest.mark.parametrize("task, fits", [
+    ("search the internet for the opening hours of the museum in Beirut", True), ("research which vector database is best for us", True),
+    ("give me the latest news about solar panels and cite your sources", True), ("fact check this paragraph", True),
+    ("add a search box to my web app", False), ("add google login", False), ("the search on the orders page finds nothing", False),
+    ("show the latest orders on the start page", False), ("write a web page that looks up a user online", False), ("add a news page to the site", False),
+])
+def test_the_skill_for_research_is_for_research(pc, task, fits):
+    assert ("web-research" in skills.suggest(task)) == fits
+    assert "web-research [swax]" in skills.search_skills("search the web")

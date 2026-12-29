@@ -167,3 +167,20 @@ def test_old_scratch_folders_go_but_not_those_another_swax_works_with(tmp_path):
     with workspace.use(ws):
         assert scratch.cleanup_old_sessions(keep=5) == 4
     assert folders[0].is_dir() and [f.is_dir() for f in folders[1:]] == [False] * 4 + [True] * 4
+
+
+def test_a_search_engine_that_wants_a_person_is_not_called_no_results(monkeypatch):
+    """DuckDuckGo shows programs a puzzle with status 202. The model was told that there are no results."""
+    import io
+
+    from swarm.tools import web_tools
+
+    for key in ("TAVILY_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    page = [b"<form id='challenge-form' action='//duckduckgo.com/anomaly.js'>Select all squares containing a duck</form>"]
+    monkeypatch.setattr(web_tools.urllib.request, "urlopen", lambda req, timeout=0: io.BytesIO(page[0]))
+    said = web_tools.web_search("python latest release")
+    assert said.startswith("Error:") and "No web results" not in said
+    assert "only a person" in said and "TAVILY_API_KEY" in said and "web_fetch" in said
+    page[0] = b"<div class='no-results'>No results.</div>"
+    assert web_tools.web_search("qqqqzzzz").startswith("No web results")

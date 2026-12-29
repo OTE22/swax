@@ -670,30 +670,37 @@ def call(name: str, words: str) -> str | None:
     return f"{text} Where it says $ARGUMENTS, these are meant:\n\n{words}" if words else text
 
 
-MOST_FOR_ONE, MOST_LISTED = 1_536, 24_000        # characters: a description, and all of them
+MOST_FOR_ONE, MOST_LISTED, LEAST_FOR_ONE = 1_536, 8_000, 40      # characters: one description, all lines together, less says nothing
 
 
-def listed_lines() -> list[tuple[str, str]]:
-    """(name, its line in the prompt). With too many skills the last ones are only named."""
-    cat, out, used = catalog(), [], 0
-    for name in cat.listed:
-        about = " ".join(str(cat.skills[name].get("description", "")).split())
-        line = f"- {name}: {about if len(about) <= MOST_FOR_ONE else about[:MOST_FOR_ONE] + '…'}"
-        if used + len(line) > MOST_LISTED:
-            line = f"- {name}"
-        used += len(line)
-        out.append((name, line))
-    return out
+def _room(budget: int | None) -> int:
+    """Characters for the list. It is paid for in every request, so it gets 1% of what the model can take in, as in Claude Code."""
+    return min(MOST_LISTED, budget * 4 // 100) if budget else MOST_LISTED
 
 
-def skills_prompt():
+def listed_lines(budget: int | None = None) -> list[tuple[str, str]]:
+    """(name, its line in the prompt). The model decides by these lines which skill it needs, and loads the text of that one with
+    read_skill. So every name stays; when there are too many, the long descriptions are cut, all to the same length."""
+    cat = catalog()
+    about = {n: " ".join(str(cat.skills[n].get("description", "")).split()) for n in cat.listed}
+    left, most = _room(budget) - sum(len(n) + 5 for n in about), 0
+    for waiting, size in zip(range(len(about), 0, -1), sorted(len(a) for a in about.values())):
+        most = left // waiting                      # what each of those that are left may have
+        if size > most:
+            break
+        left, most = left - size, MOST_FOR_ONE      # this one is shorter: the others share what it does not need
+    most = min(most, MOST_FOR_ONE)
+    return [(n, f"- {n}: {a}" if len(a) <= most else f"- {n}: {a[:most - 1].rstrip()}…" if most >= LEAST_FOR_ONE else f"- {n}") for n, a in about.items()]
+
+
+def skills_prompt(budget: int | None = None):
     """Skills listed in the system prompt.
 
     Only the person's own and the project's are listed. The others (often 1,000+) would cost
     ~70k tokens per request, so the model finds them with search_skills instead.
     """
     cat = catalog()
-    lines = [line for _, line in listed_lines()]
+    lines = [line for _, line in listed_lines(budget)]
     others = len(cat.skills) - len(cat.listed) - len(cat.for_person)
     if others:
         lines.append(f"(+ {others} more skills not listed here. Call search_skills with a few "

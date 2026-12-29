@@ -71,6 +71,7 @@
   "web-design-engineer": ["redesign", "looks ugly", "look modern", "look professional", "ui mockup", "prototype page", "slide deck html", "new website"],
   "web-pentest": ["pentest", "pen test", "penetration test", "pen testing", "pentesting", "penetration testing", "hack app", "hack site", "hack website", "hack shop", "somebody hack", "someone hack", "anyone hack", "attack my app", "burp", "zap", "test security website", "can somebody hack"],
   "web-performance": ["slow website", "slow page", "page load", "lighthouse performance", "website faster", "page slow"],
+  "web-research": ["search internet", "look internet", "find internet", "check internet", "search google", "research", "compare prices", "find sources", "cite sources", "latest news", "fact check"],
   "web-quality-audit": ["lighthouse", "audit site", "audit website", "web quality"],
   "winui-app": ["winui"]
 }

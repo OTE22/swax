@@ -51,7 +51,7 @@ async def view(h: Harness) -> dict[str, Any]:
     prompt = ce.system_prompt()
     remembered = [] if ce.sandboxed or ce.omit_memory else memory.sections(h.workspace.root)
     memory_chars = len(memory.load_memory_prompt(h.workspace.root)) if remembered else 0
-    listed = "Available skills:\n" + skills.skills_prompt()
+    listed = "Available skills:\n" + skills.skills_prompt(ce.budget)
     skill_chars = len(listed) if listed in prompt else 0
     agents_block, agents_warn = ("", "") if ce.sandboxed or not ce.include_todos else agents_def.catalog_prompt(h.workspace.root)
     agents_chars = len(agents_block) if agents_block and agents_block in prompt else 0
@@ -73,7 +73,7 @@ async def view(h: Harness) -> dict[str, Any]:
 
     said = ce.breakdown(h.history)
     messages = [{"title": title, "tokens": said[key]} for key, title in _MESSAGES.items() if said[key]]
-    listed_skills = skills.listed_lines() if skill_chars else []
+    listed_skills = skills.listed_lines(ce.budget) if skill_chars else []
     listed_agents = agents_def.catalog_lines(h.workspace.root)[0] if agents_chars else []
     servers = [c for c in h.toolbox.mcp.clients.values() if c.connected]
     parts = [

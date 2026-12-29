@@ -6,7 +6,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here?
 - **Tidy and checked before it runs**: each file swax writes goes through the formatter and the language servers of VS Code first (about 30 more languages through `/lsp`). What they find, swax repairs before it runs anything. Setting: `swax.checkEdits`.
 - **Permissions**: see the exact edit or command, then press `1` to allow, `2` to allow for the chat, `3` to deny.
 - **Thinking** shown live, then folded away.
-- **Skills**: 81 come with swax (Python, FastAPI, React, databases, Docker, tests, CI, web app design, web performance, API security, pen tests of your own app, PDF and more), and it also finds the ones you installed for Claude Code or Codex. When one fits your task, swax uses it by itself. `/skills docker` searches them.
+- **Skills**: 82 come with swax (Python, FastAPI, React, databases, Docker, tests, CI, web research, web app design, web performance, API security, pen tests of your own app, PDF and more), and it also finds the ones you installed for Claude Code or Codex. When one fits your task, swax uses it by itself. `/skills docker` searches them.
 - **Context**: click the ring next to the send button to see what fills the model's memory, each with its percentage: messages, system tools, skills, MCP tools, system prompt, memory files and free space. Open a row to see what is in it. Instructions that MCP servers write themselves are not sent to the model.
 - **Tokens**: in the same place, what was read, written and thought, and the estimated cost where the price is known.
 - **Plan**, live command output, and a list of the files changed in the chat.

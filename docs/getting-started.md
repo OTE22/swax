@@ -206,7 +206,7 @@ You can leave `/compact` to swax: it does it by itself when the memory is 80 % f
 
 What you type after the name is handed over. The text is in `.agent/commands/overdue.md`, where you can change it.
 
-**Skills** are longer instructions that swax loads when they fit. `/skills docker` searches the 81 that come with it. Yours go into `.agent/skills/<name>/SKILL.md`.
+**Skills** are longer instructions that swax loads when they fit. `/skills docker` searches the 82 that come with it. Yours go into `.agent/skills/<name>/SKILL.md`.
 
 **Hooks** run a program of yours at fixed moments, for example after each edit: `/hooks events` shows the moments, `/hooks test` tries one.
 

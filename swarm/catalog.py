@@ -16,7 +16,6 @@ Lists are fetched only when needed, and one that fails (offline, Ollama not runn
 from __future__ import annotations
 
 import json
-import os
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -369,7 +368,7 @@ def cached_openrouter() -> list[Entry]:
         return []
 
 
-_prices: tuple[float, dict[str, tuple[float, float, float]]] = (0.0, {})
+_prices: tuple[tuple, dict[str, tuple[float, float, float]]] = ((), {})      # (which file it was read from, the prices)
 _writes: dict[str, tuple[float, float]] = {}
 
 
@@ -377,7 +376,8 @@ def openrouter_prices() -> dict[str, tuple[float, float, float]]:
     """{model id: USD per 1M tokens (input, output, cached input)} of the last list we fetched. A price that varies is left out."""
     global _prices, _writes
     try:
-        when = _cache_file().stat().st_mtime
+        at = _cache_file().stat()
+        when = (str(_cache_file()), at.st_mtime_ns, at.st_size)       # the time alone is too coarse on Windows
     except OSError:
         return {}
     if _prices[0] == when:

@@ -140,3 +140,30 @@ def test_cost_and_cache_savings_estimator():
     assert cost == 1.05
     # 500k cached saved ($0.40 - $0.10) = $0.15
     assert saved == 0.15
+
+
+def test_the_pages_have_no_styles_that_their_own_rule_blocks():
+    """`style-src 'nonce-…'` ignores every style="…": a link then stays dark blue on dark."""
+    from swarm.artifacts import render_gallery_html
+    from swarm.cli.web import _DASHBOARD_HTML
+    assert "@NONCE@" in _DASHBOARD_HTML
+    for page in (_DASHBOARD_HTML, render_gallery_html([], nonce="n")):
+        assert 'style="' not in page and ".style." not in page
+
+
+def test_old_scratch_folders_go_but_not_those_another_swax_works_with(tmp_path):
+    import os
+    import time
+    from swarm import workspace
+    from swarm.context import scratch
+    ws = Workspace(tmp_path)
+    folders = [ws.scratch_root / f"202601{day:02d}-120000-a{day}" for day in range(1, 10)]
+    for f in folders:
+        f.mkdir(parents=True)
+        (f / "copy.txt").write_text("x")
+        long_ago = time.time() - 90 * 3600
+        os.utime(f / "copy.txt", (long_ago, long_ago)), os.utime(f, (long_ago, long_ago))
+    (folders[0] / "plan.md").write_text("a chat that has been open for days")
+    with workspace.use(ws):
+        assert scratch.cleanup_old_sessions(keep=5) == 4
+    assert folders[0].is_dir() and [f.is_dir() for f in folders[1:]] == [False] * 4 + [True] * 4

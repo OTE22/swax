@@ -226,6 +226,10 @@ class NetDesk:
 
     async def _look(self) -> None:
         self.online = {p["address"]: p for p in await self._on().list_peers()}
+        for address in self.online:                 # a swax that comes online takes what waits for it first
+            for entry in self.log.get(address, ()):
+                if entry.get("sent") == "waiting":
+                    entry["sent"] = "yes"
 
     async def _look_again(self) -> None:
         try:
@@ -490,6 +494,16 @@ class NetDesk:
                 entry.update(sent="no", why=said)
                 self.changed()
         self._spawn(go())
+
+    async def ask_from_chat(self, session: str, to: str, question: str, tags: list[str] | None) -> str:
+        """/net ask typed in a chat of swax. What a friend answers is also in the chat with that friend."""
+        details: dict[str, Any] = {}
+        said = await self._on().ask(from_session=session, to=to, question=question, tags=tags, timeout=ANSWER_SECONDS, details=details)
+        if "answer" in details and not to.startswith("?") and self._friends.is_friend(details["from"]):
+            _, entry = self._mine({"to": details["from"]}, details["question"], "you to agent")
+            entry["sent"] = "yes"
+            self._receive(details["from"], details["answer"], "friend" if details["drafted"] is False else "agent", answer=True)
+        return said
 
     async def do_group(self, p) -> None:
         """Ask a topic (one person answers) or a council (several answer and check each other)."""

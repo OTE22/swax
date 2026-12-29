@@ -11,7 +11,7 @@ class Session {
   constructor(root, emit) {
     this.root = root; this.emit = emit;
     this.id = ''; this.title = ''; this.busy = false; this.loading = false; this.unread = false;
-    this.log = []; this.queue = []; this.questions = new Map();
+    this.log = []; this.queue = []; this.questions = new Map(); this.helpers = new Set();
     this.changes = new Map();             // path -> {before, after}: what swax did to it in this chat
     this.modes = []; this.mode = 'default'; this.models = []; this.model = '';
     this.usage = { used: 0, size: 0, input: 0, output: 0, thinking: 0, cached: 0, cost: 0 };
@@ -123,8 +123,9 @@ class Session {
   ask(params, answer) {
     const key = `p${this.nextKey++}`, call = params.toolCall || {}, meta = this._swax(params);
     this.questions.set(key, answer);
+    if (meta.helper) this.helpers.add(key);
     this.add({
-      k: 'ask', key, id: call.toolCallId, title: call.title || '', kind: call.kind || 'other', tool: meta.tool || '',
+      k: 'ask', key, helper: meta.helper || '', id: call.toolCallId, title: call.title || '', kind: call.kind || 'other', tool: meta.tool || '',
       input: call.rawInput || {}, danger: meta.danger || '', outside: Boolean(meta.outside), rule: meta.rule || '', reason: meta.reason || '',
       question: meta.question || '', note: meta.note || '', step: meta.step || '',
       options: (params.options || []).map((o) => ({ id: o.optionId, name: o.name, kind: o.kind })), ...this._content(call.content),
@@ -152,6 +153,11 @@ class Session {
     this.add({ k: 'answered', key, option: optionId || '' });
   }
 
+  /** A paired person on a channel, or the /web page, was faster: swax does not wait for this card any more. */
+  answeredElsewhere(call) {
+    for (const e of [...this.log]) if (e.k === 'ask' && !e.ask && e.id === call && this.questions.has(e.key)) this.answer(e.key, '');
+  }
+
   /** Full access was given: the open questions about permission are answered. Not the risky steps in an app (only yes or no) and the user's own always-ask rules. */
   allowOpen() {
     for (const e of [...this.log]) {
@@ -161,7 +167,8 @@ class Session {
     }
   }
 
-  dropQuestions() { for (const key of [...this.questions.keys()]) this.answer(key, ''); }
+  /** The turn is over. A helper of this chat goes on working, so what it asks stays open. */
+  dropQuestions() { for (const key of [...this.questions.keys()]) if (!this.helpers.has(key)) this.answer(key, ''); }
 }
 
 module.exports = { Session };

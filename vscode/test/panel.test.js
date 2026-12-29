@@ -33,6 +33,14 @@ test('new commands, skills and commands of the project have a place too, also fr
   assert.deepEqual(all.map((c) => [c.name, c.group]), [['/help', 'Settings, help and checks'], ['/brandnew', 'More commands'], ['/old', 'More commands'], ['/ship', 'Commands of this project'], ['/pdf', 'Skills']]);
 });
 
+test('Enter takes the command that is written out, not a longer one above it', () => {
+  const all = L.commandGroups(editor, terminal.map((n) => row(n)));
+  for (const { name } of all) assert.equal(L.typedFirst(all.filter((c) => c.name.startsWith(name)), name)[0].name, name);
+  for (const line of ['/chat @omar', '/borrow @omar', '/net ask @omar']) assert.equal(L.typedFile(line), null, line);
+  for (const line of ['look at @src/a', '@src/a', '/find @src/a', '/chatter @src/a']) assert.equal(L.typedFile(line)[1], 'src/a', line);
+  assert.deepEqual(L.typedFirst([{ name: '/b' }, { name: '/a' }], '/').map((x) => x.name), ['/b', '/a']);
+});
+
 test('pointing at a command says how it is written', () => {
   assert.equal(L.commandTip(row('/bg', { usage: '/bg <task>', options: [['--detach', 'Go on alone']], aliases: ['/background'] })), '/bg <task>\nAbout /bg\n--detach: Go on alone\nAlso /background');
 });

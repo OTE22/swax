@@ -196,6 +196,7 @@ class BaseChannel:
         self.name = name
         self.permission_relay = permission_relay
         self.running = False
+        self.main = ""                         # the session that gets the messages; "" = the manager's
         self.last_chats: dict[str, str] = {}   # sender_id -> last chat_id (for permission relay targeting)
 
     @property
@@ -1004,7 +1005,7 @@ class ChannelManager:
             if not req_id:
                 return
             for ch in list(self.channels.values()):
-                if ch.running and ch.permission_relay:
+                if ch.running and ch.permission_relay and d.get("session") in (None, ch.main or self.main):
                     try:
                         loop = asyncio.get_running_loop()
                         loop.create_task(
@@ -1100,11 +1101,13 @@ class ChannelManager:
 
         # 3. Deliver wrapped `<channel ...>` message into the running Hub session
         wrapped = format_channel_xml(ch.name, text, chat_id=cid, sender_id=sid, meta=meta)
-        sess = self.hub.sessions.get(self.main)
-        if sess is None:
-            return {"ok": False, "accepted": False, "error": f"session {self.main!r} is not running"}
+        main = ch.main or self.main
+        sess = self.hub.sessions.get(main)
+        if sess is None:                       # an editor has many chats: never hand it to another one
+            await ch.send_reply(cid, "The chat that this channel belongs to is closed, so nobody has read your message.")
+            return {"ok": False, "accepted": False, "error": f"session {main!r} is not running"}
         kind = "followup" if sess.busy else "prompt"
-        self.hub.send(self.main, kind, wrapped, sender=f"channel:{ch.name}")
+        self.hub.send(main, kind, wrapped, sender=f"channel:{ch.name}")
         self.hub.events.publish("channels", "channel_message", {
             "channel": ch.name,
             "sender_id": sid,
@@ -1125,6 +1128,7 @@ class ChannelManager:
         command: list[str] | None = None,
         permission_relay: bool = False,
         cwd: Path | None = None,
+        main: str = "",
     ) -> BaseChannel:
         k = (kind or "").strip().lower()
         ch_name = (name or k).strip().lower()
@@ -1152,6 +1156,7 @@ class ChannelManager:
         else:
             raise ValueError(f"Unknown channel kind {kind!r}. Choose one of: fakechat, webhook, telegram, mcp")
 
+        ch.main = main
         await ch.start()
         self.channels[ch_name] = ch
         self.hub.events.publish("channels", "channel_started", ch.describe())

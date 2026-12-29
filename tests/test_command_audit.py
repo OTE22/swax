@@ -191,6 +191,8 @@ def test_worktree_can_be_recreated_after_its_folder_was_deleted(tmp_path):
     first = make_worktree(tmp_path, "worker")
     shutil.rmtree(first)                                   # deleted by hand; git still has it registered
     again = make_worktree(tmp_path, "worker")
+    said = subprocess.run(["git", "status", "--porcelain"], cwd=tmp_path, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+    assert "worktrees" not in said, "git add . must not take the helpers along"
     assert (again / ".git").exists() and (again / "a.txt").is_file()
 
 

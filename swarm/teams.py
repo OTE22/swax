@@ -157,6 +157,7 @@ class TeamManager:
         self._lead_base_perms: Any = None
         self._member_base_perms: dict[str, Any] = {}
         self._idle_hook_retries: dict[str, int] = {}
+        self._reminded: set[str] = set()          # shutdown requests that were asked twice
 
     @property
     def active(self) -> bool:
@@ -330,7 +331,16 @@ class TeamManager:
 
         if initial_task.strip():
             self.send_mail(self.lead, sess.name, initial_task.strip(), kind="message", wake=True)
+        elif self.auto_claim and (claimed := self._claim_next(sess.name)):     # it only looks for the next task after a turn
+            self.send_mail(self.lead, sess.name, claimed, kind="message", wake=True)
         return member
+
+    def _claim_next(self, member: str) -> str:
+        """The next ready task of the board, now this member's, as a prompt. Empty: there is none."""
+        claimed = self._hub.board.claim_task(owner=member) if self._hub.board.open_unblocked_tasks() else None
+        if claimed is None:
+            return ""
+        return f"[Auto-claimed next ready task {claimed.task_id}: {claimed.title}]" + (f"\nDetails: {claimed.description}" if claimed.description else "")
 
     # ------------------------------------------------------- mailbox & broadcast
 
@@ -359,7 +369,7 @@ class TeamManager:
 
         if wake and recipient in self._hub.sessions:
             sess = self._hub.sessions[recipient]
-            prefix = f"[Team {kind} from {sender}] "
+            prefix = f"[Team {kind} from {'the lead' if sender == self.lead else sender}] "
             if sess.busy:
                 self._hub.send(recipient, "btw", prefix + msg.text, sender=sender)
             else:
@@ -552,8 +562,9 @@ class TeamManager:
 
     # ------------------------------------------------------- idle gate & cleanup
 
-    async def on_teammate_idle(self, member: str) -> str:
+    async def on_teammate_idle(self, member: str, said: str = "") -> str:
         """Run `TeammateIdle` quality-gate hooks (and optional auto-claim) when a teammate finishes a turn.
+        `said`: how it ended. Weaker models write their plan as an answer and forget the tool: the lead would wait for ever.
 
         Returns a continuation prompt string if the teammate should keep working, or "" if it may stay idle.
         """
@@ -561,6 +572,19 @@ class TeamManager:
             return ""
         sess = self._hub.sessions.get(member)
         if sess is None:
+            return ""
+        ends = next((r for r in self.shutdowns.values() if r.target == member and r.status == "pending"), None)
+        if ends is not None:                      # asked to end, and its turn is over without a word about it
+            if ends.req_id not in self._reminded:
+                self._reminded.add(ends.req_id)
+                return (f"[The lead asked you to end ({ends.req_id}): {ends.reason}]\nAnswer with `team_respond_shutdown('{ends.req_id}', accept=True)`, "
+                        "or with accept=False and the reason if you are in the middle of something.")
+            await self.respond_shutdown(ends.req_id, member=member, accept=True, reason="It gave no answer, and its turn is over.")
+            return ""
+        m = self.members[member]
+        if m.require_plan and not m.plan_approved and not any(p.author == member and p.status == "pending" for p in self.plans.values()):
+            if said.strip():
+                self.submit_plan(member, said)
             return ""
         retries = self._idle_hook_retries.get(member, 0)
         open_ready = self._hub.board.open_unblocked_tasks()
@@ -580,12 +604,7 @@ class TeamManager:
                     return f"[TeammateIdle hook kept you active: {why}]\nAddress this before going idle."
         self._idle_hook_retries[member] = 0
 
-        if self.auto_claim and open_ready:
-            claimed = self._hub.board.claim_task(owner=member)
-            if claimed is not None:
-                desc = f"\nDetails: {claimed.description}" if claimed.description else ""
-                return f"[Auto-claimed next ready task {claimed.task_id}: {claimed.title}]{desc}"
-        return ""
+        return self._claim_next(member) if self.auto_claim else ""
 
     async def cleanup(self, *, force: bool = False) -> dict[str, Any]:
         if not self.active:
@@ -617,6 +636,7 @@ class TeamManager:
             self.shutdowns.clear()
             self._member_base_perms.clear()
             self._idle_hook_retries.clear()
+            self._reminded.clear()
         if old_dir is not None and old_dir.is_dir():
             shutil.rmtree(old_dir, ignore_errors=True)
         self._hub.events.publish("team", "team_update", {"team": old_name, "action": "cleaned", "closed": closed})

@@ -462,6 +462,18 @@
     return [c.usage, c.about, ...c.options.slice(0, 6).map(([k, v]) => `${k}: ${v}`), ...(c.options.length > 6 ? ['…'] : []), ...(c.aliases.length ? [`Also ${c.aliases.join(', ')}`] : [])].join('\n');
   }
 
-  const api = { commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
+  /** Enter takes the first one of the list: that is the command which is written out, not a longer one (/mode, /model). */
+  const typedFirst = (items, typed) => [...items].sort((a, b) => (b.name === typed) - (a.name === typed));
+
+  /** The file name being typed after @, or null. After /chat, /net and /borrow an @ is a person. */
+  const typedFile = (before) => (/^\/(?:chat|net|borrow)\s/i.test(before) ? null : /(?:^|\s)@([^\s"@]*)$/.exec(before));
+
+  /** What a tool gets, for the question before it runs: a line for each value that says something. Values never look like a line of ours. */
+  function inputLines(input, tool) {
+    const tests = tool === 'run_tests', says = (k, v) => !(v === '' || v == null || (typeof v === 'object' && !Object.keys(v).length) || (tests && (v === false || k === 'timeout')));
+    return Object.entries(input || {}).filter(([k, v]) => says(k, v)).map(([k, v]) => `${k.replace(/_/g, ' ')}: ${(typeof v === 'string' ? v : JSON.stringify(v, null, 2)).replace(/\r?\n|\r/g, '\n    ')}`).join('\n');
+  }
+
+  const api = { inputLines, typedFile, typedFirst, commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

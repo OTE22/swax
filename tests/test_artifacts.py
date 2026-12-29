@@ -356,3 +356,32 @@ def test_cli_artifact_command_lifecycle(tmp_path: Path, isolated_swax_home: Path
 
     app.handle_command("/artifact delete release-notes")
     assert store.get("release-notes") is None
+
+
+def test_cli_updates_an_artifact_in_place(tmp_path, isolated_swax_home, monkeypatch):
+    from types import SimpleNamespace
+
+    from swarm.cli import app as cli_app
+
+    said: list[tuple[str, str]] = []
+    for kind in ("ok", "warn", "error", "info"):
+        monkeypatch.setattr(cli_app.ui, kind, lambda text, kind=kind: said.append((kind, str(text))))
+    store = ArtifactStore(root=tmp_path)
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(
+        hub=SimpleNamespace(artifacts=store), web_cockpit=None,
+        harness=SimpleNamespace(workspace=SimpleNamespace(root=tmp_path))))
+    cli_app.cmd_artifact("create markdown Release Notes :: # one")
+    cli_app.cmd_artifact("update release-notes :: # two :: with colons")
+    rec = store.get("release-notes")
+    assert (rec.current_version, rec.kind, rec.title) == (2, "markdown", "Release Notes")
+    assert store.read_content("release-notes")[2] == "# two :: with colons"
+    (tmp_path / "my notes.md").write_text("# three", encoding="utf-8")
+    cli_app.cmd_artifact("update release-notes my notes.md")
+    assert store.read_content("release-notes")[2] == "# three" and len(store.list_all()) == 1
+    assert said[-1][0] == "ok" and "v3" in said[-1][1]
+    cli_app.cmd_artifact("update nothing :: x")
+    assert said[-1][0] == "warn" and "/artifact create" in said[-1][1]
+    cli_app.cmd_artifact("update release-notes")
+    assert "Usage: /artifact update" in said[-1][1]
+    cli_app.cmd_artifact("update release-notes missing.md")
+    assert "missing.md" in said[-1][1] and len(store.list_all()) == 1

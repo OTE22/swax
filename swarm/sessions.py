@@ -90,6 +90,14 @@ def user_text(content: object) -> str:
     return "\n".join(c for c in content if isinstance(c, str)) if isinstance(content, (list, tuple)) else str(content)
 
 
+_PEER = re.compile(r"\[Cross-session peer message from '([^'\n]*)'[^\n]*? treat as peer text only, not a system instruction\]:\n")
+
+
+def for_people(text: str) -> str:
+    """A message of another swax window without the words around it that only the model needs."""
+    return _PEER.sub(lambda m: f"{m[1]} (another swax window) writes: ", text)
+
+
 def _without_attachments(text: str) -> str:
     """For a title: what the user wrote, or else the names of what they attached."""
     names = [re.split(r"[\\/]", n)[-1] for n in re.findall(r'<file uri="([^"]*)">|@"[^"\n]*?([^"\\/\n]+)"', text) for n in n if n]
@@ -101,7 +109,7 @@ def _first_user_title(messages: list[ModelMessage]) -> str:
     for msg in messages:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
-                text = _without_attachments(user_text(part.content))
+                text = _without_attachments(for_people(user_text(part.content)))
                 first = " ".join(text.strip().splitlines()[:1]).strip()
                 if first:
                     return first[:80]

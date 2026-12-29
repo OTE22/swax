@@ -66,7 +66,7 @@ from swarm.hub import Hub, Session
 from swarm.security import masking as _masking
 from swarm.security.permissions import PermissionDecision, PermissionPolicy, PermissionRequest
 from swarm.security.sandbox import Sandbox
-from swarm.sessions import SessionStore, new_session_id, user_text
+from swarm.sessions import SessionStore, for_people, new_session_id, user_text
 from swarm.resilience import explain
 from swarm.pace import tool_failed
 from swarm.tools import agents as _agents
@@ -77,6 +77,7 @@ from swarm.tools.lsp import Problem
 from swarm.tools.mcp_client import MCPServerSpec
 from swarm.tools.toolbox import Toolbox
 from swarm.updater import package_version
+from swarm import workspace as _workspace
 from swarm.within import within
 
 if TYPE_CHECKING:
@@ -353,16 +354,37 @@ class ACPPermissionPrompter:
     def __init__(self, conn: ACPConnection, chat: "ACPChat"):
         self.conn = conn
         self.chat = chat
+        self.far: dict[str, tuple[PermissionRequest, asyncio.Future]] = {}     # open cards that a channel or the web page may answer too
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        return [{"req_id": rid, "tool": req.tool, "target": req.assessment.target, "category": req.assessment.category,
+                 "reason": req.reason, "suggested_rule": req.assessment.suggested_rule} for rid, (req, _) in self.far.items()]
+
+    def decide(self, req_id: str, action: str, *, rule: str = "", reason: str = "") -> bool:
+        """An answer from somewhere else than the card."""
+        req, fut = self.far.get(req_id, (None, None))
+        if fut is None or fut.done():
+            return False
+        fut.set_result({"allow_once": "allow_once", "allow_session": "allow_once" if req.assessment.once else "allow_always",
+                        "allow_always": "allow_once" if req.assessment.once else "allow_always",
+                        "deny_session": "reject_always"}.get(action, "reject_once"))
+        return True
+
+    def _helper(self) -> str:
+        """The helper that asks (/spawn, /bg, /swarm, /team), or "": it goes on working when the turn of the chat ends or is stopped."""
+        name = _workspace.current().name
+        return name if name != self.chat.hub_name and name in self.chat.session.hub.sessions else ""
 
     async def ask_permission(self, req: PermissionRequest) -> PermissionDecision:
-        if self.chat.cancelled:
+        helper = self._helper()
+        if self.chat.cancelled and not helper:
             return PermissionDecision(action="deny", reason="cancelled")
         call_id = req.call_id or req.req_id
         a = req.assessment
         title = a.question or (f"{req.tool}: {a.target}" if a.target else req.tool)
         edit = planned_edit(self.chat.session.workspace, req.tool, req.args)
         try:
-            answer = await self.conn.request("session/request_permission", {
+            answer = await self._first_answer(req, {
                 "sessionId": self.chat.id,
                 "toolCall": {
                     "toolCallId": call_id,
@@ -373,11 +395,11 @@ class ACPPermissionPrompter:
                     **({"content": diff_content(*edit)} if edit else {}),
                 },
                 "options": [o for o in PERMISSION_OPTIONS if not a.once or o["optionId"] in ("allow_once", "reject_once")],
-                "_meta": {"swax": {"tool": req.tool, "reason": req.reason, "rule": req.assessment.suggested_rule,
+                "_meta": {"swax": {"tool": req.tool, "helper": helper, "reason": req.reason, "rule": req.assessment.suggested_rule,
                                    "danger": req.assessment.dangerous_reason,
                                    "outside": req.assessment.outside_workspace,
                                    "question": a.question, "note": a.note, "step": a.step.text if a.step else ""}},
-            }, timeout=PERMISSION_TIMEOUT)
+            })
         except (ProtocolError, asyncio.CancelledError):
             return PermissionDecision(action="deny", reason="client cancelled or disconnected")
 
@@ -394,6 +416,25 @@ class ACPPermissionPrompter:
             self.chat.permissions.add_deny(req.assessment.suggested_rule, persist=False)
             return PermissionDecision(action="deny", reason="denied for this session")
         return PermissionDecision(action="deny", reason="denied by client")
+
+    async def _first_answer(self, req: PermissionRequest, card: dict[str, Any]) -> Any:
+        """The answer of the card in the editor, or that of a paired person on a channel or of the /web page, whichever is first."""
+        a, hub = req.assessment, self.chat.session.hub
+        far: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.far[req.req_id] = (req, far)
+        here = asyncio.ensure_future(self.conn.request("session/request_permission", card, timeout=PERMISSION_TIMEOUT))
+        hub.events.publish("permissions", "perm_request", {
+            "req_id": req.req_id, "session": self.chat.hub_name, "tool": req.tool, "target": a.target, "reason": req.reason})
+        try:
+            await asyncio.wait({here, far}, return_when=asyncio.FIRST_COMPLETED)
+            if here.done():
+                return here.result()
+            return {"outcome": {"outcome": "selected", "optionId": far.result()}}
+        finally:
+            if not here.done() and self.chat.desk is not None:      # our own editor takes the card away, also when who asked is gone
+                self.conn.notify("_swax/event", {"sessionId": self.chat.id, "kind": "answered", "toolCallId": card["toolCall"]["toolCallId"]})
+            self.far.pop(req.req_id, None)
+            here.cancel()
 
 
 class ACPQuestions:
@@ -532,6 +573,8 @@ class ACPServer:
         self._helpers: dict[str, ACPChat] = {}  # helper -> the chat it works for
         self._bg_tasks: set[asyncio.Task] = set()
         self.hub.events.subscribe(self._on_hub_event)
+        self.hub.channels.bind_permission_decider(
+            lambda req_id, action: any(c.permissions.prompter.decide(req_id, action) for c in list(self.chats.values())))
         self.net: NetDesk | None = None         # the Swax Network, once the editor asks for it
         self.cockpit: Any = None                # /web
         self.borrower: Any = None               # the chat that asked a friend for tokens
@@ -737,7 +780,7 @@ class ACPServer:
 
         if kind == "turn_start" and d.get("sender") != "acp":           # /web started it, or another agent
             chat.outside = True
-            self._notify_swax(chat.id, "turn", text=str(d.get("prompt") or ""))
+            self._notify_swax(chat.id, "turn", text=for_people(str(d.get("prompt") or "")))
         elif kind == "idle" and chat.outside:
             chat.outside = False
             self._save(chat)
@@ -749,6 +792,24 @@ class ACPServer:
         if event.session == "network":
             if self.borrower is not None and event.kind in ("net_loan_answer", "net_loan_over") and event.data.get("side") != "lent":
                 self.borrower.on_loan(event)
+            return
+        if event.session == "channels":
+            d = event.data
+            said = {"channel_pairing": "{sender_id} wants to write to this chat over the channel {channel}. To allow it, type: /channels pair {channel} {code}",
+                    "channel_message": "Message of {sender_id} over the channel {channel}.",
+                    "channel_perm_verdict": "The open question was answered over the channel {channel}: {action}."}.get(event.kind)
+            ch = self.hub.channels.channels.get(str(d.get("channel") or ""))
+            chat = self._by_hub_name.get(ch.main) if ch is not None else None
+            if said and chat is not None and (event.kind != "channel_perm_verdict" or d.get("applied")):
+                self._notify_swax(chat.id, "note", text=said.format(**{**d, "action": str(d.get("action") or "").replace("_", " ")}))
+            return
+        if event.session in ("team", "board"):
+            chat, d = self._by_hub_name.get(self.hub.team.lead) if self.hub.team.active else None, event.data
+            said = {"plan_submitted": "{author} has a plan ({plan_id}). Read it with /team mail. Then type /team approve {plan_id}, or /team reject {plan_id} and what to change.",
+                    "shutdown_accepted": "{target} has ended its work. {response_reason}", "shutdown_rejected": "{target} wants to go on: {response_reason}",
+                    "task_done": "Task {task_id} is done by {owner}: {title}", "task_blocked": "Task {task_id} is blocked ({owner}): {title}"}.get(str(d.get("action")))
+            if said and chat is not None:
+                self._notify_swax(chat.id, "note", text=said.format(**d).strip())
             return
         session, name = self.hub.sessions.get(event.session), event.session
         if event.kind == "spawned" and event.data.get("parent") and not event.data.get("sandboxed"):
@@ -868,6 +929,12 @@ class ACPServer:
         if self.swax_client:
             from swarm.cli.acp_commands import Desk
             chat.desk = Desk(self, chat)
+            try:                                    # so that swax in a terminal finds this window: /peers, @name
+                bridge = await self.hub.enable_cross_session(session_name=session.name, root=cwd)
+                if bridge.session_name not in self.hub.sessions:        # the chat it stood for was closed
+                    bridge.session_name = session.name
+            except OSError:
+                pass
         return chat
 
     async def session_new(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1278,6 +1345,7 @@ class ACPServer:
 
     def replay(self, chat: ACPChat, again: bool = False) -> None:
         """Sends the whole conversation, oldest first. `again`: the editor has shown it, but it is another one now (/rewind)."""
+        from swarm.context.engineering import BTW_NOTE, STEER_NOTE
         cwd, messages, todos = chat.session.workspace.root, chat.session.harness.history, chat.session.harness.ce.todos.items
         if again:
             self._notify_swax(chat.id, "replay")
@@ -1286,7 +1354,9 @@ class ACPServer:
             if isinstance(msg, ModelRequest):
                 for part in msg.parts:
                     if isinstance(part, UserPromptPart):
-                        text = user_text(part.content)
+                        text = for_people(user_text(part.content))
+                        for note in (STEER_NOTE, BTW_NOTE):         # for the model, not for the person who wrote it
+                            text = text.replace(note, "")
                         self._notify_update(chat.id, {
                             "sessionUpdate": "user_message_chunk",
                             "content": {"type": "text", "text": text},
@@ -1346,8 +1416,11 @@ class ACPServer:
             return
         self._stop(chat)
 
-    @staticmethod
-    def _stop(chat: ACPChat) -> None:
+    def _stop(self, chat: ACPChat) -> None:
+        waiting = sum(kind in ("steer", "btw", "followup") for kind, _ in chat.session.harness.ce.pending())
+        if waiting and not chat.cancelled:
+            self._notify_swax(chat.id, "note", text=f"Stopped. {waiting} message{'s' if waiting > 1 else ''} that swax had not read yet "
+                                                    f"{'are' if waiting > 1 else 'is'} dropped too: send {'them' if waiting > 1 else 'it'} again if you still want {'them' if waiting > 1 else 'it'}.")
         chat.cancelled = True
         _computer.stop()
         chat.session.harness.stop()

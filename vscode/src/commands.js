@@ -114,13 +114,13 @@ class Commands {
       return;
     }
     const quiet = r.prompt && !s.log.some((e) => e.k === 'cmdout' && e.id === id);
-    s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || 'page' in r });
+    s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || ('page' in r && !r.keep) });
     s.setup(r); if (h.askEffort) h.askEffort(s); s.usage.used = r.used; s.usage.size = r.size;
     h.refresh();
     if (r.open) await h.open(r.open);
     else if ('page' in r) { await h.network.open(r.page); }
     else if (r.prompt) {
-      const message = { text: quiet ? words.slice(1).join(' ') : line.trim(), chips: [], blocks: [{ type: 'text', text: r.prompt }], files: [], images: [], hidden: !quiet };
+      const message = { text: line.trim(), chips: [], blocks: [{ type: 'text', text: r.prompt }], files: [], images: [], hidden: !quiet };
       if (s.busy) { s.enqueue(message); h.refresh(); } else await h.run(s, message);
     }
   }

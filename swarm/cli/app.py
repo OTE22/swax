@@ -48,6 +48,10 @@ def _queued(kind: str):
     return [text for k, text in runner.ce.pending() if k == kind] + list(runner.waiting if kind == "followup" else ())
 
 
+_COUNCIL = {"VERIFIED": "Checked and approved", "CORRECTED": "Checked and corrected", "DISPUTED": "Others disagree",
+            "PARTIAL": "Not checked by enough people"}
+
+
 def _when_done(future, then) -> None:
     """Call `then(future)` when it is done. What it prints goes where this command's output goes."""
     here = contextvars.copy_context()
@@ -145,7 +149,7 @@ def _switch_model(spec):
     try:
         runner.send("model", spec)
     except ValueError as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return False
     _auth.save_default_model(spec)
     _catalog.add_recent(spec)
@@ -175,7 +179,7 @@ def cmd_model(arg):
     try:
         spec = catalog.parse_choice(raw)
     except catalog.Unknown as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return
     gone, why = catalog.not_listed(spec)
     if why:
@@ -200,7 +204,7 @@ def cmd_effort(arg):
     try:
         can = effort.choices(h.model, h.model_name)
     except (ValueError, ImportError) as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return
     name = catalog.describe(h.model_name)[0]
     if not can.levels:
@@ -222,7 +226,7 @@ def cmd_effort(arg):
     try:
         level = effort.understood(level, can)
     except ValueError as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return
     effort.choose(h.model_name, level)
     ui.ok(f"Effort of {name}: {effort.LABELS.get(level, own)}, from the next message on.")
@@ -360,7 +364,7 @@ def cmd_provider(arg):
             try:
                 lines = adapters.ADAPTERS[p].usage() if adapters.ready(p) else None
             except adapters.Refusal as exc:
-                ui.warn(f"{name}: {exc}")
+                ui.warn(f"{name}: {_exc_text(exc)}")
                 continue
             if lines:
                 told = True
@@ -381,7 +385,7 @@ def cmd_provider(arg):
             try:
                 gone = adapters.disconnect(p)
             except vault.VaultError as exc:
-                ui.warn(f"{exc} The key was not removed.")
+                ui.warn(f"{_exc_text(exc)} The key was not removed.")
                 return
             catalog.forget_list(p)
             still = adapters.ADAPTERS[p].entry.env_var and adapters.ADAPTERS[p].key()
@@ -424,7 +428,7 @@ def cmd_skills(arg):
             )
             ui.ok(f"Created skill `{created.parent.name}` at {created}")
         except Exception as exc:
-            ui.error(f"Could not create skill: {exc}")
+            ui.error(f"Could not create skill: {_exc_text(exc)}")
     elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
         _change_skill(words[0].lower(), [w for w in words[1:] if not w.startswith("--")], "--project" in words)
     else:
@@ -441,7 +445,7 @@ def cmd_lsp(arg):
                 ui.info(f"Downloading {name} into {lsp.own_folder()} ...")
                 ui.ok(f"{lsp.install(name)} is ready. All your projects use it.")
             except (ValueError, OSError) as exc:
-                ui.error(str(exc))
+                ui.error(_exc_text(exc))
         if not words[1:]:
             ui.warn("Which one? /lsp all shows them. Example: /lsp install typescript")
         return
@@ -465,13 +469,22 @@ def _change_skill(what, names, project):
         except KeyError:
             ui.error(f"There is no skill {name[:80]}. /skills <words> searches them.")
         except FileExistsError as exc:
-            ui.warn(f"{name} is already in {exc}. Nothing was changed.")
+            ui.warn(f"{name} is already in {_exc_text(exc)}. Nothing was changed.")
         except OSError as exc:
-            ui.error(f"{name}: {exc}")
+            ui.error(f"{name}: {_exc_text(exc)}")
 
 
 def cmd_tools(_):
-    ui.show_tools(runner.harness.toolbox.describe(), ["search_skills", "read_skill", "write_todos"])
+    from swarm.meaning import client as _meaning
+    from swarm.tools import computer as _computer
+
+    rows = runner.harness.toolbox.describe()
+    for row in rows:                                       # there, but the model does not see them while they are off
+        if row["name"] == "computer" and not _computer.on():
+            row["tools"] = ["off · /computer turns it on"]
+        elif _meaning.TOOL in row["tools"] and not _meaning.on():
+            row["tools"] = [f"{t} (off · /find turns it on)" if t == _meaning.TOOL else t for t in row["tools"]]
+    ui.show_tools(rows, ["search_skills", "read_skill", "write_todos"])
 
 
 def cmd_spawn(arg):
@@ -544,6 +557,10 @@ def cmd_agents(arg):
         if sub == "show" and len(words) >= 2:
             target = words[1]
             a = _agents_def.get_agent(target, root)
+            if a is None and target in runner.hub.sessions:
+                ui.info(f"`{target}` is a running agent, not a saved profile. `/bg peek {target}` shows what it does, "
+                        "`/view` shows all that run. `/agents list` shows the saved profiles.")
+                return
             if a is None:
                 ui.warn(f"Unknown agent {target!r}. Use `/agents list` to see available agents.")
                 return
@@ -586,7 +603,7 @@ def cmd_agents(arg):
                 created = _agents_def.create_agent_file(name, desc, project=(scope == "project"), root=root)
                 ui.ok(f"Created agent `{created.stem}` at {created}")
             except Exception as exc:
-                ui.error(f"Could not create agent: {exc}")
+                ui.error(f"Could not create agent: {_exc_text(exc)}")
             return
         ui.warn("Usage: /agents [view | list | show <name> | new <name> [--project] <description>]")
         return
@@ -755,7 +772,7 @@ def cmd_team(arg):
             ui.info("No active Agent Team. Start one with `/team create <name> [--delegate] [--auto-claim]`.")
             return
         lines = [
-            f"[bold cyan]◆ Agent Team `{info['name']}`[/]  ·  lead=`{info['lead']}`"
+            f"[bold cyan]◆ Agent Team `{info['name']}`[/]  ·  lead=`{'main' if info['lead'] == runner.name else info['lead']}`"
             + ("  [yellow][DELEGATE MODE][/]" if info["delegate_mode"] else "")
             + ("  [green][auto-claim][/]" if info["auto_claim"] else ""),
             f"  dir: [dim]{info['dir']}[/]",
@@ -801,7 +818,7 @@ def cmd_team(arg):
             tm.create(tname, lead=runner.name, delegate_mode=delegate, auto_claim=auto_claim)
             ui.ok(f"Created Agent Team `{tm.name}`" + (" in Delegate Mode (lead coordination-only)" if delegate else "") + ".")
         except Exception as exc:
-            ui.error(f"Could not create team: {exc}")
+            ui.error(f"Could not create team: {_exc_text(exc)}")
         return
 
     if sub == "spawn":
@@ -833,8 +850,12 @@ def cmd_team(arg):
         try:
             m = runner.call(tm.spawn_teammate(
                 mname, role=role, agent=agent_p, model=mspec, worktree=wt, require_plan=req_plan,
+                initial_task=f"Start now with your part: {role}\nThe shared tasks are on the board: claim those that belong to your part, "
+                             "one after the other, and complete them there." if role else "",
             ), timeout=120)
             ui.ok(f"Spawned teammate `{m.name}`" + (f" ({m.branch})" if m.branch else "") + (" [plan approval required]" if m.require_plan else "") + ".")
+            if not role and not tm.auto_claim:
+                ui.info(f"It waits for you: `/to {m.name} <what to do>`, or `/team broadcast <message>` for all.")
         except Exception as exc:
             ui.error(f"Could not spawn teammate: {_exc_text(exc)}")
         return
@@ -861,7 +882,7 @@ def cmd_team(arg):
             dep_s = f" (after {', '.join(t.depends_on)})" if t.depends_on else ""
             ui.ok(f"Added task `{t.task_id}`: {t.title}{dep_s}")
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub == "broadcast":
@@ -903,7 +924,7 @@ def cmd_team(arg):
             p = tm.review_plan(pid, sub, feedback=fb, reviewer=runner.name)  # type: ignore[arg-type]
             ui.ok(f"Plan `{p.plan_id}` ({p.author}) marked {p.status}.")
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub == "shutdown":
@@ -916,7 +937,7 @@ def cmd_team(arg):
             req = tm.request_shutdown(target, reason=reason, sender=runner.name)
             ui.ok(f"Sent graceful shutdown request `{req.req_id}` to `{target}`.")
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub == "cleanup":
@@ -928,7 +949,7 @@ def cmd_team(arg):
             else:
                 ui.info("No active team to clean up.")
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc).replace("pass force=True", "use `/team cleanup --force`"))
         return
 
     ui.warn("Usage: /team [status | create <name> [--delegate] | spawn <name> [--plan] <role> | task [--after T1] <title> | broadcast <msg> | mail | delegate [on|off] | approve|reject <plan_id> | shutdown <member> | cleanup [--force]]")
@@ -946,7 +967,7 @@ def cmd_rename(arg):
         renamed = runner.rename_session(name)
         ui.ok(f"Session renamed to [bold cyan]{renamed}[/]. Other local terminals can now reach it with `@{renamed}` or `send_message(to='{renamed}', ...)`.")
     except Exception as exc:
-        ui.error(f"Could not rename session: {exc}")
+        ui.error(f"Could not rename session: {_exc_text(exc)}")
 
 
 def cmd_peers(arg):
@@ -982,7 +1003,7 @@ def cmd_peers(arg):
             else:
                 ui.error(f"Delivery failed: {res.get('error')}")
         except Exception as exc:
-            ui.error(f"Could not message `{peer.name}`: {exc}")
+            ui.error(f"Could not message `{peer.name}`: {_exc_text(exc)}")
         return
 
     lines = [f"[bold cyan]This terminal:[/] `{my_name}` ({runner.harness.workspace.root})"]
@@ -1112,7 +1133,7 @@ def cmd_swarm(arg):
     try:
         results = runner.run_swarm(tasks, worktree=worktree, model=model, auto_close=auto_close)
     except Exception as exc:
-        ui.error(f"Swarm error: {exc}")
+        ui.error(f"Swarm error: {_exc_text(exc)}")
         return
     ui.show_swarm_results(results)
 
@@ -1136,7 +1157,7 @@ def cmd_merge(arg):
         try:
             info = runner.diff_agent(name)
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
             return
         lines = [f"[bold cyan]Branch {info['branch']}[/]"]
         if info["commits"]:
@@ -1154,7 +1175,7 @@ def cmd_merge(arg):
     try:
         res = runner.merge_agent(name, squash=squash, cleanup=cleanup)
     except Exception as exc:
-        ui.error(f"Merge failed: {exc}")
+        ui.error(f"Merge failed: {_exc_text(exc)}")
         return
     if not res["merged"]:
         ui.info(f"Branch {res['branch']} had no new commits to merge." + (" Cleaned up." if res["cleaned"] else "") + ui.escape(kept_for(res)))
@@ -1214,7 +1235,7 @@ def cmd_rewind(arg):
         try:
             d = cp.diff(rest or "latest")
         except FileNotFoundError as exc:
-            ui.warn(str(exc))
+            ui.warn(_exc_text(exc))
             return
         ui.info(f"Diff vs {d['cp_id']} ({d['label']}):\n"
                 f"  added since:    {', '.join(d['added_since']) or '(none)'}\n"
@@ -1227,7 +1248,7 @@ def cmd_rewind(arg):
               f"restored {res['files_restored']} file(s), removed {res['files_removed']} new file(s), "
               f"history={res['message_count']} msgs.")
     except FileNotFoundError as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
 
 
 def cmd_remember(arg):
@@ -1347,7 +1368,7 @@ def cmd_hooks(arg):
             created = init_hooks_file(runner.harness.workspace.root, global_scope=global_scope)
             ui.ok(f"Created starter hooks config at {created} (edit it, then run `/hooks reload`).")
         except Exception as exc:
-            ui.error(f"Could not create hooks config: {exc}")
+            ui.error(f"Could not create hooks config: {_exc_text(exc)}")
         return
 
     if sub == "add":
@@ -1408,7 +1429,7 @@ def cmd_hooks(arg):
             hm.reload()
             ui.ok(f"Added {hook_type} hook on `{ev}` ({matcher}) -> {saved}")
         except Exception as exc:
-            ui.error(f"Could not add hook: {exc}")
+            ui.error(f"Could not add hook: {_exc_text(exc)}")
         return
 
     if sub in ("remove", "rm", "delete"):
@@ -1420,7 +1441,7 @@ def cmd_hooks(arg):
             removed = remove_hook_by_index(hm, idx)
             ui.ok(f"Removed hook #{idx}: {removed['event']} ({removed['matcher']}) {removed['command']}")
         except Exception as exc:
-            ui.error(f"Could not remove hook: {exc}")
+            ui.error(f"Could not remove hook: {_exc_text(exc)}")
         return
 
     if sub == "test":
@@ -1437,7 +1458,7 @@ def cmd_hooks(arg):
                 timeout=60,
             )
         except Exception as exc:
-            ui.error(f"Hook test failed: {exc}")
+            ui.error(f"Hook test failed: {_exc_text(exc)}")
             return
         if not results:
             ui.info(f"No hooks matched event `{ev}`" + (f" (tool={tool!r}, target={arg3!r})" if tool or arg3 else "") + ".")
@@ -1517,13 +1538,22 @@ def cmd_web(arg):
         url = runner.start_web(port=port)
         ui.ok(f"Web Mission Control live at {url}")
     except Exception as exc:
-        ui.error(f"Could not start Web Mission Control: {exc}")
+        ui.error(f"Could not start Web Mission Control: {_exc_text(exc)}")
 
 
 def cmd_artifact(arg):
     """Manage Live Interactive Artifacts: list, open in browser, create, history, rollback, export, or delete."""
     from pathlib import Path
     from swarm.artifacts import VALID_KINDS
+
+    def _file_content(name: str) -> str | None:
+        path = Path(name).expanduser()
+        if not path.is_absolute():
+            path = (runner.harness.workspace.root / path).resolve()
+        if not path.is_file():
+            ui.warn(f"Provide inline content with `::` or an existing file path (not found: {name}).")
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
 
     store = runner.hub.artifacts
     raw = (arg or "").strip()
@@ -1599,7 +1629,7 @@ def cmd_artifact(arg):
             rec = store.rollback(aid, ver_num, author="user")
             ui.ok(f"Rolled back `{rec.artifact_id}` to v{ver_num} (published as v{rec.current_version}).")
         except Exception as exc:
-            ui.error(f"Rollback failed: {exc}")
+            ui.error(f"Rollback failed: {_exc_text(exc)}")
         return
 
     if sub == "export":
@@ -1612,7 +1642,7 @@ def cmd_artifact(arg):
             out = store.export_html(aid, dest)
             ui.ok(f"Exported standalone HTML -> {out}")
         except Exception as exc:
-            ui.error(f"Export failed: {exc}")
+            ui.error(f"Export failed: {_exc_text(exc)}")
         return
 
     if sub in ("delete", "rm", "remove"):
@@ -1639,21 +1669,38 @@ def cmd_artifact(arg):
             title = title_part.strip()
             content = content_part.strip()
         else:
-            fpath = Path(rest_str).expanduser()
-            if not fpath.is_absolute():
-                fpath = (runner.harness.workspace.root / fpath).resolve()
-            if not fpath.is_file():
-                ui.warn(f"Provide inline content with `::` or an existing file path (not found: {rest_str}).")
+            title = Path(rest_str).stem.replace("_", " ").replace("-", " ").title()
+            content = _file_content(rest_str)
+            if content is None:
                 return
-            title = fpath.stem.replace("_", " ").replace("-", " ").title()
-            content = fpath.read_text(encoding="utf-8", errors="replace")
         try:
             rec = store.publish(title=title, content=content, kind=kind, author="user")
             wc = runner.web_cockpit
             extra = f" -> {wc.artifact_link(rec.artifact_id)}" if wc is not None else f" (run `/artifact open {rec.artifact_id}`)"
             ui.ok(f"Published artifact `{rec.artifact_id}` (v{rec.current_version}, {rec.kind}){extra}")
         except Exception as exc:
-            ui.error(f"Could not publish artifact (kinds: {', '.join(VALID_KINDS)}): {exc}")
+            ui.error(f"Could not publish artifact (kinds: {', '.join(VALID_KINDS)}): {_exc_text(exc)}")
+        return
+
+    if sub == "update":
+        if len(words) < 3:
+            ui.warn("Usage: /artifact update <artifact_id> :: <new content>  OR  /artifact update <artifact_id> <path/to/file>")
+            return
+        rec = store.get(words[1])
+        if rec is None:
+            ui.warn(f"Unknown artifact {words[1]!r}. `/artifact list` shows them, `/artifact create` makes a new one.")
+            return
+        rest_str = raw.split(None, 2)[2].strip()
+        if rest_str.startswith("::"):
+            content = rest_str[2:].strip()
+        elif (content := _file_content(rest_str)) is None:
+            return
+        try:
+            rec = store.publish(title=rec.title, content=content, kind=rec.kind, artifact_id=rec.artifact_id, author="user")
+            ui.ok(f"Updated artifact `{rec.artifact_id}` to v{rec.current_version} ({rec.kind}). "
+                  f"`/artifact history {rec.artifact_id}` shows all versions.")
+        except Exception as exc:
+            ui.error(f"Could not update artifact: {_exc_text(exc)}")
         return
 
     if sub in ("pr", "diagram", "report"):
@@ -1680,7 +1727,7 @@ def cmd_artifact(arg):
             start_task(prompt)
         return
 
-    ui.warn("Usage: /artifact [list | open <id> | create <kind> <title> :: <content> | history <id> | rollback <id> <v> | export <id> [file] | delete <id> | pr | diagram | report]")
+    ui.warn("Usage: /artifact [list | open <id> | create <kind> <title> :: <content> | update <id> :: <content> | history <id> | rollback <id> <v> | export <id> [file] | delete <id> | pr | diagram | report]")
 
 
 def cmd_channels(arg):
@@ -1767,6 +1814,7 @@ def cmd_channels(arg):
                     command=cmd_list,
                     permission_relay=relay,
                     cwd=runner.harness.workspace.root,
+                    main=runner.name,
                 ),
                 timeout=20,
             )
@@ -1774,7 +1822,7 @@ def cmd_channels(arg):
             shown_url = ch.link if hasattr(ch, "link") else ch.endpoint
             ui.ok(f"Channel `{ch.name}` ({ch.kind}) live at {shown_url}{extra} (permission_relay={'ON' if ch.permission_relay else 'off'})")
         except Exception as exc:
-            ui.error(f"Could not start channel: {exc}")
+            ui.error(f"Could not start channel: {_exc_text(exc)}")
         return
 
     if sub == "stop":
@@ -1793,7 +1841,7 @@ def cmd_channels(arg):
             p = mgr.approve_pairing(words[1], words[2])
             ui.ok(f"Paired sender `{p.sender_id}` on channel `{p.channel}` (saved to ~/.swax/channels/allowlist.json).")
         except Exception as exc:
-            ui.error(f"Pairing failed: {exc}")
+            ui.error(f"Pairing failed: {_exc_text(exc)}")
         return
 
     if sub == "allow":
@@ -1846,7 +1894,7 @@ def cmd_channels(arg):
             ok = runner.call(mgr.send_reply(ch_name, chat_id, msg), timeout=15)
             ui.ok(f"Sent message to `{ch_name}` ({chat_id}).") if ok else ui.warn(f"Failed to send to `{ch_name}`.")
         except Exception as exc:
-            ui.error(f"Could not send reply: {exc}")
+            ui.error(f"Could not send reply: {_exc_text(exc)}")
         return
 
     ui.warn("Usage: /channels [status | start <kind> ... | stop <name> | pair <ch> <code> | allow <ch> <id> | revoke <ch> <id> | allowlist | relay <ch> on|off | send <ch> <chat> <msg>]")
@@ -1900,7 +1948,7 @@ def cmd_workflows(arg):
             created = _wf.create_command_file(name, desc, project=is_proj, root=root)
             ui.ok(f"Created custom slash command `/{created.stem}` at {created}")
         except Exception as exc:
-            ui.error(f"Could not create workflow command: {exc}")
+            ui.error(f"Could not create workflow command: {_exc_text(exc)}")
         return
 
     if sub == "fanout":
@@ -1923,7 +1971,7 @@ def cmd_workflows(arg):
             report = runner.call(_wf.run_fanout(runner.harness, matches, instr), timeout=900)
             ui.info(report["summary"])
         except Exception as exc:
-            ui.error(f"Fan-out workflow failed: {exc}")
+            ui.error(f"Fan-out workflow failed: {_exc_text(exc)}")
         finally:
             ui.set_status(None)
         return
@@ -2374,7 +2422,7 @@ def cmd_net(arg):
         try:
             _net_accept_invite(rest)
         except ValueError as exc:
-            ui.warn(str(exc))
+            ui.warn(_exc_text(exc))
         return
 
     if sub == "on":
@@ -2436,7 +2484,7 @@ def cmd_net(arg):
             node = runner.network
             ui.show_net_peers(node.identity.address, relay_name(node.relay_url), node.status, peers)
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub == "status":
@@ -2452,7 +2500,7 @@ def cmd_net(arg):
                 runner.net_status(rest[0])
                 ui.ok(f"Swax Network status set to {rest[0]}.")
             except Exception as exc:
-                ui.error(str(exc))
+                ui.error(_exc_text(exc))
             return
         ui.info(f"Swax Network: [green]online[/] as [bold]{node.identity.address}[/] "
                 f"({node.role}, status={node.status}, tags={', '.join(node.tags) or 'general'}) -> {relay_name(node.relay_url)}{PATHS.get(node.path, '')}")
@@ -2469,10 +2517,10 @@ def cmd_net(arg):
                 try:
                     ui.show_answer(f.result())
                 except Exception as exc:
-                    ui.error(f"Swax Net ask failed: {exc}")
+                    ui.error(f"Swax Net ask failed: {_exc_text(exc)}")
             _when_done(fut, _done)
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub in ("send", "approve", "draft", "decline", "reply", "accept-friend"):
@@ -2503,7 +2551,7 @@ def cmd_net(arg):
             node = runner.network
             ui.show_net_peers(node.identity.address, relay_name(node.relay_url), f"{node.status} · {node.visibility}", peers)
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub in ("discoverable", "visibility"):
@@ -2525,7 +2573,7 @@ def cmd_net(arg):
                 prefs.update(visibility=vis)
             ui.ok(f"Swax Network visibility set to: {vis}.")
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
         return
 
     if sub == "greet":
@@ -2601,9 +2649,9 @@ def cmd_net(arg):
         try:
             fut = runner.net_council(question, verify=verify, friends_only=friends_only, save_skill=save_skill)
         except Exception as exc:
-            ui.error(str(exc))
+            ui.error(_exc_text(exc))
             return
-        ui.info("[magenta]Running Multi-Swax Council + PoPV cross-verification…[/]")
+        ui.info("Several people get the question, answer it" + (" and check the first answer" if verify else "") + ". This can take some minutes.")
         def _done_council(f):
             try:
                 res = f.result()
@@ -2612,16 +2660,15 @@ def cmd_net(arg):
                     return
                 rcpt = res.get("receipt")
                 if rcpt:
-                    ui.ok(f"PoPV Receipt {rcpt['receipt_id']} [{rcpt['quorum_status']}] "
-                          f"· {rcpt['approvals']}✓ {rcpt['corrections']}✎ {rcpt['disputes']}✕ "
-                          f"· author {rcpt['claim']['author']}")
+                    ui.ok(f"{_COUNCIL[rcpt['quorum_status']]}: {rcpt['approvals']} agree, {rcpt['corrections']} corrected it, "
+                          f"{rcpt['disputes']} disagree. Answer of {rcpt['claim']['author']}, receipt {rcpt['receipt_id']}.")
                     ui.show_remote("Answer:", rcpt["final_answer"])
                 else:
                     for r in res.get("responses") or []:
                         if r.get("ok"):
                             ui.show_remote(f"{r['peer']}:", r["answer"])
             except Exception as exc:
-                ui.error(f"Council error: {exc}")
+                ui.error(f"Council error: {_exc_text(exc)}")
         _when_done(fut, _done_council)
         return
 
@@ -2637,7 +2684,7 @@ def cmd_net(arg):
             else:
                 ui.error(f"INVALID PoPV Receipt: {info.get('error')}")
         except Exception as exc:
-            ui.error(f"Could not verify receipt: {exc}")
+            ui.error(f"Could not verify receipt: {_exc_text(exc)}")
         return
 
     if sub == "inbox":
@@ -2777,7 +2824,7 @@ def cmd_sandbox(arg):
         if sb.in_container:
             _tip_image(sb)
     except Exception as exc:
-        ui.error(str(exc))
+        ui.error(_exc_text(exc))
 
 
 def cmd_sessions(arg):
@@ -2810,7 +2857,7 @@ def cmd_sessions(arg):
             rec = runner.delete_session(rest)
             ui.ok(f"Deleted session {rec.session_id} ({rec.title}).")
         except FileNotFoundError as exc:
-            ui.warn(str(exc))
+            ui.warn(_exc_text(exc))
         return
     if sub in ("paths", "home"):
         info = _paths.describe_paths(runner.harness.workspace.root)
@@ -2867,7 +2914,7 @@ def cmd_resume(arg):
     try:
         rec = runner.resume_session(target)
     except FileNotFoundError as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return
     if rec is None:                         # an editor opens it as a chat of its own
         return
@@ -2906,7 +2953,7 @@ def cmd_permissions(arg):
             pol = pm.set_session_policy(words[1])
             ui.ok(f"Session execution policy set to `{pol}`.")
         except ValueError as exc:
-            ui.warn(str(exc))
+            ui.warn(_exc_text(exc))
         return
     if sub in ("allow", "deny", "ask") and rest:
         known = [t for source in runner.harness.toolbox.describe() for t in source["tools"]]
@@ -3077,7 +3124,7 @@ def cmd_eval(arg):
         ), timeout=600)
         ui.show_eval_report(report)
     except Exception as exc:
-        ui.error(f"Eval error: {exc}")
+        ui.error(f"Eval error: {_exc_text(exc)}")
 
 
 def cmd_replay(arg):
@@ -3122,7 +3169,7 @@ def cmd_replay(arg):
             ui.ok(f"Exported regression eval `{case['id']}` -> {path}")
             return
     except Exception as exc:
-        ui.error(f"Replay error: {exc}")
+        ui.error(f"Replay error: {_exc_text(exc)}")
         return
     ui.warn("Usage: /replay [list [--failed] | inspect <id> | run <id> [profile] | export-eval <id> [out.json]]")
 
@@ -3169,7 +3216,7 @@ def cmd_mcp(arg):
             ui.show_mcp(servers, mcp.config_path)
             return
     except Exception as exc:
-        ui.error(f"MCP error: {exc}")
+        ui.error(f"MCP error: {_exc_text(exc) or 'no answer in time. It goes on trying; /mcp shows how it is'}")
         return
     ui.warn("Usage: /mcp [status | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]")
 
@@ -3237,7 +3284,7 @@ def cmd_subagent(arg):
         if res.worktree_branch:
             ui.info(f"Subagent modified files in worktree branch [bold]{res.worktree_branch}[/] ({res.worktree_path}).")
     except Exception as exc:
-        ui.error(f"Subagent failed: {exc}")
+        ui.error(f"Subagent failed: {_exc_text(exc)}")
     finally:
         ui.set_status(None)
 
@@ -3286,7 +3333,7 @@ def cmd_context(arg):
         try:
             limit = size.understood(word.removeprefix("limit").strip() or word)
         except ValueError as exc:
-            ui.warn(str(exc))
+            ui.warn(_exc_text(exc))
             return
         size.choose(h.model_name, limit)
     h._refit()
@@ -3432,6 +3479,11 @@ def cmd_plan(arg):
     goal = arg.strip()
     pm = runner.permissions
     before = getattr(runner, "mode_before_plan", "default")
+    if goal.lower() in ("on", "off"):                     # the word is not a goal
+        if (goal.lower() == "on") == (pm.mode == "plan"):
+            ui.ok("Plan Mode is on already." if pm.mode == "plan" else f"Plan Mode is off already (permissions: `{pm.mode}`).")
+            return
+        goal = ""
     if goal:
         if pm.mode != "plan":
             runner.mode_before_plan = pm.mode
@@ -3485,7 +3537,7 @@ def cmd_export(arg):
     try:
         out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json)
     except ValueError as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
         return
     ui.ok(f"Exported conversation ({len(runner.harness.history)} messages) -> {out_path}")
 
@@ -3534,7 +3586,7 @@ def cmd_opik(arg):
             ui.ok(f"Opik connected -> {ping['url']}  (UI: {ping['ui_url']} · workspace={ping['workspace']} · project={ping['project']})")
             ui.info(f"  Live tracing: [bold]{'ON' if tracing else 'OFF'}[/]  (use `/opik on`, `/opik sync-evals`, `/opik pull-failures`)")
         else:
-            ui.warn(f"Opik not reachable at {client.base_url}: {ping.get('error')}")
+            ui.warn(f"Opik not reachable at {client.base_url}. Looked at: {', '.join(ping['tried'])}")
             ui.info("  Start Opik in Docker Desktop (usually http://localhost:5173) or set `OPIK_URL_OVERRIDE`.")
         return
 
@@ -3544,7 +3596,7 @@ def cmd_opik(arg):
         if res.get("ok"):
             ui.ok(f"Live Opik tracing ON -> {res['url']} (project={res['project']}). View at {res['ui_url']}")
         else:
-            ui.warn(f"Could not connect to Opik: {res.get('error')}")
+            ui.warn(f"Could not connect to Opik at {res.get('url')}: {res.get('error')}")
         return
 
     if sub == "off":
@@ -3558,7 +3610,7 @@ def cmd_opik(arg):
             if not _may_run(suite, "--trust" in rest, f"/opik {arg.strip()}"):
                 return
         except Exception as exc:
-            ui.error(f"Eval error: {exc}")
+            ui.error(f"Eval error: {_exc_text(exc)}")
             return
         ui.set_status(f"Running offline evals ({suite}) and syncing to Opik…")
         try:
@@ -3573,7 +3625,7 @@ def cmd_opik(arg):
             else:
                 ui.warn(f"Eval finished locally, but Opik sync failed: {op.get('error')}")
         except Exception as exc:
-            ui.error(f"Opik eval sync failed: {exc}")
+            ui.error(f"Opik eval sync failed: {_exc_text(exc)}")
         finally:
             ui.set_status(None)
         return
@@ -3664,7 +3716,7 @@ def cmd_find(arg):
             as_file = arg.removeprefix("@").strip('"') if arg.startswith("@") else ""
             ui.console.print(client.as_text(client.search(root, "" if as_file else arg, as_file, limit=5), lines=6), markup=False, highlight=False)
     except (client.SearchError, setup.SetupError, OSError) as exc:
-        ui.warn(str(exc))
+        ui.warn(_exc_text(exc))
     finally:
         ui.set_status(None)
 
@@ -3698,7 +3750,7 @@ COMMANDS = {
     "/status":   (cmd_status,   "Unified session HUD (model, session, git, sandbox, cost)",  ANY),
     "/diff":     (cmd_diff,     "Show syntax-highlighted git diff: /diff [--staged|--stat|FILE]", ANY),
     "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>]",   IDLE),
-    "/plan":     (cmd_plan,     "Toggle read-only Plan Mode, or /plan <goal> to plan now",   IDLE),
+    "/plan":     (cmd_plan,     "Toggle read-only Plan Mode: /plan [on | off], or /plan <goal> to plan now",   IDLE),
     "/cost":     (cmd_cost,     "Tokens, USD spend, cache savings and model rates (also /usage)", ANY),
     "/export":   (cmd_export,   "Export chat transcript: /export [--json] [filename]",       ANY),
     "/steer":    (cmd_steer,    "Change course now; skips tools not yet run: /steer <msg>", BUSY),
@@ -3727,7 +3779,7 @@ COMMANDS = {
     "/memory":       (cmd_memory,      "Saved rules: /memory [list | add [--global] <rule> | forget <idx|text> | path]", ANY),
     "/hooks":        (cmd_hooks,       "Lifecycle hooks (.agent/hooks.json): /hooks [list | reload]", ANY),
     "/web":          (cmd_web,         "Live Web Mission Control Cockpit: /web [start [port] | stop | status]", ANY),
-    "/artifact":     (cmd_artifact,    "Live interactive artifacts (HTML/MD/SVG/Mermaid/JSON): /artifact [list|open|create|history|rollback|export]", ANY),
+    "/artifact":     (cmd_artifact,    "Live interactive artifacts (HTML/MD/SVG/Mermaid/JSON): /artifact [list|open|create|update|history|rollback|export]", ANY),
     "/channels":     (cmd_channels,    "Two-way push channels (fakechat/webhook/telegram/mcp), pairing & permission relay: /channels [status|start|pair]", ANY),
     "/spawn":    (cmd_spawn,    "Start a helper agent: /spawn <name> [model] [--worktree]",  ANY),
     "/agents":   (cmd_agents,   "Every agent as a node graph, or /agents [view|list|show|new]", ANY),
@@ -3808,7 +3860,7 @@ def handle_command(line):
                 ui.show_subagent_report(res.sub_id, f"skill:{sm.name}", res.model_name, res.steps, res.seconds,
                                         res.report, partial=res.partial, kept=False)
             except Exception as exc:
-                ui.error(f"Forked skill /{sm.name} failed: {exc}")
+                ui.error(f"Forked skill /{sm.name} failed: {_exc_text(exc)}")
             finally:
                 ui.set_status(None)
             return
@@ -3848,7 +3900,7 @@ def handle_command(line):
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:                        # a broken command must not end the session
-        ui.error(f"{word} failed: {type(exc).__name__}: {exc}")
+        ui.error(f"{word} failed: {type(exc).__name__}: {_exc_text(exc)}")
 
 
 # -------------------------------------------------------------------- main ---
@@ -3911,6 +3963,8 @@ def main_piped():
             break
         if not line:
             continue
+        while busy():                    # a helper woke the agent: its turn first, then this line
+            time.sleep(0.05)
         try:
             route(line)
         except SystemExit:

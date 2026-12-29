@@ -331,3 +331,70 @@ def test_every_answer_of_the_model_is_recorded_in_the_named_project(tmp_path, mo
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_no_opik_is_said_quickly_and_with_the_usual_address(tmp_path, monkeypatch, capsys):
+    """Three dead ports took 12 seconds on Windows, one after another, and the last one was blamed."""
+    import socket
+    import time
+
+    from swarm.evals import opik_bridge
+
+    free = []
+    for _ in range(3):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free.append(s.getsockname()[1])
+    dead = (f"http://127.0.0.1:{free[0]}/api", f"http://localhost:{free[1]}/api", f"http://127.0.0.1:{free[2]}")
+    monkeypatch.delenv("OPIK_URL_OVERRIDE", raising=False)
+    monkeypatch.setattr(opik_bridge, "DEFAULT_CANDIDATE_URLS", dead)
+    monkeypatch.setattr(OpikClient, "_discover_docker_urls", classmethod(lambda cls: []))
+    began = time.monotonic()
+    client, ping = OpikClient.auto_detect()
+    assert time.monotonic() - began < 4
+    assert not ping["ok"] and client.base_url == ping["url"] == dead[0]
+    assert ping["tried"] == list(dead)
+
+
+def test_opik_is_found_on_a_later_address_and_in_docker(monkeypatch):
+    from swarm.evals import opik_bridge
+
+    server, base_url, _ = _start_mock_opik()
+    try:
+        monkeypatch.delenv("OPIK_URL_OVERRIDE", raising=False)
+        monkeypatch.setattr(OpikClient, "_discover_docker_urls", classmethod(lambda cls: []))
+        monkeypatch.setattr(opik_bridge, "DEFAULT_CANDIDATE_URLS", ("http://127.0.0.1:9/api", base_url))
+        assert OpikClient.auto_detect()[1]["url"] == base_url
+        monkeypatch.setattr(opik_bridge, "DEFAULT_CANDIDATE_URLS", ("http://127.0.0.1:9/api",))
+        monkeypatch.setattr(OpikClient, "_discover_docker_urls", classmethod(lambda cls: [base_url]))
+        client, ping = OpikClient.auto_detect(project="clinic")
+        assert ping["ok"] and client.base_url == base_url and client.project == "clinic"
+        # the address the user gives comes before the others
+        monkeypatch.setattr(opik_bridge, "DEFAULT_CANDIDATE_URLS", (base_url.replace("127.0.0.1", "localhost"),))
+        assert OpikClient.auto_detect(base_url)[0].base_url == base_url
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_web_app_on_the_same_port_is_not_opik(monkeypatch):
+    """A Vite app uses port 5173 too and answers every address with its page."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><title>my shop</title>")
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert not OpikClient(f"http://127.0.0.1:{server.server_address[1]}/api").ping()["ok"]
+    finally:
+        server.shutdown()
+        server.server_close()

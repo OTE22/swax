@@ -170,6 +170,17 @@ def test_cross_session_security_auth_token_untrusted_peer_and_stale_pid(tmp_path
     asyncio.run(run())
 
 
+def test_people_do_not_see_the_words_that_only_the_model_needs():
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from swarm.sessions import _first_user_title, for_people
+
+    framed = cross_session.framed_for_model("desk", "E:\\work\\shop", "is the calendar fixed?\nLena asks")
+    assert for_people(framed) == "desk (another swax window) writes: is the calendar fixed?\nLena asks"
+    assert _first_user_title([ModelRequest(parts=[UserPromptPart(framed)])]) == "desk (another swax window) writes: is the calendar fixed?"
+    assert for_people("[Cross] a list\n[1]: x") == "[Cross] a list\n[1]: x"
+
+
 def test_auto_deduplicate_same_folder_name_and_cli_flag(tmp_path):
     args = parse_args(["--name", "api-worker"])
     assert args.session_name == "api-worker"

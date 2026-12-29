@@ -1,6 +1,6 @@
 # swax for VS Code
 
-The [swax](https://github.com/OTE22/swax) coding agent in your editor.
+The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here? [Build an app with swax](https://github.com/OTE22/swax/blob/main/docs/getting-started.md) goes through most of it once. [Every command](https://github.com/OTE22/swax/blob/main/docs/commands.md) has its own page.
 
 - **Diffs** in the chat as swax edits, with line numbers and colours. Open any of them in VS Code's own diff editor, or undo a file.
 - **Tidy and checked before it runs**: each file swax writes goes through the formatter and the language servers of VS Code first (about 30 more languages through `/lsp`). What they find, swax repairs before it runs anything. Setting: `swax.checkEdits`.
@@ -61,7 +61,8 @@ swax runs a command in the chat with the same code as in the terminal, so both d
 
 - **While swax works** you can use most of them: `/btw` adds a note, `/steer` changes the direction, `/followup` waits for the end. `/resume`, `/rewind` and a few others need swax to be idle and say so.
 - **The square** in a command's title stops it. The other button copies its output.
-- **Helpers** (`/spawn`, `/to`, `/swarm`) each write in a block of their own.
+- **Helpers** (`/spawn`, `/to`, `/swarm`, `/team`, `/bg`) each write in a block of their own. A question of a helper says whose it is, and stays when your own turn ends.
+- **A question can be answered from outside** as well: by a person whom you paired with `/channels … --relay`, or on the page of `/web start`. The first answer counts, and the chat says where it came from.
 - **`/rewind`** brings files and chat back to a checkpoint. One is saved before every message.
 - **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net`, `/effort`, `/sandbox` and `/cache` open lists and pages instead of printing text. With more words, such as `/net status`, they print.
 - **`/provider connect`** asks for the key in a hidden field. A key typed after the command is not shown, sent or kept.

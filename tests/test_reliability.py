@@ -108,6 +108,21 @@ def test_a_missing_free_model_is_replaced_by_a_free_one_for_this_and_the_next_tu
     assert gone.requests == 1 and up.requests == 2              # the missing one isn't asked again right away
 
 
+def test_when_the_last_free_model_is_gone_the_overloaded_ones_are_waited_for(lab, monkeypatch):
+    """Seen with a helper: two models were overloaded for a minute, the third did not exist any more, and it gave up."""
+    gone, busy = Flaky("gone:free", [ModelHTTPError(404, "gone:free")] * 9), Flaky("busy:free")
+    monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [gone, busy])
+    lab.resilience._down_until["busy:free"] = time.time() + 0.4
+    h, events = lab.make(busy)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_switched", "model_wait", "model_switched", "done"] and gone.requests == 1
+
+    lab.resilience._down_until["busy:free"] = time.time() + 5_000      # hours are not waited for
+    lab.resilience._down_until.pop("gone:free")
+    h, events = lab.make(busy)
+    assert asyncio.run(h.turn("hi")) is None and "model_wait" not in kinds(events)
+
+
 def test_nothing_is_swapped_for_or_from_a_paid_model(lab, monkeypatch):
     paid, free = Flaky("vendor/paid", [ModelHTTPError(404, "vendor/paid")]), Flaky("up:free")
     monkeypatch.setattr(lab.resilience.PatientModel, "_free_models", lambda self: [free])

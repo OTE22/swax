@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 
+import pytest
 from pydantic_ai.models.function import FunctionModel
 
 from swarm import workspace
@@ -45,6 +46,40 @@ def test_init_generates_swax_md_and_respects_force(tmp_path):
     # With --force regenerates cleanly
     r3 = pc.generate_swax_md(tmp_path, force=True)
     assert r3["ok"] is True
+
+
+def test_init_knows_a_project_without_a_manifest_and_leaves_out_what_git_ignores(tmp_path):
+    (tmp_path / "shop").mkdir()
+    (tmp_path / "shop" / "db.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_db.py").write_text("import unittest\n", encoding="utf-8")
+    (tmp_path / "page.html").write_text("<p>", encoding="utf-8")
+    (tmp_path / "shop.db").write_text("", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("*.db\ntmp/\n", encoding="utf-8")
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp" / "x.txt").write_text("", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=str(tmp_path), check=True, capture_output=True)
+    pc.generate_swax_md(tmp_path)
+    said = (tmp_path / "SWAX.md").read_text(encoding="utf-8")
+    assert "- Python (2 files)" in said and "- HTML (1 file)" in said and "General workspace" not in said
+    assert "`python -m unittest discover -s tests`" in said
+    assert "`page.html`" in said and "shop.db" not in said and "`tmp/`" not in said
+
+
+@pytest.mark.parametrize("name, text, stack, command", [
+    ("pom.xml", "<project/>", "Java (Maven)", "mvn test"),
+    ("shop.sln", "", ".NET", "dotnet test"),
+    ("CMakeLists.txt", "", "C / C++ (CMake)", "ctest"),
+    ("composer.json", "{}", "PHP", "composer test"),
+    ("go.mod", "module x", "Go (`go.mod`)", "go test ./..."),
+    ("Makefile", "test:\n\ttrue\nCC := gcc\n", "General workspace", "make test"),
+    ("pyproject.toml", "[tool.poetry]", "Python", "poetry run pytest"),
+])
+def test_init_knows_the_usual_kinds_of_project(tmp_path, name, text, stack, command):
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    pc.generate_swax_md(tmp_path)
+    said = (tmp_path / "SWAX.md").read_text(encoding="utf-8")
+    assert stack in said and command in said
 
 
 def test_doctor_returns_structured_health_checks(tmp_path, monkeypatch):
@@ -116,3 +151,18 @@ def test_all_8_power_commands_registered_with_describe_docs():
         doc = cli_docs.get_command_doc(cmd, aliases=cli_app.ALIASES)
         assert doc is not None, f"Missing --describe doc for {cmd}"
         assert doc["summary"] and doc["usage"] and doc["examples"]
+
+
+def test_the_model_hears_that_plan_mode_is_over(tmp_path):
+    from swarm.security.permissions import PermissionPolicy
+
+    rules = PermissionPolicy(mode="auto-edit", root=tmp_path)
+    h = Harness(FunctionModel(lambda m, i: None), workspace=workspace.Workspace(tmp_path), permissions=rules)
+    with workspace.use(h.workspace):
+        assert "Plan Mode" not in h.ce.live_block()
+        rules.set_mode("plan")
+        assert "permissions=plan [READ-ONLY]" in h.ce.live_block() and "is over" not in h.ce.live_block()
+        rules.set_mode("auto-edit")
+        assert "Plan Mode is over" in h.ce.live_block()
+        h.clear()
+        assert "Plan Mode" not in h.ce.live_block()

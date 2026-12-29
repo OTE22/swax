@@ -9,12 +9,15 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,57 @@ def _git(root: Path, *args: str, timeout: int = 15) -> tuple[int, str]:
 
 # ------------------------------------------------------------------ /init ---
 
+LANGUAGES = {
+    ".py": "Python", ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin", ".cs": "C#", ".fs": "F#", ".c": "C", ".cpp": "C++", ".cc": "C++", ".swift": "Swift",
+    ".rb": "Ruby", ".php": "PHP", ".ex": "Elixir", ".exs": "Elixir", ".dart": "Dart", ".scala": "Scala", ".lua": "Lua", ".sh": "Shell", ".ps1": "PowerShell",
+    ".sql": "SQL", ".html": "HTML", ".css": "CSS", ".vue": "Vue", ".svelte": "Svelte", ".tf": "Terraform", ".r": "R", ".jl": "Julia", ".zig": "Zig",
+}
+# one file at the top says what the project is: (name or pattern, what it is, how it is tested)
+MANIFESTS = (
+    ("Cargo.toml", "Rust", "cargo test"), ("go.mod", "Go", "go test ./..."), ("pom.xml", "Java (Maven)", "mvn test"),
+    ("build.gradle*", "Java / Kotlin (Gradle)", "gradle test"), ("*.sln", ".NET", "dotnet test"), ("*.csproj", ".NET", "dotnet test"),
+    ("composer.json", "PHP", "composer test"), ("Gemfile", "Ruby", "bundle exec rake test"), ("mix.exs", "Elixir", "mix test"),
+    ("pubspec.yaml", "Dart / Flutter", "dart test"), ("Package.swift", "Swift", "swift test"), ("deno.json", "Deno", "deno test"),
+    ("CMakeLists.txt", "C / C++ (CMake)", "cmake --build build && ctest --test-dir build"),
+)
+MAX_INIT_FILES = 20_000
+
+
+def _project_files(root: Path) -> list[str]:
+    """The files that belong to the project, relative to `root`: what git ignores is not one of them."""
+    rc, out = _git(root, "ls-files", "-co", "--exclude-standard", "-z")
+    if rc == 0:
+        return [f for f in out.split("\0") if f and not set(f.split("/")[:-1]) & _repo_map.SKIP_DIRS][:MAX_INIT_FILES]
+    found: list[str] = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _repo_map.SKIP_DIRS and not d.startswith(".")]
+        found.extend((Path(folder) / n).relative_to(root).as_posix() for n in names)
+        if len(found) >= MAX_INIT_FILES:
+            break
+    return found[:MAX_INIT_FILES]
+
+
+def _python_tests(root: Path, files: list[str]) -> str:
+    """`python -m unittest ...`, `python -m pytest`, or "" when there are no tests."""
+    tests = [f for f in files if f.endswith(".py") and (f.rsplit("/", 1)[-1].startswith("test_") or f.endswith("_test.py"))]
+    if any(f in files for f in ("pytest.ini", "tox.ini")) or any(f.rsplit("/", 1)[-1] == "conftest.py" for f in files):
+        return "python -m pytest"
+    said = ""
+    for f in tests[:20]:
+        try:
+            said += (root / f).read_text(encoding="utf-8", errors="replace")[:20_000]
+        except OSError:
+            pass
+    if not tests:
+        return ""
+    if "pytest" in said or "unittest" not in said:
+        return "python -m pytest"
+    folders = {f.split("/")[0] if "/" in f else "" for f in tests}
+    folder = folders.pop() if len(folders) == 1 else ""
+    return "python -m unittest" if not folder or (root / folder / "__init__.py").is_file() else f"python -m unittest discover -s {folder}"
+
+
 def generate_swax_md(root: Path, *, force: bool = False) -> dict[str, Any]:
     """Scan `root` and write a tailored `SWAX.md` project guide (unless it exists and force=False)."""
     root = Path(root).resolve()
@@ -56,14 +110,24 @@ def generate_swax_md(root: Path, *, force: bool = False) -> dict[str, Any]:
 
     stack: list[str] = []
     commands: list[str] = []
+    files = _project_files(root)
+    top = [f for f in files if "/" not in f]
 
-    if (root / "pyproject.toml").is_file():
+    if "pyproject.toml" in top or (root / "pyproject.toml").is_file():
+        try:
+            said = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            said = ""
         stack.append("Python (`pyproject.toml`)")
-        commands.append("- Install deps: `uv sync`")
-        commands.append("- Run tests: `uv run pytest`")
+        if (root / "poetry.lock").is_file() or "[tool.poetry" in said:
+            commands += ["- Install deps: `poetry install`", "- Run tests: `poetry run pytest`"]
+        else:
+            test = _python_tests(root, files)
+            commands += ["- Install deps: `uv sync`", f"- Run tests: `uv run {test if 'unittest' in test else 'pytest'}`"]
     elif (root / "requirements.txt").is_file():
         stack.append("Python (`requirements.txt`)")
-        commands.append("- Run tests: `pytest`")
+        commands.append("- Install deps: `python -m pip install -r requirements.txt`")
+        commands.append(f"- Run tests: `{_python_tests(root, files) or 'python -m pytest'}`")
     if (root / "package.json").is_file():
         stack.append("Node.js / TypeScript (`package.json`)")
         try:
@@ -74,23 +138,33 @@ def generate_swax_md(root: Path, *, force: bool = False) -> dict[str, Any]:
                     commands.append(f"- `{k}`: `npm run {k}`")
         except Exception:
             commands.append("- Run tests: `npm test`")
-    if (root / "Cargo.toml").is_file():
-        stack.append("Rust (`Cargo.toml`)")
-        commands.append("- Build & test: `cargo test`")
-    if (root / "go.mod").is_file():
-        stack.append("Go (`go.mod`)")
-        commands.append("- Run tests: `go test ./...`")
+    for pattern, what, test in MANIFESTS:
+        found = next((f for f in top if fnmatch.fnmatch(f, pattern)), "")
+        if found and not any(s.startswith(f"{what} (") for s in stack):
+            stack.append(f"{what} (`{found}`)")
+            commands.append(f"- Run tests: `{test}`")
+    if not stack:                                       # no such file: the code itself says it
+        count = Counter(LANGUAGES[ext] for f in files if (ext := os.path.splitext(f)[1].lower()) in LANGUAGES)
+        stack += [f"{name} ({n} file{'s' if n > 1 else ''})" for name, n in count.most_common(4)]
+        if count["Python"] and (test := _python_tests(root, files)):
+            commands.append(f"- Run tests: `{test}`")
+    make = next((f for f in top if f.lower() == "makefile"), "")
+    if make:
+        try:
+            goals = re.findall(r"^([A-Za-z][\w-]*):(?!=)", (root / make).read_text(encoding="utf-8", errors="replace"), re.M)
+        except OSError:
+            goals = []
+        commands += [f"- `{g}`: `make {g}`" for g in dict.fromkeys(goals) if g in ("build", "test", "lint", "run", "dev")]
     if not stack:
         stack.append("General workspace")
 
+    ours = {f.split("/")[0] for f in files if "/" in f}
     top_dirs = sorted(
         p.name for p in root.iterdir()
         if p.is_dir() and not p.name.startswith(".") and p.name not in _repo_map.SKIP_DIRS
+        and (p.name in ours or not any(p.iterdir()))
     )[:15]
-    top_files = sorted(
-        p.name for p in root.iterdir()
-        if p.is_file() and not p.name.startswith(".")
-    )[:15]
+    top_files = sorted(f for f in top if not f.startswith(".") and (root / f).is_file())[:15]
 
     lines = [
         f"# {root.name} — Project Guide (`SWAX.md`)",
@@ -389,8 +463,8 @@ def export_conversation(
     for msg in harness.history:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
-                from swarm.sessions import user_text
-                txt = user_text(part.content)
+                from swarm.sessions import for_people, user_text
+                txt = for_people(user_text(part.content))
                 lines.extend(["## User", "", txt.strip(), ""])
             elif isinstance(part, TextPart) and (part.content or "").strip():
                 lines.extend(["## Assistant", "", part.content.strip(), ""])

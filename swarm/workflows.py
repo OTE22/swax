@@ -282,7 +282,8 @@ def create_command_file(
     if argument_hint:
         front.append(f"argument-hint: {argument_hint.strip()}")
     front.append("---")
-    body = (template or f"Run workflow `{norm}` for: $ARGUMENTS\n\nBe concise and verify all findings.").strip()
+    what = description.strip() or f"Run the workflow `{norm}`."
+    body = (template or f"{what}\n\nWhat the user typed after /{norm} (it can be empty): $ARGUMENTS\n\nBe concise and verify all findings.").strip()
     target.write_text("\n".join(front) + "\n\n" + body + "\n", encoding="utf-8")
     return target
 

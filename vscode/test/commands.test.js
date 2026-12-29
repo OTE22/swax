@@ -59,7 +59,7 @@ test('a key after the command is neither shown nor sent', async () => {
 test('a command can start a turn, open a chat or open a friend', async () => {
   let h = host({ prompt: 'long text for the model' });
   await h.commands.run('/followup run the tests', 80);
-  assert.deepEqual([h.ran[0].text, h.ran[0].blocks[0].text, h.ran[0].hidden], ['run the tests', 'long text for the model', false]);
+  assert.deepEqual([h.ran[0].text, h.ran[0].blocks[0].text, h.ran[0].hidden], ['/followup run the tests', 'long text for the model', false]);
   h = host({ prompt: 'x', before: (s, p) => h.commands.heard(s, { kind: 'command', id: p.id, text: 'Starting…' }) });
   await h.commands.run('/review', 80);
   assert.equal(h.ran[0].hidden, true);                          // the block already says what runs
@@ -68,6 +68,9 @@ test('a command can start a turn, open a chat or open a friend', async () => {
   assert.deepEqual([h.ran.length, h.active.queue.length], [0, 1]);
   h = host({ open: 's9' }); await h.commands.run('/resume s9', 80); assert.deepEqual(h.opened, ['s9']);
   h = host({ page: 'bob#1' }); await h.commands.run('/chat @bob', 80); assert.equal(h.friend, 'bob#1');
+  assert.equal(h.active.log.at(-1).gone, true);
+  h = host({ page: 'bob#1', keep: true }); await h.commands.run('/net ask @bob why?', 80);        // the answer comes into this box
+  assert.deepEqual([h.friend, h.active.log.at(-1).gone], ['bob#1', false]);
 });
 test('/stop stops the turn, and asks swax when nothing runs', async () => {
   const h = host(); h.active.busy = true;

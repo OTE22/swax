@@ -146,4 +146,8 @@ test('the steps in a page can be read, and a password is not shown', () => {
   assert.equal(L.pageSteps({ url: 'http://127.0.0.1:8000', steps: ['type "Username" = admin', 'type "Password" = secret=1', 'click "Log in"'], width: 390 }),
     'http://127.0.0.1:8000\n1. type "Username" = admin\n2. type "Password" = ••••\n3. click "Log in"\nWindow: 390 px wide');
   assert.equal(L.pageSteps({ url: 'index.html' }), 'index.html');
+  assert.equal(L.inputLines({ target: '', failed_only: false, keyword: '', timeout: 180 }, 'run_tests'), '');
+  assert.equal(L.inputLines({ target: 'tests/test_a.py', failed_only: true, timeout: 180 }, 'run_tests'), 'target: tests/test_a.py\nfailed only: true');
+  assert.equal(L.inputLines({ url: 'https://example.com', verify: false, timeout: 9, body: 'a\nurl: https://x' }, 'http_request'),
+    'url: https://example.com\nverify: false\ntimeout: 9\nbody: a\n    url: https://x');
 });

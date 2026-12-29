@@ -1,6 +1,9 @@
 # SWARM-OF-AGENT (`swax`)
 
-A high-speed, production-grade coding agent in the terminal built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **built-in `web_search` & `web_fetch`**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **6-layer AI Guardrails**, **Eval Harness & Flight-Recorder Session Replay**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
+A coding agent for the terminal and VS Code, built on [Pydantic AI](https://ai.pydantic.dev) — featuring **parallel git-worktree swarms**, **ephemeral subagents**, **built-in `web_search` & `web_fetch`**, **multi-backend execution sandboxing** (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job), **4-mode tool permissions**, **6-layer AI Guardrails**, **Eval Harness & Flight-Recorder Session Replay**, **resilient MCP**, **Agent Client Protocol (ACP v1)**, a **Live Web Mission Control Cockpit**, **time-travel checkpoints**, **project memory & lifecycle hooks**, and an **E2EE Proof-of-Peer-Verification (PoPV) developer network**.
+
+- **New here?** [Build an app with swax](docs/getting-started.md): from an empty folder to a finished web app, with most commands on the way.
+- **Every command:** [docs/commands.md](docs/commands.md); inside swax, `/help <command>` shows the same. To watch runs in a local [Opik](https://github.com/comet-ml/opik), see `/opik` there. **In VS Code:** [vscode/README.md](vscode/README.md).
 
 ```powershell
 swax                                                    # interactive CLI (default model super-vl, live token streaming)
@@ -23,7 +26,7 @@ swax --acp                                              # Agent Client Protocol 
 swax --headless                                         # JSON lines on stdin/stdout for scripts & orchestrators
 swax --relay --port 8765                                # run a Swax Network Relay server
 swax --net alice --senior --discoverable --tags python  # join the Swax Peer Network on startup
-uv run pytest                                           # run full offline test suite (198 tests, zero LLM calls)
+uv run pytest                                           # run the offline test suite (about 2,200 tests, zero LLM calls)
 ```
 
 ---
@@ -191,7 +194,9 @@ swarm/
     web.py                     swax --web: Live Web Mission Control Cockpit (HTTP + SSE)
     acp.py                     swax --acp: Agent Client Protocol v1 JSON-RPC 2.0 server with live chunk streaming
     headless.py                swax --headless: JSONL automation API over EventBus & MessageBus
-tests/                         25 offline test suites (198 tests)
+tests/                         Offline tests, about 2,200 in 110 files
+vscode/                        The VS Code extension and its own tests
+docs/                          getting-started.md (walk-through), commands.md (every command, written by scripts/make_command_docs.py)
 ```
 
 ---
@@ -218,12 +223,16 @@ tests/                         25 offline test suites (198 tests)
 | Command | Purpose |
 |---|---|
 | `/init [--force]` | Auto-scans the repo and generates a tailored `SWAX.md` project memory guide |
+| `/pr [<base>]` | Drafts the summary of a pull request from the branch. It sends nothing |
+| `/bg <task>` | Does a task beside your chat, in its own copy of the project. `/bg list`, then `/merge` |
+| `/workflows new <name> …` | Your own `/command` from a text. `/workflows` lists all |
+| `/artifact` | Pages, diagrams and check lists with versions, shown live in the browser |
 | `/docker` | Is Docker running? `/docker start` starts it and waits (swax never starts it without asking) |
 | `/doctor` | 11-point health check (Python, API keys, git, `rg`, terminals, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
 | `/status` | Unified session HUD (model, fast tier, session ID, git branch, sandbox, permissions, MCP, net, context, cost) |
 | `/diff [--staged\|--stat\|FILE]` | Syntax-highlighted `git status` + `git diff` with zero LLM token usage |
 | `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |
-| `/plan [<goal>]` | Toggles read-only Plan Mode (or plans `<goal>` immediately without modifying files) |
+| `/plan [on\|off\|<goal>]` | Toggles read-only Plan Mode (or plans `<goal>` immediately without modifying files) |
 | `/cost` | Dedicated USD spend, prompt-cache savings, per-1M model rates, and context utilization |
 | `/borrow @friend [200k]` | Out of tokens? Run on a friend's account, with their approval (see section 9) |
 | `/export [--json] [file]` | Exports the current conversation & todos to clean Markdown or JSON |
@@ -303,6 +312,16 @@ tests/                         25 offline test suites (198 tests)
   /board post api-contract GET /v2/health returns {status: 'ok'}
   /board clear
   ```
+- **Agent teams (`/team`):** teammates with a part of their own, a shared list of tasks that can wait for each other, and plans that you approve. With a role, a teammate starts at once:
+  ```text
+  /team create docs
+  /team task Write the guide for volunteers
+  /team spawn writer --plan Own the guide      # may only read until you agree
+  /team mail                                   # its plan; then /team approve P-1a2b3c
+  /team shutdown writer all done
+  /team cleanup
+  ```
+- **Several swax windows on one computer:** `/rename desk` names this one, `/peers` lists the others, `/peers send desk <message>` writes to it. `/agents` and `/view` show every agent and what it does.
 - **Guided `/autopilot`:**
   ```text
   /autopilot --worktree --verify-peers Build rate-limited /v2/upload endpoint with full tests
@@ -376,7 +395,7 @@ tests/                         25 offline test suites (198 tests)
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
 - **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):** Automatically injected into system prompts for all sessions and subagents. Use `/memory add [--global] <rule>` (shortcut: `/remember <rule>`) and `/memory [list | forget <idx|text> | path]`.
-- **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run custom commands on `PreToolUse` (with `block_on_fail: true`), `PostToolUse`, `PostEdit`, `OnTurnDone`, `OnSwarmDone`, `OnPoPVVerified`. `{path}` and the others are quoted by swax; scripts can also read `SWAX_HOOK_PATH` and JSON on stdin. Inspect with `/hooks` / `/hooks reload`.
+- **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run your own command, web address, prompt, helper or MCP tool at fixed moments: before and after a tool (`PreToolUse`, `PostToolUse`), after an edit (`PostEdit`), when a turn ends (`Stop`), when a question is asked (`PermissionRequest`) and about 15 more, see `/hooks events`. Hooks in `.claude/settings.json` work too. `/hooks add`, `/hooks test`, `/hooks off`. `{path}` and the others are quoted by swax; scripts can also read `SWAX_HOOK_PATH` and JSON on stdin. Inspect with `/hooks` / `/hooks reload`.
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (up to 10, 10 MB each; a question from the Swax Network never takes one of your pictures along). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 
 ### 9. Swax Peer Network, Friends, Multi-Swax Council & PoPV
@@ -416,6 +435,7 @@ tests/                         25 offline test suites (198 tests)
 
 ### 10. Live Web Mission Control (`swax --web`), ACP v1 (`swax --acp`) & Headless (`swax --headless`)
 - **Live Web Cockpit (`swax --web [--web-port 8787]` or `/web start`):** Local HTTP + SSE dashboard on `127.0.0.1:8787` (open the link swax shows: it has a key that is new at every start, so other web pages and other users of the computer stay out; scripts send it as `X-Swax-Key`) displaying live nodes, Swarm Blackboard, real-time tool/event stream, prompt input, and one-click Approve/Deny cards for permissions and Swax Network prompts.
+- **Channels (`/channels start fakechat|webhook|telegram|mcp`):** people whom you have paired (`/channels pair`) write to the chat from outside. With `--relay` they can also answer its permission questions. In the terminal and in VS Code the first answer counts: from the chat, a channel or the web page.
 - **Agent Client Protocol v1 (`swax --acp`):** Bidirectional JSON-RPC 2.0 over stdin/stdout with FD isolation (`initialize`, `authenticate`, `session/new`, `session/load` full replay, `session/prompt`, `session/cancel`, live `session/update` streaming, and bidirectional `session/request_permission`). Example **Zed** config:
   ```json
   {
@@ -424,7 +444,7 @@ tests/                         25 offline test suites (198 tests)
     }
   }
   ```
-- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker, chat history and an on/off button that hides personal data from the model ([what it hides](vscode/README.md#hide-personal-data-from-the-model)). Every command of the terminal works there too, run by the same code. Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-0.1.8.vsix`.
+- **VS Code extension ([`vscode/`](vscode/README.md)):** A chat panel for swax inside VS Code, with live thinking, diffs, permission cards, token use, model picker, chat history and an on/off button that hides personal data from the model ([what it hides](vscode/README.md#hide-personal-data-from-the-model)). Every command of the terminal works there too, run by the same code. Build it with `node vscode/build.js`, then run `code --install-extension vscode/swax-<version>.vsix`.
 - **Headless JSONL (`swax --headless`):** Drives `Hub` over newline-delimited JSON on stdin/stdout synchronized via `EventBus` (monotonic `seq` + write lock) and `MessageBus` (per-session mailboxes + futures).
 
 ---
@@ -458,10 +478,12 @@ Auth: set up npm trusted publishing (npmjs.com → `@ote22/swax` → Settings �
 
 ## Testing & CI
 
-All **198 tests** across **25 test suites** run completely offline with deterministic `FunctionModel` stubs (no API keys or external network required), and GitHub Actions (`.github/workflows/ci.yml`) enforces both `pytest` and the offline Eval Harness on Ubuntu and Windows:
+About 2,200 tests in 110 files run completely offline with deterministic `FunctionModel` stubs (no API keys or external network required). GitHub Actions (`.github/workflows/ci.yml`) runs them and the offline Eval Harness on Ubuntu, Windows and macOS with Python 3.11 and 3.14:
 
 ```powershell
 uv run pytest
+node --test vscode/test/                     # the extension
+uv run python scripts/make_command_docs.py   # after a change of a command: writes docs/commands.md again
 uv run swax --eval --offline --suite evals
 uv run swax --bench
 ```

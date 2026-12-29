@@ -15,6 +15,7 @@ so parallel sessions never share a scratch folder or a plan.
 
 import re
 import shutil
+import time
 
 from swarm import workspace
 
@@ -28,6 +29,7 @@ PLAN_LINES = 20             # top of plan.md shown in every request
 PROMPT_HEAD, PROMPT_TAIL = 6_000, 3_000   # characters kept from a message too long for the model
 PROMPT_FILE_CHARS = 400_000 # a very long message goes to files of this size, all of them small enough for grep
 KEEP_SESSIONS = 5           # older session folders are deleted at startup
+KEEP_HOURS = 48             # ... but none that was used lately: another swax may be working with it
 
 # The model asked for these on purpose and needs them whole: never offload.
 NEVER_OFFLOAD = {"read_file", "read_skill", "write_file", "str_replace", "multi_edit",
@@ -56,8 +58,13 @@ def cleanup_old_sessions(keep=KEEP_SESSIONS):
         return 0
     old = sorted(d for d in root.iterdir()
                  if d.is_dir() and _SESSION_NAME.match(d.name) and d != mine)
-    removed = 0
+    removed, since = 0, time.time() - KEEP_HOURS * 3600
     for folder in old[: max(0, len(old) - (keep - 1))]:
+        try:
+            if max(p.stat().st_mtime for p in (folder, *folder.iterdir())) > since:
+                continue
+        except OSError:                          # being written or deleted right now
+            continue
         shutil.rmtree(folder, ignore_errors=True)
         removed += 1
     return removed

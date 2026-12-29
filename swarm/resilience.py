@@ -219,6 +219,23 @@ class PatientModel(WrapperModel):
                 return True
         return False
 
+    async def _first_one_back(self) -> bool:
+        """This free model is gone, and the others are only overloaded for a minute or two: wait for the first of them, don't give up."""
+        old = self.wrapped.model_name
+        others = [m for m in (self._for, *self._stand_ins()) if is_free(m.model_name) and m.model_name != old]
+        first = min(others, key=lambda m: _down_until.get(m.model_name, 0), default=None)
+        if first is None or self._down >= len(DOWN_WAITS):
+            return False
+        wait = max(0.0, _down_until.get(first.model_name, 0) - time.time())
+        if wait > 2 * MAX_WAIT:
+            return False
+        self._down += 1
+        self._emit("model_wait", {"seconds": wait, "model": first.model_name, "why": "overloaded"})
+        await asyncio.sleep(wait)
+        self.wrapped = first
+        self._emit("model_switched", {"from": old, "to": first.model_name, "why": "is not available right now"})
+        return True
+
     async def _recover(self, exc: Exception, waits: list[float]) -> bool:
         """True when the same request should be sent again."""
         if isinstance(exc, ModelContextWindowExceededError):       # Pydantic AI has the history summarized, and sends it again
@@ -266,7 +283,7 @@ class PatientModel(WrapperModel):
             return False
         if is_free(self.wrapped.model_name):
             _down_until[self.wrapped.model_name] = time.time() + (DOWN_FOR if exc.status_code == 404 else 60)
-            if self._switch("is not available right now"):
+            if self._switch("is not available right now") or exc.status_code == 404 and await self._first_one_back():
                 return True
         if exc.status_code == 404 or self._down >= len(DOWN_WAITS):     # what isn't there won't be there in a minute either
             return False

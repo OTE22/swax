@@ -90,6 +90,7 @@ _DASHBOARD_HTML = """<!doctype html>
   input { flex:1; background:#0b1120; color:var(--fg); }
   button { background:#0ea5e9; color:#fff; font-weight:600; cursor:pointer; border:none; }
   button.sec { background:#334155; } button.okbtn { background:var(--green); } button.nobtn { background:var(--red); }
+  a { color:var(--cyan); text-decoration:none; } a:hover { text-decoration:underline; } .more { float:right; font-size:11px; }
   .btnrow { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
 </style>
 </head>
@@ -121,7 +122,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <input id="boardInput" placeholder="Add shared board task..." autocomplete="off" />
       <button type="submit" class="sec">Add</button>
     </form>
-    <h2>✦ Live Artifacts <a href="/artifacts" style="float:right;color:var(--cyan);font-size:11px;text-decoration:none">Gallery →</a></h2>
+    <h2>✦ Live Artifacts <a class="more" href="/artifacts">Gallery →</a></h2>
     <div id="artifacts"></div>
   </section>
 </main>
@@ -167,7 +168,7 @@ function renderState(s){
   const tasks = (s.board?.tasks||[]).map(t => `<div class="item"><strong>${esc(t.task_id)}</strong> <span class="badge info">${esc(t.status)}</span> ${esc(t.title)} <span class="muted">${esc(t.owner?'@'+t.owner:'')}</span></div>`);
   const finds = (s.board?.findings||[]).map(f => `<div class="item"><strong>${esc(f.finding_id)}</strong> [${esc(f.topic)}] ${esc(f.content)}</div>`);
   $('board').innerHTML = [...tasks, ...finds].join('') || '<div class="muted">Board is empty.</div>';
-  const arts = (s.artifacts||[]).map(a => `<div class="item"><a href="/artifacts/${encodeURIComponent(a.artifact_id)}" style="color:var(--cyan);text-decoration:none"><strong>${esc(a.title)}</strong></a> <span class="badge info">${esc(a.kind)}</span> <span class="badge ok">v${esc(a.current_version)}</span></div>`);
+  const arts = (s.artifacts||[]).map(a => `<div class="item"><a href="/artifacts/${encodeURIComponent(a.artifact_id)}"><strong>${esc(a.title)}</strong></a> <span class="badge info">${esc(a.kind)}</span> <span class="badge ok">v${esc(a.current_version)}</span></div>`);
   $('artifacts').innerHTML = arts.join('') || '<div class="muted">No live artifacts yet.</div>';
 }
 function appendEvent(e){

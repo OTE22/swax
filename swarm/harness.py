@@ -560,6 +560,7 @@ class Harness:
 
     def clear(self) -> None:
         self.history = []
+        self.ce._planned = False
         self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
         self.ce.clear_todos()
         self.ce.proof.finished = True

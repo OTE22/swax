@@ -278,6 +278,8 @@ def names_secret(command: str) -> str:
 
 
 _DELETE = {"rm", "del", "erase", "rd", "rmdir", "ri", "remove-item"}
+_DATABASE = re.compile(r"(?i)\.(?:db3?|sqlite[23]?|mdb|accdb|duckdb)$")
+_THROWAWAY = re.compile(r"(?i)(?:^|[/\\_.-])(?:te?mp|tests?|scratch)(?:[/\\_.-]|\d|$)")
 _FETCH = r"\A(?>.*?\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b)"      # the first one is enough: from each of them, a long text took seconds
 _WHOLE = [
     ("pipe remote script to shell", re.compile(rf"(?is){_FETCH}.*\|\s*(?:sudo\s+)?(?:[^\s|]*/)?(?:sh|bash|zsh|pwsh|powershell|python\d?|node|iex|invoke-expression)\b")),
@@ -286,7 +288,8 @@ _WHOLE = [
     ("delete files from a script", re.compile(r"(?i)shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)\b|\bfs\.(?:rm|unlink|rmdir)|\brimraf\b|\[io\.(?:file|directory)\]::delete")),
     ("disk / format / dd command", re.compile(r"(?i)\b(?:mkfs(?:\.\w+)?|diskpart|fdisk)\b|\bformat\s+[a-z]:|\bdd\s+(?:(?!\bdd\s).)*\bof=|\bcipher\s+/w|\bvssadmin\s+delete")),
     ("change the Windows registry", re.compile(r"(?i)\breg\s+(?:delete|add|import)\b")),
-    ("system shutdown / reboot", re.compile(r"(?i)\b(?:shutdown|reboot|Stop-Computer|Restart-Computer)\b")),
+    # `server.shutdown()` in a piece of code ends a server, not the computer
+    ("system shutdown / reboot", re.compile(r"(?i)\b(?:shutdown|reboot|Stop-Computer|Restart-Computer)\b(?!(?<=\.shutdown)\s*\()")),
 ]
 
 
@@ -303,6 +306,8 @@ def destroys(command: str) -> str:
         flags = [w for w in rest if w.startswith("-") or re.fullmatch(r"(?:/[a-z])+", w)]
         if first in _DELETE and any(w == "--recursive" or "/s" in (re.findall(r"/[a-z]", w) if w.startswith("/") else ()) or w.startswith("-rec") or re.fullmatch(r"-[a-z]*r[a-z]*", w) and len(w) < 6 for w in flags):
             return "recursive delete (rm -rf)" if first == "rm" else "recursive Windows delete (rmdir /s / del /s)" if first in ("rd", "rmdir", "del", "erase") else "PowerShell recursive force remove"
+        if first in _DELETE and any(_DATABASE.search(w := x.strip("\"',")) and not _THROWAWAY.search(w) for x in rest):
+            return "deletes a database, with everything that is stored in it"
         if first == "find" and ("-delete" in rest or re.search(r"-exec(?:dir)?\s+(?:rm|del|unlink)\b", p)):
             return "delete every file that is found"
         if first == "git" and rest:

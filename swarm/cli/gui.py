@@ -1558,7 +1558,7 @@ def show_sandbox(info):
         src = meta.get("source") or ""
         src_cell = {"workspace": "[bold bright_cyan]workspace[/]", "home": "[cyan]~/.swax[/]",
                     "system": "[dim]system[/]", "env": "[magenta]env[/]", "built-in": "[dim]built-in[/]"}.get(src, "[dim]—[/]")
-        table.add_row(name + active, meta["kind"], src_cell, st, meta["detail"])
+        table.add_row(name + active, meta.get("kind", "—"), src_cell, st, meta.get("detail", ""))
     header = Text.assemble(
         ("OS: ", "bold cyan"), (info["os"], "bold white"),
         ("   ·   mode: ", "dim"), (info["mode"], "bold yellow"),

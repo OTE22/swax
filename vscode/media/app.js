@@ -305,7 +305,15 @@
         if (!steps.has(e.id) && e.tool !== 'more_files' && e.own !== false) tool({ ...e, status: 'pending' }, t);
         showAsk(); break;
       }
-      case 'answered': asks.delete(e.key); showAsk(); break;
+      case 'answered': {
+        const q = asks.get(e.key), s = q && steps.get(q.id);
+        if (s && s.waited) {                            // a helper's step tells nothing more here; one of this chat goes on from this
+          const o = (q.options || []).find((x) => x.id === e.option);
+          s.waited = false; s.box.classList.remove('live');
+          s.verb.textContent = !o ? 'Not answered here:' : /^allow/.test(o.kind || '') ? 'Allowed:' : 'Denied:';
+        }
+        asks.delete(e.key); showAsk(); break;
+      }
       case 'cmd': case 'cmdout': case 'cmdstat': case 'cmdend': command(e); break;
       case 'note': put(el('div.note', null, e.text)); break;
       case 'mask': put(el('div.note.masknote', null, icon('masked'), el('span', null, `Hidden from the model: ${L.maskKinds(e.kinds)}`), el('button.linkish', { onclick: () => window.SwaxUI.masking('chat') }, 'See how'))); break;
@@ -360,7 +368,7 @@
     Object.assign(s, { e, t: s.waited ? t : s.t });
     s.waited = e.status === 'pending';
     s.row.title = target;
-    s.verb.textContent = s.waited ? 'Waiting for you:' : doing;
+    s.verb.textContent = s.waited ? target ? 'Waiting for you:' : 'Waiting for you' : doing;
     s.box.classList.toggle('live', e.status === 'in_progress' || s.waited);
     if (commandOf(e.input) && e.status === 'in_progress') { shell(s); s.toggle(true); }
     if (s.group) drawGroup(s.group);
@@ -449,7 +457,7 @@
     if (q.ask) { askBox.append(questionCard(q)); return; }
     const command = commandOf(q.input), d = q.diffs[0], name = d ? d.name : label(q)[2];
     const more = q.tool === 'more_files', computer = /^computer_/.test(q.tool);
-    const question = q.question || (more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.tool === 'open_page' ? 'Try this page in a hidden browser?' : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`);
+    const question = q.question || (more ? q.title.replace(/^more_files: /, '') : command ? (q.tool === 'powershell' ? 'Run this in PowerShell?' : 'Run this command?') : q.tool === 'open_page' ? 'Try this page in a hidden browser?' : q.tool === 'run_tests' ? 'Run the tests?' : q.kind === 'delete' ? `Delete ${name}?` : d ? `${d.old === null ? 'Create' : 'Edit'} ${name}?` : `Let swax use ${(q.tool || q.title).replace(/_/g, ' ')}?`);
     const answer = (o) => { send('answer', { key: q.key, option: o.id }); input.focus(); };
     const names = { allow_once: 'Allow', allow_always: 'Allow for this chat', reject_once: 'Deny', reject_always: 'Always deny', ...(more ? { allow_once: 'Go on', allow_always: 'No limit in this chat', reject_once: 'Stop here' } : {}) };
     const options = q.options.filter((o) => o.kind !== 'reject_always');
@@ -457,9 +465,9 @@
       names.allow_once = 'Only this step';
       options.sort((a, b) => (b.kind === 'allow_always') - (a.kind === 'allow_always'));
     }
-    const rest = q.tool === 'open_page' ? L.pageSteps(q.input) : !command && !d && !computer && Object.keys(q.input).length ? JSON.stringify(q.input, null, 2) : '';
+    const rest = q.tool === 'open_page' ? L.pageSteps(q.input) : !command && !d && !computer && L.inputLines(q.input, q.tool);
     const card = el('div.ask', { tabIndex: -1, role: 'alertdialog', 'aria-label': question },
-      el('h3', null, el('span', null, question), asks.size > 1 && el('small', null, `1 of ${asks.size}`)),
+      el('h3', null, el('span', null, question), (asks.size > 1 || q.helper) && el('small', null, [q.helper && `Helper ${q.helper}`, asks.size > 1 && `1 of ${asks.size}`].filter(Boolean).join(' · '))),
       (more || q.note) && el('p', null, more ? q.reason : q.note),
       q.danger && el('div.warn', null, icon('warn'), el('span', null, `Careful: ${q.danger}`)),
       q.outside && el('div.warn', null, icon('warn'), el('span', null, 'This is outside the open folder.')),
@@ -530,6 +538,7 @@
     // banner
     banner.replaceChildren();
     if (state.old) banner.append(el('div.banner', null, icon('warn'), el('span', null, 'This swax is too old to show thinking and diffs. Update it: '), el('button.linkish', { onclick: () => send('copy', { text: 'npm install -g @ote22/swax' }) }, 'Copy command')));
+    if (state.opening) banner.append(el('div.banner', { role: 'status' }, cells(), el('span', null, 'Opening the chat. What you write now goes there')));
     for (const o of state.others || []) banner.append(el('div.banner', null, o.asks ? icon('warn') : cells(), el('span', null, o.asks ? `“${o.title}” needs your answer` : `“${o.title}” is still working`), el('button.linkish', { onclick: () => send('open', { id: o.id }) }, 'Open')));
     if (state.problem && !empty) banner.append(el('div.banner', null, icon('warn'), el('span', null, 'swax is not running.'), el('button.linkish', { onclick: () => send('retry') }, 'Restart')));
     // toolbar
@@ -876,7 +885,7 @@
     const items = allCommands().filter((c) => c.name.startsWith(typed)).map((c) => ({ name: c.name, note: c.about, ic: c.ic, group: typed === '/' ? c.group : '',
       run: () => { if (c.run) { input.value = ''; changed(); c.run(); } else if (c.needs) complete(c.name); else runCommand(c.name); } }));
     if (typed.length > 1) for (const c of listed) for (const a of c.aliases) if (a.startsWith(typed) && !items.some((x) => x.name === a || x.name === c.name)) items.push({ name: a, note: `Same as ${c.name}`, ic: 'execute', run: () => runCommand(a) });
-    return items.map((x) => ({ title: x.name, icon: x.ic, group: x.group, side: el('small', null, x.note), run: x.run, complete: () => complete(x.name) }));
+    return L.typedFirst(items, typed).map((x) => ({ title: x.name, icon: x.ic, group: x.group, side: el('small', null, x.note), run: x.run, complete: () => complete(x.name) }));
   }
   /** How to write the command that is being typed. */
   function usageOf(name) {
@@ -888,7 +897,7 @@
 
   const quote = (n) => (/\s/.test(n) ? `"${n}"` : n);
   function insertText(text, from = input.selectionStart) { input.setRangeText(text, from, input.selectionEnd, 'end'); changed(); input.focus(); }
-  const typedFile = () => /(?:^|\s)@([^\s"@]*)$/.exec(input.value.slice(0, input.selectionStart));
+  const typedFile = () => L.typedFile(input.value.slice(0, input.selectionStart));
 
   function changed() {
     input.style.height = 'auto'; input.style.height = `${input.scrollHeight}px`;

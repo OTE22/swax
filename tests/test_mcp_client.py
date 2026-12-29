@@ -266,3 +266,17 @@ def test_a_damaged_list_of_servers_does_not_stop_swax(tmp_path, capsys, text):
     assert box.mcp.clients == {} and str(tmp_path / "mcp.json") in capsys.readouterr().err
     with pytest.raises(ValueError, match="mcp.json"):
         box.mcp.load_config(tmp_path / "mcp.json")
+
+
+def test_a_server_that_does_not_start_says_why():
+    async def scenario():
+        async with MCPManager() as mcp:
+            crashed = await mcp.add_live(MCPServerSpec(name="crashed", kind="stdio", target="x", command=sys.executable, args=["-c", "import nothing_here"]))
+            silent = await mcp.add_live(MCPServerSpec(name="silent", kind="stdio", target="x", command=sys.executable,
+                                                      args=["-c", "import time; time.sleep(30)"], connect_timeout=1.0))
+            return crashed, silent
+
+    crashed, silent = asyncio.run(scenario())
+    assert crashed["status"] == silent["status"] == "offline"
+    assert "No module named 'nothing_here'" in crashed["error"]
+    assert "no answer within 1 s" in silent["error"]

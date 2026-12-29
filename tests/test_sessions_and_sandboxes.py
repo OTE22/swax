@@ -396,3 +396,32 @@ def test_the_title_of_a_chat_that_starts_with_attachments():
     assert title(f"{file}\n\n{shot}", image) == "letter.txt, shot-1a.png"
     assert title('Explain @"my notes.md"') == 'Explain @"my notes.md"'
     assert user_text(["a", image, "b"]) == "a\nb" and "PNG" not in user_text(["a", image])
+
+
+@pytest.mark.parametrize("mode", ["auto", "os", "workspace", "off", "bubblewrap", "seatbelt"])
+def test_sandbox_can_be_shown_in_every_mode_it_can_start_in(tmp_path, monkeypatch, mode):
+    import io
+
+    from rich.console import Console
+
+    from swarm.cli import gui
+
+    out = io.StringIO()
+    monkeypatch.setattr(gui, "console", Console(file=out, width=200, no_color=True))
+    box = Sandbox(mode=mode, workspace_root=tmp_path, lazy=True)
+    info = box.describe()
+    gui.show_sandbox(info)
+    assert info["mode"] == mode and {"docker", "gvisor", "microvm", "bwrap", "sandbox-exec"} <= set(info["backends"])
+    assert "skipped" not in out.getvalue()
+
+
+@pytest.mark.parametrize("mode", ["auto", "os", "workspace", "off"])
+def test_docker_can_be_chosen_from_every_mode_when_it_is_installed(tmp_path, monkeypatch, mode):
+    from swarm.security import sandbox as sb
+
+    monkeypatch.setattr(sb, "_docker_daemon_info", lambda **k: (False, "installed (daemon not running)", set(), "/bin/docker"))
+    box = Sandbox(mode=mode, workspace_root=tmp_path, lazy=True)
+    assert box.view(tmp_path)["docker"]["installed"]
+    box = Sandbox(mode=mode, workspace_root=tmp_path, lazy=True)
+    box.choose("docker", tmp_path)
+    assert box.mode == "docker"

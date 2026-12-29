@@ -17,6 +17,7 @@ Four structural rules:
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import shutil
 import subprocess
@@ -65,6 +66,14 @@ WITHHELD = frozenset({
 
 Mode = Literal["explore", "verify", "review", "plan"]
 REVIEW_TURNS = 24
+
+
+class _NobodyToAsk:
+    """For a check that swax does by itself: the user did not ask for it, so it does not ask the user."""
+
+    async def ask_permission(self, req: Any) -> Any:
+        from swarm.security.permissions import PermissionDecision
+        return PermissionDecision(action="deny", reason=f"{req.reason}, and nobody can be asked during this check. Go on with the files of the project, with their exact names")
 
 
 def restrict_permissions(parent_perms: Any, requested_mode: str) -> Any:
@@ -498,6 +507,9 @@ async def run_subagent(
     sub_ws = Workspace(root=work_root, name=sub_id, sandbox=parent.workspace.sandbox)
     # Monotonic permission narrowing: a subagent can only restrict, never widen parent permissions
     child_perms = restrict_permissions(parent.ce.permissions, agent_def.permission_mode if agent_def else "")
+    if mode == "review" and not agent and agent_def_override is None and child_perms is not None:
+        child_perms = copy.copy(child_perms)
+        child_perms.prompter = _NobodyToAsk()
     # nobody asked for the review, so it must not ask the user for each of its commands: there it only reads
     free = getattr(child_perms, "mode", "yolo") == "yolo"
     tb = build_subagent_toolbox(mode, commands=mode != "review" or free, agent_def=agent_def)

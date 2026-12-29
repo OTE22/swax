@@ -9,7 +9,6 @@ import threading
 import time
 
 import pytest
-from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 from rich.panel import Panel
 from rich.table import Table
@@ -68,6 +67,9 @@ def test_the_editor_gets_every_command_of_the_terminal(here):
         assert set(listed) == set(COMMAND_DOCS)
         assert all(x["about"] and x["usage"].startswith(name) for name, x in listed.items())
         assert listed["/to"]["needs"] and not listed["/status"]["needs"]
+        # brackets in brackets, as in /memory [add [--global] <rule>]: these run without more words, so one Enter is enough
+        assert not any(listed[n]["needs"] for n in ("/memory", "/agents", "/bg", "/net", "/team", "/hooks", "/rewind", "/artifact"))
+        assert all(listed[n]["needs"] for n in ("/steer", "/spawn", "/close", "/merge", "/swarm", "/subagent", "/autopilot"))
     editor(go, here)
 
 
@@ -172,6 +174,9 @@ def test_a_command_that_needs_the_model_comes_back_as_the_next_turn(here):
         assert "add a test" in c.said["prompt"] and c.said["modes"]["currentModeId"] == "plan"
         await c.type("/plan")
         assert "prompt" not in c.said and c.said["modes"]["currentModeId"] == "default"
+        for words, mode, says in (("on", "plan", "ON"), ("on", "plan", "already"), ("off", "default", "OFF"), ("off", "default", "already")):
+            assert says in await c.type(f"/plan {words}")                           # not a goal called "off"
+            assert "prompt" not in c.said and c.srv.chats[c.sid].permissions.mode == mode
         await c.type("/followup go on")
         assert c.said["prompt"] == "go on"
     editor(go, here)
@@ -224,6 +229,19 @@ def test_rewind_puts_files_and_chat_back_and_shows_the_chat_again(here):
         kinds = [m["params"]["kind"] for m in c.wire.messages[before:] if m.get("method") == "_swax/event"]
         assert kinds.index("replay") < kinds.index("replayed")
     editor(go, here, model_of(SAY_OK, SAY_OK))
+
+
+def test_a_reopened_chat_shows_a_note_as_it_was_written(here):
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from swarm.context.engineering import BTW_NOTE, STEER_NOTE
+
+    async def go(c):
+        chat = c.srv.chats[c.sid]
+        chat.session.harness.history = [ModelRequest(parts=[UserPromptPart(n + "Use big buttons.")]) for n in ("", BTW_NOTE, STEER_NOTE)]
+        c.srv.replay(chat)
+        assert [u["content"]["text"] for u in c.updates("user_message_chunk")] == ["Use big buttons."] * 3
+    editor(go, here)
 
 
 def test_resume_tells_the_editor_which_chat_to_open(here):
@@ -347,13 +365,144 @@ def test_the_network_commands_use_the_editors_own_connection(net, tmp_path):  # 
         await run[0]("/chat @walid hello there")
         await until(lambda: any(m["text"] == "hello there" for m in desk.state["friends"][0]["log"]))
         assert "not your friend" in (await run[0]("/chat @nobody")).replace("\n", " ") or not c.said.get("page")
+
+        # The question before anything is sent is on the Network page, so it opens. The answer comes into the command's box.
+        for line, page, answer in (("/net ask @walid Tabs or spaces?", address, "Spaces"), ("/net council --friends Which day?", "", "Friday")):
+            assert "before you press Send" in " ".join((await run[0](line)).split())
+            assert (c.said["page"], c.said["keep"]) == (page, True)
+            box = c.last
+            await desk("decide", id=(await desk.request("outbound"))["id"], choice="accept")
+            walid.confirm.decide(await until(lambda: next(iter(walid.confirm.pending), None)), {"action": "manual", "answer": answer})
+            await until(lambda box=box, answer=answer: answer in c.out(box))
+        assert [m["text"] for m in desk.state["friends"][0]["log"]][-2:] == ["Tabs or spaces?", "Spaces"]      # it is there too
+        said = " ".join(c.out(box).split())
+        assert "Not checked by enough people: 0 agree, 0 corrected it, 0 disagree. Answer of @walid" in said and "PoPV" not in said
+
         await run[0]("/net off")
         await until(lambda: desk.state["status"] == "off")
     net(go)
 
 
 def test_checkpoints_of_one_second_stay_in_order_and_have_names_of_one_line(here, monkeypatch):
+    monkeypatch.setattr(checkpoints.time, "time_ns", lambda: 1_700_000_000_000_000_000)      # a clock that stands still
     cp = checkpoints.CheckpointManager(here)
     made = [cp.create(label=f"number {n}\nsecond line") for n in range(3)]
     assert [r.cp_id for r in cp.list()] == [r.cp_id for r in reversed(made)]
     assert made[0].label == "number 0 second line"
+
+
+# ------------------------------------------- what came from outside: channels, the web page, other terminals
+
+def post(ch, sender, text):
+    import json
+    import urllib.request
+    req = urllib.request.Request(f"{ch.endpoint}/send", method="POST", headers={"X-Swax-Channel-Secret": ch.secret, "Content-Type": "application/json"},
+                                 data=json.dumps({"sender_id": sender, "chat_id": sender, "content": text}).encode())
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+
+
+async def pair(c, name="lena"):
+    """Start a channel in the chat `c.sid`, and let `name` in."""
+    out = await c.type("/channels start fakechat --port 0 --relay")
+    ch = c.srv.hub.channels.channels["fakechat"]
+    assert "live at" in out
+    asked = await asyncio.to_thread(post, ch, name, "hello")
+    assert "Paired" in await c.type(f"/channels pair fakechat {asked['code']}")
+    return ch
+
+
+def test_a_channel_writes_to_the_chat_that_started_it_and_never_to_another(here):
+    async def scenario(c):
+        other = c.sid
+        await c.new()
+        ch = await pair(c)
+        assert any("/channels pair fakechat" in e["text"] and e["sessionId"] == c.sid for e in c.swax_events("note"))
+        got = await asyncio.to_thread(post, ch, "lena", "Which port does it use?")
+        assert got == {"ok": True, "accepted": True, "dispatched_as": "prompt"}
+        await until(lambda: c.swax_events("turn_end"))
+        assert [e["sessionId"] for e in c.swax_events("turn")] == [c.sid] and "Which port" in c.swax_events("turn")[0]["text"]
+        assert not c.srv.chats[other].session.harness.history
+        await c.call("_swax/delete_session", {"sessionId": c.sid})
+        got = await asyncio.to_thread(post, ch, "lena", "Still there?")
+        assert not got["accepted"] and "not running" in got["error"] and not c.srv.chats[other].session.harness.history
+    editor(scenario, here)
+
+
+@pytest.mark.parametrize("word, ran", [("allow", True), ("deny", False)])
+def test_a_paired_person_or_the_web_page_can_answer_the_card(here, word, ran):
+    from test_acp_editor import call
+
+    async def scenario(c):
+        ch = await pair(c)
+        perms = c.srv.chats[c.sid].permissions
+        turn = asyncio.ensure_future(c.srv.handle_message({"id": 900, "method": "session/prompt", "params": {
+            "sessionId": c.sid, "prompt": [{"type": "text", "text": "go"}]}}))
+        await until(lambda: perms.prompter.list_pending())
+        [open_] = perms.prompter.list_pending()
+        assert open_["tool"] == "write_file"
+        got = await asyncio.to_thread(post, ch, "lena", f"{word} {open_['req_id']}")
+        assert got["applied"] is True
+        await c.wire.recv_until(lambda m: m.get("id") == 900, 30)
+        await turn
+        assert (here / "new.txt").exists() is ran and not perms.prompter.list_pending()
+        assert len(c.swax_events("answered")) == 1
+        assert not perms.prompter.decide(open_["req_id"], "allow_once"), "one answer is enough"
+    editor(scenario, here, model_of(call("write_file", {"file_path": "new.txt", "content": "hi"}), SAY_OK))
+
+
+def test_a_window_has_a_name_that_other_terminals_can_write_to(here):
+    from swarm.cross_session import discover_local_sessions, send_cross_session_message
+
+    async def scenario(c):
+        first = c.sid
+        assert [p.name for p in discover_local_sessions()] == ["work"]
+        await c.new()
+        assert "desk" in await c.type("/rename desk")
+        [me] = discover_local_sessions()
+        got = await send_cross_session_message(me, sender_name="other", sender_root="", text="The tests are green.")
+        assert me.name == "desk" and got["ok"]
+        await until(lambda: c.swax_events("turn_end"))
+        [turn] = c.swax_events("turn")
+        assert turn["sessionId"] == c.sid != first and "The tests are green." in turn["text"]
+    editor(scenario, here)
+
+
+def test_stop_says_that_waiting_messages_are_dropped(here, monkeypatch):
+    async def scenario(c):
+        ce = c.srv.chats[c.sid].session.harness.ce
+        monkeypatch.setattr(ce, "pending", lambda: [("followup", "a"), ("btw", "b")])
+        await c.srv.session_cancel({"sessionId": c.sid})
+        [note] = c.swax_events("note")
+        assert "2 messages" in note["text"] and "dropped" in note["text"]
+        await c.srv.session_cancel({"sessionId": c.sid})
+        assert len(c.swax_events("note")) == 1
+    editor(scenario, here)
+
+
+def test_tools_says_which_ones_are_off(here, monkeypatch):
+    from swarm.tools import computer
+
+    monkeypatch.setattr(computer, "supported", lambda: True)
+
+    async def scenario(c):
+        monkeypatch.setattr(computer, "on", lambda: False)
+        out = await c.type("/tools")
+        assert "/computer turns it on" in out and "computer_look" not in out and "/find turns it on" in " ".join(out.split())
+    editor(scenario, here)
+
+
+def test_a_helper_can_still_ask_after_the_chat_was_stopped(here):
+    from test_acp_editor import call
+
+    async def scenario(c):
+        chat = c.srv.chats[c.sid]
+        await c.type("/spawn scout")
+        await c.srv.session_cancel({"sessionId": c.sid})
+        assert chat.cancelled
+        await c.type("/to scout write it")
+        [card] = await until(lambda: [m["params"] for m in c.wire.messages if m.get("method") == "session/request_permission"])
+        assert card["_meta"]["swax"]["helper"] == "scout"
+        assert chat.permissions.prompter.decide(chat.permissions.prompter.list_pending()[0]["req_id"], "allow_once")
+        await until(lambda: (here / "by_scout.txt").exists())
+    editor(scenario, here, model_of(call("write_file", {"file_path": "by_scout.txt", "content": "hi"}), SAY_OK))

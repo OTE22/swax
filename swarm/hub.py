@@ -47,6 +47,10 @@ OUTCOMES = {"done", "stopped", "step_limit", "error"}
 PEOPLE = {"user", "acp", "web"}          # senders whose words a person typed: the terminal, the editor, the browser
 
 
+class TurnEnded(RuntimeError):
+    """A turn was cancelled or its session closed: somebody wanted that, it is not a fault."""
+
+
 class SessionBusy(RuntimeError):
     """A prompt arrived while the session was still working on a turn."""
 
@@ -91,7 +95,7 @@ class Session:
                         except asyncio.QueueEmpty:
                             break
                         if not pending_fut.done():
-                            pending_fut.set_exception(RuntimeError(f"Session {self.name!r} closed"))
+                            pending_fut.set_exception(TurnEnded(f"Session {self.name!r} closed"))
                 return
             try:
                 result = await self.handle(command, future)
@@ -136,7 +140,7 @@ class Session:
         try:
             output = await self.harness.turn(prompt, by_person=sender in PEOPLE)
             while not self.harness.last_cancelled and self.hub.team.active and self.name in self.hub.team.members:
-                follow = await self.hub.team.on_teammate_idle(self.name)
+                follow = await self.hub.team.on_teammate_idle(self.name, str(output or ""))
                 if not follow:
                     break
                 output = await self.harness.turn(follow, by_person=False)
@@ -144,7 +148,7 @@ class Session:
                 future.set_result(output)
         except BaseException as exc:          # the harness reports its own errors; this is a bug or a cancel
             if not future.done():
-                future.set_exception(exc if isinstance(exc, Exception) else RuntimeError("turn cancelled"))
+                future.set_exception(exc if isinstance(exc, Exception) else TurnEnded("turn cancelled"))
             if not isinstance(exc, Exception):
                 raise
         finally:
@@ -193,7 +197,7 @@ class Hub:
         self.cross_session = bridge
 
         def _on_status(ev):
-            if ev.session == session_name and ev.kind in ("turn_start", "idle"):
+            if ev.session == bridge.session_name and ev.kind in ("turn_start", "idle"):
                 bridge.refresh_status()
 
         self.events.subscribe(_on_status)
@@ -613,6 +617,8 @@ def make_worktree_info(root: str | Path, name: str) -> tuple[Path, bool, bool]:
     exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=top,
                             capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not (ignore := path.parent / ".gitignore").exists():         # `git add .` in the project must not take them along
+        ignore.write_text("*\n", encoding="utf-8")
     # A worktree folder deleted by hand stays registered in git and blocks `worktree add`.
     subprocess.run(["git", "worktree", "prune"], cwd=top, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
     if exists:

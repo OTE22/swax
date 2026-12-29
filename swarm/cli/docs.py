@@ -94,8 +94,10 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/plan": {
         "summary": "Toggle read-only Plan Mode (sets permissions to `plan` and restores your previous mode on the next `/plan`), or pass a goal to enter Plan Mode and immediately draft a step-by-step architecture plan.",
-        "usage": "/plan [<goal>]",
+        "usage": "/plan [on | off | <goal>]",
         "options": [
+            ("(none)", "On, or off again: then your former mode is back."),
+            ("on | off", "Turn it on or off, whatever it is now."),
             ("<goal>", "Optional task description—switches to `plan` mode and immediately generates a concrete implementation plan."),
         ],
         "examples": [
@@ -399,7 +401,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "usage": "/team [status | create <name> [--delegate] [--auto-claim] | spawn <name> [--plan] [--no-worktree] [role] | task [--after T1,T2] <title> | broadcast <msg> | mail | delegate [on|off] | approve|reject <plan_id> [feedback] | shutdown <member> [reason] | cleanup [--force]]",
         "options": [
             ("create <name> [--delegate] [--auto-claim]", "Create a named Agent Team. `--delegate` keeps the lead coordination-only; `--auto-claim` lets idle teammates self-claim ready tasks."),
-            ("spawn <name> [--plan] [--no-worktree] [role]", "Spawn a teammate (`--plan` starts in read-only plan mode until the lead approves its plan)."),
+            ("spawn <name> [--plan] [--no-worktree] [role]", "Spawn a teammate. With a role it starts at once and takes the shared tasks that belong to it; without one it waits for `/to <name> <message>`. `--plan` starts in read-only plan mode until the lead approves its plan."),
             ("task [--after T1,T2] <title>", "Add a shared task with optional prerequisite task dependencies."),
             ("broadcast <msg>", "Send a message to every teammate's mailbox and wake/notify them."),
             ("mail", "Inspect messages, plan submissions, and shutdown responses in the lead's mailbox."),
@@ -533,11 +535,12 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/artifact": {
         "summary": "Create, preview, version, roll back, and export Live Interactive Artifacts (HTML/CSS/JS, Markdown with diff & checklist rendering, SVG, offline Mermaid diagrams, and searchable JSON dashboards). Open browser previews update live in place via SSE whenever an artifact changes.",
-        "usage": "/artifact [list | open <id> | create <kind> <title> :: <content> | history <id> | rollback <id> <version> | export <id> [file.html] | delete <id> | pr | diagram [topic] | report [topic]]",
+        "usage": "/artifact [list | open <id> | create <kind> <title> :: <content> | update <id> :: <content> | history <id> | rollback <id> <version> | export <id> [file.html] | delete <id> | pr | diagram [topic] | report [topic]]",
         "options": [
             ("(no args) / list", "List all published artifacts in this workspace with ID, format, current version, and live URL."),
             ("open [id]", "Start Web Mission Control (if needed) and print the authenticated live viewer URL for an artifact."),
             ("create <kind> <title> :: <content>", "Publish an artifact directly from the CLI (`html`, `markdown`, `svg`, `mermaid`, `json`), or pass a file path instead of `title :: content`."),
+            ("update <id> :: <content>", "Publish new content as the next version of an artifact; its title and kind stay. Or pass a file path: `update <id> <path>`."),
             ("history <id>", "Show all versions (`v1`, `v2`, ...) of an artifact with timestamps, authors, and summaries."),
             ("rollback <id> <version>", "Non-destructively roll back an artifact to an earlier version (creates a new latest version and live-reloads open viewers)."),
             ("export <id> [file.html]", "Export a standalone self-contained HTML file that can be opened anywhere without a server."),

@@ -298,6 +298,68 @@ def test_task_completed_and_teammate_idle_quality_gate_hooks(tmp_path):
     asyncio.run(run())
 
 
+def test_with_auto_claim_a_new_teammate_begins_with_the_first_ready_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+
+    async def run():
+        hub, calls = Hub(), []
+        box = lambda: Toolbox(local=False, mcp_config=None, enable_mcp=False)
+        try:
+            await hub.spawn("main", scripted_model([ModelResponse(parts=[TextPart("lead")])]), root=tmp_path, toolbox=box())
+            hub.team.create("night", lead="main", auto_claim=True)
+            hub.board.add_task("Write the guide")
+            hub.board.add_task("Link the guide", depends_on=["T1"])
+            await hub.team.spawn_teammate("writer", worktree=False, model=scripted_model([
+                ModelResponse(parts=[ToolCallPart("board_complete_task", {"task_id": "T1", "result": "written"}, tool_call_id="c1")]),
+                ModelResponse(parts=[TextPart("done")])], capture_messages=calls))
+            for _ in range(200):
+                if hub.board.snapshot()["tasks"][1]["owner"] == "writer":
+                    break
+                await asyncio.sleep(0.05)
+            assert [t["owner"] for t in hub.board.snapshot()["tasks"]] == ["writer", "writer"]      # nobody told it to begin
+            assert "Write the guide" in str(calls[0])
+        finally:
+            await hub.close()
+
+    asyncio.run(run())
+
+
+def test_a_plan_written_as_an_answer_and_a_silent_end_reach_the_lead(tmp_path, monkeypatch):
+    """Weaker models forget the tools: then the lead would wait for ever for the plan and for the end."""
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+
+    async def run():
+        hub = Hub()
+        box = lambda: Toolbox(local=False, mcp_config=None, enable_mcp=False)
+        say = lambda *texts: scripted_model([ModelResponse(parts=[TextPart(t)]) for t in texts])
+        try:
+            await hub.spawn("main", say("lead"), root=tmp_path, toolbox=box())
+            hub.team.create("docs", lead="main")
+            await hub.team.spawn_teammate("writer", worktree=False, require_plan=True, model=say("My plan: 1. write the guide", "Better: 2. link it", "Written."))
+            await hub.ask("writer", "plan the guide")
+            [plan] = hub.team.status_summary()["pending_plans"]
+            assert plan["author"] == "writer" and "write the guide" in plan["plan"]
+            assert "write the guide" in hub.team.read_mailbox("main")[-1].text
+            hub.team.review_plan(plan["plan_id"], "reject", feedback="link it too", wake=False)
+            await hub.ask("writer", "again")
+            [plan] = hub.team.status_summary()["pending_plans"]
+            assert "link it" in plan["plan"]
+            hub.team.review_plan(plan["plan_id"], "approve", wake=False)
+            await hub.ask("writer", "go")
+            assert not hub.team.status_summary()["pending_plans"]                    # approved: an answer is no plan any more
+            req = hub.team.request_shutdown("writer", reason="all done", wake=False)
+            await hub.ask("writer", "bye")                                           # it is reminded once, and still says nothing about it
+            for _ in range(100):
+                if "writer" not in hub.sessions:
+                    break
+                await asyncio.sleep(0.05)
+            assert req.status == "accepted" and "writer" not in hub.sessions
+        finally:
+            await hub.close()
+
+    asyncio.run(run())
+
+
 def test_cli_team_and_delegate_flags():
     args = parse_args(["--team", "core-refactor", "--delegate"])
     assert args.team == "core-refactor"

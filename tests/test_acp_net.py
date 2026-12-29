@@ -131,6 +131,9 @@ def test_an_invitation_connects_and_makes_friends_and_messages_flow_both_ways(ne
         await desk("say", to=address, text="later")
         await until(lambda: desk.state["friends"][0]["log"][-1]["sent"] == "waiting")
         assert (await desk("refresh"))["state"]["friends"][0]["status"] == "offline"
+        await walid.connect()
+        friend = (await desk("refresh"))["state"]["friends"][0]
+        assert (friend["status"], friend["log"][-1]["sent"]) == ("online", "yes"), "he has it now: nothing waits any more"
         assert "invitation" in await desk("join", ok=False, invite="hello")
     net(scenario, connect=False)
 

@@ -141,7 +141,9 @@ class CheckpointManager:
             todos_json = harness.ce.todos.to_dicts()
 
         now = _now_iso()
+        CheckpointManager._order = max(time.time_ns(), CheckpointManager._order + 1)     # two can be made within one tick of the clock
         meta = {
+            "order": CheckpointManager._order,
             "version": 1,
             "cp_id": cp_id,
             "label": " ".join((label or "auto").split())[:80],
@@ -161,6 +163,8 @@ class CheckpointManager:
             path=str(cp_dir),
         )
 
+    _order = 0
+
     def _prune_old(self) -> None:
         recs = self.list(limit=200)
         for old in recs[KEEP_CHECKPOINTS:]:
@@ -170,11 +174,11 @@ class CheckpointManager:
         if not self.store_dir.is_dir():
             return []
         out: list[CheckpointRecord] = []
-        written: dict[str, int] = {}                 # two in the same second: the file says which was later
+        written: dict[str, int] = {}                 # two in the same second: which was later
         for meta_file in self.store_dir.glob("*/meta.json"):
             try:
-                written[str(meta_file.parent)] = meta_file.stat().st_mtime_ns
                 raw = json.loads(meta_file.read_text(encoding="utf-8"))
+                written[str(meta_file.parent)] = int(raw.get("order") or meta_file.stat().st_mtime_ns)
                 out.append(CheckpointRecord(
                     cp_id=str(raw["cp_id"]),
                     label=str(raw.get("label", "")),

@@ -145,7 +145,7 @@ class Swax {
   state() {
     const s = this.active;
     return {
-      problem: this.problem, ready: Boolean(s && s.id), old: this.old, selection: this.selection,
+      problem: this.problem, ready: Boolean(s && s.id), opening: Boolean(this.opening), old: this.old, selection: this.selection,
       folder: this.root() ? path.basename(this.root()) : '',
       computer: { able: this.computes, on: this.computing }, find: this.find.state(), voice: this.voice.state(),
       cache: { able: this.caches, keep: this.keep() },
@@ -390,6 +390,7 @@ class Swax {
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
       else if (p.kind === 'delivered') s.add({ k: 'note', text: 'swax has read your message.' });
       else if (p.kind === 'note') s.add({ k: 'note', text: p.text });
+      else if (p.kind === 'answered') { s.answeredElsewhere(p.toolCallId); this.refresh(); }
       else if (p.kind === 'command' || p.kind === 'helper') this.commands.heard(s, p);
       else if (p.kind === 'settings') { s.setup(p); this.refresh(); this.askEffort(s); }
       else if (p.kind === 'replay') s.replay();
@@ -476,14 +477,23 @@ class Swax {
     }
   }
 
-  async open(id) {
+  /** Opens a saved chat. What the user writes until it is there is for that chat, not for the one that is still on the screen. */
+  open(id) {
+    const opening = this.opening = this._open(id).finally(() => { if (this.opening === opening) { this.opening = null; this.refresh(); } });
+    this.refresh();
+    return opening;
+  }
+
+  async _open(id) {
     const known = this.sessions.get(id);
-    if (known) { this.activate(known); return; }
+    if (known && !known.loading) { this.activate(known); return; }
+    if (known) { await known.opened; this.activate(known); return; }
     const s = this.makeSession();
     s.id = id; s.loading = true;
     this.sessions.set(id, s);
     try {
-      s.setup(await this.client.request('session/load', { sessionId: id, cwd: this.folder, mcpServers: [] }) || {});
+      s.opened = this.client.request('session/load', { sessionId: id, cwd: this.folder, mcpServers: [] });
+      s.setup(await s.opened || {});
       await this.keepAccess(s);
       s.loading = false;
       this.activate(s);
@@ -697,6 +707,9 @@ class Swax {
 
   // ------------------------------------------------- messages from the panel ---
 
+  /** Waits until the chat that is being opened is there. When it can't be opened, the user has already been told. */
+  async there() { while (this.opening) await this.opening.catch(() => {}); }
+
   async receive(view, m) {
     const s = this.active, reply = (x) => view.web.postMessage(x);
     switch (m.t) {
@@ -708,8 +721,8 @@ class Swax {
         this.commands.push(reply);
         if (!s && !this.problem) await this.start();
         return;
-      case 'send': await this.send(m); return;
-      case 'command': await this.commands.run(m.line, m.columns); return;
+      case 'send': await this.there(); await this.send(m); return;
+      case 'command': await this.there(); await this.commands.run(m.line, m.columns); return;
       case 'commandStop': await this.commands.stop(m.id); return;
       case 'stop': this.stop(); return;
       case 'new': await this.newChat(); return;

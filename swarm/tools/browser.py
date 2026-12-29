@@ -334,6 +334,15 @@ class _Page:
         return "ok" if do == "press" or await self.js("__swax.state()") != before or self.dialogs else "⚠ nothing on the page changed"
 
 
+def _port(file: Path) -> str:
+    """The port that the browser has written down, or "" while it is still writing: Windows refuses to read the file then."""
+    try:
+        lines = file.read_text().split()
+    except OSError:
+        return ""
+    return lines[0] if len(lines) > 1 else ""
+
+
 async def _look(url: str, steps: list[str], width: int, picture: Path, profile: str, browser: str) -> str:
     args = [browser, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
             "--disable-background-networking", "--disable-sync", "--mute-audio", "--hide-scrollbars", f"--window-size={width},900", "about:blank"]
@@ -345,12 +354,12 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
     ws = None
     try:
         port_file, end = Path(profile) / "DevToolsActivePort", time.monotonic() + 25
-        while not (port_file.is_file() and (lines := port_file.read_text().split())):
+        while not (port := _port(port_file)):
             if proc.poll() is not None and os.name != "nt" or time.monotonic() > end:
                 raise RuntimeError("the browser did not start")
             await asyncio.sleep(0.1)
         direct = build_opener(ProxyHandler({}))
-        pages = json.loads(await asyncio.to_thread(lambda: direct.open(f"http://127.0.0.1:{lines[0]}/json", timeout=10).read()))
+        pages = json.loads(await asyncio.to_thread(lambda: direct.open(f"http://127.0.0.1:{port}/json", timeout=10).read()))
         ws = await ws_connect(next(p for p in pages if p["type"] == "page")["webSocketDebuggerUrl"])
         page = _Page(ws)
         for domain in ("Page", "Runtime", "Network", "Log"):

@@ -22,7 +22,7 @@ OLD = "def take(con, number, user):\n    return con[number]\n\n\ndef drop(con, n
 NEW = "def take(con, number, user):\n    if con[number].owner != user:\n        raise PermissionError\n    return con[number]\n\n\ndef drop(con, number, user):\n    del con[number]\n"
 
 
-def run(tmp_path, monkeypatch, report, mode="yolo", new=NEW, prompt="Ben must not see or delete the invoices of Ann"):
+def run(tmp_path, monkeypatch, report, mode="yolo", new=NEW, prompt="Ben must not see or delete the invoices of Ann", prompter=None):
     monkeypatch.setenv("SWAX_REVIEW", "on")
     monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
     root = tmp_path / "proj"
@@ -44,6 +44,8 @@ def run(tmp_path, monkeypatch, report, mode="yolo", new=NEW, prompt="Ben must no
             seen["tools"].append({t.name for t in info.function_tools})
             if isinstance(report, Exception):
                 raise report
+            if callable(report):
+                return report(messages)
             return report or " "
         seen["told"] = [first]
         calls = [p for m in messages if isinstance(m, ModelResponse) for p in m.parts if isinstance(p, ToolCallPart)]
@@ -54,7 +56,7 @@ def run(tmp_path, monkeypatch, report, mode="yolo", new=NEW, prompt="Ben must no
         return "Done."
 
     async def go():
-        h = Harness(FunctionModel(stream_function=stream), workspace=Workspace(root), permissions=PermissionPolicy(mode=mode, root=root),
+        h = Harness(FunctionModel(stream_function=stream), workspace=Workspace(root), permissions=PermissionPolicy(mode=mode, root=root, prompter=prompter),
                     listener=lambda k, d: seen["events"].append((k, d)))
         async with h:
             return await h.turn(prompt)
@@ -97,6 +99,27 @@ def test_the_reviewer_never_edits_and_never_asks_the_user(tmp_path, monkeypatch)
         names = set(build_subagent_toolbox("review", commands).sources["subagent_local"].tool_names)
         assert not names & {"write_file", "str_replace", "multi_edit", "delete_path", "task", "write_todos"}
         assert ("bash" in names) == commands
+
+
+def test_the_check_that_nobody_asked_for_asks_nobody(tmp_path, monkeypatch):
+    from swarm.security.permissions import PermissionDecision
+
+    class Person:
+        asked = []
+
+        async def ask_permission(self, req):
+            self.asked.append((req.tool, req.assessment.target))
+            return PermissionDecision(action="allow_once")
+
+    heard = []
+
+    def look_elsewhere(messages):
+        back = [str(p.content) for m in messages for p in m.parts if getattr(p, "tool_name", "") == "read_file" and hasattr(p, "content")]
+        heard.extend(back)
+        return "OK. I read api.py and the change does what was asked." if back else ToolCallPart("read_file", {"file_path": str(tmp_path / "pro j" / "api.py")})
+    seen = run(tmp_path, monkeypatch, look_elsewhere, mode="auto-edit", prompter=Person())
+    assert seen["answer"] == "Done." and [t for t, _ in Person.asked] == ["bash"], "only the command of the turn itself"
+    assert heard and "nobody can be asked" in heard[0]
 
 
 def test_a_short_answer_keeps_the_wish_before_it():

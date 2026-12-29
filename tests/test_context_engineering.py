@@ -650,6 +650,50 @@ async def test_the_task_survives_several_summaries_word_for_word():
     assert current_task(history) == "something new"
 
 
+def _long_session():
+    """Three tasks one after the other, with files written and long outputs."""
+    said = ["Build a tool library. A member's e-mail must be name@domain.tld", "Bookings: 14 days at most", "Which file holds the rules?"]
+    out = []
+    for n, prompt in enumerate(said):
+        out.append(ModelRequest(parts=[UserPromptPart(prompt)]))
+        for i in range(5):
+            cid = f"c{n}{i}"
+            out.append(ModelResponse(parts=[ToolCallPart("write_file", {"file_path": f"shop/f{n}.py", "content": "x"}, tool_call_id=cid)]))
+            out.append(ModelRequest(parts=[ToolReturnPart("write_file", "w" * 3000, tool_call_id=cid)]))
+        out.append(ModelResponse(parts=[TextPart(f"done {n}")]))
+    return out
+
+
+@pytest.mark.anyio
+async def test_a_summary_keeps_what_the_user_asked_and_the_files_whatever_the_model_writes():
+    from swarm.context.engineering import ASKED, split_summary
+    record, ce = [], None
+    ce = ContextEngineering(summary_model=summarizer(record))                 # it always writes the same few words
+    agent = Agent(fm(Script(text("x"))), capabilities=[ce])
+    history = await ce.compact_idle(agent, _long_session(), "the rules")
+    summary = parts(history, CompactionPart)[-1].content
+    story, asked, files, task = split_summary(summary)
+    assert asked == ["Build a tool library. A member's e-mail must be name@domain.tld", "Bookings: 14 days at most"]
+    assert task == "Which file holds the rules?" and files == ["shop/f0.py", "shop/f1.py", "shop/f2.py"]
+    assert len(record) == 2                                                   # much too short for so much: asked once more
+    assert record[0].rstrip().endswith("- Which file holds the rules?") and "Focus on: the rules" in record[0][-400:]
+
+    history += [ModelRequest(parts=[UserPromptPart("Now add a report")]), *_history(6, size=1500)[1:]]
+    summary = parts(await ce.compact_idle(agent, history), CompactionPart)[-1].content
+    assert split_summary(summary)[1] == [*asked, "Which file holds the rules?"] and summary.count(ASKED) == 1
+    assert split_summary(summary)[2] == files and split_summary(summary)[3] == "Now add a report"
+    assert story.strip() in record[-1] and ASKED not in record[-1]            # the earlier summary is read whole, not as one shortened piece
+
+
+def test_the_kept_requests_stay_small():
+    from swarm.context.engineering import ASKED_FIRST, is_thin, kept_record
+    history = [ModelRequest(parts=[UserPromptPart(f"{i}: " + "word " * 2000)]) for i in range(80)]
+    kept = kept_record(history, "", 12_000)
+    assert len(kept) < 12_500 and "- 0: word" in kept and "- 79: word" in kept
+    assert len(kept_record(history, "", 1_000)) < 1_700 and ASKED_FIRST > 4_000
+    assert not is_thin("short", 5_000) and is_thin("short", 50_000) and not is_thin("x" * 2_000, 5_000_000)
+
+
 def _long_message(lines=9000):
     said = [f"[{i}] INFO order {i} paid" for i in range(lines)]
     said[lines // 2] = "[x] ERROR order 7741 refused"

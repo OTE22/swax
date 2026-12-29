@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import re
 import threading
 import time
 from dataclasses import replace
@@ -214,6 +215,12 @@ class Desk(Runner):
     def busy(self) -> bool:
         return self.session.busy or self.chat_of.starting
 
+    def rename_session(self, new_name: str) -> str:
+        """The window has one name for other swax on this computer; it stands for the chat in which it was given."""
+        if self.hub.cross_session is not None:
+            self.hub.cross_session.session_name = self.name
+        return super().rename_session(new_name)
+
     def send(self, kind: str, text: str = "", timeout: float | None = 30):
         if kind in ("steer", "btw", "followup"):
             while self.chat_of.starting and not self.session.busy:       # its checkpoint is being saved: the note would be lost
@@ -314,6 +321,27 @@ class Desk(Runner):
         self.call(self.net._unhost(), timeout=10)
         self.loop.call_soon_threadsafe(self.net.changed)
         return True
+
+    def _show_question(self, friend: str = "") -> None:
+        """The question before anything is sent is on the Network page. The answer comes into the box of the command."""
+        self.request.update(page=friend, keep=True)
+        ui.info("Look at it on the Network page: nothing is sent before you press Send. The answer comes here.")
+
+    def net_ask(self, to: str, question: str, tags: list[str] | None = None):
+        if self.network is None or not self.network.connected:
+            raise ConnectionError(self._net_offline())
+        future, friends = asyncio.run_coroutine_threadsafe(self.net.ask_from_chat(self.name, to, question, tags), self.loop), self.net._friends
+        try:
+            address = "" if to.startswith("?") else friends.resolve(to)
+        except Exception:                                 # not known here: the request says so
+            address = ""
+        self._show_question(address if address and friends.is_friend(address) else "")
+        return future
+
+    def net_council(self, question: str, **how: Any):
+        future = super().net_council(question, **how)
+        self._show_question()
+        return future
 
     def net_inbox(self) -> list[dict]:
         found = super().net_inbox()
@@ -431,12 +459,12 @@ def listed(root: str = "") -> list[dict[str, Any]]:
     for name, (_, summary, when) in _app.COMMANDS.items():
         doc = COMMAND_DOCS.get(name, {})
         usage = str(doc.get("usage") or name)
-        first = usage.split("  |  ")[0].split(None, 1)
-        rest = first[1] if len(first) > 1 else ""
-        while rest.startswith("["):                       # what may be left out
-            rest = rest.partition("]")[2].strip()
+        rest = usage.split("  |  ")[0].removeprefix(name)
+        while "[" in rest and (shorter := re.sub(r"\[[^\[\]]*\]", "", rest)) != rest:      # what may be left out, from the inside out
+            rest = shorter
+        alone = any(str(o[0]).startswith(("(no args)", "(none)")) for o in doc.get("options", []))
         rows.append({"name": name, "about": summary.partition(": /")[0], "usage": usage, "when": when,
-                     "needs": rest.startswith("<") and name != "/find", "aliases": others.get(name, []), "kind": "command",
+                     "needs": rest.strip().startswith("<") and not alone and name not in ("/find", "/net"), "aliases": others.get(name, []), "kind": "command",
                      "options": [list(o) for o in doc.get("options", [])]})
     for alias, (name, word) in _app.ARG_ALIASES.items():
         next(r for r in rows if r["name"] == name)["aliases"].append(alias)

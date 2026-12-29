@@ -128,6 +128,21 @@ document.getElementById('pick').onclick = () => { document.getElementById('said'
     assert re.search(r'1\. click "Demo Patient" -> ok', right) and "no type=" not in right
 
 
+def test_the_port_file_of_the_browser_is_read_again_while_it_is_written(tmp_path, monkeypatch):
+    from swarm.tools import browser
+    file = tmp_path / "DevToolsActivePort"
+    assert browser._port(file) == ""
+    file.write_text("5123")                             # the second line is not there yet
+    assert browser._port(file) == ""
+    file.write_text("51234\n/devtools/browser/x")
+    assert browser._port(file) == "51234"
+
+    def locked(*_, **__):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(type(file), "read_text", locked)
+    assert browser._port(file) == ""
+
+
 @needs_browser
 def test_a_step_that_fails_stops_the_rest(proj):
     with ThreadPoolExecutor(4) as pool:         # also: several looks at the same time don't disturb each other

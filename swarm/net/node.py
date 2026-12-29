@@ -1200,6 +1200,8 @@ class SwaxNode:
         final_tags = list(decision.tags if decision.tags is not None else tags)
         if not final_question:
             return "Cancelled: empty question."
+        if details is not None:
+            details["question"] = final_question
 
         # Build signed (and for direct peers, E2EE-sealed) ask packet
         packet: dict[str, Any] = {"type": "ask", "req_id": req_id, "to": to, "tags": final_tags}

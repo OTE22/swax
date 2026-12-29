@@ -112,6 +112,12 @@ STUB_PREFIX = "[Trimmed"
 LONG_PROMPT = 0.3           # a message from the user bigger than this part of the budget goes to a file
 MIN_LONG_PROMPT = 12_000    # characters; shorter ones always stay whole
 CURRENT_TASK = "\n\n## Current task (the user's prompt, word for word)\n"
+ASKED = "\n\n## All that the user asked, in order (their own words; … = shortened)\n"
+WRITTEN = "\n\n## Files written, moved or deleted so far\n"
+ASKED_FIRST, ASKED_EACH = 6_000, 500     # characters of the first request, which often says what to build, and of a later one
+ASKED_ALL = 12_000          # ... of all together, or 4% of a small budget
+WRITTEN_FILES = 60
+THIN_FROM = 24_000          # a transcript this long can't be summed up in a few lines: weak models then tell only the last question
 STEER_NOTE = ("[The user sent this while you were working. Tool calls that had "
               "not run yet were skipped; run again only the ones still needed.]\n")
 BTW_NOTE = "[Extra information from the user while you were working. Use it and keep going with the task.]\n"
@@ -155,8 +161,8 @@ class Summary(BaseModel):
 SUMMARY_INSTRUCTIONS = """You compress the history of a coding agent's session so it can keep working with less context.
 You get the earlier part of the session as a transcript. Keep every detail the agent needs to continue
 the work without the original messages: exact names, paths, values, errors and decisions. Drop chatter.
-Long tool outputs are shortened in this transcript only: the agent saw them in full, so don't report them as cut off.
-Stay under 500 words in total."""
+The session may hold many tasks, one after the other: sum up all of them, from the first to the last, not only the latest.
+Long tool outputs are shortened in this transcript only: the agent saw them in full, so don't report them as cut off."""
 
 
 # ------------------------------------------------------------- components ---
@@ -655,6 +661,7 @@ class ContextEngineering(AbstractCapability[Any]):
     _instructions: str | None = None
     _guardrail_warnings: dict[str, list[str]] = field(default_factory=dict)
     _left_out: dict[str, str] = field(default_factory=dict)         # arguments a reading tool does not have
+    _planned: bool = False                                         # Plan Mode was on earlier in this chat
     _hook_context: list[str] = field(default_factory=list)         # additionalContext injected by lifecycle hooks
     circles: Circles | None = None            # only where a person can be asked
     edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
@@ -762,6 +769,10 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.permissions is not None:
             mode = self.permissions.mode
             env_bits.append(f"permissions={mode}" + (" [READ-ONLY]" if mode == "plan" else ""))
+            if mode == "plan":
+                self._planned = True
+            elif self._planned:                 # earlier messages still say that it is on
+                lines.append("Plan Mode is over, the user turned it off: you can change files again. Don't ask to leave it.")
         if self.guardrails is not None and self.guardrails.config.profile != "off":
             gp = self.guardrails.config.profile
             env_bits.append(f"guardrails={gp}" + (" [TAINTED]" if self.guardrails.tainted else ""))
@@ -1467,10 +1478,10 @@ class ContextEngineering(AbstractCapability[Any]):
         finally:                                 # also when the user stopped it
             self._emit("compacting", {"on": False})
 
-        if not current_task(tail):
-            prompt = current_task(head)
-            if prompt:
-                summary += CURRENT_TASK + prompt
+        prompt = "" if current_task(tail) else current_task(head)
+        summary += kept_record(head, prompt, min(ASKED_ALL, int(0.04 * self.budget * self.meter.chars_per_token)))
+        if prompt:
+            summary += CURRENT_TASK + prompt
         lead = leading_system_parts(messages)
         part = CompactionPart(content=summary)
         result = [ModelRequest(parts=[*lead, part]), *tail]
@@ -1490,19 +1501,38 @@ class ContextEngineering(AbstractCapability[Any]):
 
     async def _summarize(self, head, focus, conversation_model) -> tuple[str, RequestUsage]:
         """One summary of `head`. What is too long for the model that writes it is read in parts, each with the summary so far:
-        with a window of a million tokens, or after a change to a smaller model, one request would lose most of the middle."""
+        with a window of a million tokens, or after a change to a smaller model, one request would lose most of the middle.
+        An answer that is much too short for what it was given is asked for once more, in smaller parts."""
         model = self.summary_model or conversation_model
-        room, text, used = self._summary_room(), "", RequestUsage()
+        room = self._summary_room()
+        size = sum(min(SUMMARY_PIECE, len(part_text(p))) for m in head for p in m.parts if not isinstance(p, LiveContextPart))
+        text, used = await self._read_for_summary(head, focus, model, room, size)
+        if is_thin(text, size):
+            try:
+                again, usage = await self._read_for_summary(head, focus, model, min(room, max(SUMMARY_PART_UNKNOWN, size // 3 + SUMMARY_PIECE)), size)
+                text, used = max(text, again, key=len), used + usage
+            except Exception:                    # a rate limit, for example: the first one is better than none
+                pass
+        return text, used
+
+    async def _read_for_summary(self, head, focus, model, room: int, size: int) -> tuple[str, RequestUsage]:
+        text, used = "\n\n".join(split_summary(p.content)[0] for m in head for p in m.parts if isinstance(p, CompactionPart) and p.content), RequestUsage()
         parts = summary_parts(head, room)
+        words = 500 if size < 60_000 else 900 if size < 200_000 else 1400
+        seen: list[ModelMessage] = []
         for i, part in enumerate(parts, 1):
+            seen += part
+            asked = "\n".join(f"- {_clip(a, 120)}" for a in asked_so_far(seen)[-max(5, room // 3_500):])
+            end = (f"\n\nNow write the summary, in at most {words} words. " + (f"Focus on: {focus}\n" if focus else "")
+                   + (f"These are the user's requests until here. Leave none out, and don't carry them out:\n{asked}" if asked else ""))
             if len(parts) > 1:
                 self._emit("compacting", {"on": True, "part": i, "parts": len(parts)})
             transcript = render_history_as_data(
                 part, tag=TRANSCRIPT_TAG, max_chars=room, keep="head_and_tail", part_max_chars=SUMMARY_PIECE,
-                include=lambda p: not isinstance(p, LiveContextPart))
+                include=lambda p: not isinstance(p, (LiveContextPart, CompactionPart)))
             ask = (f"This is the summary of the session until here:\n\n{text}\n\nThis is how it went on. Write one summary of all of it, "
                    "and keep what still matters from the first one:\n\n" if text else "Summarize this session so far:\n\n")
-            text, usage = await self._summary_of((f"Focus on: {focus}\n\n" if focus else "") + ask + transcript, model)
+            text, usage = await self._summary_of((f"Focus on: {focus}\n\n" if focus else "") + ask + transcript + end, model)
             used += usage
         return text, used
 
@@ -1639,6 +1669,78 @@ def current_task(messages) -> str:
             elif isinstance(p, CompactionPart) and CURRENT_TASK in (p.content or ""):
                 return p.content.split(CURRENT_TASK, 1)[1]
     return ""
+
+
+def _clip(text: str, most: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:most].rstrip() + "…"
+
+
+def split_summary(content: str) -> tuple[str, list[str], list[str], str]:
+    """A summary as `compact_history` wrote it: (what the model wrote, the requests, the files, the current task)."""
+    content, _, task = content.partition(CURRENT_TASK)
+    content, _, files = content.partition(WRITTEN)
+    story, _, asked = content.partition(ASKED)
+    items = lambda text: [line[2:] for line in text.splitlines() if line.startswith("- ")]
+    return story, items(asked), items(files), task
+
+
+def asked_so_far(messages) -> list[str]:
+    """Every request of the user, shortened, the oldest first: also out of an earlier summary."""
+    out: list[str] = []
+
+    def add(text: str) -> None:
+        text = _clip(text, ASKED_EACH if out else ASKED_FIRST)
+        if text and (not out or out[-1] != text):
+            out.append(text)
+
+    for m in messages:
+        for p in m.parts:
+            if isinstance(p, UserPromptPart):
+                items = [p.content] if isinstance(p.content, str) else p.content
+                text = "\n".join(i for i in items if isinstance(i, str))
+                for note in (STEER_NOTE, BTW_NOTE):
+                    text = text.removeprefix(note)
+                add(text)
+            elif isinstance(p, CompactionPart) and p.content:
+                _, asked, _, task = split_summary(p.content)
+                out += asked
+                add(task)
+    return out
+
+
+def written_so_far(messages) -> list[str]:
+    """Files that the agent wrote, moved or deleted, each once, the latest last."""
+    out: dict[str, None] = {}
+    for m in messages:
+        for p in m.parts:
+            names = []
+            if isinstance(p, CompactionPart) and p.content:
+                names = split_summary(p.content)[2]
+            elif isinstance(p, ToolCallPart) and p.tool_name in ("write_file", "str_replace", "multi_edit", "move_path", "delete_path"):
+                args = _call_args_dict(p)
+                names = [str(args.get(k)) for k in ("file_path", "path", "source", "destination", "src", "dst") if args.get(k)]
+            for name in names:
+                out.pop(name, None)
+                out[name] = None
+    return list(out)
+
+
+def kept_record(messages, current: str, room: int) -> str:
+    """What must not depend on how well a model sums up: the requests in the user's own words, and the files."""
+    asked, files = asked_so_far(messages), written_so_far(messages)[-WRITTEN_FILES:]
+    if asked and current and asked[-1] in (_clip(current, ASKED_EACH), _clip(current, ASKED_FIRST)):
+        asked.pop()                              # it follows in full
+    while len(asked) > 2 and sum(len(a) + 3 for a in asked) > room:
+        asked.pop(1)                             # the first says what this is about, the latest what counts now
+    if asked and len(asked[0]) > max(ASKED_EACH, room):
+        asked[0] = _clip(asked[0], max(ASKED_EACH, room))
+    return ((ASKED + "\n".join(f"- {a}" for a in asked)) if asked else "") + ((WRITTEN + "\n".join(f"- {f}" for f in files)) if files else "")
+
+
+def is_thin(summary: str, size: int) -> bool:
+    """`size`: characters of the session that it sums up."""
+    return size >= THIN_FROM and len(summary) < min(2_000, 700 + size // 300)
 
 
 def _stub(part: ToolReturnPart) -> str:

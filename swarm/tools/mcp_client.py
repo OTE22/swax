@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -133,6 +134,17 @@ class MCPServerSpec:
     headers: dict[str, str] | None = None
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     call_timeout: float = DEFAULT_CALL_TIMEOUT
+    said: Any = field(default=None, repr=False, compare=False)        # what a stdio server writes to stderr
+
+    def last_words(self) -> str:
+        """The last line of a server that did not start, usually why: "ModuleNotFoundError: No module named ..."."""
+        try:
+            self.said.seek(0, os.SEEK_END)
+            self.said.seek(max(0, self.said.tell() - 4000))
+            lines = [line.strip() for line in self.said.read().decode("utf-8", "replace").splitlines() if line.strip()]
+        except (AttributeError, OSError, ValueError):
+            return ""
+        return f". The server said: {lines[-1][:300]}" if lines else ""
 
     def open_secret(self) -> str:
         """Headers (often a key) that go through a network where others can read them."""
@@ -162,8 +174,9 @@ class MCPServerSpec:
         if self.kind == "stdio":
             from fastmcp.client.transports import StdioTransport
 
+            self.said = tempfile.TemporaryFile()             # deleted by the system when it is closed
             transport = StdioTransport(
-                self.command, list(self.args),
+                self.command, list(self.args), log_file=self.said,  # type: ignore[arg-type]
                 env={**scrub_env(), **(self.env or {})},     # swax's own keys are none of its business
                 cwd=self.cwd,
             )
@@ -210,7 +223,8 @@ class ManagedMCPClient:
                     pass
                 self._toolset = None
                 self.status = "offline"
-                self.last_error = f"{type(exc).__name__}: {exc}{self.spec.kept_back()}"
+                why = f"{type(exc).__name__}: {exc}" if str(exc) else f"no answer within {timeout or self.spec.connect_timeout:.0f} s"
+                self.last_error = f"{why}{self.spec.last_words()}{self.spec.kept_back()}"
                 self.timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
                 if isinstance(exc, asyncio.CancelledError):
                     raise

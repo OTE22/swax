@@ -164,6 +164,9 @@ def test_custom_commands_placeholders_recipes_and_trust_gate(tmp_path):
     assert not trust.trusted(proj)
     assert workflows.render_custom_command("deploy-check", "prod auth", proj) is None
 
+    # what the user wrote about it is what the model is told to do
+    text = workflows.create_command_file("overdue", "List every late booking with name and amount", project=False).read_text(encoding="utf-8")
+    assert "List every late booking with name and amount" in text.split("---")[2] and "$ARGUMENTS" in text
     # User-level command created via create_command_file works without project trust
     created = workflows.create_command_file("audit-api", "Audit API endpoints", "Audit: $ARGUMENTS", project=False)
     assert created.is_file()

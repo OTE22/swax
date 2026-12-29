@@ -13,6 +13,7 @@ so MCP servers stay connected between turns.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 import time
 
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm.cli import gui as ui
-from swarm.hub import Hub
+from swarm.hub import Hub, SessionBusy, TurnEnded
 from swarm.security.permissions import PermissionPolicy
 from swarm.security.sandbox import Sandbox
 from swarm.tools import ask
@@ -125,7 +126,10 @@ class Runner:
 
     @property
     def busy(self) -> bool:
-        return self._future is not None and not self._future.done()
+        """Is this session in a turn? A helper, a teammate or a channel can start one too, not only this terminal."""
+        if self._future is not None and not self._future.done():
+            return True
+        return bool(getattr(getattr(self, "session", None), "busy", False))
 
     def send(self, kind: str, text: str = "", timeout: float | None = 30):
         """A command to the session through the message bus; waits for its result."""
@@ -133,6 +137,10 @@ class Runner:
 
     def start(self, prompt: str) -> None:
         """Run a turn in the background; the input line stays open."""
+        self._begin(prompt)
+        self._future.add_done_callback(self._show_failure)
+
+    def _begin(self, prompt: str) -> None:
         try:
             self.checkpoints.create(self.harness, label=prompt[:60])
         except Exception:
@@ -141,18 +149,27 @@ class Runner:
 
     def run(self, prompt: str) -> None:
         """Run a turn and wait for it (piped input)."""
-        self.start(prompt)
-        try:
-            self._future.result()
-        except Exception:
-            pass
+        self._begin(prompt)
+        concurrent.futures.wait([self._future])
+        self._show_failure(self._future)
+        self.wait(1)                                      # the last lines of the turn
+
+    @staticmethod
+    def _show_failure(future) -> None:
+        """The harness shows what goes wrong inside a turn. This is a turn that never ran, or a bug: say so too."""
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if isinstance(exc, SessionBusy):
+            ui.error(f"This was not started: {exc}.")
+        elif exc is not None and not isinstance(exc, TurnEnded):
+            ui.error(f"The turn failed: {type(exc).__name__}: {exc}")
 
     def wait(self, timeout: float = 5) -> None:
-        if self._future:
-            try:
-                self._future.result(timeout)
-            except Exception:
-                pass
+        """Until the session is idle, whoever started its turn."""
+        end = time.monotonic() + timeout
+        while self.busy and time.monotonic() < end:
+            time.sleep(0.01)
 
     def close(self) -> None:
         if getattr(self, "opik_tracer", None) is not None:
@@ -540,13 +557,13 @@ class Runner:
             args = target_words[1:]
             spec = MCPServerSpec(name=name, kind="stdio", target=" ".join(target_words),
                                  command=first, args=args)
-        return self.call(self.harness.toolbox.mcp.add_live(spec), timeout=30)
+        return self.call(self.harness.toolbox.mcp.add_live(spec), timeout=60)
 
     def mcp_remove(self, name: str) -> bool:
         return self.call(self.harness.toolbox.mcp.remove(name), timeout=15)
 
     def mcp_reconnect(self, name: str) -> dict:
-        return self.call(self.harness.toolbox.mcp.reconnect(name), timeout=30)
+        return self.call(self.harness.toolbox.mcp.reconnect(name), timeout=60)
 
     def mcp_reload(self) -> list[dict]:
         return self.call(self.harness.toolbox.mcp.reload_config(), timeout=30)
@@ -632,7 +649,7 @@ class Runner:
             d = event.data
             act = d.get("action", "")
             if act == "plan_submitted":
-                ui.show_agent_line("team", "📋", f"{d.get('author')} submitted plan {d.get('plan_id')} — review with `/team approve {d.get('plan_id')}` or `/team reject {d.get('plan_id')} <feedback>`")
+                ui.show_agent_line("team", "📋", f"{d.get('author')} submitted plan {d.get('plan_id')} — read it with `/team mail`, then `/team approve {d.get('plan_id')}` or `/team reject {d.get('plan_id')} <feedback>`")
             elif act == "broadcast":
                 ui.show_agent_line("team", "📣", f"{d.get('sender')} broadcast to {', '.join(d.get('targets') or [])}: {str(d.get('text', ''))[:80]}", dim=True)
             elif act in ("shutdown_accepted", "shutdown_rejected"):

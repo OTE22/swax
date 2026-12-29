@@ -96,3 +96,23 @@ test('the effort of another model is forgotten', () => {
   s.setup(models('a')); assert.ok(s.effort);
   s.setup(models('b')); assert.equal(s.effort, null);
 });
+
+test('a card that was answered on a channel goes away, and only that one', () => {
+  const s = new Session('/w', () => {}), answers = [];
+  const card = (id) => s.ask({ toolCall: { toolCallId: id, title: id }, options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }] }, (r) => answers.push([id, r.outcome.outcome]));
+  card('one'); card('two');
+  s.answeredElsewhere('one'); s.answeredElsewhere('one'); s.answeredElsewhere('nothing');
+  assert.deepEqual(answers, [['one', 'cancelled']]);
+  assert.equal(s.questions.size, 1);
+});
+
+test("what a helper asks stays open when the chat's own turn ends", () => {
+  const s = new Session('/w', () => {}), answers = [];
+  const card = (id, helper) => s.ask({ toolCall: { toolCallId: id, title: id }, options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }], _meta: { swax: { helper } } }, (r) => answers.push([id, r.outcome.outcome]));
+  card('mine', ''); card('his', 'bg_1');
+  s.dropQuestions();
+  assert.deepEqual(answers, [['mine', 'cancelled']]);
+  assert.equal(s.log.find((e) => e.id === 'his').helper, 'bg_1');
+  s.answer('p2', 'allow_once');
+  assert.deepEqual(answers[1], ['his', 'selected']);
+});

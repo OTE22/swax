@@ -154,7 +154,7 @@ def test_an_mcp_server_gets_no_keys_but_the_named_ones(monkeypatch):
     got = {}
 
     class Transport:
-        def __init__(self, command, args, env, cwd):
+        def __init__(self, command, args, env, cwd, **more):
             got.update(env)
     monkeypatch.setattr("fastmcp.client.transports.StdioTransport", Transport)
     monkeypatch.setattr("pydantic_ai.mcp.MCPToolset", lambda *a, **k: None)

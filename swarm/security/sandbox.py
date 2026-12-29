@@ -425,7 +425,7 @@ class Sandbox:
                 self._probe = {
                     "os": kind,
                     "workspace_root": str(self.workspace_root) if self.workspace_root is not None else "",
-                    "backends": {"docker": {"available": False, "detail": "skipped"}},
+                    "backends": {"docker": {"available": False, "kind": "container", "detail": "skipped"}},
                     "native_default": native_default,
                     "docker_ready": False,
                     "gvisor_ready": False,
@@ -450,6 +450,11 @@ class Sandbox:
     def _ensure_docker_probed(self) -> None:
         if not self._docker_checked and self.mode in ("auto", "os", "docker", "gvisor", "microvm"):
             self.refresh(check_docker=self.mode != "os")
+
+    def _look_everywhere(self) -> None:
+        """A person asks what there is: look at every backend, Docker too, whatever the mode."""
+        if not self._docker_checked:
+            self.refresh()
 
     @property
     def docker_ready(self) -> bool:
@@ -562,7 +567,7 @@ class Sandbox:
         return self.active_backend
 
     def describe(self) -> dict[str, Any]:
-        self._ensure_docker_probed()
+        self._look_everywhere()
         return {
             "os": self.os,
             "mode": self.mode,
@@ -578,7 +583,7 @@ class Sandbox:
         """Where commands run, for a person. `look`: ask Docker again now."""
         from swarm import machine
 
-        self.refresh() if look else self._ensure_docker_probed()
+        self.refresh() if look else self._look_everywhere()
         docker = self._probe["backends"].get("docker", {})
         image, why = machine.suggest_image(root)
         return {
@@ -593,7 +598,7 @@ class Sandbox:
             raise ValueError("choose docker or auto")
         if where == "docker":
             from swarm import machine
-            self._ensure_docker_probed()
+            self._look_everywhere()
             if not self.docker_installed:
                 raise ValueError("Docker is not installed on this computer.")
             if not self.image_chosen and (image := machine.suggest_image(root)[0]):

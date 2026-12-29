@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
@@ -115,11 +116,24 @@ class OpikClient:
         except Exception as exc:
             return 0, {"error": f"{type(exc).__name__}: {exc}"}
 
+    def _port_is_dead(self) -> bool:
+        """Nothing listens there. Only asked for this PC: Windows needs seconds to say so, for every request again."""
+        import socket
+
+        there = urllib.parse.urlsplit(self.base_url)
+        if there.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        try:
+            socket.create_connection((there.hostname, there.port or (443 if there.scheme == "https" else 80)), timeout=0.75).close()
+        except (OSError, ValueError):
+            return True
+        return False
+
     def ping(self) -> dict[str, Any]:
         """Check if local Opik is reachable (tries /is-alive/ping and /v1/private/projects)."""
-        for endpoint in ("is-alive/ping", "v1/private/projects?page=1&size=1"):
+        for endpoint in () if self._port_is_dead() else ("is-alive/ping", "v1/private/projects?page=1&size=1"):
             code, body = self._request("GET", endpoint, timeout=2.0)
-            if 200 <= code < 300:
+            if 200 <= code < 300 and "raw" not in body:          # a page, not JSON: another program has this port
                 return {"ok": True, "url": self.base_url, "ui_url": self.ui_url,
                         "workspace": self.workspace, "project": self.project, "status": code}
         return {"ok": False, "url": self.base_url, "ui_url": self.ui_url,
@@ -160,25 +174,34 @@ class OpikClient:
 
     @classmethod
     def auto_detect(cls, url_override: str | None = None, project: str | None = None) -> tuple["OpikClient", dict[str, Any]]:
-        """Probe OPIK_URL_OVERRIDE, running Docker Opik containers, and default local ports."""
+        """Probe OPIK_URL_OVERRIDE, default local ports and running Docker Opik containers, all at the same time.
+
+        The first one in that order that answers is taken. When none does, the first one is named, with all in "tried"."""
         candidates: list[str] = []
         if url_override:
             candidates.append(url_override.rstrip("/"))
         env_url = os.environ.get("OPIK_URL_OVERRIDE", "").strip()
         if env_url and env_url.rstrip("/") not in candidates:
             candidates.append(env_url.rstrip("/"))
-        for c in (*DEFAULT_CANDIDATE_URLS, *cls._discover_docker_urls()):
-            if c not in candidates:
-                candidates.append(c)
-        last_client = cls(candidates[0], project=project)
-        last_ping = {"ok": False, "url": candidates[0], "error": "Opik not reachable"}
-        for cand in candidates:
-            client = cls(cand, project=project)
-            res = client.ping()
-            if res["ok"]:
-                return client, res
-            last_client, last_ping = client, res
-        return last_client, last_ping
+        candidates += [c for c in DEFAULT_CANDIDATE_URLS if c not in candidates]
+        pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="opik-look")
+        try:
+            def ask(urls: list[str]) -> list:
+                return [(client, pool.submit(client.ping)) for client in (cls(u, project=project) for u in urls)]
+
+            in_docker = pool.submit(cls._discover_docker_urls)
+            asked = ask(candidates)
+            for client, answer in asked:
+                if answer.result()["ok"]:
+                    return client, answer.result()
+            more = [c for c in in_docker.result() if c not in candidates]
+            for client, answer in ask(more):
+                if answer.result()["ok"]:
+                    return client, answer.result()
+            client, answer = asked[0]
+            return client, {**answer.result(), "tried": [*candidates, *more]}
+        finally:
+            pool.shutdown(wait=False)
 
     # ------------------------------------------------- Traces, Spans & Scores
 

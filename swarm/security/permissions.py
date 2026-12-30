@@ -376,6 +376,9 @@ def rule_gap(rule: str) -> str:
     return f"This covers {tool_pat} only. For {' and '.join(missed)} too, use: *:{target}"
 
 
+DECISIONS = ("allow_once", "allow_session", "allow_always", "always_ask", "deny_session", "deny")
+
+
 class QueuePermissionPrompter:
     """Async EventBus-driven permission prompter for headless JSONL and SSH/CLI fallback."""
 
@@ -389,7 +392,7 @@ class QueuePermissionPrompter:
         if entry is None:
             return False
         _, fut = entry
-        if action not in ("allow_once", "allow_session", "allow_always", "always_ask", "deny_session", "deny"):
+        if action not in DECISIONS:
             action = "deny"
         if not fut.done():
             fut.set_result(PermissionDecision(action=action, rule=rule, reason=reason))  # type: ignore[arg-type]

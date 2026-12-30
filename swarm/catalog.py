@@ -83,8 +83,7 @@ def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[l
         return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
     try:
         data = _get_json(OPENROUTER_MODELS_URL, timeout)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"fetched_at": time.time(), "data": data}), encoding="utf-8")
+        _paths.write_private(path, json.dumps({"fetched_at": time.time(), "data": data}))     # whole, also if swax ends now
         models = parse_openrouter(data)
         return models, f"OpenRouter: {len(models)} models (live)"
     except Exception as exc:
@@ -277,7 +276,7 @@ def parse_choice(text: str) -> str:
     head, slash, rest = s.partition("/")
     if not slash:
         known = {m.id: f"{p}:{m.id}" for p in auth.PROVIDER_BY_ID if p == "openrouter" or adapters.ready(p) for m in cached_models(p)[0]}
-        raise Unknown(f"Unknown model `{s}`. Write provider/model, for example openrouter/{ALIASES['ultra'].partition(':')[2]}."
+        raise Unknown(f"Unknown model `{s if len(s) <= 80 else s[:80] + '…'}`. Write provider/model, for example openrouter/{ALIASES['ultra'].partition(':')[2]}."
                       f"{_near(s, list(known.values()))} /list shows all of them.")
     if head == "local":
         return _local(rest)

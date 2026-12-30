@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
-from typing import TypeVar
+import contextvars
+import threading
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
 
 T = TypeVar("T")
 
@@ -14,3 +16,26 @@ async def within(awaitable: Awaitable[T], timeout: float) -> T:
     result: the user presses Stop and the work goes on. From 3.12 on it works like this."""
     async with asyncio.timeout(timeout):
         return await awaitable
+
+
+def aside(fn: Callable[..., T], *args: Any) -> asyncio.Future[T]:
+    """`asyncio.to_thread` for work nobody has to wait for, such as a download: closing swax does not wait for it either."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.create_future()
+    context = contextvars.copy_context()
+
+    def tell(set_it: Callable[[Any], None], what: Any) -> None:
+        if not future.done():
+            set_it(what)
+
+    def work() -> None:
+        try:
+            done = (future.set_result, context.run(fn, *args))
+        except Exception as exc:
+            done = (future.set_exception, exc)
+        try:
+            loop.call_soon_threadsafe(tell, *done)
+        except RuntimeError:                        # swax was closed meanwhile
+            pass
+    threading.Thread(target=work, daemon=True, name=f"aside-{getattr(fn, '__name__', 'work')}").start()
+    return future

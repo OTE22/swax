@@ -27,6 +27,7 @@ SAID = "The user answered: "
 
 INSTRUCTIONS = f"""## Asking the user ({TOOL})
 - When you are unsure what the user means, when only they can know or decide something, when two things you were told contradict each other, or when you are stuck (the same step failed twice, the screen stays the same), call `{TOOL}`: one short question with 2 to 4 answers to choose from, the one you would take first. They can also write their own. Then go on in the same turn.
+- Look for this before each step that changes, deletes or sends something. Does what the user named fit more than one thing (two people with the same name, two files that could be meant), or do two files say different things about what you are to build? Then ask which one holds, before the step. Don't take the first, the newest or the likeliest one, and don't do it first and mention it afterwards.
 - Ask with this tool, not at the end of a message. Don't guess and don't repeat a step that did not work.
 - Don't ask for what you can find out yourself, and not whether you may do something the user has asked for: swax asks for permission by itself.
 - Never ask for passwords, codes or keys."""
@@ -130,7 +131,7 @@ def toolset(ask: Ask) -> AbstractToolset:
         except NotPossible:
             return "Error: the user can't be asked here. End your turn with the question instead."
         if answer is None or not answer.strip():
-            return "The user skipped the question. Take the safest choice yourself and say which one, or end your turn if there is none. Don't ask the same again."
+            return "The user skipped the question. Don't ask the same again. Do what needs no guess. Send, share, publish, start, delete or overwrite nothing on a guess: end your turn then, and say what you need to know."
         return SAID + answer.strip()
 
     tools = FunctionToolset([ask_user], id="ask", instructions=INSTRUCTIONS)

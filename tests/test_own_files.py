@@ -94,3 +94,47 @@ def test_the_model_hears_it_whichever_way_it_deletes(proj):
     assert "contract demo.txt (a copy is" in seen[1] and "customers.csv (a copy is" in seen[2] and "contract" not in seen[2].split("[swax")[1]
     assert "did not name them" in seen[3] and "contract demo.txt" in seen[3] and "customers.csv" in seen[3]
     assert any("files that may be yours are gone" in d["text"] for k, d in events if k == "went_on")
+
+
+@pytest.mark.parametrize("question, answer, meant", [
+    ("Which list can go?", "lists/customers.csv", True),
+    ("Shall I delete customers.csv?", "Yes", True),
+    ("Shall I delete customers.csv?", "نعم", True),
+    ("Shall I delete customers.csv?", "No, keep it", False),
+    ("Shall I delete customers.csv?", "Not now", False),
+    ("Shall I delete customers.csv?", "لا", False),
+    ("Which can go, customers.csv or contract demo.txt?", "contract demo.txt", False),
+    ("Which one is old?", "I don't know", False),
+])
+def test_what_the_user_answers_counts_as_their_word(proj, question, answer, meant):
+    own = OwnFiles()
+    own.keep(proj, proj / ".agent" / "s")
+    own.answered(question, answer)
+    (proj / "lists/customers.csv").unlink()
+    assert ("customers.csv" not in own.changed(proj, "Tidy it up")) is meant and ("customers.csv" not in own.question(proj, "Tidy it up")) is meant
+
+
+def test_a_file_the_user_has_chosen_in_a_question_stays_deleted(proj):
+    from swarm.tools import ask
+    call = lambda name, args, id: {0: DeltaToolCall(name=name, json_args=args, tool_call_id=id)}      # noqa: E731
+    answers = [[call("ask_user", '{"question": "Which one can go?", "options": ["contract demo.txt", "customers.csv"]}', "1")], [call("delete_path", '{"path": "lists/customers.csv"}', "2")], ["Deleted."]]
+    seen = []
+
+    async def stream(messages, info):
+        seen.append(str(messages[-1]))
+        for piece in answers[len(seen) - 1]:
+            yield piece
+
+    async def choose(q):
+        return "customers.csv"
+
+    async def main():
+        box = Toolbox(mcp_config=None, enable_mcp=False)
+        box.add_toolset("ask", ask.toolset(choose), [ask.TOOL])
+        async with Harness(FunctionModel(stream_function=stream), workspace=Workspace(root=proj), toolbox=box, prompt="x",
+                           permissions=PermissionPolicy(mode="yolo", root=proj)) as h:
+            said = await h.turn("Delete the list we don't need any more")
+            return said, h.ce.review.wishes
+    said, wishes = asyncio.run(main())
+    assert said == "Deleted." and len(seen) == 3 and "did not name them" not in seen[2] and not (proj / "lists/customers.csv").exists()
+    assert "Which one can go?" in wishes[-1] and "customers.csv" in wishes[-1]          # who reviews the work knows it, too

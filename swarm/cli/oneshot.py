@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -29,37 +30,65 @@ from swarm.security.sandbox import Sandbox
 from swarm.workspace import Workspace
 
 
+# `code`, which stays, or **bold words**. In code ** is a power, or it unpacks: 2**8, f(**a, **b), {**x}.
+_BOLD = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)|(?<![\w*\\])\*\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*\*(?![\w*])")
+_FENCE = re.compile(r"[ \t>]*(```|~~~)")
+
+
+def _is_json(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except ValueError:
+        return False
+
+
 def strip_markdown_bold(text: str) -> str:
-    """Remove raw Markdown bold markers (`**`) while preserving single `*` bullets/math."""
-    return (text or "").replace("**", "")
+    """Bold words without their `**`. Code, and an answer that is JSON, stay as they are."""
+    if not text or "**" not in text or text.lstrip()[:1] in "{[" and _is_json(text):
+        return text or ""
+    plain = _PlainStreamFilter()
+    return plain.feed(text) + plain.flush()
 
 
 class _PlainStreamFilter:
-    """Zero-latency streaming stripper for `**` across arbitrary token chunk boundaries."""
+    """The same for an answer that comes in pieces. What stands before the first star of a line is passed on at once, the rest with
+    the end of the line: only then is it clear what the stars mean."""
 
     def __init__(self) -> None:
-        self._carry = ""
+        self._line, self._shown, self._fenced = "", 0, False
+
+    def _end(self, line: str) -> str:
+        if _FENCE.match(line):
+            self._fenced = not self._fenced
+        elif not self._fenced:
+            line = _BOLD.sub(lambda m: m[0] if m[1] else m[2], line)
+        return line
 
     def feed(self, delta: str) -> str:
-        if not delta:
-            return ""
-        buf = (self._carry + delta).replace("**", "")
-        if buf.endswith("*"):
-            self._carry = "*"
-            return buf[:-1]
-        self._carry = ""
-        return buf
+        *whole, self._line = (self._line + (delta or "")).split("\n")
+        out = []
+        for line in whole:
+            out.append(self._end(line)[self._shown:] + "\n")
+            self._shown = 0
+        sure = len(self._line) if self._fenced else min((n for n in map(self._line.find, "*`") if n >= 0), default=len(self._line))
+        if sure > self._shown:
+            out.append(self._line[self._shown:sure])
+            self._shown = sure
+        return "".join(out)
 
     def flush(self) -> str:
-        out = self._carry
-        self._carry = ""
+        out = self._end(self._line)[self._shown:]
+        self._line, self._shown = "", 0
         return out
 
 
 _ONESHOT_SUFFIX = (
     "\n\n## One-Shot Print Mode (`swax -p`)\n"
     "- Return ONLY the final answer in clean plain text.\n"
-    "- Do NOT use Markdown bold (`**`), do NOT narrate tool calls or steps, and do NOT add preamble or sign-offs."
+    "- Do NOT use Markdown bold (`**`), do NOT narrate tool calls or steps, and do NOT add preamble or sign-offs.\n"
+    "- Nobody can answer a question or allow a step while you work: a step that is refused stays refused. Do what you can without it, then say in one sentence "
+    "what was not done and that swax has to be started with `--permissions auto-edit` (files) or `--permissions yolo` (commands too) for it. "
+    "When you can't know what is meant, for example because two entries or files fit the words, change none of them and say what is missing."
 )
 
 
@@ -239,6 +268,7 @@ async def run_oneshot(
     clean_answer = strip_markdown_bold(output.strip()) if plain else output.strip()
     seconds = round(time.perf_counter() - started, 2)
     guardrail_blocks = [d for k, d in events if k == "guardrail_blocked"]
+    refused = sorted({str(d.get("tool") or "") for k, d in events if k == "perm_denied"} - {""})
     status, problem = "done", ""
     for kind, data in events:
         if kind == "error":
@@ -265,6 +295,7 @@ async def run_oneshot(
         "session_id": saved_id,
         "resumed": resumed_from,
         "guardrail_blocks": guardrail_blocks,
+        "refused": refused,
         "streamed": streamed[0],
     }
 
@@ -374,13 +405,18 @@ def main(
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"swax -p: {type(exc).__name__}: {exc}", file=sys.stderr)
+        problem = f"{type(exc).__name__}: {exc}"
+        if as_json:
+            print(json.dumps({"status": "error", "problem": problem, "answer": ""}, ensure_ascii=False))
+        print(f"swax -p: {problem}", file=sys.stderr)
         return 1
 
     if as_json:
         print(json.dumps(res, ensure_ascii=False))
     else:
         print(res["answer"])
+    if res["refused"]:
+        print(f"swax -p: not allowed in this run: {', '.join(res['refused'])}. --permissions auto-edit allows edits of files, --permissions yolo commands too.", file=sys.stderr)
     if res["status"] != "done":
         print(f"swax -p: {res['problem']}", file=sys.stderr)
         return 1

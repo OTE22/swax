@@ -78,7 +78,10 @@ _user = _library(
     AttachThreadInput=(W.BOOL, W.DWORD, W.DWORD, W.BOOL), SendInput=(W.UINT, W.UINT, C.POINTER(_Input), C.c_int), GetAsyncKeyState=(C.c_short, C.c_int),
     SetCursorPos=(W.BOOL, C.c_int, C.c_int), GetCursorPos=(W.BOOL, C.POINTER(W.POINT)), MapVirtualKeyW=(W.UINT, W.UINT, W.UINT),
     VkKeyScanW=(C.c_short, W.WCHAR), OpenDesktopW=(W.HANDLE, W.LPCWSTR, W.DWORD, W.BOOL, W.DWORD), SetThreadDesktop=(W.BOOL, W.HANDLE),
-    SetThreadDpiAwarenessContext=(C.c_void_p, C.c_void_p), GetLastInputInfo=(W.BOOL, C.POINTER(_LastInput)), IsHungAppWindow=(W.BOOL, W.HWND))
+    SetThreadDpiAwarenessContext=(C.c_void_p, C.c_void_p), GetWindowDpiAwarenessContext=(C.c_void_p, W.HWND),
+    PostMessageW=(W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM), IsWindowEnabled=(W.BOOL, W.HWND), ScreenToClient=(W.BOOL, W.HWND, C.POINTER(W.POINT)),
+    SendMessageTimeoutW=(C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.POINTER(C.c_size_t)),
+    PhysicalToLogicalPointForPerMonitorDPI=(W.BOOL, W.HWND, C.POINTER(W.POINT)), GetLastInputInfo=(W.BOOL, C.POINTER(_LastInput)), IsHungAppWindow=(W.BOOL, W.HWND))
 _kernel = _library(
     "kernel32", OpenProcess=(W.HANDLE, W.DWORD, W.BOOL, W.DWORD), CloseHandle=(W.BOOL, W.HANDLE), GetCurrentThreadId=(W.DWORD,),
     QueryFullProcessImageNameW=(W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)), CreateToolhelp32Snapshot=(W.HANDLE, W.DWORD, W.DWORD),
@@ -344,9 +347,52 @@ class _Work(screens.Work):
     def _fresh(self, item: Item) -> Item:
         return self._item(item.element.BuildUpdatedCache(self.brief), item.window)
 
+    def _post(self, item: Item) -> bool:
+        """A click that is put into the program's queue. Invoke answers only when the program has finished with it: when the click opens a
+        dialog of a Windows Forms program, that is when the dialog closes, and until then nothing of the program can be read."""
+        element, handle = item.element, item.element.CachedNativeWindowHandle
+        own = bool(handle)
+        for _ in range(8):                                              # a menu item or a tool bar button has no window of its own
+            if handle or not (element := self.uia.ControlViewWalker.GetParentElement(element)):
+                break
+            handle = element.CurrentNativeWindowHandle
+        kind = self._string(_user.GetClassNameW, handle).lower() if handle else ""
+        if "combobox" in kind and own and item.role == "combo box":
+            is_open = C.c_size_t()
+            _user.SendMessageTimeoutW(handle, 0x0157, 0, 0, 2, 1000, C.byref(is_open))
+            return bool(_user.PostMessageW(handle, 0x014F, 0 if is_open.value else 1, 0))                               # shows its list, or closes it
+        if not kind.startswith("windowsforms") or not _user.IsWindowEnabled(handle):
+            return False
+        if own and ".button." in kind and item.role in ("button", "check box", "radio button"):
+            return bool(_user.PostMessageW(handle, 0x00F5, 0, 0))
+        if own or item.role not in ("menu item", "button", "split button"):
+            return False
+        r = item.element.CurrentBoundingRectangle
+        at = W.POINT((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        if r.right <= r.left or r.bottom <= r.top:
+            return False
+        for top in self._top():                                         # an open menu is a window of its own, in front of its program
+            rect = W.RECT()
+            if self._real_pid(top) == item.window.pid and _user.GetWindowRect(top, C.byref(rect)) and rect.left <= at.x < rect.right and rect.top <= at.y < rect.bottom:
+                handle = handle if top == item.window.handle else top
+                break
+        _user.PhysicalToLogicalPointForPerMonitorDPI(handle, C.byref(at))       # many of these programs count in the pixels of an unscaled screen
+        ours = _user.SetThreadDpiAwarenessContext(_user.GetWindowDpiAwarenessContext(handle))
+        inside = _user.ScreenToClient(handle, C.byref(at))
+        _user.SetThreadDpiAwarenessContext(ours)
+        if not inside:
+            return False
+        where = (at.y & 0xFFFF) << 16 | at.x & 0xFFFF
+        return all([_user.PostMessageW(handle, what, held, where) for what, held in ((0x0200, 0), (0x0201, 1), (0x0202, 0))])
+
     def _do(self, item: Item, now: Item, button: str, double: bool) -> bool:
         if button != "left" or double:
             return False
+        try:
+            if self._post(item):
+                return True
+        except self.com.COMError:
+            pass
         order = {"check box": ["Toggle"], "combo box": ["ExpandCollapse"], "radio button": ["SelectionItem"], "tab": ["SelectionItem"],
                  "list item": ["SelectionItem"], "tree item": ["SelectionItem"], "data item": ["SelectionItem"]}.get(item.role, [])
         for name in [*order, *(n for n in ("Invoke", "Toggle", "SelectionItem", "ExpandCollapse", "LegacyIAccessible") if n not in order)]:
@@ -371,6 +417,10 @@ class _Work(screens.Work):
                 if exc.hresult & 0xFFFFFFFF not in NOT_POSSIBLE:        # it has begun: the window has closed over it, or a dialog
                     return True                                         # that it opened waits for the user. Never click twice
         return False
+
+    def only_choices(self, item: Item) -> bool:
+        handle = item.element.CachedNativeWindowHandle if item.role == "combo box" else 0
+        return bool(handle) and "combobox" in self._string(_user.GetClassNameW, handle).lower() and _user.GetWindowLongW(handle, -16) & 3 == 3
 
     def _set(self, item: Item, now: Item, goal: str, replace: bool) -> str:
         value = self._pattern(item, "Value") if "value" in now.can else None

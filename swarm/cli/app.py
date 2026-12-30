@@ -461,10 +461,14 @@ def cmd_skills(arg):
             typed = f"/{created.parent.name}"
             if typed in COMMANDS or typed in ALIASES or typed in ARG_ALIASES:
                 ui.warn(f"{typed} is a command of swax, so typing it does not start this skill. Give its folder another name.")
+        except FileExistsError as exc:
+            ui.error(f"There is already a skill `{name}`: {_exc_text(exc)}")
         except Exception as exc:
             ui.error(f"Could not create skill: {_exc_text(exc)}")
     elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
         _change_skill(words[0].lower(), [w for w in words[1:] if not w.startswith("--")], "--project" in words)
+    elif words[0].lower() in ("add", "on", "off"):
+        ui.warn(f"Which skill? Usage: /skills {words[0].lower()} <name>. /skills shows them.")
     else:
         ui.show_skill_search(skills.search_skills(arg.strip(), limit=15))
 
@@ -533,6 +537,9 @@ def cmd_spawn(arg):
         return
     if len(words) > 2:
         ui.warn(f"Too many words: {' '.join(words[2:])!r}. Usage: /spawn <name> [model] [--worktree]")
+        return
+    if len(words[0]) > 60:
+        ui.warn("This name is too long: 60 characters at most. Usage: /spawn <name> [model] [--worktree]")
         return
     if len(words) > 1 and (problem := _check_model_spec(words[1])):
         ui.warn(problem)
@@ -701,6 +708,19 @@ def cmd_view(_):
             ui.info(f"[dim]Send follow-ups with `/to {it.id} <msg>` or merge worktree with `/merge {it.id}`.[/]")
 
 
+def _strange(words, *known, usage):
+    """Says so when a word looks like an option and is none. Else it would become a part of the task, and a model would start on it."""
+    odd = next((w for w in words if w.startswith("--") and w not in known), None)
+    if odd:
+        ui.warn(f"There is no option {odd[:40]}. Usage: {usage}")
+    return odd is not None
+
+
+def _options(words):
+    """The options in front of a task. What comes later belongs to the task: "add an option --json to app.py"."""
+    return words[:next((n for n, w in enumerate(words) if not w.startswith("--")), len(words))]
+
+
 def cmd_bg(arg):
     """Dispatch a background agent (`/bg <task>`) or open Agent View (`/bg`)."""
     from swarm import bg_agents
@@ -718,6 +738,9 @@ def cmd_bg(arg):
     if sub == "prune":
         n = bg_agents.prune_records()
         ui.ok(f"Pruned {n} finished background agent record(s).")
+        return
+    if sub in ("peek", "stop") and len(words) == 1:
+        ui.warn(f"Which agent? Usage: /bg {sub} <id>. /bg list shows them.")
         return
     if sub == "peek" and len(words) >= 2:
         target = words[1]
@@ -761,6 +784,9 @@ def cmd_bg(arg):
         elif w == "--model" and i + 1 < len(words):
             model_spec = words[i + 1]
             i += 1
+        elif w.startswith("--") and not prompt_words:
+            ui.warn(f"There is no option {w[:40]}, or its value is missing. Usage: /bg [--detach] [--worktree|--no-worktree] [--agent <name>] [--model <spec>] <task>")
+            return
         else:
             prompt_words.append(w)
         i += 1
@@ -1146,10 +1172,16 @@ def cmd_swarm(arg):
             idx += 2
         else:
             break
+    how = "/swarm [--worktree] [--keep-open] [--model <spec>] <task 1> | <task 2>"
+    if tokens[idx:] == ["--model"]:
+        ui.warn(f"Which model? Usage: {how}")
+        return
+    if _strange(_options(tokens[idx:]), usage=how):
+        return
     body = " ".join(tokens[idx:]).strip()
     chunks = [c.strip() for c in body.split("|") if c.strip()]
     if not chunks:
-        ui.warn("Provide at least one task separated by `|`, e.g. `/swarm audit auth | check tests`.")
+        ui.warn(f"Provide at least one task. Usage: {how}")
         return
 
     tasks = []
@@ -1298,8 +1330,12 @@ def cmd_remember(arg):
     if not rule:
         ui.warn("Usage: /memory add [--global] <rule or convention to remember>")
         return
-    path = _memory.remember(runner.harness.workspace.root, rule, global_scope=global_scope)
     scope = "global" if global_scope else "project"
+    plain = " ".join(rule.split()).casefold()
+    if any(" ".join(re.sub(r"^\[\d{4}-\d\d-\d\d\] ", "", saved).split()).casefold() == plain for saved in _memory.list_memories(runner.harness.workspace.root)[scope]):
+        ui.info(f"This rule is already in the {scope} memory.")
+        return
+    path = _memory.remember(runner.harness.workspace.root, rule, global_scope=global_scope)
     ui.ok(f"Saved {scope} memory -> {path}")
 
 
@@ -2021,7 +2057,15 @@ def cmd_pr(arg):
     if wf is None:
         ui.error("PR workflow unavailable.")
         return
-    rendered = wf.render((arg or "").strip() or "main")
+    base = (arg or "").strip()
+    if base:
+        from swarm.cli import power_cmds as _pc
+        there = not base.startswith("-") and any(_pc._git(runner.harness.workspace.root, "rev-parse", "--verify", "-q", f"{b}^{{commit}}", timeout=5)[0] == 0
+                                                 for b in (base, f"origin/{base}"))
+        if not there:
+            ui.warn(f"There is no branch {base[:80]!r} to compare with. Usage: /pr [base branch]")
+            return
+    rendered = wf.render(base or "main")
     COMMANDS["/followup"][0](rendered) if busy() else start_task(rendered)
 
 
@@ -2031,6 +2075,8 @@ def cmd_autopilot(arg):
     Usage: /autopilot [--worktree] [--verify-peers] <goal>
     """
     words = arg.split()
+    if _strange(_options(words), "--worktree", "--verify-peers", usage="/autopilot [--worktree] [--verify-peers] <goal>"):
+        return
     worktree = "--worktree" in words
     verify_peers = "--verify-peers" in words
     goal = " ".join(w for w in words if w not in ("--worktree", "--verify-peers")).strip()
@@ -3609,8 +3655,12 @@ def cmd_todos(_):
     ui.show_todos(runner.ce.todos.to_dicts())
 
 
-def cmd_verbose(_):
-    runner.verbose = not runner.verbose
+def cmd_verbose(arg):
+    word = arg.strip().lower()
+    if word not in ("", "on", "off"):
+        ui.warn("Usage: /verbose [on | off]")
+        return
+    runner.verbose = word == "on" if word else not runner.verbose
     ui.info(f"Full tool output: [bold]{'on' if runner.verbose else 'off'}[/]")
 
 
@@ -3717,6 +3767,8 @@ def cmd_update(arg):
 def cmd_init(arg):
     from swarm.cli import power_cmds as _pc
 
+    if _strange(arg.split(), "--force", usage="/init [--force]"):
+        return
     force = "--force" in arg.split() or "-f" in arg.split()
     res = _pc.generate_swax_md(runner.harness.workspace.root, force=force)
     if res["ok"]:
@@ -3846,10 +3898,12 @@ def cmd_cost(_):
 def cmd_export(arg):
     from swarm.cli import power_cmds as _pc
 
+    words = _split(arg)
+    if _strange(words, "--json", usage="/export [--json] [filename]"):
+        return
     if not runner.harness.history:
         ui.warn("Nothing in conversation history to export yet.")
         return
-    words = _split(arg)
     as_json = "--json" in words
     paths = [w for w in words if not w.startswith("-")]
     out_arg = paths[0] if paths else None
@@ -4127,7 +4181,7 @@ COMMANDS = {
     "/fork":         (cmd_fork,        "Branch this or a saved session: /fork [title] [--at N] [--from <id>]", IDLE),
     "/todos":        (cmd_todos,       "The agent's todo list: done, in progress, still to do",   ANY),
     "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
-    "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
+    "/verbose":  (cmd_verbose,  "Full tool output on screen: /verbose [on | off]",                       ANY),
     "/clear":    (cmd_clear,    "Forget the conversation and clear the screen",            IDLE),
     "/exit":     (cmd_exit,     "Quit (also /quit, Ctrl+D)",                               IDLE),
 }
@@ -4140,6 +4194,8 @@ ALIASES = {"/session": "/sessions", "/helpers": "/agents", "/nodes": "/agents", 
 # Shortcuts that are another command plus its first word: /remember x  ->  /memory add x
 ARG_ALIASES = {"/remember": ("/memory", "add"), "/connect": ("/provider", "connect"), "/login": ("/provider", "connect"),
                "/setup": ("/provider", "connect"), "/auth": ("/provider", "connect")}
+# What only the VS Code extension has -> what does the same in a terminal
+IN_THE_EDITOR = {"/new": "/clear", "/history": "/resume", "/mode": "/permissions", "/add": "", "/voice": "", "/cache": "", "/mask": "", "/computer": "", "/restart": "", "/settings": ""}
 # What is offered while typing, with what it does
 COMMAND_NAMES = {**{name: summary for name, (_, summary, _) in COMMANDS.items()}, "/models": "Same as /list", "/connect": "Same as /provider connect",
                  "/remember": "Same as /memory add", "/usage": "Same as /cost", "/quit": "Same as /exit"}
@@ -4192,6 +4248,9 @@ def handle_command(line):
         if rendered_cmd := _wf.render_custom_command(word[1:], arg.strip(), ws_root):
             COMMANDS["/followup"][0](rendered_cmd) if busy() else start_task(rendered_cmd)
             return
+    if word in IN_THE_EDITOR:
+        ui.warn(f"{word} is there only in the VS Code extension of swax." + (f" Here use {IN_THE_EDITOR[word]}." if IN_THE_EDITOR[word] else ""))
+        return
     if word not in COMMANDS:
         from difflib import get_close_matches
         near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
@@ -4490,6 +4549,9 @@ def _ask_trust(args) -> None:
     from swarm import paths as _paths
     from swarm.security import trust
     root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd()
+    if not root.is_dir():
+        print(f"swax: there is no folder {root}. --root needs one that exists.", file=sys.stderr)
+        sys.exit(2)
     if args.trust:
         trust.trust(root, once=True)
     elif trust.trusted(root):

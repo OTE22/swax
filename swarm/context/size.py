@@ -16,6 +16,7 @@ from swarm.providers import resolve
 
 UNKNOWN = 64_000                                            # tokens, for a model without a known size
 LEAST = 8_000                                               # with less there is no room for the tools and the rules
+MOST = 10_000_000
 _AUTO = ("auto", "automatic", "default", "full", "off", "max")
 _SAID = (r"(?:context (?:length|window|size)|tokens allowed)\D{0,20}([\d,]{4,})", r"> *([\d,]{4,}) *(?:tokens? *)?maximum")
 _learned: dict[str, int] = {}
@@ -59,6 +60,8 @@ def understood(word: str) -> int | None:
     size = int(float(m[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[m[2]])
     if size < LEAST:
         raise ValueError(f"At least {LEAST:,} tokens are needed for the rules, the tools and an answer.")
+    if size > MOST:
+        raise ValueError(f"No model takes more than {MOST:,} tokens. /context auto uses all that yours can take.")
     return size
 
 

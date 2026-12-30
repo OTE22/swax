@@ -73,7 +73,7 @@ from swarm.context.todos import Todo, TodoList
 from swarm.security.permissions import WRITE_TOOLS
 from swarm.tools import browser, computer as _computer
 from swarm.tools.web_tools import REFUSED_START
-from swarm.tools.ask import FAILED, TOO_MANY, TOOL as ASK_USER, Circles
+from swarm.tools.ask import FAILED, SAID, TOO_MANY, TOOL as ASK_USER, Circles
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
 LOCAL_TOOLS = {
@@ -1001,6 +1001,10 @@ class ContextEngineering(AbstractCapability[Any]):
         if (left_out := self._left_out.pop(call.tool_call_id, "")) and isinstance(result, str):
             result += f"\n[{left_out}]"
         self.proof.saw(call.tool_name, args, result, workspace.current().root)
+        if call.tool_name == ASK_USER and isinstance(result, str) and result.startswith(SAID):
+            question, answer = str(args.get("question") or ""), result[len(SAID):].strip()
+            self.own_files.answered(question, answer)
+            self.review.asked(f"{answer}\n(their answer to: {question})", new=False)
         out = self.process_tool_result(call.tool_name, args, result, call.tool_call_id)
         if isinstance(out, str):
             out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again() + self.proof.subsumed_read()

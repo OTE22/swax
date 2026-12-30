@@ -8,6 +8,7 @@ When one is gone, the model hears it at once, and once more before it finishes. 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,6 +20,9 @@ PAPERS = frozenset(""".txt .md .rst .rtf .csv .tsv .xls .xlsx .xlsm .ods .doc .d
 SECRETS = (".env", ".pem", ".key", ".p12", ".pfx", ".kdbx")            # looked after, never copied
 STARTS = own_data.STARTS | {"delete_path", "move_path"}
 LOOKS = own_data.LOOKS | {"delete_path", "move_path"}
+_NO = re.compile(r"(?i)\W*(?:no|not|none|non|nein|nicht|ne|don['’]?t|do not|never|keep|leave|skip|cancel|stop|wait|i don|لا|ليس)(?!\w)")
+_KEEPS = re.compile(r"(?i)\b(?:keep|leave|restore|put back)\b")
+_A_FILE = re.compile(r"\w\.\w{1,8}(?!\w)")
 MOST_FILES, MOST_SEEN, MOST_BYTES, ALL_BYTES, DEEP = 600, 8000, 10_000_000, 60_000_000, 5
 _NOT_IN = own_data._NOT_IN | {"coverage", "htmlcov", "out", "bin", "obj", "tmp", "temp", "logs", "vendor", "bower_components", "test-results"}
 
@@ -68,6 +72,12 @@ class OwnFiles:
         self.finished = False
         self._had: dict[Path, tuple[int, str]] | None = None            # the file: its size, how to get it back
         self._told: set[Path] = set()
+        self._answers = ""
+
+    def answered(self, question: str, answer: str) -> None:
+        """The user was asked in the middle of the turn. What they answer they have said, and with a "yes" also what was asked."""
+        if not _NO.match(answer):
+            self._answers += f"\n{answer}" if _A_FILE.search(answer) or _KEEPS.search(question) else f"\n{question}\n{answer}"
 
     def keep(self, root: Path, folder: Path) -> None:
         """Before the first command of a turn."""
@@ -96,7 +106,7 @@ class OwnFiles:
         if not gone:
             return []
         now = {(p.suffix.lower(), size) for p, size in _find(root).items() if p not in self._had}
-        words = wishes.lower()
+        words = (wishes + self._answers).lower()
         return [p for p in gone if (p.suffix.lower(), self._had[p][0]) not in now and p.name.lower() not in words]
 
     def _list(self, root: Path, files: list[Path]) -> str:

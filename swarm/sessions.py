@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 _SAFE_ID = re.compile(r"[^a-zA-Z0-9_-]+")
-_SAFE_TAG = re.compile(r"[^a-z0-9_-]+")
+_SAFE_TAG = re.compile(r"[^\w-]+")                   # letters of every language
 SESSION_SCHEMA_VERSION = 1
 MAX_TAGS_PER_SESSION = 20
 MAX_TAG_LEN = 32
@@ -51,9 +51,9 @@ LOCK_WAIT = 5.0                     # seconds
 
 
 def normalize_tag(raw: str) -> str:
-    """Normalize a user-supplied session tag to safe lowercase `[a-z0-9_-]`."""
+    """Normalize a user-supplied session tag to lowercase letters, digits, "_" and "-"."""
     cleaned = _SAFE_TAG.sub("-", (raw or "").strip().lstrip("#").lower()).strip("-")[:MAX_TAG_LEN]
-    if not cleaned:
+    if not cleaned.strip("_"):
         raise ValueError(f"Invalid tag {raw!r}: must contain letters or digits.")
     return cleaned
 

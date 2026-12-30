@@ -1025,8 +1025,11 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/verbose": {
         "summary": "Toggle verbose tool output on screen (shows full tool outputs and `write_todos` payloads instead of compact previews).",
-        "usage": "/verbose",
-        "options": [],
+        "usage": "/verbose [on | off]",
+        "options": [
+            ("(no args)", "Switch to the other one."),
+            ("on | off", "Show the full output, or the short previews."),
+        ],
         "examples": [
             ("/verbose", "Toggle full tool output display on/off."),
         ],

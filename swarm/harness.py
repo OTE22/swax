@@ -60,7 +60,7 @@ from swarm.security.masking import Mask, MaskedModel
 from swarm.tools.ask import Circles
 from swarm.tools.toolbox import Toolbox
 from swarm.pace import Pace
-from swarm.within import within
+from swarm.within import aside, within
 from swarm.workspace import Workspace
 
 MODELS = {name: display_name(spec) for name, spec in ALIASES.items()}
@@ -209,6 +209,7 @@ class Harness:
         self.last_hit_limit: bool = False
         self.last_cut: bool = False                     # the last answer ended at the model's length limit, not at its end
         self.last_cancelled: bool = False
+        self._in_turn = self._stop_asked = False    # see stop()
         self._child_subagents: set[Harness] = set()
         self._subagent_sessions: dict[str, dict[str, Any]] = {}
         self.effort_override: str = (effort_override or "").strip().lower()
@@ -308,6 +309,18 @@ class Harness:
     async def turn(self, prompt: str, *, by_person: bool = True) -> str | None:
         """One user turn. Follow-ups queued during it, and never delivered, run right after it.
         `by_person=False`: another agent wrote the prompt."""
+        if not self._in_turn:
+            self.expect_turn()
+        try:
+            return await self._turns(prompt, by_person)
+        finally:
+            self._in_turn = self._stop_asked = False
+
+    def expect_turn(self) -> None:
+        """A turn is about to start: from now on a stop is for it."""
+        self._in_turn, self._stop_asked = True, False
+
+    async def _turns(self, prompt: str | None, by_person: bool) -> str | None:
         from swarm.hooks import MAX_STOP_HOOK_BLOCKS
 
         output = None
@@ -381,7 +394,7 @@ class Harness:
                 self._emit("vision_attached", {"images": attached_imgs})
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
             try:                                # a slow list keeps nobody waiting: it is there for the next message
-                window = await within(asyncio.to_thread(catalog.fetch_window, self.model_name), 5)
+                window = await within(aside(catalog.fetch_window, self.model_name), 5)
             except TimeoutError:
                 window = None
             max_out = self._fit(int(fixed or ROOM), window)
@@ -405,6 +418,8 @@ class Harness:
                                            usage_limits=limits, **spent) as run:
                     run_ref = self.run_now = run
                     self.ce.attach(run)
+                    if self._stop_asked:
+                        run.cancel()
                     try:
                         async for node in run:
                             if Agent.is_model_request_node(node):
@@ -535,13 +550,16 @@ class Harness:
             self._emit("answer", {"text": text})
 
     def stop(self) -> bool:
+        """False: nothing was running. In a turn's first moments, and between two tries, there is no run to cancel yet: it is
+        cancelled as soon as there is one, before the model is asked."""
+        self._stop_asked = self._in_turn
         for child in list(self._child_subagents):
             try:
                 child.stop()
             except Exception:
                 pass
         self.toolbox.kill_running(self.workspace)
-        return self.ce.stop()
+        return self.ce.stop() or self._stop_asked
 
     async def compact(self, focus: str = "") -> bool:
         """/compact: queued for the next model request while busy (True), done now while idle (False)."""

@@ -8,14 +8,16 @@ stdin, one per line (a line that isn't JSON is a prompt to "main"):
     {"id": "3", "kind": "spawn", "name": "scout", "model": "ollama:qwen3:8b", "root": "E:/copy"}
          optional: "worktree": true (own git worktree), "coordinator": true (agent tools), "role": "..."
     {"id": "4", "kind": "sessions"}
-    {"id": "5", "kind": "shutdown"}                                   stop everything and exit
+    {"id": "5", "kind": "perm_decide", "req_id": "...", "action": "allow"}      answers a "perm_request" event; also allow_session deny ...
+    {"id": "6", "kind": "shutdown"}                                   stop everything and exit
 
 stdout, one per line:
     {"type": "event", "session": "main", "kind": "tool_start", "seq": 7, "time": ..., "data": {...}}
     {"type": "reply", "id": "1", "ok": true, "result": "the final answer"}
     {"type": "reply", "id": "2", "ok": false, "error": "SessionBusy: main is still working on a turn"}
 
-A prompt's reply comes when its turn ends. At the end of stdin, swax waits for the
+A prompt's reply comes when its turn ends, with "outcome": done, stopped, step_limit or error. After an error "ok" is
+false and "error" says what went wrong. At the end of stdin, swax waits for the
 running turns, closes every session and exits. Logs and warnings go to stderr.
 """
 
@@ -29,8 +31,10 @@ import sys
 import threading
 from typing import Any, TextIO
 
+from swarm import catalog
 from swarm.bus import COMMANDS, _plain
-from swarm.hub import Hub
+from swarm.hub import OUTCOMES, Hub
+from swarm.security.permissions import DECISIONS
 
 HUB_OPS = {
     "spawn", "sessions", "shutdown", "subagent",
@@ -42,6 +46,28 @@ HUB_OPS = {
     "guardrails_info", "guardrails_set",
     "mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload",
 }
+
+_NEED_TEXT = {"prompt", "steer", "followup", "btw", "model"}
+
+
+def _message(line: str) -> dict:
+    """A line that is JSON must be an object; every other line is a prompt, also `[ERROR] what is this?`."""
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        if line.startswith("{"):
+            raise
+        return {"kind": "prompt", "text": line}
+    if not isinstance(msg, dict) or not msg:
+        raise ValueError('each line must be a JSON object with a "kind", or plain words')
+    return msg
+
+
+async def _model(name: Any) -> str:
+    """The model's full name. Raises catalog.Unknown. The first time, the list of models may have to be fetched."""
+    if str(name).startswith("test:"):               # what it shall answer, spaces too
+        return str(name)
+    return await asyncio.to_thread(catalog.parse_choice, str(name))
 
 
 class Headless:
@@ -61,6 +87,7 @@ class Headless:
         self.session_store = SessionStore()
         self._write_lock = threading.Lock()
         self._pending: set[concurrent.futures.Future] = set()
+        self._ended: dict[str, tuple[str, str]] = {}        # session -> how its last turn ended, and the error
 
     # ------------------------------------------------------------------ out
 
@@ -71,23 +98,32 @@ class Headless:
             self.stdout.flush()
 
     def on_event(self, event) -> None:
+        if event.kind == "turn_start":
+            self._ended.pop(event.session, None)
+        elif event.kind in OUTCOMES:
+            exc = event.data.get("exc")
+            self._ended[event.session] = (event.kind, f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) else str(exc or ""))
         if self.events is None or event.kind in self.events:
             self.write({"type": "event", **event.to_dict()})
 
-    def reply(self, rid: Any, result: Any = None, error: BaseException | str | None = None) -> None:
+    def reply(self, rid: Any, result: Any = None, error: BaseException | str | None = None, **more: Any) -> None:
         if error is None:
-            self.write({"type": "reply", "id": rid, "ok": True, "result": result})
+            self.write({"type": "reply", "id": rid, "ok": True, "result": result, **more})
         else:
             text = error if isinstance(error, str) else f"{type(error).__name__}: {error}"
-            self.write({"type": "reply", "id": rid, "ok": False, "error": text})
+            self.write({"type": "reply", "id": rid, "ok": False, "error": text, **more})
 
-    def reply_when_done(self, rid: Any, future: concurrent.futures.Future) -> None:
+    def reply_when_done(self, rid: Any, future: concurrent.futures.Future, turn_of: str | None = None) -> None:
+        """`turn_of`: the session whose turn this is. The harness tells about its errors in an event and ends the turn with None."""
         self._pending.add(future)
 
         def done(f):
             self._pending.discard(f)
-            exc = f.exception()
-            self.reply(rid, None if exc else f.result(), exc)
+            exc: BaseException | str | None = f.exception()
+            kind, why = self._ended.get(turn_of, ("", "")) if turn_of is not None else ("", "")
+            if exc is None and kind == "error":
+                exc = why or "the turn ended with an error"
+            self.reply(rid, None if exc else f.result(), exc, **({"outcome": kind} if kind else {}))
         future.add_done_callback(done)
 
     # ------------------------------------------------------------------- in
@@ -125,9 +161,7 @@ class Headless:
 
     async def handle(self, line: str) -> str | None:
         try:
-            msg = json.loads(line) if line.startswith("{") else {"kind": "prompt", "text": line}
-            if not isinstance(msg, dict):
-                raise ValueError("each line must be a JSON object")
+            msg = _message(line)
         except ValueError as exc:
             self.reply(None, error=f"bad input: {exc}")
             return None
@@ -145,6 +179,12 @@ class Headless:
                                   "todos": s.harness.ce.todos.to_dicts()} for s in self.hub.sessions.values()])
                 return None
             if kind == "spawn":
+                if not str(msg.get("name") or "").strip():
+                    raise ValueError("spawn needs a 'name'")
+                if msg.get("root") is not None and not os.path.isdir(str(msg["root"])):
+                    raise ValueError(f"root is not a folder: {msg['root']}")
+                if msg.get("model"):
+                    msg["model"] = await _model(msg["model"])
                 main_sess = self.hub.sessions.get("main")
                 child_gr = (
                     main_sess.harness.guardrails.clone_for_child(root=msg.get("root"))
@@ -168,6 +208,8 @@ class Headless:
                     raise KeyError(f"no session named {msg.get('to', 'main')!r}")
                 raw_mode = msg.get("mode", "explore")
                 mode = raw_mode if raw_mode in ("explore", "verify", "plan") else "explore"
+                if msg.get("model") and msg["model"] not in ("inherit", "fast"):
+                    msg["model"] = await _model(msg["model"])
                 max_turns = int(msg["max_turns"]) if msg.get("max_turns") is not None else None
                 res = await run_subagent(
                     sess.harness, str(msg["text"]), mode=mode,
@@ -186,6 +228,8 @@ class Headless:
                 return None
             if kind == "swarm_run":
                 tasks = msg.get("tasks") or []
+                if msg.get("model"):
+                    msg["model"] = await _model(msg["model"])
                 results = await self.hub.run_swarm(
                     tasks,
                     parent=msg.get("to", "main"),
@@ -286,8 +330,12 @@ class Headless:
                 self.reply(rid, self.permissions.describe())
                 return None
             if kind == "perm_decide":
+                action = str(msg.get("action", "deny"))
+                action = "allow_once" if action == "allow" else action
+                if action not in DECISIONS:
+                    raise ValueError(f"action must be one of: {', '.join(DECISIONS)}")
                 ok = self.perm_prompter.decide(
-                    str(msg["req_id"]), str(msg.get("action", "deny")),
+                    str(msg["req_id"]), action,
                     rule=str(msg.get("rule", "")), reason=str(msg.get("reason", "")))
                 self.reply(rid, ok)
                 return None
@@ -425,8 +473,13 @@ class Headless:
                 return None
             if kind not in COMMANDS:
                 raise ValueError(f"unknown kind {kind!r}; one of {', '.join(sorted(COMMANDS | HUB_OPS))}")
-            future = self.hub.send(msg.get("to", "main"), kind, msg.get("text", ""), sender=msg.get("sender", "user"))
-            self.reply_when_done(rid, future)
+            to, text = msg.get("to", "main"), msg.get("text", "")
+            if not isinstance(text, str) or kind in _NEED_TEXT and not text.strip():
+                raise ValueError(f"{kind} needs a 'text' with words in it")
+            if kind == "model":
+                text = await _model(text)
+            future = self.hub.send(to, kind, text, sender=msg.get("sender", "user"))
+            self.reply_when_done(rid, future, to if kind == "prompt" else None)
         except Exception as exc:
             self.reply(rid, error=exc)
         return None

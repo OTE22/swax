@@ -615,3 +615,41 @@ def test_a_stuck_app_does_not_stick_swax(real, window, monkeypatch):
 def test_the_programs_that_swax_runs_in_are_known(window):
     found = window.do("ancestors")
     assert os.getpid() in found and os.getppid() in found
+
+
+def test_what_a_message_said_is_said_again_when_it_is_closed(pretend, chat):
+    """swax pressed OK on "Select a patient first." and told the user that everything was saved."""
+    pretend.open.append(Window(6, 10, "mail.exe", "Mail", "Mail"))
+    pretend.items[6] = [("text", "Select a patient first."), ("button", "OK")]
+    chat.use("look", window="mail")
+    dialog = next(w.id for w in computer.desk.windows.values() if w.handle == 6)
+    chat.use("look", window=dialog)
+    pretend.then = lambda: pretend.open.pop()
+    out = chat.use("click", target=chat.ref("OK"))
+    assert "is closed now" in out and "“Select a patient first.”" in out and "has not worked" in out and "“OK”" not in out.partition("closed now")[2]
+
+
+def test_a_window_without_a_message_just_closes(pretend, chat):
+    pretend.open.append(Window(6, 10, "mail.exe", "Mail", "Colors"))
+    pretend.items[6] = [("button", "Blue")]
+    chat.use("look", window="mail")
+    dialog = next(w.id for w in computer.desk.windows.values() if w.handle == 6)
+    chat.use("look", window=dialog)
+    pretend.then = lambda: pretend.open.pop()
+    assert chat.use("click", target=chat.ref("Blue")).endswith("is closed now.")
+
+
+@pytest.mark.parametrize(("words", "noted"), [("Give Rana Aziz a new doctor", True), ("rana aziz has moved", True), ("Give Omar Saleh a new doctor", False), ("Open the list", False),
+                                              ("Write to Rana Azizi", False)])
+def test_a_name_that_fits_two_entries_is_pointed_out(pretend, chat, words, noted):
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    rows = [("101", "Rana Aziz", "Beirut"), ("102", "Omar Saleh", "Tripoli"), ("103", "Rana Aziz", "Sidon")]
+    pretend.read = lambda window, everything=False: [Item(role, name, window, key=(n, name), depth=depth, can=frozenset({"select"} if depth == 1 else ())) for n, row in enumerate(rows)
+                                                     for role, name, depth in (("list item", row[0], 1), ("text", row[1], 2), ("text", row[2], 2))]
+    ctx = SimpleNamespace(tool_name="computer_look", tool_call_id="call-x", messages=[ModelRequest(parts=[UserPromptPart(words)])])
+    assert asyncio.run(chat.policy.authorize("computer_look", {"window": "mail"}, chat.root, call_id="call-x"))[0]
+    out = chat.tools["computer_look"].function(ctx, window="mail")
+    assert "Rana Aziz" in out and ("2 entries here are called “Rana Aziz”" in out) is noted
+    if noted:
+        note = out[out.index("2 entries"):]
+        assert chat.ref("101") in note and chat.ref("103") in note and chat.ref("102") not in note and "ask_user" in note

@@ -123,7 +123,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | `/settings` | Open the settings *(only in VS Code)* |
 | [`/status`](#status) | Unified session HUD (model, session, git, sandbox, cost) |
 | [`/doctor`](#doctor) | 11-point environment, API key, sandbox, rg & MCP health check |
-| [`/verbose`](#verbose) | Toggle full tool output on screen |
+| [`/verbose`](#verbose) | Full tool output on screen: /verbose [on \| off] |
 | [`/update`](#update) | Check or self-update swax: /update [--check \| --method git\|uv\|pipx\|npm\|pip] |
 | [`/replay`](#replay) | Session Replay: /replay [list [--failed] \| inspect <id> \| run <id> \| export-eval <id>] |
 | [`/eval`](#eval) | Eval Harness: /eval [offline [suite] \| run <suite> [--models m1,m2] [--baseline FILE]] |
@@ -1522,8 +1522,13 @@ Examples:
 Toggle verbose tool output on screen (shows full tool outputs and `write_todos` payloads instead of compact previews).
 
 ```text
-/verbose
+/verbose [on | off]
 ```
+
+| Part | Meaning |
+|---|---|
+| `(no args)` | Switch to the other one. |
+| `on \| off` | Show the full output, or the short previews. |
 
 Examples:
 

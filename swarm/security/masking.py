@@ -55,7 +55,9 @@ HINT = ("Some values in this conversation are replaced by placeholders in double
         "code and a number inside, to keep personal data private. Each one stands for one real value; the same "
         "placeholder is always the same value. Use it exactly as written wherever you need the value: in answers, "
         "tool arguments, code and files. The real value is put back before a tool runs and before the user reads "
-        "it, so never ask for it, guess it, change a placeholder or invent one.")
+        "it, so never ask for it, guess it, change a placeholder or invent one. When a task depends on what is inside a value "
+        "(its first digits, its domain, its length, sorting, comparing, adding up), don't say that you can't see it: let a command or a short "
+        "script read the file or get the placeholders, and print only the result (yes or no, a count, a name). Tools work with the real values.")
 
 
 @dataclass(frozen=True)
@@ -163,8 +165,10 @@ _OBJECT_NAME = re.compile(r"""["'](?:name|customer|client|patient|nom|الاسم
 _OBJECT_ID = re.compile(r"""["'](?:\w+[_ -]?)?id["']\s*:\s*["']?([A-Z]{0,3}\d{5,18})(?=["']?\s*[,}\n])""", re.I)
 _ELEMENT = re.compile(rf"<(?:\w+:)?(?:{_LABEL}|(?P<plain>name|customer|client|patient)|(?P<number>(?:\w+[_-]?)?id))(?:\s[^<>]{{0,200}})?>\s*(?P<v1>[^<>\n]{{2,120}}?)\s*</", re.I)
 _CONTACT_ELEMENT = re.compile(rf"<(?:\w+:)?{_CONTACT}[\s>]", re.I)
-_LINE_NAME = re.compile(r"(?im)^[ \t>*-]*(?:name|customer|client|patient|nom|الاسم)[* \t]*[:=][* \t\"']*(?P<v1>[^\n|\"'{}<>\[\]()=;:]{2,80}?)[ \t,.\"'*]*$")
-_CONTACT_LINE = re.compile(rf"(?im)^[ \t>*-]*(?:{_CONTACT}|{_LABELS['born']}|الهاتف)[* \t]*[:=]".replace("_", "[ _-]?"))
+_BEGINS = r"(?:^[ \t>*#-]*|(?<=[\"'(\[])|(?<=[,.;:!?] ))"        # a line, also one inside quotes or after other words
+_LINE_NAME = re.compile(rf"(?im){_BEGINS}" r"(?:name|customer|client|patient|nom|الاسم)[* \t]*[:=][* \t\"']*(?P<v1>[^\n|\"'{}<>\[\]()=;:]{2,80}?)[ \t,.\"'*)\]]*$")
+_CONTACT_LINE = re.compile(rf"(?im){_BEGINS}(?:{_CONTACT}|{_LABELS['born']}|born(?:_on)?|الهاتف)[* \t]*[:=]"
+                           rf"|{_BEGINS}(?:{_LABELS['address']})[* \t]*[:=](?=[^\n]*\d)[^\n]*[^\W\d]{{2}}[^\n]* ".replace("_", "[ _-]?"))
 _INSERT = re.compile(r"insert\s+into\s+[^\s(]+\s*\((?P<titles>[^()]{3,2000})\)\s*values\s*", re.I)
 _ROW = re.compile(r"\s*,?\s*\((?P<row>(?:[^()']|'(?:[^']|'')*')*)\)")
 _ROW_CELL = re.compile(r"\s*(?:'((?:[^']|'')*)'|([^,']*))\s*(?:,|$)")

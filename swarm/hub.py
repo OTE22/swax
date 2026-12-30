@@ -112,6 +112,7 @@ class Session:
             if self.busy:
                 self.publish("rejected", {"kind": kind, "reason": "busy", "sender": command.sender})
                 raise SessionBusy(f"{self.name} is still working on a turn")
+            h.expect_turn()
             self.turn = asyncio.create_task(self._turn(text, command.sender, future), name=f"turn-{self.name}")
             return _LATER
         if kind == "steer":

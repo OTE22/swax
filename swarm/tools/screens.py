@@ -193,6 +193,7 @@ class Work:
             raise ComputerError("This is a password field. Ask the user to fill it in")
         if now.read_only or item.role not in FIELDS and "value" not in item.can and not item.focusable:
             raise ComputerError(f"{item.ref} is not a field that text can be typed into")
+        replace = replace or self.only_choices(item)
         note, goal = "", text if replace else now.value + text
         there = self._set(item, now, goal, replace)
         if there != "done":
@@ -396,6 +397,10 @@ class Work:
 
     def open_app(self, app: App) -> None:
         raise NotImplementedError
+
+    def only_choices(self, item: Item) -> bool:
+        """A drop-down list that takes one of its entries and no text of one's own: there is nothing to add to."""
+        return False
 
     def _same_window(self, window: Window) -> None:
         """Raises a ComputerError when the window is closed."""

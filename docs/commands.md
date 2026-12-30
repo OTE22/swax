@@ -56,7 +56,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 |---|---|
 | [`/init`](#init) | Scan repo & generate SWAX.md project guide: /init [--force] |
 | [`/plan`](#plan) | Toggle read-only Plan Mode: /plan [on \| off], or /plan <goal> to plan now |
-| [`/review`](#review) | Senior code review on diff: /review [--staged \| <base>] |
+| [`/review`](#review) | Senior code review on diff: /review [--staged \| <base>] [<file>] |
 | [`/diff`](#diff) | Show syntax-highlighted git diff: /diff [--staged\|--stat\|FILE] |
 | [`/pr`](#pr) | Draft a structured Pull Request summary from branch diff: /pr [base] |
 | [`/autopilot`](#autopilot) | Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal> |
@@ -119,10 +119,10 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 
 | Command | What it does |
 |---|---|
-| [`/help`](#help) | Show this list |
+| [`/help`](#help) | Show this list, or all about one command: /help [command] |
 | `/settings` | Open the settings *(only in VS Code)* |
 | [`/status`](#status) | Unified session HUD (model, session, git, sandbox, cost) |
-| [`/doctor`](#doctor) | 11-point environment, API key, sandbox, rg & MCP health check |
+| [`/doctor`](#doctor) | Health check: model key, settings files, git, disk, sandbox & MCP, with a tip for each problem |
 | [`/verbose`](#verbose) | Full tool output on screen: /verbose [on \| off] |
 | [`/update`](#update) | Check or self-update swax: /update [--check \| --method git\|uv\|pipx\|npm\|pip] |
 | [`/replay`](#replay) | Session Replay: /replay [list [--failed] \| inspect <id> \| run <id> \| export-eval <id>] |
@@ -578,7 +578,7 @@ Scan the current repository (language, package manifests, test/build scripts, an
 
 | Part | Meaning |
 |---|---|
-| `--force, -f` | Overwrite an existing `SWAX.md` file instead of keeping it. |
+| `--force, -f` | Write a new `SWAX.md` in place of the one that is there. What you wrote into the old one is kept in `~/.swax/replaced/`. |
 
 Examples:
 
@@ -613,35 +613,38 @@ Examples:
 Run a structured senior-engineer code review on your uncommitted changes, staged diff, or branch diff—checking for bugs, race conditions, security flaws, performance regressions, and missing tests.
 
 ```text
-/review [--staged | <base-ref>]
+/review [--staged | <base-ref>] [<file> ...]
 ```
 
 | Part | Meaning |
 |---|---|
 | `--staged, --cached` | Review only staged changes (`git diff --cached`). |
-| `<base-ref>` | Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`). |
+| `<base-ref>` | Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`): what is committed since then. |
+| `<file>` | Only these files, folders or patterns such as `*.py`. |
 
 Examples:
 
 - `/review`: Review everything since the last commit: staged or not, and new files.
 - `/review --staged`: Audit staged changes right before committing.
 - `/review main`: Review your feature branch diff against `main`.
+- `/review src/app.py`: Review only the changes in one file.
 
-*Good to know:* The reviewer reports findings grouped by severity (Critical / High / Medium / Low) with `file:line` references and never edits files unless you ask. Works when swax is not busy.
+*Good to know:* The reviewer reports findings grouped by severity (Critical / High / Medium / Low) with `file:line` references and never edits files unless you ask. Files with secrets such as `.env` are left out, and keys in other files are hidden from the model. Works when swax is not busy.
 
 ### /diff
 
 Show a syntax-highlighted `git status` and `git diff` directly inside the terminal with zero LLM token usage.
 
 ```text
-/diff [--staged | --stat | <file>]
+/diff [--staged] [--stat] [<file or commit> ...]
 ```
 
 | Part | Meaning |
 |---|---|
 | `--staged, --cached` | Show staged changes in the git index instead of unstaged working-tree edits. |
 | `--stat` | Show a compact file-change summary instead of full diff hunks. |
-| `<file>` | Limit the diff output to a specific file or directory path. |
+| `<file>` | Only these files, folders or patterns such as `*.py`. A new file is shown whole. |
+| `<commit>` | Compare with a commit, branch or tag, or two of them: `main..HEAD`. |
 
 Examples:
 
@@ -649,6 +652,7 @@ Examples:
 - `/diff --staged`: Review what is currently staged for commit.
 - `/diff --stat`: View a compact summary of changed files and line counts.
 - `/diff swarm/harness.py`: Inspect changes in a single file.
+- `/diff main src`: What is different from the branch `main` in the folder `src`.
 
 *Good to know:* Follow up with `/review` when you want the AI to audit the diff for bugs and security issues.
 
@@ -1479,19 +1483,25 @@ Examples:
 Show all available swax commands grouped by category (Steering, Swarm & Network, Security & Automation, Session).
 
 ```text
-/help
+/help [<command>]
 ```
+
+| Part | Meaning |
+|---|---|
+| `(no args)` | Every command, in groups. |
+| `<command>` | All about one command, with or without the slash. Also a skill, or a command of your own. |
 
 Examples:
 
 - `/help`: Display the categorized command overview panel.
+- `/help diff`: All about `/diff`, the same as `/diff --help`.
 - `/net --describe`: Get detailed help and examples for any specific command.
 
 *Good to know:* You can append `--describe` (or `--help`) to ANY slash command, even while the agent is busy. Also: `/?`.
 
 ### /status
 
-Display a compact unified status HUD for the active session: model & fast tier, session ID, workspace & git branch, sandbox backend, permission & guardrail modes, active helpers, MCP servers, Swax Network state, context fill, and USD spend.
+Show what this session is and does now: whether the model works and what is queued, model, effort & fast tier, session ID, workspace & git, sandbox, permission & guardrail modes, helpers, MCP servers, Swax Network, how full the context is, and USD spend.
 
 ```text
 /status
@@ -1505,7 +1515,7 @@ Examples:
 
 ### /doctor
 
-Run an 11-point diagnostic health check on your swax environment: Python version, configured API keys, git status, ripgrep (`rg`), terminals, `~/.swax` home writability, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.
+Look at everything that swax needs and say what is wrong: Python, the key of the chosen model, settings files that can't be read, packages, git, ripgrep (`rg`), terminals, whether swax can write to `~/.swax` and the space on that disk, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.
 
 ```text
 /doctor

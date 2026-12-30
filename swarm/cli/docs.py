@@ -24,10 +24,14 @@ def is_describe_request(arg: str) -> bool:
 COMMAND_DOCS: dict[str, dict[str, Any]] = {
     "/help": {
         "summary": "Show all available swax commands grouped by category (Steering, Swarm & Network, Security & Automation, Session).",
-        "usage": "/help",
-        "options": [],
+        "usage": "/help [<command>]",
+        "options": [
+            ("(no args)", "Every command, in groups."),
+            ("<command>", "All about one command, with or without the slash. Also a skill, or a command of your own."),
+        ],
         "examples": [
             ("/help", "Display the categorized command overview panel."),
+            ("/help diff", "All about `/diff`, the same as `/diff --help`."),
             ("/net --describe", "Get detailed help and examples for any specific command."),
         ],
         "tips": "You can append `--describe` (or `--help`) to ANY slash command, even while the agent is busy.",
@@ -36,7 +40,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "summary": "Scan the current repository (language, package manifests, test/build scripts, and folder layout) and generate a tailored `SWAX.md` project memory guide (just like Claude Code / Codex `/init`).",
         "usage": "/init [--force]",
         "options": [
-            ("--force, -f", "Overwrite an existing `SWAX.md` file instead of keeping it."),
+            ("--force, -f", "Write a new `SWAX.md` in place of the one that is there. What you wrote into the old one is kept in `~/.swax/replaced/`."),
         ],
         "examples": [
             ("/init", "Generate `SWAX.md` in the current project root if it does not exist yet."),
@@ -45,7 +49,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "tips": "`SWAX.md` is automatically loaded into the system prompt of every session and subagent. Use `/memory add` to append extra rules anytime.",
     },
     "/doctor": {
-        "summary": "Run an 11-point diagnostic health check on your swax environment: Python version, configured API keys, git status, ripgrep (`rg`), terminals, `~/.swax` home writability, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.",
+        "summary": "Look at everything that swax needs and say what is wrong: Python, the key of the chosen model, settings files that can't be read, packages, git, ripgrep (`rg`), terminals, whether swax can write to `~/.swax` and the space on that disk, `SWAX.md`, speed disk caches, sandbox, permissions, guardrails, and MCP servers.",
         "usage": "/doctor",
         "options": [],
         "examples": [
@@ -54,7 +58,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "tips": "Aliases: `/diag`, `/health`. API key values are never printed—only which variable names are set.",
     },
     "/status": {
-        "summary": "Display a compact unified status HUD for the active session: model & fast tier, session ID, workspace & git branch, sandbox backend, permission & guardrail modes, active helpers, MCP servers, Swax Network state, context fill, and USD spend.",
+        "summary": "Show what this session is and does now: whether the model works and what is queued, model, effort & fast tier, session ID, workspace & git, sandbox, permission & guardrail modes, helpers, MCP servers, Swax Network, how full the context is, and USD spend.",
         "usage": "/status",
         "options": [],
         "examples": [
@@ -64,33 +68,37 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/diff": {
         "summary": "Show a syntax-highlighted `git status` and `git diff` directly inside the terminal with zero LLM token usage.",
-        "usage": "/diff [--staged | --stat | <file>]",
+        "usage": "/diff [--staged] [--stat] [<file or commit> ...]",
         "options": [
             ("--staged, --cached", "Show staged changes in the git index instead of unstaged working-tree edits."),
             ("--stat", "Show a compact file-change summary instead of full diff hunks."),
-            ("<file>", "Limit the diff output to a specific file or directory path."),
+            ("<file>", "Only these files, folders or patterns such as `*.py`. A new file is shown whole."),
+            ("<commit>", "Compare with a commit, branch or tag, or two of them: `main..HEAD`."),
         ],
         "examples": [
             ("/diff", "Inspect all unstaged changes in the current repo."),
             ("/diff --staged", "Review what is currently staged for commit."),
             ("/diff --stat", "View a compact summary of changed files and line counts."),
             ("/diff swarm/harness.py", "Inspect changes in a single file."),
+            ("/diff main src", "What is different from the branch `main` in the folder `src`."),
         ],
         "tips": "Follow up with `/review` when you want the AI to audit the diff for bugs and security issues.",
     },
     "/review": {
         "summary": "Run a structured senior-engineer code review on your uncommitted changes, staged diff, or branch diff—checking for bugs, race conditions, security flaws, performance regressions, and missing tests.",
-        "usage": "/review [--staged | <base-ref>]",
+        "usage": "/review [--staged | <base-ref>] [<file> ...]",
         "options": [
             ("--staged, --cached", "Review only staged changes (`git diff --cached`)."),
-            ("<base-ref>", "Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`)."),
+            ("<base-ref>", "Review changes relative to a branch or commit (e.g., `main` or `HEAD~1`): what is committed since then."),
+            ("<file>", "Only these files, folders or patterns such as `*.py`."),
         ],
         "examples": [
             ("/review", "Review everything since the last commit: staged or not, and new files."),
             ("/review --staged", "Audit staged changes right before committing."),
             ("/review main", "Review your feature branch diff against `main`."),
+            ("/review src/app.py", "Review only the changes in one file."),
         ],
-        "tips": "The reviewer reports findings grouped by severity (Critical / High / Medium / Low) with `file:line` references and never edits files unless you ask.",
+        "tips": "The reviewer reports findings grouped by severity (Critical / High / Medium / Low) with `file:line` references and never edits files unless you ask. Files with secrets such as `.env` are left out, and keys in other files are hidden from the model.",
     },
     "/plan": {
         "summary": "Toggle read-only Plan Mode (sets permissions to `plan` and restores your previous mode on the next `/plan`), or pass a goal to enter Plan Mode and immediately draft a step-by-step architecture plan.",

@@ -96,16 +96,36 @@ def _parse_choice(text: str) -> str:
 # ---------------------------------------------------------------- commands ---
 
 def cmd_help(arg):
-    if word := arg.strip().split(" ")[0].lower():               # /help /diff, /help diff: about this one
+    if word := (arg.split() or [""])[0].lower():               # /help /diff, /help diff: about this one
         word = "/" + word.lstrip("/")
         word = ALIASES.get(word, ARG_ALIASES.get(word, (word,))[0])
         if word in COMMANDS:
             handle_command(f"{word} --describe")
+        elif word in IN_THE_EDITOR:
+            handle_command(word)
+        elif own := _own_command(word[1:]):
+            ui.info(ui.escape(f"{word}: {own}"))
         else:
-            ui.warn(f"There is no command {word[:80]}. /help lists them all.")
+            ui.warn(f"There is no command {ui.escape(word[:80])}.{_near(word)} /help lists them all.")
         return
     when_label = {IDLE: "when idle", BUSY: "while the agent works", ANY: ""}
     ui.show_help([(name, text, when_label[when]) for name, (_, text, when) in COMMANDS.items()])
+
+
+def _own_command(name: str) -> str:
+    """What a skill or a command of this person or project does."""
+    root = runner.harness.workspace.root
+    if skill := skills.meta(name, root):
+        return skill.description
+    from swarm import workflows
+    own = workflows.discover_custom_commands(root).get(name)
+    return own.description if own else ""
+
+
+def _near(word: str) -> str:
+    from difflib import get_close_matches
+    near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
+    return f" Did you mean {' or '.join(near)}?" if near else ""
 
 
 def _need(arg, usage):
@@ -3767,80 +3787,121 @@ def cmd_update(arg):
 def cmd_init(arg):
     from swarm.cli import power_cmds as _pc
 
-    if _strange(arg.split(), "--force", usage="/init [--force]"):
+    if arg not in ("", "--force", "-f"):
+        ui.warn(f"/init does not know {ui.escape(arg[:60])}. Usage: /init [--force]")
         return
-    force = "--force" in arg.split() or "-f" in arg.split()
+    force = bool(arg)
     res = _pc.generate_swax_md(runner.harness.workspace.root, force=force)
     if res["ok"]:
         ui.ok(f"{res['message']} -> {res['path']}")
+        if res.get("copy"):
+            ui.info(f"What was in it is kept in {ui.escape(res['copy'])}")
         ui.info("[dim]swax automatically loads SWAX.md into every session and subagent.[/]")
     else:
         ui.warn(res["message"])
 
 
-def cmd_doctor(_):
+def cmd_doctor(arg):
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
     from swarm.cli import power_cmds as _pc
 
+    if arg:
+        ui.warn(f"/doctor does not know {ui.escape(arg[:60])}. Usage: /doctor")
+        return
     checks = _pc.run_doctor(runner)
-    tbl = Table(show_header=True, header_style="bold cyan", box=None, pad_edge=False)
-    tbl.add_column("Check", style="bold")
-    tbl.add_column("Status")
-    tbl.add_column("Details")
-    tbl.add_column("Fix / Tip", style="dim")
+    narrow = ui.console.width < 100
+    tbl = Table(show_header=not narrow, header_style="bold cyan", box=None, pad_edge=False)
+    if narrow:
+        tbl.add_column(no_wrap=True)
+        tbl.add_column(overflow="fold")
+    else:
+        tbl.add_column("Check", style="bold", no_wrap=True)
+        tbl.add_column("Status", no_wrap=True)
+        tbl.add_column("Details", overflow="fold", ratio=3)
+        tbl.add_column("Fix / Tip", style="dim", overflow="fold", ratio=2)
     badges = {"ok": "[green]✓ ok[/]", "warn": "[yellow]! warn[/]", "fail": "[red]✗ fail[/]", "info": "[cyan]· info[/]"}
     for c in checks:
-        tbl.add_row(c["check"], badges.get(c["status"], c["status"]), c["detail"], c["fix"])
+        badge, detail, fix = badges.get(c["status"], c["status"]), escape(c["detail"]), escape(c["fix"])
+        if narrow:
+            tbl.add_row(badge, f"[bold]{c['check']}[/]\n{detail}" + (f"\n[dim]→ {fix}[/]" if fix else ""))
+        else:
+            tbl.add_row(c["check"], badge, detail, fix)
     ui.console.print(Panel(tbl, title="🩺 swax doctor", border_style="bright_cyan"))
+    look = [c["check"] for c in checks if c["status"] in ("fail", "warn")]
+    if look:
+        ui.warn(f"{len(look)} to look at: {', '.join(look)}")
+    else:
+        ui.ok("Nothing to look at: swax has what it needs.")
+
+
+DIFF_LINES = 180
 
 
 def cmd_diff(arg):
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.syntax import Syntax
     from swarm.cli import power_cmds as _pc
 
-    words = arg.split()
-    if unknown := [w for w in words if w.startswith("-") and w not in ("--staged", "--cached", "--stat")]:
-        ui.warn(f"/diff does not know {unknown[0]}. Usage: /diff [--staged | --stat | FILE]")
+    words = _split(arg)
+    end = words.index("--") if "--" in words else len(words)
+    if unknown := [w for w in words[:end] if w.startswith("-") and w not in ("--staged", "--cached", "--stat")]:
+        ui.warn(f"/diff does not know {ui.escape(unknown[0])}. Usage: /diff [--staged] [--stat] [<file or commit> ...]")
         return
-    staged = "--staged" in words or "--cached" in words
-    stat = "--stat" in words
-    targets = [w for w in words if not w.startswith("-")]
-    target = targets[0] if targets else ""
-    res = _pc.get_git_diff(runner.harness.workspace.root, staged=staged, stat=stat, target=target)
+    staged = "--staged" in words[:end] or "--cached" in words[:end]
+    stat = "--stat" in words[:end]
+    targets = [w for w in words[:end] if not w.startswith("-")] + words[end:]
+    res = _pc.get_git_diff(runner.harness.workspace.root, staged=staged, stat=stat, target=targets, width=min(ui.console.width - 6, 160))
     if not res["ok"]:
-        ui.warn(res["message"])
+        ui.warn(ui.escape(res["message"]))
         return
-    if not res["diff"] and not res["status"]:
-        ui.info("Working tree is clean (no uncommitted changes).")
+    named = " ".join(w for w in targets if w != "--")
+    status = res["status"].splitlines()
+    if not res["diff"] and not status:
+        ui.info(f"git ignores {ui.escape(named)}, so there is nothing to compare." if res["ignored"] else f"No changes in {ui.escape(named)}." if named else "Nothing is staged." if staged else "Working tree is clean (no uncommitted changes).")
         return
-    if res["status"] and not target:
-        ui.info(f"[bold cyan]Git status:[/]\n{res['status']}")
+    if status and not named:
+        ui.info(f"[bold cyan]Git status:[/]\n{escape(_pc.seen(res['status']))}")
     if res["diff"]:
-        clipped = "\n".join(res["diff"].splitlines()[:180])
-        if len(res["diff"].splitlines()) > 180:
-            clipped += "\n... (truncated; pass a file path or `--stat` to narrow)"
-        ui.console.print(Panel(Syntax(clipped, "diff", theme="ansi_dark", word_wrap=False),
+        lines = _pc.seen(res["diff"]).split("\n")
+        if len(lines) > DIFF_LINES:
+            left = len(lines) - DIFF_LINES
+            lines[DIFF_LINES:] = [f"... {left:,} more lines: name one file, or add --stat for a short list"]
+        ui.console.print(Panel(Syntax("\n".join(lines), "diff", theme="ansi_dark", word_wrap=True),
                                title=f"± git diff{' --staged' if staged else ''}{' --stat' if stat else ''}",
                                border_style="cyan"))
-    else:
-        ui.info("No diff hunks for the selected scope (check untracked files in git status above).")
+        if res["more"]:
+            ui.info(f"{res['more']:,} more new files are not shown.")
+    elif staged:
+        ui.info("Nothing is staged." if not named else f"Nothing is staged in {ui.escape(named)}.")
+    elif any(line[0] not in " ?" for line in status):
+        ui.info("The changes are staged: /diff --staged shows them.")
+    elif any(not line.startswith("??") for line in status):
+        ui.info("The text is the same: only the line ends (CRLF or LF) or the rights of the file differ, and git does not count that here.")
+    if not named and not staged and any(line.startswith("??") for line in status):
+        ui.info("[dim]?? is a new file, which git diff leaves out: /diff <file> shows it.[/]")
 
 
 def cmd_review(arg):
     from swarm.cli import power_cmds as _pc
 
-    words = arg.split()
-    staged = "--staged" in words or "--cached" in words
-    bases = [w for w in words if not w.startswith("-")]
-    base = bases[0] if bases else ""
-    prompt, err = _pc.build_review_prompt(runner.harness.workspace.root, staged=staged, base=base)
-    if err or not prompt:
-        ui.warn(err or "Nothing to review.")
+    words = _split(arg)
+    end = words.index("--") if "--" in words else len(words)
+    if unknown := [w for w in words[:end] if w.startswith("-") and w not in ("--staged", "--cached")]:
+        ui.warn(f"/review does not know {ui.escape(unknown[0])}. Usage: /review [--staged | <branch or commit>] [<file> ...]")
         return
-    ui.ok("Starting senior code review…")
-    start_task(prompt)
+    staged = "--staged" in words[:end] or "--cached" in words[:end]
+    res = _pc.review_of(runner.harness.workspace.root, [w for w in words[:end] if not w.startswith("-")] + words[end:],
+                        staged=staged, redact=runner.guardrails.config.dlp_redact_outputs)
+    if not res["prompt"]:
+        ui.warn(ui.escape(res["error"]))
+        return
+    ui.ok(f"Starting senior code review of the {ui.escape(res['label'])}: {res['notes'][0]}")
+    for note in res["notes"][1:]:
+        ui.info(ui.escape(note))
+    start_task(res["prompt"])
 
 
 def cmd_plan(arg):
@@ -3915,31 +3976,20 @@ def cmd_export(arg):
     ui.ok(f"Exported conversation ({len(runner.harness.history)} messages) -> {out_path}")
 
 
-def cmd_status(_):
+def cmd_status(arg):
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
     from swarm.cli import power_cmds as _pc
-    from swarm.providers import fast_model_spec
 
-    c = _pc.cost_summary(runner)
-    ws_root = runner.harness.workspace.root
-    rc, branch = _pc._git(ws_root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
-    net = runner.network
-    net_s = f"connected as {net.address} ({net.visibility})" if (net and net.connected) else "offline"
-    mcp_rows = runner.harness.toolbox.mcp.describe()
-    helpers = max(0, len(runner.team()) - 1)
-    fast = fast_model_spec(getattr(runner.harness, "model_spec", None)) or "off"
-
+    if arg:
+        ui.warn(f"/status does not know {ui.escape(arg[:60])}. Usage: /status")
+        return
     tbl = Table(show_header=False, box=None, pad_edge=False)
     tbl.add_column("Field", style="bold cyan")
-    tbl.add_column("Value")
-    tbl.add_row("Model / Fast tier", f"{c['model']}  ·  fast={fast}")
-    tbl.add_row("Session ID", runner.session_id or "(unsaved until first turn)")
-    tbl.add_row("Workspace / Git", f"{ws_root}  ·  branch={branch if rc == 0 else 'n/a'}")
-    tbl.add_row("Sandbox", f"mode={runner.sandbox.mode} · backend={runner.sandbox.active_backend} · net={runner.sandbox.network}")
-    tbl.add_row("Permissions / Guardrails", f"permissions={runner.permissions.mode}{' (teammates; the lead only reads)' if _delegating() else ''} · guardrails={runner.guardrails.profile}")
-    tbl.add_row("Swarm / MCP / Net", f"helpers={helpers} · mcp={len(mcp_rows)} · swax-net={net_s}")
-    tbl.add_row("Context / Spend", f"{c['context_tokens']:,}/{c['context_budget']:,} tokens · {c['spend']} (saved ${c['cache_saved_usd']:.4f})")
+    tbl.add_column("Value", overflow="fold")
+    for name, value in _pc.status_rows(runner, {k: len(_queued(k)) for k in ("steer", "btw", "followup")}, delegating=_delegating()):
+        tbl.add_row(name, escape(value))
     ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
 
 
@@ -4117,12 +4167,12 @@ def offer_search() -> None:
 
 
 COMMANDS = {
-    "/help":     (cmd_help,     "Show this list",                                          ANY),
+    "/help":     (cmd_help,     "Show this list, or all about one command: /help [command]",                                          ANY),
     "/init":     (cmd_init,     "Scan repo & generate SWAX.md project guide: /init [--force]", IDLE),
-    "/doctor":   (cmd_doctor,   "11-point environment, API key, sandbox, rg & MCP health check", ANY),
+    "/doctor":   (cmd_doctor,   "Health check: model key, settings files, git, disk, sandbox & MCP, with a tip for each problem", ANY),
     "/status":   (cmd_status,   "Unified session HUD (model, session, git, sandbox, cost)",  ANY),
     "/diff":     (cmd_diff,     "Show syntax-highlighted git diff: /diff [--staged|--stat|FILE]", ANY),
-    "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>]",   IDLE),
+    "/review":   (cmd_review,   "Senior code review on diff: /review [--staged | <base>] [<file>]",   IDLE),
     "/plan":     (cmd_plan,     "Toggle read-only Plan Mode: /plan [on | off], or /plan <goal> to plan now",   IDLE),
     "/cost":     (cmd_cost,     "Tokens, USD spend, cache savings and model rates (also /usage)", ANY),
     "/export":   (cmd_export,   "Export chat transcript: /export [--json] [filename]",       ANY),
@@ -4208,6 +4258,8 @@ _RELAY_IN_CHAT = re.compile(r"swax(?:\.\w+)?\s+--relay(?:\s+--(?:host|port)(?:\s
 
 def is_command(line):
     line = line.strip()
+    if re.match(r"/[^\s/]+/", line):                # /etc/hosts is wrong: a path, not a command
+        return False
     return line.startswith("/") or line.lower() in ALIASES or bool(_RELAY_IN_CHAT.fullmatch(line))
 
 
@@ -4219,7 +4271,7 @@ def handle_command(line):
         ui.info(f"Open a second terminal, run `{line.strip()}` there and leave it open. "
                 "Then come back here and type /net on <name>.")
         return
-    word, _, arg = line.strip().partition(" ")
+    word, arg = (line.split(None, 1) + ["", ""])[:2]        # also a tab, or a new line after it
     if word.lower() in ARG_ALIASES and not is_describe_request(arg):
         word, first = ARG_ALIASES[word.lower()]
         arg = f"{first} {arg}".strip()
@@ -4252,10 +4304,7 @@ def handle_command(line):
         ui.warn(f"{word} is there only in the VS Code extension of swax." + (f" Here use {IN_THE_EDITOR[word]}." if IN_THE_EDITOR[word] else ""))
         return
     if word not in COMMANDS:
-        from difflib import get_close_matches
-        near = get_close_matches(word[:80], COMMAND_NAMES, 2, 0.6)
-        word = word if len(word) <= 80 else word[:80] + "…"
-        ui.error(f"Unknown command {word}. {'Did you mean ' + ' or '.join(near) + '? ' if near else ''}Type /help.")
+        ui.error(f"Unknown command {ui.escape(word if len(word) <= 80 else word[:80] + '…')}.{_near(word)} Type /help.")
         return
     func, summary, when = COMMANDS[word]
     if is_describe_request(arg):

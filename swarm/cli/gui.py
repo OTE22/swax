@@ -1267,14 +1267,15 @@ def show_help(commands):
     groups = [
         ("◆ Model & keys",                 ["/model", "/effort", "/list", "/provider", "/borrow"]),
         ("⚡ While the agent works",        ["/steer", "/btw", "/followup", "/pending", "/stop"]),
-        ("✎ Coding",                       ["/init", "/plan", "/review", "/diff", "/todos", "/rewind"]),
+        ("✎ Coding",                       ["/init", "/find", "/plan", "/review", "/diff", "/pr", "/todos", "/rewind", "/artifact"]),
         ("◇ Context",                      ["/context", "/compact", "/scratch", "/memory", "/skills", "/lsp", "/tools", "/mcp"]),
-        ("⬡ Agents & swarm",               ["/subagent", "/spawn", "/to", "/agents", "/close", "/swarm", "/merge",
-                                             "/board", "/autopilot"]),
-        ("● Session",                      ["/status", "/cost", "/sessions", "/resume", "/export", "/verbose",
+        ("⬡ Agents & swarm",               ["/subagent", "/spawn", "/to", "/agents", "/view", "/bg", "/close", "/swarm", "/team",
+                                             "/merge", "/board", "/autopilot", "/workflows"]),
+        ("● Session",                      ["/status", "/cost", "/sessions", "/resume", "/fork", "/rename", "/export", "/verbose",
                                              "/clear", "/help", "/exit"]),
         ("⛨ Safety",                       ["/permissions", "/sandbox", "/docker", "/guardrails", "/hooks"]),
-        ("⚙ Dev tools & network",          ["/doctor", "/eval", "/replay", "/opik", "/bench", "/update", "/web", "/net"]),
+        ("☍ Other people & programs",      ["/net", "/chat", "/peers", "/channels", "/web"]),
+        ("⚙ Dev tools",                    ["/doctor", "/eval", "/replay", "/opik", "/bench", "/update"]),
     ]
     by_name = {name: (desc, when) for name, desc, when in commands}
     sections = []

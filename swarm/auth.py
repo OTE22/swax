@@ -282,8 +282,9 @@ def key_for(provider_id: str, *names: str) -> str:
     saved in this program comes first. "" if there is none."""
     main, *others = names
     saved = "" if _in_a_unit_test() else str((load_auth().get(provider_id) or {}).get("api_key") or "")
-    tries = [saved, os.environ.get(main, "")] if provider_id in _new_here else [os.environ.get(main, ""), saved]
-    return next(filter(None, [*tries, *(os.environ.get(n, "") for n in others)]), "")
+    env = lambda name: os.environ.get(name, "").strip()         # `KEY= ` in .env is no key
+    tries = [saved, env(main)] if provider_id in _new_here else [env(main), saved]
+    return next(filter(None, [*tries, *map(env, others)]), "")
 
 
 def address_of(provider_id: str) -> str:
@@ -309,7 +310,7 @@ def key_source(provider_id: str) -> str:
         return "none needed"
     if (load_auth().get(provider_id) or {}).get("api_key"):
         return "saved"
-    if any(os.environ.get(v) for v in (prov.env_var, *prov.alt_env_vars)):
+    if any(os.environ.get(v, "").strip() for v in (prov.env_var, *prov.alt_env_vars)):
         return "env"
     return ""
 
@@ -375,7 +376,7 @@ def provider_is_configured(provider_id: str) -> bool:
     if saved.get("api_key"):
         return True
     for var in (prov.env_var, *prov.alt_env_vars):
-        if os.environ.get(var):
+        if os.environ.get(var, "").strip():
             return True
     return False
 

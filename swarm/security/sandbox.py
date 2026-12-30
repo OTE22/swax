@@ -38,6 +38,7 @@ from swarm import paths as _paths
 
 SandboxMode = Literal["auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off"]
 VALID_SANDBOX_MODES = ("auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off")
+BY_NAME = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm", "bubblewrap": "bwrap", "seatbelt": "sandbox-exec"}   # mode -> its backend
 _MODE_ALIASES = {"bwrap": "bubblewrap", "sandbox-exec": "seatbelt", "runsc": "gvisor", "vm": "microvm"}
 
 DEFAULT_DOCKER_IMAGE = os.environ.get("SWAX_DOCKER_IMAGE", "python:3.12-slim")
@@ -497,10 +498,17 @@ class Sandbox:
             return "docker"
         return self._probe["native_default"]
 
+    @property
+    def missing(self) -> str:
+        """Why the sandbox that was chosen by name is not there, "" if it is. Commands are not run then."""
+        wanted = BY_NAME.get(self.mode)
+        if wanted is None or self.active_backend == wanted:
+            return ""
+        return str(self._probe["backends"].get(wanted, {}).get("detail") or "not available")
+
     def _require_chosen_backend(self) -> None:
         """A sandbox chosen by name is a promise: never run the command somewhere less isolated instead."""
-        wanted = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm",
-                  "bubblewrap": "bwrap", "seatbelt": "sandbox-exec"}.get(self.mode)
+        wanted = BY_NAME.get(self.mode)
         if wanted is None or self.active_backend == wanted:
             return
         self.refresh()                          # it may have been started since

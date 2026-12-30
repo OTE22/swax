@@ -234,7 +234,7 @@ docs/                          getting-started.md (walk-through), commands.md (e
 | `/workflows new <name> …` | Your own `/command` from a text. `/workflows` lists all |
 | `/artifact` | Pages, diagrams and check lists with versions, shown live in the browser |
 | `/docker` | Is Docker running? `/docker start` starts it and waits (swax never starts it without asking) |
-| `/doctor` | 11-point health check (Python, API keys, git, `rg`, terminals, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
+| `/doctor` | Health check (Python, key of the chosen model, settings files, git, `rg`, terminals, `~/.swax`, caches, sandbox, permissions, guardrails, MCP) |
 | `/status` | Unified session HUD (model, fast tier, session ID, git branch, sandbox, permissions, MCP, net, context, cost) |
 | `/diff [--staged\|--stat\|FILE]` | Syntax-highlighted `git status` + `git diff` with zero LLM token usage |
 | `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |

@@ -83,6 +83,7 @@ async def run_oneshot(
     plain: bool = True,
     resume: str | None = None,
     session_id: str | None = None,
+    fork: bool = False,
     opik_url: str | None = None,
     agent: str = "",
 ) -> dict[str, Any]:
@@ -189,7 +190,11 @@ async def run_oneshot(
     store = SessionStore()
     active_sid: str | None = session_id
     resumed_from: str | None = None
-    if resume:
+    if fork:
+        rec = store.fork_into(h, resume or session_id or "latest")
+        active_sid = rec.session_id
+        resumed_from = rec.forked_from
+    elif resume:
         rec = store.restore(h, query=resume, search_all=True)
         active_sid = rec.session_id
         resumed_from = rec.session_id
@@ -331,6 +336,7 @@ def main(
     as_json: bool = False,
     resume: str | None = None,
     session_id: str | None = None,
+    fork: bool = False,
     opik_url: str | None = None,
     agent: str = "",
 ) -> int:
@@ -361,6 +367,7 @@ def main(
             stream_to=None,   # print ONLY the final answer, never intermediate tool-step thoughts
             resume=resume,
             session_id=session_id,
+            fork=fork,
             opik_url=opik_url,
             agent=agent,
         ))

@@ -6,7 +6,8 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here?
 - **Tidy and checked before it runs**: each file swax writes goes through the formatter and the language servers of VS Code first (about 30 more languages through `/lsp`). What they find, swax repairs before it runs anything. Setting: `swax.checkEdits`.
 - **Permissions**: see the exact edit or command, then press `1` to allow, `2` to allow for the chat, `3` to deny.
 - **Thinking** shown live, then folded away.
-- **Skills**: 82 come with swax (Python, FastAPI, React, databases, Docker, tests, CI, web research, web app design, web performance, API security, pen tests of your own app, PDF and more), and it also finds the ones you installed for Claude Code or Codex. When one fits your task, swax uses it by itself. `/skills docker` searches them.
+- **Skills**: 82 come with swax (Python, FastAPI, React, databases, Docker, tests, CI, web research, web app design, web performance, API security, pen tests of your own app, PDF and more), and it also finds the ones you installed for Claude Code or Codex. Keep `~/.swax/skills/` lean (≤ 10 daily drivers) and place large libraries in `~/.agents/skills/` (0 upfront tokens, searched on demand). Run `/skills audit` to check prompt token cost, `/skills new` with `--fork` / `--paths` / `--manual` to scaffold lean skills, or `/skills docker` to search.
+- **Sessions**: saved per folder and shared with swax in the terminal. Branch chats cleanly with `/fork [title] [--at N]`, search across transcripts with `/sessions search <query>`, and organize with `/sessions pin`, `archive`, `tag`, and `title`.
 - **Context**: click the ring next to the send button to see what fills the model's memory, each with its percentage: messages, system tools, skills, MCP tools, system prompt, memory files and free space. Open a row to see what is in it. Instructions that MCP servers write themselves are not sent to the model.
 - **Tokens**: in the same place, what was read, written and thought, and the estimated cost where the price is known.
 - **Plan**, live command output, and a list of the files changed in the chat.
@@ -60,7 +61,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here?
 swax runs a command in the chat with the same code as in the terminal, so both do the same. `/status --describe` explains a command.
 
 - **While swax works** you can use most of them: `/btw` adds a note, `/steer` changes the direction, `/followup` waits for the end. `/resume`, `/rewind` and a few others need swax to be idle and say so.
-- **The square** in a command's title stops it. The other button copies its output.
+- **The square** in a command's title stops it, the copy icon copies its output, and the **`×` close button** at the top-right dismisses any command card (or open `/` popup) cleanly. Re-running the same command (such as `/sessions` or `/status`) updates its existing card in place instead of stacking duplicates.
 - **Helpers** (`/spawn`, `/to`, `/swarm`, `/team`, `/bg`) each write in a block of their own. A question of a helper says whose it is, and stays when your own turn ends.
 - **A question can be answered from outside** as well: by a person whom you paired with `/channels … --relay`, or on the page of `/web start`. The first answer counts, and the chat says where it came from.
 - **`/rewind`** brings files and chat back to a checkpoint. One is saved before every message.

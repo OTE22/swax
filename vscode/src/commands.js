@@ -4,6 +4,8 @@
 const vscode = require('vscode');
 
 const LINE = /^(\/[a-z?][\w?-]*)(?:\s+([^]*))?$/i;
+/** The same command? Upper and lower case count in its words, not in its name: files and titles differ by them. */
+const normCommand = (line) => String(line || '').trim().replace(/\s+/g, ' ').replace(/^\S+/, (w) => w.toLowerCase());
 const FIND_WORDS = ['status', 'setup', 'stop', 'on', 'off', 'add', 'forget'];
 const TABS = { connected: 'Ready', free: 'Free', paid: 'Paid', plan: 'Plan', local: 'Local', all: 'All' };
 const KEEP = { '5m': '5m', '5': '5m', '1h': '1h', '1': '1h', automatic: '', auto: '', off: '' };
@@ -56,7 +58,7 @@ function route(line) {
 
 class Commands {
   /** `host`: the extension. */
-  constructor(host) { this.host = host; this.list = []; this.able = false; this.next = 1; }
+  constructor(host) { this.host = host; this.list = []; this.able = false; this.next = 1; this.closed = new Set(); this.now = new Map(); this.stopped = new Set(); }
 
   async begin(able) {
     this.able = able; this.list = able ? (await this.host.client.request('_swax/commands', { cwd: this.host.folder })).commands : [];
@@ -104,32 +106,54 @@ class Commands {
   async swax(s, line, columns, secret = false) {
     const h = this.host, id = `c${this.next++}`, words = line.trim().split(/\s+/);
     if (secret) line = [...words.slice(0, words[0].toLowerCase().startsWith('/provider') ? 3 : 2), '…'].join(' ');
-    s.add({ k: 'cmd', id, line: line.trim() });
+    const trimmed = line.trim(), norm = normCommand(trimmed);
+    const done = new Set(s.log.filter((e) => e.k === 'cmdend').map((e) => e.id));      // one that still runs keeps its block and its Stop
+    const prev = new Set(s.log.filter((e) => e.k === 'cmd' && e.line && done.has(e.id) && normCommand(e.line) === norm).map((e) => e.id));
+    if (prev.size) {
+      s.log = s.log.filter((e) => !prev.has(e.id));
+      for (const old of prev) this.now.set(old, id);
+    }
+    s.add({ k: 'cmd', id, line: trimmed });
     let r;
     try {
       r = await h.client.request('_swax/command', { sessionId: s.id, id, text: line, columns, waiting: s.queue.map((q) => q.text || 'Image') });
     } catch (e) {
-      s.add({ k: 'cmdout', id, d: `\x1b[31m${e.message}\x1b[0m\n` });
-      s.add({ k: 'cmdend', id, bad: true });
+      if (!this.closed.has(id)) {
+        s.add({ k: 'cmdout', id, d: `\x1b[31m${e.message}\x1b[0m\n` });
+        s.add({ k: 'cmdend', id, bad: true });
+      }
       return;
     }
     const quiet = r.prompt && !s.log.some((e) => e.k === 'cmdout' && e.id === id);
-    s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || ('page' in r && !r.keep) });
+    if (!this.closed.has(id)) s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || ('page' in r && !r.keep) });
     s.setup(r); if (h.askEffort) h.askEffort(s); s.usage.used = r.used; s.usage.size = r.size;
     h.refresh();
+    if (this.stopped.delete(id)) return;                            // no turn, no other chat: the user has stopped it
     if (r.open) await h.open(r.open);
     else if ('page' in r) { await h.network.open(r.page); }
     else if (r.prompt) {
-      const message = { text: line.trim(), chips: [], blocks: [{ type: 'text', text: r.prompt }], files: [], images: [], hidden: !quiet };
+      const message = { text: trimmed, chips: [], blocks: [{ type: 'text', text: r.prompt }], files: [], images: [], hidden: !quiet };
       if (s.busy) { s.enqueue(message); h.refresh(); } else await h.run(s, message);
     }
   }
 
-  async stop(id) { const s = this.host.active; if (s) { await this.host.client.request('_swax/command', { sessionId: s.id, stop: id }); s.add({ k: 'cmdend', id, stopped: true }); } }
+  async stop(id) { const s = this.host.active; if (s) { this.stopped.add(id); await this.host.client.request('_swax/command', { sessionId: s.id, stop: id }); if (!this.closed.has(id)) s.add({ k: 'cmdend', id, stopped: true }); } }
+
+  /** Remove a closed command result card from the session log so reloading does not bring it back. */
+  close(id) {
+    const s = this.host.active;
+    if (!s || !id) return;
+    this.closed.add(id);
+    s.log = s.log.filter((e) => e.id !== id);
+  }
 
   /** What a command prints, also after its end: a helper goes on working. */
   heard(s, p) {
-    if (p.kind === 'helper') s.add({ k: 'cmd', id: p.id, helper: p.name });
+    let id = p.id;
+    while (this.now.has(id)) id = this.now.get(id);                 // a late answer to one that was run again: into the new block
+    if (id !== p.id) { if (p.text && !this.closed.has(id)) s.add({ k: 'cmdout', id, d: p.text }); return; }
+    if (this.closed.has(p.id) && p.kind !== 'helper') return;
+    if (p.kind === 'helper') { this.closed.delete(p.id); s.add({ k: 'cmd', id: p.id, helper: p.name }); }
     if (p.text) s.add({ k: 'cmdout', id: p.id, d: p.text });
     if (p.status !== undefined) s.add({ k: 'cmdstat', id: p.id, text: p.status });
     if (p.done) s.add({ k: 'cmdend', id: p.id });

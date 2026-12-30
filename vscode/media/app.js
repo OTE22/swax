@@ -147,7 +147,7 @@
   // ------------------------------------------------------- the conversation ---
 
   let verbose = false;                     // /verbose: every step stays open
-  let cmds = new Map();                    // /commands that were run, by id
+  let cmds = new Map(), closedCmds = new Set(); // /commands that were run, by id
   let cur = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '', older = [], group = null;
   const PAGE = 300;                       // events drawn at once; the rest of a long chat comes with a button
 
@@ -173,7 +173,7 @@
   function moreButton() { if (older.length) feed.prepend(el('button.older', { onclick: drawOlder }, icon('clock'), 'Show earlier messages')); }
 
   function reset(log) {
-    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); cmds = new Map(); plan = null; working = null; lastText = ''; group = null; outs.clear();
+    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); cmds = new Map(); closedCmds = new Set(); plan = null; working = null; lastText = ''; group = null; outs.clear();
     const from = pageStart(log);
     older = log.slice(0, from);
     for (let i = from - 1; i >= 0; i--) if (log[i].k === 'plan') { plan = log[i].entries; break; }
@@ -325,15 +325,42 @@
     }
   }
 
+  const normCommand = (line) => String(line || '').trim().replace(/\s+/g, ' ').replace(/^\S+/, (w) => w.toLowerCase());      // as in src/commands.js
   /** A /command and what it prints, with the terminal's colours. A helper's lines come in the same way. */
   function command(e) {
+    if (e.k !== 'cmd' && closedCmds.has(e.id)) return;
     let c = cmds.get(e.id);
+    if (!c && e.k === 'cmd' && e.line) {
+      const norm = normCommand(e.line);
+      const ended = new Set(older.filter((x) => x.k === 'cmdend').map((x) => x.id)), again = new Set(older.filter((x) => x.k === 'cmd' && x.line && ended.has(x.id) && normCommand(x.line) === norm).map((x) => x.id));
+      if (again.size) older = older.filter((x) => !again.has(x.id));       // else "Show earlier messages" brings it back
+      const same = [...cmds.values()].filter((x) => x.own && x.norm === norm && x.box.isConnected && !x.box.classList.contains('live')), prev = same.pop();
+      for (const x of same) { cmds.delete(x.id); closedCmds.add(x.id); x.box.remove(); }
+      if (prev) {
+        cmds.delete(prev.id); closedCmds.add(prev.id);
+        prev.id = e.id; prev.text = ''; prev.style = {};
+        prev.label.textContent = e.line; prev.label.title = e.line;
+        prev.pre.replaceChildren(); prev.pre.hidden = true;
+        prev.copy.replaceChildren(); prev.copy.hidden = true;
+        prev.state.textContent = '';
+        prev.box.hidden = false; prev.box.classList.add('live');
+        if (prev.stop && !prev.stop.isConnected) prev.close.before(prev.stop);
+        cmds.set(e.id, prev); put(prev.box);
+        return;
+      }
+    }
     if (!c) {
       if (e.k !== 'cmd' && e.k !== 'cmdout') return;
       const name = e.line || (e.helper === 'Swax Network' ? e.helper : `Helper ${e.helper || e.id.split(':')[1] || ''}`);
-      c = { style: {}, state: el('span.dim'), pre: el('pre.term', { tabIndex: 0, hidden: true }), own: Boolean(e.line) };
-      c.stop = c.own && iconButton('stop', 'Stop this command', () => send('commandStop', { id: e.id })); c.copy = el('span', { hidden: true });
-      c.box = el('div.cmd.live', null, el('div.head', null, icon(e.helper ? 'agent' : 'execute'), el('span.line', { title: name }, name), c.state, c.copy, c.stop), c.pre);
+      c = { id: e.id, norm: e.line ? normCommand(e.line) : '', style: {}, state: el('span.dim'), label: el('span.line', { title: name }, name), pre: el('pre.term', { tabIndex: 0, hidden: true }), own: Boolean(e.line) };
+      c.stop = c.own && iconButton('stop', 'Stop this command', () => send('commandStop', { id: c.id })); c.copy = el('span', { hidden: true });
+      c.close = iconButton('x', 'Close', () => {
+        const live = c.own && c.box.classList.contains('live');
+        closedCmds.add(c.id); cmds.delete(c.id); c.box.remove();
+        send('commandClose', { id: c.id });
+        if (live) send('commandStop', { id: c.id });
+      }, '.cmdclose');
+      c.box = el('div.cmd.live', null, el('div.head', null, icon(e.helper ? 'agent' : 'execute'), c.label, c.state, c.copy, c.stop, c.close), c.pre);
       c.text = ''; cmds.set(e.id, c); put(c.box);
       if (e.k === 'cmd') return;
     }
@@ -717,7 +744,22 @@
       else if ((e.key === 'Enter' || (e.key === 'Tab' && !search)) && !e.shiftKey) { if (!me.shown.length) return false; me.run(); } else if (e.key === 'Escape') closePop(true); else return false;
       e.preventDefault(); e.stopPropagation(); return true;
     };
-    if (search) { search.addEventListener('input', () => { me.index = 0; me.draw(); }); me.box.addEventListener('keydown', me.key); me.box.append(el('div.find' + (tabs && tabs.length > 3 ? '.wide' : ''), null, icon('search'), search, tabBar)); }
+    const closeBtn = iconButton('x', 'Close (Esc)', (e) => {
+      e.stopPropagation();
+      if (kind === 'slash' && input.value.trim() === '/') { input.value = ''; changed(); }
+      closePop(true);
+    }, '.popclose');
+    closeBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    if (search) {
+      const wide = tabs && tabs.length > 3;
+      search.addEventListener('input', () => { me.index = 0; me.draw(); });
+      me.box.addEventListener('keydown', me.key);
+      me.box.append(el('div.find' + (wide ? '.wide' : ''), null, icon('search'), search, wide ? closeBtn : tabBar, wide ? tabBar : closeBtn));
+    } else {
+      closeBtn.classList.add('float');
+      me.box.classList.add('has-float');
+      me.box.append(closeBtn);
+    }
     if (head) me.box.append(head);
     if (!head || items.length) { me.box.append(list); me.draw(); }
     dock.append(me.box); pop = me;

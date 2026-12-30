@@ -84,3 +84,28 @@ test('colours, links and control codes of the terminal', () => {
   assert.equal(b[0].c, 'fg1 b'); assert.equal(b.find((p) => p.href).href, 'http://127.0.0.1:8787/a');
   assert.deepEqual(L.ansi('\x1b[38;2;1;2;3mx\x1b[92my'), [{ t: 'x', c: '' }, { t: 'y', c: 'fg10' }]);
 });
+
+test('re-running the same command replaces its previous block in the log while keeping other commands', async () => {
+  let n = 0;
+  const h = host({ before: (s, p) => { h.commands.heard(s, { kind: 'command', id: p.id, text: `run-${++n}` }); } });
+  await h.commands.run('/sessions', 80);
+  await h.commands.run('/status', 80);
+  await h.commands.run(' /SESSIONS ', 80);
+  assert.deepEqual(
+    h.active.log.map((e) => [e.k, e.line || e.d || '']),
+    [['cmd', '/status'], ['cmdout', 'run-2'], ['cmdend', ''], ['cmd', '/SESSIONS'], ['cmdout', 'run-3'], ['cmdend', '']],
+  );
+});
+
+test('closing a command result removes all of its events from the log and ignores late chunks', async () => {
+  const h = host({ before: (s, p) => { h.commands.heard(s, { kind: 'command', id: p.id, text: 'hello' }); } });
+  await h.commands.run('/sessions', 80);
+  await h.commands.run('/status', 80);
+  const sessionsId = h.active.log.find((e) => e.k === 'cmd' && e.line === '/sessions').id;
+  h.commands.close(sessionsId);
+  h.commands.heard(h.active, { kind: 'command', id: sessionsId, text: 'late chunk' });
+  assert.deepEqual(
+    h.active.log.map((e) => [e.k, e.line || e.d || '']),
+    [['cmd', '/status'], ['cmdout', 'hello'], ['cmdend', '']],
+  );
+});

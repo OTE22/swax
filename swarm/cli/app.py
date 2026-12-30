@@ -395,38 +395,72 @@ def cmd_provider(arg):
         ui.info("No provider is connected" + (" that tells its usage" if what == "usage" else " yet") + ". /provider connect adds one.")
 
 
+def _parse_new_skill(tokens: list[tuple[str, bool]]) -> tuple[str, str, dict]:
+    """`/skills new`: the name, the description, and the options of `skills.create_skill_file`."""
+    how: dict = {}
+    rest: list[tuple[str, bool]] = []
+    switches, values = ("--project", "--fork", "--manual"), {"--agent": "agent", "--model": "model", "--tools": "allowed_tools", "--paths": "paths"}
+    i = 0
+    while i < len(tokens):
+        word, quoted = tokens[i]
+        flag, given, value = word.partition("=")
+        flag = "" if quoted else flag.lower()
+        if flag in switches and not given:
+            how[flag[2:]] = True
+        elif flag in values:
+            if not given:
+                i += 1
+                value = "" if i >= len(tokens) or tokens[i][0].startswith("--") and not tokens[i][1] else tokens[i][0]
+            if not value.strip():
+                raise ValueError(f"{flag} needs a value.")
+            if flag in ("--tools", "--paths"):
+                how.setdefault(values[flag], []).extend(v.strip() for v in value.split(",") if v.strip())
+            else:
+                how[values[flag]] = value
+        elif re.match(r"--\w", flag):
+            raise ValueError(f"{word} is not an option here. In the description, put it in quotes.")
+        else:
+            rest.append(tokens[i])
+        i += 1
+    if not rest:
+        raise ValueError("The skill needs a name.")
+    return rest[0][0], _title(rest[1:]) if len(rest) > 1 else "", how
+
+
 def cmd_skills(arg):
     words = arg.split()
     if not words:
         ui.show_skills(skills.catalog())
-    elif words[0].lower() == "new" and len(words) >= 2:
-        name = words[1]
-        rest = words[2:]
-        is_proj, is_fork, agent_p, paths_list = False, False, "", []
-        desc_words: list[str] = []
-        i = 0
-        while i < len(rest):
-            w = rest[i]
-            if w == "--project":
-                is_proj = True
-            elif w == "--fork":
-                is_fork = True
-            elif w == "--agent" and i + 1 < len(rest):
-                agent_p = rest[i + 1]
-                i += 1
-            elif w == "--paths" and i + 1 < len(rest):
-                paths_list.extend(p.strip() for p in rest[i + 1].split(",") if p.strip())
-                i += 1
-            else:
-                desc_words.append(w)
-            i += 1
-        desc = " ".join(desc_words).strip() or f"Custom skill {name}."
+    elif words[0].lower() == "audit":
+        rep = skills.audit_skills(runner.harness.workspace.root, budget=runner.harness.ce.budget)
+        bs = rep["by_source"]
+        lines = [
+            f"Skills total: {rep['total']}  (mine={bs.get('mine', 0)}, project={bs.get('project', 0)}, "
+            f"home/cold={bs.get('home', 0)}, swax={bs.get('swax', 0)})",
+            f"Upfront prompt cost: ~{rep['prompt_tokens']:,} tokens/call ({rep['prompt_chars']:,} chars across {rep['listed_count']} listed skill(s))",
+            f"Gated skills: paths={rep['path_scoped']} · manual-only={rep['manual_only']} · forked-listed={rep['forked_listed']}",
+        ]
+        if rep["oversized"]:
+            lines.append("Largest always-listed SKILL.md files (>8 KB):")
+            for item in rep["oversized"][:8]:
+                lines.append(f"  • {item['name']} ({item['source']}): {item['bytes'] // 1024} KB (~{item['est_tokens']:,} tokens)")
+        lines.append("Recommendations:")
+        for rec in rep["recommendations"]:
+            lines.append(f"  - {rec}")
+        ui.info("\n".join(lines))
+    elif words[0].lower() == "new":
+        try:
+            name, desc, how = _parse_new_skill(_tokens(arg)[1:])
+        except ValueError as exc:
+            ui.warn(f"{exc} Usage: /skills new <name> [--project] [--fork] [--manual] [--agent <a>] [--model <m>] [--tools t1,t2] [--paths globs] <desc>")
+            return
         try:
             created = skills.create_skill_file(
-                name, desc, project=is_proj, fork=is_fork, agent=agent_p,
-                paths=paths_list or None, root=runner.harness.workspace.root,
-            )
+                name, desc or f"Custom skill {name}.", root=runner.harness.workspace.root, **how)
             ui.ok(f"Created skill `{created.parent.name}` at {created}")
+            typed = f"/{created.parent.name}"
+            if typed in COMMANDS or typed in ALIASES or typed in ARG_ALIASES:
+                ui.warn(f"{typed} is a command of swax, so typing it does not start this skill. Give its folder another name.")
         except Exception as exc:
             ui.error(f"Could not create skill: {_exc_text(exc)}")
     elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
@@ -2827,23 +2861,288 @@ def cmd_sandbox(arg):
         ui.error(_exc_text(exc))
 
 
+def _tokens(text: str) -> list[tuple[str, bool]]:
+    """The words of a line, and whether they stood in quotes. Several "words in quotes" are one."""
+    return [(phrase or word, bool(phrase)) for phrase, word in re.findall(r'"([^"]*\S[^"]*)"(?!\S)|(\S+)', text)]
+
+
+def _title(tokens: list[tuple[str, bool]]) -> str:
+    """The rest of a line as a title. Quotes around all of it are not a part of it."""
+    return tokens[0][0].strip() if len(tokens) == 1 else " ".join(f'"{t}"' if quoted else t for t, quoted in tokens)
+
+
+def _row(query: str) -> str:
+    """A number means that line of the list that was shown last, whatever was filtered out or has changed since."""
+    shown = getattr(runner, "shown_sessions", None) or []
+    return shown[int(query) - 1] if query.isdigit() and 1 <= int(query) <= len(shown) else query
+
+
+def _names_a_session(word: str) -> bool:
+    """`/sessions fork <id> title` or `/sessions fork title`? IDs and row numbers have digits in them; one that a person chose
+    may not, so it has to be there."""
+    return any(c.isdigit() for c in word) or runner.sessions.exact(word, root=runner.harness.workspace.root) is not None
+
+
+def _parse_fork_args(tokens: list[tuple[str, bool]], *, allow_positional_source: bool = False) -> tuple[str, int | None, str]:
+    """Parse fork arguments: `[--from <src>] [--at <turn>] [title]`.
+
+    When `allow_positional_source=True` (for `/sessions fork <src> ...`), the first non-flag token is `source`, if it names a session.
+    """
+    words = [t for t, _ in tokens]
+    source = ""
+    at_turn: int | None = None
+    title_parts: list[tuple[str, bool]] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        wl = "" if tokens[i][1] else w.lower()           # in quotes: a part of the title
+        if wl in ("--at", "-t"):
+            if i + 1 >= len(words):
+                raise ValueError("`--at` requires a 1-based turn number (e.g. `--at 2`).")
+            try:
+                at_turn = int(words[i + 1])
+            except ValueError as exc:
+                raise ValueError(f"Invalid turn number {words[i + 1]!r}: must be an integer >= 1.") from exc
+            if at_turn < 1:
+                raise ValueError(f"Invalid turn number {at_turn}: must be >= 1.")
+            i += 2
+            continue
+        if wl.startswith("--at="):
+            raw_n = w.split("=", 1)[1]
+            try:
+                at_turn = int(raw_n)
+            except ValueError as exc:
+                raise ValueError(f"Invalid turn number {raw_n!r}: must be an integer >= 1.") from exc
+            if at_turn < 1:
+                raise ValueError(f"Invalid turn number {at_turn}: must be >= 1.")
+            i += 1
+            continue
+        if wl in ("--from", "-f"):
+            if i + 1 >= len(words):
+                raise ValueError("`--from` requires a session ID, index, or title.")
+            source = words[i + 1]
+            i += 2
+            continue
+        if wl.startswith("--from="):
+            source = w.split("=", 1)[1]
+            i += 1
+            continue
+        if allow_positional_source and not source and not title_parts and _names_a_session(w):
+            source = w
+        else:
+            title_parts.append(tokens[i])
+        i += 1
+    return source, at_turn, _title(title_parts) if title_parts else ""
+
+
+def cmd_fork(arg):
+    try:
+        source, at_turn, title = _parse_fork_args(_tokens(arg), allow_positional_source=False)
+        rec = runner.fork_session(_row(source), title=title, at_turn=at_turn)
+    except (OSError, ValueError) as exc:
+        ui.warn(_exc_text(exc))
+        return
+    if rec is None:
+        return
+    origin = f" from {rec.forked_from}" if rec.forked_from else ""
+    at_s = f" at turn {rec.fork_turn}" if at_turn is not None else ""
+    ui.ok(f"Forked session -> {rec.session_id} · {rec.title} ({rec.turns} turn(s){origin}{at_s})")
+    ui.info(f"  [dim]Saved to {rec.path} (original session untouched)[/]")
+
+
 def cmd_sessions(arg):
     from swarm import paths as _paths
 
-    words = arg.split()
-    if not words or words[0].lower() in ("list", "--all", "-a"):
-        all_flag = any(w.lower() in ("--all", "-a") for w in words)
-        records = runner.list_sessions(all_projects=all_flag)
-        ui.show_sessions(records, active_id=runner.session_id or "", all_projects=all_flag,
-                         home_dir=str(_paths.sessions_root()))
+    tokens = _tokens(arg)
+    words = [t for t, _ in tokens]
+    list_flags = {"list", "--all", "-a", "--archived", "--include-archived", "--pinned", "--tag"}
+    if not words or words[0].lower() in list_flags or words[0].lower().startswith("--tag="):
+        all_flag = False
+        archived_only = False
+        include_archived = False
+        pinned_only = False
+        tag_filter = ""
+        i = 0
+        while i < len(words):
+            wl = words[i].lower()
+            if wl == "list":
+                i += 1
+            elif wl in ("--all", "-a"):
+                all_flag = True
+                i += 1
+            elif wl == "--archived":
+                archived_only = True
+                i += 1
+            elif wl == "--include-archived":
+                include_archived = True
+                i += 1
+            elif wl == "--pinned":
+                pinned_only = True
+                i += 1
+            elif wl == "--tag":
+                if i + 1 >= len(words):
+                    ui.warn("Usage: /sessions --tag <tag>")
+                    return
+                tag_filter = words[i + 1]
+                i += 2
+            elif wl.startswith("--tag="):
+                tag_filter = words[i].split("=", 1)[1]
+                i += 1
+            else:
+                ui.warn(f"Unknown /sessions option {words[i]!r}.")
+                return
+        records = runner.list_sessions(
+            all_projects=all_flag,
+            include_archived=include_archived,
+            archived_only=archived_only,
+            tag=tag_filter,
+            pinned_only=pinned_only,
+        )
+        parts = []
+        if archived_only:
+            parts.append("archived")
+        elif include_archived:
+            parts.append("incl. archived")
+        if pinned_only:
+            parts.append("pinned")
+        if tag_filter:
+            parts.append(f"#{tag_filter.lstrip('#').lower()}")
+        ui.show_sessions(
+            records,
+            active_id=runner.session_id or "",
+            all_projects=all_flag,
+            home_dir=str(_paths.sessions_root()),
+            subtitle=", ".join(parts),
+        )
+        runner.shown_sessions = [r.session_id for r in records]
         return
+
     sub = words[0].lower()
-    rest = " ".join(words[1:]).strip()
+    tail = words[1:]
+    rest = " ".join(tail).strip()
+    if sub in ("fork", "load", "resume") and busy():      # like /fork and /resume: the turn that runs would end in the other chat
+        ui.warn(f"/sessions {sub} can't be used while the agent works. Use /stop first.")
+        return
+
+    if sub == "search":
+        all_flag = False
+        include_archived = False
+        tag_filter = ""
+        q_parts: list[str] = []
+        i = 0
+        while i < len(tail):
+            wl = tail[i].lower()
+            if tokens[i + 1][1]:                          # "in quotes": looked for as it is, also when it looks like an option
+                q_parts.append(f'"{tail[i]}"')
+                i += 1
+            elif wl == "--":                              # what follows are words to look for
+                q_parts += tail[i + 1:]
+                break
+            elif wl in ("--all", "-a"):
+                all_flag = True
+                i += 1
+            elif wl in ("--archived", "--include-archived"):
+                include_archived = True
+                i += 1
+            elif wl == "--tag":
+                if i + 1 >= len(tail):
+                    ui.warn("Usage: /sessions search <query> [--all] [--archived] [--tag <tag>]")
+                    return
+                tag_filter = tail[i + 1]
+                i += 2
+            elif wl.startswith("--tag="):
+                tag_filter = tail[i].split("=", 1)[1]
+                i += 1
+            else:
+                q_parts.append(tail[i])
+                i += 1
+        query = " ".join(q_parts).strip()
+        if not query:
+            ui.warn("Usage: /sessions search <query> [--all] [--archived] [--tag <tag>]")
+            return
+        skipped: list = []
+        try:
+            matches = runner.search_sessions(
+                query, all_projects=all_flag, include_archived=include_archived, tag=tag_filter, skipped=skipped
+            )
+        except ValueError as exc:
+            ui.warn(_exc_text(exc))
+            return
+        ui.show_session_search(query, matches, all_projects=all_flag)
+        if matches:
+            runner.shown_sessions = [m.session.session_id for m in matches]
+        if skipped:
+            ui.warn(f"Not searched, too big: {', '.join(r.session_id for r in skipped[:5])}{' …' if len(skipped) > 5 else ''}")
+        return
+
+    if sub == "fork":
+        try:
+            source, at_turn, title = _parse_fork_args(tokens[1:], allow_positional_source=True)
+            rec = runner.fork_session(_row(source), title=title, at_turn=at_turn)
+        except (OSError, ValueError) as exc:
+            ui.warn(_exc_text(exc))
+            return
+        if rec is None:
+            return
+        origin = f" from {rec.forked_from}" if rec.forked_from else ""
+        at_s = f" at turn {rec.fork_turn}" if at_turn is not None else ""
+        ui.ok(f"Forked session -> {rec.session_id} · {rec.title} ({rec.turns} turn(s){origin}{at_s})")
+        return
+
+    if sub in ("pin", "unpin"):
+        if not rest:
+            ui.warn(f"Usage: /sessions {sub} <session-id>")
+            return
+        try:
+            rec = runner.pin_session(_row(rest), sub == "pin")
+            verb = "Pinned" if sub == "pin" else "Unpinned"
+            ui.ok(f"{verb} session {rec.session_id} ({rec.title}).")
+        except (OSError, ValueError) as exc:
+            ui.warn(_exc_text(exc))
+        return
+
+    if sub in ("archive", "unarchive"):
+        if not rest:
+            ui.warn(f"Usage: /sessions {sub} <session-id>")
+            return
+        try:
+            rec = runner.archive_session(_row(rest), sub == "archive")
+            verb = "Archived" if sub == "archive" else "Unarchived"
+            ui.ok(f"{verb} session {rec.session_id} ({rec.title}).")
+        except (OSError, ValueError) as exc:
+            ui.warn(_exc_text(exc))
+        return
+
+    if sub in ("tag", "untag"):
+        if len(tail) < 2:
+            ui.warn(f"Usage: /sessions {sub} <session-id> <tag1> [tag2 ...]")
+            return
+        target_id, tags_in = _row(tail[0]), tail[1:]
+        try:
+            rec = runner.tag_session(target_id, tags_in, remove=(sub == "untag"))
+            tag_str = " ".join(f"#{t}" for t in rec.tags) if rec.tags else "(none)"
+            ui.ok(f"Updated tags for {rec.session_id} ({rec.title}): {tag_str}")
+        except (OSError, ValueError) as exc:
+            ui.warn(_exc_text(exc))
+        return
+
+    if sub in ("title", "rename"):
+        if len(tail) < 2:
+            ui.warn("Usage: /sessions title <session-id> <new title>")
+            return
+        target_id, new_title = _row(tail[0]), _title(tokens[2:])
+        try:
+            rec = runner.retitle_session(target_id, new_title)
+            ui.ok(f"Renamed session {rec.session_id} -> {rec.title}")
+        except (OSError, ValueError) as exc:
+            ui.warn(_exc_text(exc))
+        return
+
     if sub == "save":
         if not runner.harness.history:
             ui.warn("Nothing in conversation history to save yet.")
             return
-        rec = runner.save_session(title=rest)
+        rec = runner.save_session(title=_title(tokens[1:]))
         ui.ok(f"Saved session {rec.session_id} ({rec.turns} turn(s)) -> {rec.path}")
         return
     if sub in ("load", "resume"):
@@ -2854,9 +3153,9 @@ def cmd_sessions(arg):
             ui.warn("Usage: /sessions delete <session-id>")
             return
         try:
-            rec = runner.delete_session(rest)
+            rec = runner.delete_session(_row(rest))
             ui.ok(f"Deleted session {rec.session_id} ({rec.title}).")
-        except FileNotFoundError as exc:
+        except OSError as exc:
             ui.warn(_exc_text(exc))
         return
     if sub in ("paths", "home"):
@@ -2872,7 +3171,11 @@ def cmd_sessions(arg):
         ]
         ui.info("\n".join(lines))
         return
-    ui.warn("Usage: /sessions [--all] | save [title] | resume <id> | delete <id> | paths")
+    ui.warn(
+        "Usage: /sessions [--all] [--archived] [--pinned] [--tag <t>] | search <q> | "
+        "fork [<id>] [--at N] [title] | pin|unpin|archive|unarchive <id> | tag|untag <id> <t...> | "
+        "title <id> <name> | save [title] | resume <id> | delete <id> | paths"
+    )
 
 
 def _pick_session():
@@ -2903,7 +3206,8 @@ def cmd_resume(arg):
             return
         ui.show_sessions(records, active_id=runner.session_id or "", all_projects=False,
                          home_dir=str(_paths.sessions_root()))
-        ui.info("[dim]Tip: run `/resume 1` (newest), `/resume <number>`, or `/resume <id-prefix>`.[/]")
+        runner.shown_sessions = [r.session_id for r in records]
+        ui.info("[dim]Tip: run `/resume 1` (the first one here), `/resume <number>`, or `/resume <id-prefix>`.[/]")
         return
 
     target = raw or "latest"
@@ -2912,7 +3216,7 @@ def cmd_resume(arg):
         if target is None:
             return
     try:
-        rec = runner.resume_session(target)
+        rec = runner.resume_session(_row(target))
     except FileNotFoundError as exc:
         ui.warn(_exc_text(exc))
         return
@@ -3779,7 +4083,7 @@ COMMANDS = {
     "/provider": (cmd_provider, "Providers and keys: /provider [connect | list | test | refresh | usage | disconnect ...]", ANY),
     "/find":     (cmd_find,     "Search by meaning: /find <words | @file> | setup [folder] | add <file> | on | off | forget", ANY),
     "/lsp":      (cmd_lsp,      "Language servers that lay out and check what swax writes: /lsp [all | install <name>]", IDLE),
-    "/skills":   (cmd_skills,   "Show, search, add or turn off skills: /skills [words | add | on | off]",     ANY),
+    "/skills":   (cmd_skills,   "Show, search, audit, scaffold, add or toggle skills: /skills [words | audit | new | add | on | off]", ANY),
     "/tools":    (cmd_tools,    "Local tools and MCP servers (.agent/mcp.json)",           ANY),
     "/compact":  (cmd_compact,  "Shrink the history now: /compact [what to focus on]",     ANY),
     "/context":  (cmd_context,  "What fills the context window. /context 200k: use less of it",      ANY),
@@ -3818,8 +4122,9 @@ COMMANDS = {
     "/update":       (cmd_update,      "Check or self-update swax: /update [--check | --method git|uv|pipx|npm|pip]", IDLE),
     "/replay":       (cmd_replay,      "Session Replay: /replay [list [--failed] | inspect <id> | run <id> | export-eval <id>]", IDLE),
     "/mcp":          (cmd_mcp,         "MCP servers: /mcp [status | add | reconnect | remove | reload]", ANY),
-    "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all | save [title] | delete <id> | paths]", ANY),
+    "/sessions":     (cmd_sessions,    "Saved sessions (~/.swax): /sessions [--all|--archived|--pinned|--tag] | search | fork | pin | archive | tag | save | delete", ANY),
     "/resume":       (cmd_resume,      "Resume a saved session (picker), or /resume <id|latest>",  IDLE),
+    "/fork":         (cmd_fork,        "Branch this or a saved session: /fork [title] [--at N] [--from <id>]", IDLE),
     "/todos":        (cmd_todos,       "The agent's todo list: done, in progress, still to do",   ANY),
     "/scratch":  (cmd_scratch,  "Saved outputs and notes in plan.md (/scratch clear-plan)", ANY),
     "/verbose":  (cmd_verbose,  "Toggle full tool output on screen",                       ANY),
@@ -4086,6 +4391,8 @@ def parse_args(argv):
                         help="resume the most recent saved session for the current folder (works with -p too)")
     parser.add_argument("-r", "--resume", nargs="?", const="latest", metavar="SESSION_ID",
                         help="resume a saved session by index/ID/title prefix (defaults to latest; works with -p too)")
+    parser.add_argument("--fork", action="store_true",
+                        help="with -c/--continue, -r/--resume or --session (also with -p): branch into a new independent session instead of overwriting the original")
     parser.add_argument("--session", dest="session_id", default=None, metavar="SESSION_ID",
                         help="resume a named session if it exists, or start a new persistent session with this ID")
     parser.add_argument("--update", dest="run_update", action="store_true",
@@ -4124,6 +4431,8 @@ def parse_args(argv):
     parser.add_argument("--trust", action="store_true",
                         help="this once, use the hooks, MCP servers, permission rules, .env addresses and eval suites that this folder brings along")
     args = parser.parse_args(argv)
+    if args.fork and (args.acp or args.headless or not (args.continue_last or args.resume or args.session_id)):
+        parser.error("--fork needs the session to branch from: -c, -r <id> or --session <id> (not with --acp or --headless)")
     args.model = args.model or args.model_option
     return args
 
@@ -4340,6 +4649,7 @@ def main(argv=None):
             as_json=args.print_json,
             resume=resume_target,
             session_id=args.session_id,
+            fork=args.fork,
             opik_url=(args.opik_url or "") if args.use_opik or os.environ.get("OPIK_ENABLED", "0") == "1" else None,
             agent=args.agent or "",
         ))
@@ -4433,11 +4743,15 @@ def main(argv=None):
         net_warn = None
         resume_note = None
         resume_warn = None
-        if resume_target is not None:
+        if resume_target is not None or (args.fork and args.session_id):
             try:
-                rec = runner.resume_session(resume_target)
-                resume_note = f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s))"
-            except FileNotFoundError as exc:
+                if args.fork:
+                    rec = runner.fork_session(resume_target or args.session_id)
+                    resume_note = f"Forked session -> {rec.session_id} · {rec.title} ({rec.turns} turn(s), from {rec.forked_from})"
+                else:
+                    rec = runner.resume_session(resume_target)
+                    resume_note = f"Resumed session {rec.session_id} · {rec.title} ({rec.turns} turn(s))"
+            except (FileNotFoundError, ValueError) as exc:
                 resume_warn = str(exc)
         elif args.session_id:
             try:

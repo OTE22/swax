@@ -15,8 +15,9 @@ swax --bench                                            # run local speed microb
 swax ultra                                              # nemotron-3-ultra
 swax --swarm                                            # coordinator mode: parallel fan-out, worktrees & merge
 swax --web                                              # launch Live Web Mission Control and show its link
-swax --continue                                         # (-c) resume latest saved session for this folder
+swax --continue                                         # (-c) resume latest active saved session for this folder
 swax --resume <id>                                      # (-r) resume a saved session by index (1, 2...), ID, or title
+swax --resume <id> --fork                               # branch a saved session into a new independent chat without editing the original
 swax --session <name>                                   # resume a named session if it exists, or start a new one with that ID
 swax --sandbox gvisor                                   # auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
 swax --permissions auto-edit                            # default | auto-edit | plan | yolo (or --yolo)
@@ -96,10 +97,14 @@ You can also use environment variables or `.env` files. Real environment variabl
 - `SWAX_SUBAGENT_MODEL=<spec>`: override model specifically for ephemeral subagents.
 - `SWAX_PROMPT_CACHE=5m` or `1h`: asks the provider to keep the prompt that long, where it offers a choice (Claude, some OpenAI and OpenRouter models). Unset, swax asks for nothing. Costs count the higher price of writing to a cache.
 - `INCLUDE_HOME_SKILLS=0`: leave out the skills of Claude Code, Codex and others on this computer; yours, the project's and those of swax stay.
-- **Skills work as in Claude Code.** 82 come with swax (Python, FastAPI, Django, React, Vue, Go, Rust, Java, databases, Docker, Kubernetes, tests, CI, research on the web, designing web apps, web performance, API security, pen tests of your own app, PDF and more), in the terminal and in VS Code. When one fits your task, swax tells the model its name; the text is only loaded when it is used. Or start one yourself: `/docker-patterns write a compose file`.
-  - Yours, for all projects: `~/.swax/skills/<name>/SKILL.md`. A project's: `.agent/skills/<name>/SKILL.md`, and `.claude/skills` too. With the same name yours wins, then the project's, then the one of swax.
-  - The model decides which one it needs: it always sees the names of yours and the project's with a short description, and loads the text of one when it wants it. That list gets 1% of the model's window, at most about 2,000 tokens; with many skills the descriptions are cut. The others it finds by searching.
-  - `/skills` shows them, `/skills <words>` searches, `/skills add <name> [--project]` copies one so that you can change it, `/skills off <name>` (or `off shipped`) turns it off.
+- **Skills work as in Claude Code — engineered for minimal token overhead.** 82 come with swax (Python, FastAPI, Django, React, Vue, Go, Rust, Java, databases, Docker, Kubernetes, tests, CI, web research, web app design, web performance, API security, pen tests of your own app, PDF and more), in the terminal and in VS Code. When one fits your task, swax tells the model its name; the text is only loaded when it is used. Or start one yourself: `/docker-patterns write a compose file`.
+  - **4-tier precedence (first wins):** (1) **Hot personal** `~/.swax/skills/<name>/SKILL.md` → (2) **Project** `.agent/skills` / `.claude/skills` / `.codex/skills` → (3) **Cold library** `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` → (4) **Bundled** `swarm/bundled_skills`.
+  - **Token-efficiency best practices (audit anytime with `/skills audit`):**
+    1. Keep **Hot** `~/.swax/skills/` to **≤ 5–10 daily-driver skills** (listed in every call, capped at 1% of window / ~2,000 tokens). Keep larger or specialized libraries in **Cold** `~/.agents/skills/` (**0 tokens upfront** — still 100% searchable via `search_skills` / `/skills <words>` and auto-suggested).
+    2. Keep each `SKILL.md` **≤ 150 lines / ≤ 4 KB** and put long reference tables in `${CLAUDE_SKILL_DIR}/references/*.md` (progressive disclosure).
+    3. Use **`context: fork`** (+ `model: fast` + `allowed-tools:`) on heavy audit/review/research skills so tool noise stays in a throwaway subagent and only a concise summary returns to your main chat.
+    4. Use **`paths: ["*.sql", ...]`** (0 tokens until touching matching files) or **`disable-model-invocation: true`** (0 model-prompt tokens, manual `/name` only) and `` !`cmd` `` pre-injection to avoid extra round-trips.
+  - `/skills` lists, `/skills <words>` searches, `/skills audit` reports upfront tokens & oversized files, `/skills new <name> [--project] [--fork] [--manual] [--agent A] [--model M] [--tools t1,t2] [--paths globs] <desc>` scaffolds a lean skill, `/skills add <name> [--project]` copies one to customize, `/skills off <name>` (or `off shipped`) disables it.
   - All but two were written by others under MIT and Apache-2.0: see [swarm/bundled_skills/THIRD_PARTY.md](swarm/bundled_skills/THIRD_PARTY.md).
 - **Every file swax writes is laid out and checked before anything is run**, with language servers (LSP) for about 30 languages. In VS Code the editor's own servers and formatters do it; in the terminal those that are on this computer, or the language's own formatter and syntax check. `/lsp` shows them, `/lsp install typescript` gets one into `~/.swax/servers`.
   - The style is the project's: its `.editorconfig`, its formatter settings, its other files. Of a file that was there only the changed lines are touched.
@@ -238,14 +243,24 @@ docs/                          getting-started.md (walk-through), commands.md (e
 | `/borrow @friend [200k]` | Out of tokens? Run on a friend's account, with their approval (see section 9) |
 | `/export [--json] [file]` | Exports the current conversation & todos to clean Markdown or JSON |
 
-### 1. One-Shot Print Mode (`swax -p`) & Session Resume
-- Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings), and supports persistent session resume (`-c`, `-r <id>`, `--session <name>`):
+### 1. One-Shot Print Mode (`swax -p`) & Full Session Management
+- Prints **only** the clean final answer in plain text (automatically strips raw Markdown bold `**`, suppresses intermediate tool-step narration and stray warnings), and supports persistent session resume & branching (`-c`, `-r <id>`, `--fork`, `--session <name>`):
   ```powershell
   swax -p "what port does the web cockpit use?"
   swax -p "design the auth module" --session auth-work
-  swax -p "now write pytest tests for it" -c              # resumes the latest session
+  swax -p "now write pytest tests for it" -c              # resumes the latest active (non-archived) session
   swax -p "add rate limiting" -r auth-work --json         # resumes named session + returns session_id in JSON
+  swax -p "try it with Redis" -r auth-work --fork         # goes on in a new branch; auth-work stays as it is
   git diff | swax -p "review this diff for security bugs"
+  ```
+- **Session Branching, Full-Text Search, Pinning, Archiving & Tagging (`/fork` & `/sessions`):**
+  ```text
+  /fork [title] [--at N] [--from <id>]             # branch at any turn N (tool-call safe); original stays untouched
+  /sessions search <query> [--all] [--archived]    # multi-term AND search across titles, messages & tool outputs (skips base64)
+  /sessions pin <id>  |  /sessions unpin <id>      # pinned chats sort first (while `latest` / `-c` still picks newest updated)
+  /sessions archive <id> | unarchive <id>          # hide from default list & `latest` without deleting; `--archived` shows them
+  /sessions tag <id> auth urgent | untag <id> ...  # filter anytime with `/sessions --tag auth [--all]`
+  /sessions title <id> New Title                   # rename a saved session without touching updated_at or messages
   ```
 - **Self-Update (`/update` / `swax --update`):**
   ```powershell

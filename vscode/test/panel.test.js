@@ -44,3 +44,21 @@ test('Enter takes the command that is written out, not a longer one above it', (
 test('pointing at a command says how it is written', () => {
   assert.equal(L.commandTip(row('/bg', { usage: '/bg <task>', options: [['--detach', 'Go on alone']], aliases: ['/background'] })), '/bg <task>\nAbout /bg\n--detach: Go on alone\nAlso /background');
 });
+
+test('every open command popup has a top-right close button', () => {
+  const js = read('media', 'app.js'), css = read('media', 'app.css');
+  const openPopSrc = between(js, 'function openPop(', 'document.addEventListener(\'mousedown\'');
+  assert.match(openPopSrc, /\.popclose/);
+  assert.match(openPopSrc, /closePop\(true\)/);
+  assert.match(openPopSrc, /kind === 'slash'/);
+  assert.match(css, /\.pop \.popclose\.float\s*\{[^}]*top:\s*5px;\s*right:\s*6px;/);
+});
+
+test('every /command result card has a close button and updates in place when re-run', () => {
+  const js = read('media', 'app.js'), ext = read('src', 'extension.js');
+  const cmdSrc = between(js, 'function command(e)', 'function columns()');
+  assert.match(cmdSrc, /\.cmdclose/);
+  assert.match(cmdSrc, /send\('commandClose',\s*\{\s*id:\s*c\.id\s*\}\)/);
+  assert.match(cmdSrc, /x\.norm === norm && x\.box\.isConnected/);
+  assert.match(ext, /case 'commandClose':\s*this\.commands\.close\(m\.id\);/);
+});

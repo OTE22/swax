@@ -1574,12 +1574,13 @@ def show_sandbox(info):
                         title_align="left", border_style="green", box=box.ROUNDED, padding=(0, 1)))
 
 
-def show_sessions(records, *, active_id="", all_projects=False, home_dir=""):
+def show_sessions(records, *, active_id="", all_projects=False, home_dir="", subtitle=""):
     """/sessions: saved persistent sessions stored in ~/.swax/sessions."""
     from swarm.sessions import local_time
     if not records:
         scope = "across this PC" if all_projects else "for this folder"
-        info(f"No saved sessions {scope} yet. Sessions auto-save under {home_dir or '~/.swax/sessions'} after each turn.")
+        extra = f" ({subtitle})" if subtitle else ""
+        info(f"No saved sessions {scope}{extra} yet. Sessions auto-save under {home_dir or '~/.swax/sessions'} after each turn.")
         return
     table = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
     table.add_column("session id", style="bold bright_cyan", no_wrap=True)
@@ -1589,20 +1590,71 @@ def show_sessions(records, *, active_id="", all_projects=False, home_dir=""):
     if all_projects:
         table.add_column("folder", style="dim", overflow="fold")
     table.add_column("updated", style="dim", no_wrap=True)
-    for r in records:
-        sid = r.session_id + (" [green]◀ current[/]" if r.session_id == active_id else "")
-        row = [sid, _fit(r.title, 60), short_model(r.model), str(r.turns)]
+    for n, r in enumerate(records, 1):
+        prefix = f"[dim]{n}[/] " + ("[yellow]📌 [/]" if getattr(r, "pinned", False) else "")
+        suffix = ""
+        if r.session_id == active_id:
+            suffix += " [green]◀ current[/]"
+        if getattr(r, "archived", False):
+            suffix += r" [dim]\[archived][/]"
+        sid = f"{prefix}{r.session_id}{suffix}"
+        title_text = escape(_fit(r.title, 54))
+        tags = getattr(r, "tags", None) or []
+        if tags:
+            title_text += "  " + " ".join(f"[magenta]#{t}[/]" for t in tags[:5])
+        parent = getattr(r, "forked_from", "") or ""
+        if parent:
+            ft = getattr(r, "fork_turn", 0) or 0
+            at_s = f"@t{ft}" if ft else ""
+            title_text += f"  [dim]↳ {parent[-12:]}{at_s}[/]"
+        row = [sid, title_text, escape(short_model(r.model)), str(r.turns)]
         if all_projects:
-            row.append(_fit(r.root, 36))
+            row.append(escape(_fit(r.root, 36)))
         row.append(local_time(r.updated_at))
         table.add_row(*row)
     tip = Text(
-        "Commands: /resume <id|latest>  ·  /sessions --all  ·  /sessions save [title]  ·  /sessions delete <id>  ·  /sessions paths",
+        "Commands: /resume <id|latest>  ·  /fork [title] [--at N]  ·  /sessions search <q>  ·  "
+        "/sessions pin|archive|tag <id>  ·  /sessions --archived  ·  /sessions --all",
         style="dim",
     )
-    title = "[bold cyan] 💾 Saved Sessions (All Folders) [/]" if all_projects else "[bold cyan] 💾 Saved Sessions (This Folder) [/]"
+    scope_label = "All Folders" if all_projects else "This Folder"
+    if subtitle:
+        scope_label += f" · {subtitle}"
+    title = f"[bold cyan] 💾 Saved Sessions ({scope_label}) [/]"
     console.print(Panel(Group(table, tip), title=title, title_align="left",
                         border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
+
+
+def show_session_search(query, matches, *, all_projects=False):
+    """/sessions search <query>: full-text transcript search results across saved sessions."""
+    from swarm.sessions import local_time
+    if not matches:
+        scope = "across all folders" if all_projects else "in this folder"
+        info(f"No saved sessions {scope} matched {query!r}.")
+        return
+    table = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True)
+    table.add_column("session id", style="bold bright_cyan", no_wrap=True)
+    table.add_column("title & match", overflow="fold")
+    table.add_column("at", no_wrap=True, style="dim")
+    table.add_column("hits", justify="right", no_wrap=True)
+    if all_projects:
+        table.add_column("folder", style="dim", overflow="fold")
+    table.add_column("updated", style="dim", no_wrap=True)
+    for n, m in enumerate(matches, 1):
+        r = m.session
+        sid = f"[dim]{n}[/] " + ("[yellow]📌 [/]" if r.pinned else "") + r.session_id + (r" [dim]\[archived][/]" if r.archived else "")
+        tags = (" " + " ".join(f"[magenta]#{t}[/]" for t in r.tags[:4])) if r.tags else ""
+        detail = f"[bold]{escape(_fit(r.title, 48))}[/]{tags}\n[dim]{escape(_fit(m.snippet, 120))}[/]"
+        where = f"t{m.turn} · {m.role}" if m.turn else m.role
+        row = [sid, detail, where, str(m.match_count)]
+        if all_projects:
+            row.append(escape(_fit(r.root, 30)))
+        row.append(local_time(r.updated_at))
+        table.add_row(*row)
+    tip = Text("Tip: run `/resume <session_id>` to open a match, or `/fork --from <session_id> --at <turn>` to branch from it.", style="dim")
+    scope = "All Folders" if all_projects else "This Folder"
+    console.print(Panel(Group(table, tip), title=f"[bold cyan] 🔎 Session Search: {escape(query)} ({len(matches)} match(es) · {scope}) [/]",
+                        title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
 
 
 def show_swarm_results(results):

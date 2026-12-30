@@ -397,6 +397,7 @@ class Swax {
       else if (p.kind === 'answered') { s.answeredElsewhere(p.toolCallId); this.refresh(); }
       else if (p.kind === 'command' || p.kind === 'helper') this.commands.heard(s, p);
       else if (p.kind === 'settings') { s.setup(p); this.refresh(); this.askEffort(s); }
+      else if (p.kind === 'title') { s.title = p.title; this.refresh(); }
       else if (p.kind === 'replay') s.replay();
       else if (p.kind === 'replayed') { s.replayed(); if (s === this.active) this.post({ t: 'log', log: s.log }); this.refresh(); }
       else if (p.kind === 'turn') { s.busy = true; s.since = Date.now(); if (!s.title || s.title.startsWith('/')) s.title = titleOf(p.text); s.add({ k: 'user', text: p.text, chips: [] }); this.refresh(); }
@@ -728,6 +729,7 @@ class Swax {
       case 'send': await this.there(); await this.send(m); return;
       case 'command': await this.there(); await this.commands.run(m.line, m.columns); return;
       case 'commandStop': await this.commands.stop(m.id); return;
+      case 'commandClose': this.commands.close(m.id); return;
       case 'stop': this.stop(); return;
       case 'new': await this.newChat(); return;
       case 'open': await this.open(m.id); return;

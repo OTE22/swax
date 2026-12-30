@@ -992,9 +992,17 @@ class ACPServer:
 
     async def session_list(self, params: dict[str, Any]) -> dict[str, Any]:
         cwd = params.get("cwd")
-        found = await asyncio.to_thread(self.store.list, cwd, all_projects=not cwd, limit=100)
+        include_archived = bool(params.get("includeArchived"))
+        tag = str(params.get("tag") or "")
+        found = await asyncio.to_thread(
+            self.store.list, cwd, all_projects=not cwd, limit=100, include_archived=include_archived, tag=tag
+        )
         return {"sessions": [{"sessionId": r.session_id, "cwd": r.root, "title": r.title, "updatedAt": r.updated_at,
-                              "_meta": {"swax": {"turns": r.turns, "model": r.model}}} for r in found]}
+                              "_meta": {"swax": {
+                                  "turns": r.turns, "model": r.model,
+                                  "pinned": r.pinned, "archived": r.archived, "tags": list(r.tags),
+                                  "forked_from": r.forked_from, "fork_turn": r.fork_turn,
+                              }}} for r in found]}
 
     async def delete_session(self, params: dict[str, Any]) -> dict[str, Any]:
         sid = str(params["sessionId"])
@@ -1013,7 +1021,7 @@ class ACPServer:
                 await asyncio.wrap_future(self.hub.send(chat.hub_name, "close", sender="acp"))
             except Exception:
                 pass
-        for rec in self.store.list(all_projects=True, limit=100_000):
+        for rec in self.store.list(all_projects=True, limit=100_000, include_archived=True):
             if rec.session_id == sid:           # the exact one only: find() also matches titles
                 Path(rec.path).unlink(missing_ok=True)
         return {}
@@ -1351,6 +1359,7 @@ class ACPServer:
 
         chat.session.harness.history = list(messages)
         chat.session.harness.ce.todos.items = list(todos)
+        self.store.opened(chat.session.harness, rec)
         self.replay(chat)
         return self._choices(chat)
 

@@ -18,7 +18,8 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | `/history` | Open an earlier chat *(only in VS Code)* |
 | [`/clear`](#clear) | Forget the conversation and clear the screen |
 | [`/resume`](#resume) | Resume a saved session (picker), or /resume <id\|latest> |
-| [`/sessions`](#sessions) | Saved sessions (~/.swax): /sessions [--all \| save [title] \| delete <id> \| paths] |
+| [`/fork`](#fork) | Branch this or a saved session: /fork [title] [--at N] [--from <id>] |
+| [`/sessions`](#sessions) | Saved sessions (~/.swax): /sessions [--all\|--archived\|--pinned\|--tag] \| search \| fork \| pin \| archive \| tag \| save \| delete |
 | [`/rename`](#rename) | Rename this session for cross-session messaging: /rename <name> |
 | [`/export`](#export) | Export chat transcript: /export [--json] [filename] |
 | [`/rewind`](#rewind) | Time-travel checkpoints: /rewind [id \| list \| diff <id> \| save [label]] |
@@ -98,7 +99,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | Command | What it does |
 |---|---|
 | [`/tools`](#tools) | Local tools and MCP servers (.agent/mcp.json) |
-| [`/skills`](#skills) | Show, search, add or turn off skills: /skills [words \| add \| on \| off] |
+| [`/skills`](#skills) | Show, search, audit, scaffold, add or toggle skills: /skills [words \| audit \| new \| add \| on \| off] |
 | [`/mcp`](#mcp) | MCP servers: /mcp [status \| add \| reconnect \| remove \| reload] |
 | [`/hooks`](#hooks) | Lifecycle hooks (.agent/hooks.json): /hooks [list \| reload] |
 | [`/artifact`](#artifact) | Live interactive artifacts (HTML/MD/SVG/Mermaid/JSON): /artifact [list\|open\|create\|update\|history\|rollback\|export] |
@@ -170,30 +171,65 @@ Examples:
 
 *Good to know:* Can only be used while idle. Use `/sessions --all` to find session IDs from other folders. Works when swax is not busy.
 
-### /sessions
+### /fork
 
-List, save, delete, or inspect persistent conversation sessions stored globally in `~/.swax/sessions/` (works across any folder on your PC).
+Branch the current conversation (or a saved session) into a new independent session without altering the original.
 
 ```text
-/sessions [--all | save [title] | resume <id> | delete <id> | paths]
+/fork [title] [--at <turn>] [--from <session_id>]
 ```
 
 | Part | Meaning |
 |---|---|
-| `(no args)` | List saved sessions for the current project folder. |
-| `--all / -a` | List saved sessions across EVERY folder on this PC. |
+| `[title]` | Optional custom title for the forked session. |
+| `--at <turn>` | Fork from 1-based user turn N (slicing safely at turn boundaries without breaking tool-call pairs). |
+| `--from <session_id>` | Fork from a saved session instead of the current active conversation. |
+
+Examples:
+
+- `/fork`: Duplicate the current chat into a new independent session and switch to it.
+- `/fork Try Redis cache`: Fork with a custom title.
+- `/fork --at 2 Alternative design`: Branch off from turn 2 of the current chat.
+- `/fork --from a1b2c3 --at 4`: Branch from turn 4 of saved session `a1b2c3`.
+
+*Good to know:* Original session stays untouched on disk. Fork lineage (`forked_from`, `fork_turn`) is shown in `/sessions`. Works when swax is not busy.
+
+### /sessions
+
+List, search, fork, pin, archive, tag, save, delete, or inspect persistent conversation sessions stored globally in `~/.swax/sessions/`.
+
+```text
+/sessions [--all] [--archived] [--pinned] [--tag <t>] | search <q> | fork [<id>] [--at N] [title] | pin|unpin|archive|unarchive <id> | tag|untag <id> <t...> | title <id> <name> | save [title] | delete <id> | paths
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args)` | List active saved sessions for the current project folder (pinned first). In the other commands, a number means that line of the list or search shown last. |
+| `--all / -a` | Include saved sessions across EVERY folder on this PC. |
+| `--archived` | Show archived sessions (use with `search` to search archived transcripts too). |
+| `--pinned` | Show only pinned sessions. |
+| `--tag <tag>` | Filter sessions (or search results) by tag. |
+| `search <query>` | Full-text search across saved session titles and message transcripts. Every word must be there; put `"words in quotes"` for a phrase, or for something that looks like an option. |
+| `fork [<id>] [--at N] [title]` | Branch a session (optionally from turn N) into a new independent session. Not while the agent works. |
+| `pin\|unpin <id>` | Pin or unpin a session so it stays at the top of `/sessions`. |
+| `archive\|unarchive <id>` | Hide a session from default listings and `/resume latest`, or restore it. |
+| `tag\|untag <id> <t1> [t2 ...]` | Add or remove lowercase `#tags` on a saved session. |
+| `title <id> <new title>` | Rename a saved session's title. |
 | `save [title]` | Save or rename the current conversation session right now. |
 | `delete <id>` | Delete a saved session by ID or title prefix. |
 | `paths` | Show all resolved `~/.swax` global home, skill, MCP, permission, and session paths. |
 
 Examples:
 
-- `/sessions`: List recent saved sessions for this folder.
-- `/sessions --all`: List all saved sessions across your PC.
-- `/sessions save Auth Refactor`: Save and title the current session.
-- `/sessions paths`: Inspect where `~/.swax` stores global skills, configs, and sessions.
+- `/sessions`: List active saved sessions for this folder (pinned first).
+- `/sessions --tag auth --all`: List all `#auth` sessions across your PC.
+- `/sessions search wal crc32`: Find sessions whose transcript mentions both `wal` and `crc32`.
+- `/sessions pin 1`: Pin the top session.
+- `/sessions archive old-chat`: Archive a session without deleting it.
+- `/sessions tag 1 bugfix urgent`: Tag session #1 with `#bugfix` and `#urgent`.
+- `/sessions fork 1 --at 3 Alt Approach`: Fork session #1 from turn 3 with a custom title.
 
-*Good to know:* Alias: `/session`. Sessions auto-save after every turn. Resume on startup with `swax --continue` (`-c`) or `swax --resume <id>` (`-r`). Also: `/session`.
+*Good to know:* Alias: `/session`. Sessions auto-save after every turn. Archived sessions are skipped by `swax -c` / `/resume latest`. Also: `/session`.
 
 ### /rename
 
@@ -1148,34 +1184,37 @@ Examples:
 
 ### /skills
 
-Show the skills of this project, your own and the ones that come with swax, search them all, copy one to change it, or turn one off. Type `/<name>` to start a skill yourself.
+Show, search, token-audit, scaffold, copy, or toggle skills across your 4-tier skill library (Hot personal/project vs Cold home/bundled). Type `/<name>` to invoke a skill directly.
 
 ```text
 /skills [words]
-/skills new <name> [--project] [--fork] [--paths globs] <desc>
+/skills audit
+/skills new <name> [--project] [--fork] [--manual] [--agent A] [--model M] [--tools t1,t2] [--paths globs] <desc>
 /skills add <name> [--project]
 /skills off|on <name>|shipped
 ```
 
 | Part | Meaning |
 |---|---|
-| `(no args)` | Show all skills by where they are from. |
+| `(no args)` | Show all skills grouped by tier (`mine`, `project`, `home`, `swax`). |
 | `<words>` | Search every skill on this computer by name and description. |
-| `new <name> [--project] [--fork] [--paths globs] <desc>` | Scaffold a new `SKILL.md` folder (use `--fork` for isolated `context: fork` execution, `--paths` for path-scoped activation). |
-| `add <name>` | Copy a skill to `~/.swax/skills`, where you can change it. All your projects use it. |
-| `add <name> --project` | Copy it to `.agent/skills` of this project, to share it through git. |
-| `off <name>` | swax no longer uses this skill, in any project. `on <name>` brings it back. |
-| `off shipped` | Turn off all skills that come with swax. |
+| `audit` | Report exact upfront prompt token cost per LLM call, flag oversized `SKILL.md` files (>8 KB), and recommend Hot→Cold optimizations. |
+| `new <name> [flags] <desc>` | Scaffold a lean progressive-disclosure `SKILL.md` (`--project`, `--fork` for `context: fork`, `--manual` for `disable-model-invocation: true`, `--agent`, `--model`, `--tools`, `--paths`). A path with spaces goes in quotes. |
+| `add <name>` | Copy a skill into `~/.swax/skills` (Hot tier, listed on every call). Keep ≤ 10 daily drivers here; put large libraries in `~/.agents/skills` (0 upfront tokens). |
+| `add <name> --project` | Copy it to `.agent/skills` of this project to share through git. |
+| `off <name>` | Turn off a skill in all projects (`on <name>` brings it back; `off shipped` disables all bundled skills). |
 
 Examples:
 
-- `/skills`: Show the skills.
-- `/skills postgres migration`: Find skills about database migrations.
-- `/skills new release-notes --project --fork Summarize commits since last tag`: Create a forked project skill in `.agent/skills/release-notes/SKILL.md`.
-- `/skills add docker-patterns --project`: Put one into this project.
-- `/docker-patterns write a compose file`: Start a skill yourself, with a task.
+- `/skills`: Show active skills.
+- `/skills audit`: Check upfront prompt tokens and oversized `SKILL.md` files.
+- `/skills postgres migration`: Find skills about database migrations across all 4 tiers.
+- `/skills new api-audit --project --fork --model fast --paths server.py,routes/** Audit HTTP endpoints`: Create a forked, path-scoped project skill.
+- `/skills new deploy-check --manual Pre-deploy checklist`: Create a zero-upfront-token manual `/deploy-check` skill.
+- `/skills add docker-patterns --project`: Copy a bundled skill into this project.
+- `/docker-patterns write a compose file`: Invoke a skill directly with arguments.
 
-*Good to know:* Supports Claude Code `SKILL.md` frontmatter: `disable-model-invocation`, `user-invocable`, `context: fork`, `agent`, `model`, `effort`, `allowed-tools`, `paths`, `argument-hint`, `$ARGUMENTS`/`$1`/`${CLAUDE_SKILL_DIR}`, and trust-gated `` !`command` `` dynamic injection.
+*Good to know:* Token-efficiency rules: keep `~/.swax/skills/` to ≤ 10 daily-driver skills, store cold libraries in `~/.agents/skills/` (0 upfront tokens), keep `SKILL.md` ≤ 150 lines with `${CLAUDE_SKILL_DIR}/references/` for deep docs, and use `context: fork`, `paths:`, or `disable-model-invocation: true` for heavy/specialized skills.
 
 ### /mcp
 

@@ -270,12 +270,42 @@ class Desk(Runner):
     run = start
 
     def save_session(self, title: str = ""):
-        return self.sessions.save(self.harness, session_id=self.session_id, title=title)
+        rec = self.sessions.save(self.harness, session_id=self.session_id, title=title)
+        return self._titled(rec) if title else rec
 
     def resume_session(self, query: str = "latest"):
         rec = self.sessions.find(query, root=self.harness.workspace.root)
         self.request["open"] = rec.session_id
         return None
+
+    def fork_session(self, source: str = "", *, title: str = "", at_turn: int | None = None):
+        if source:
+            rec, _, _ = self.sessions.fork(
+                source,
+                root=self.harness.workspace.root,
+                title=title,
+                at_turn=at_turn,
+                search_all=True,
+            )
+        else:
+            rec, _ = self.sessions.fork_from_harness(
+                self.harness,
+                source_session_id=self.session_id or "",
+                title=title,
+                at_turn=at_turn,
+                messages=self.harness.so_far(),
+            )
+        self.request["open"] = rec.session_id
+        return rec
+
+    def _titled(self, rec):
+        """The editor shows the name of an open chat: it must hear of a new one."""
+        if rec.session_id in self.server.chats:
+            self.server._notify_swax(rec.session_id, "title", title=rec.title)
+        return rec
+
+    def retitle_session(self, query: str, title: str):
+        return self._titled(super().retitle_session(query, title))
 
     def delete_session(self, query: str):
         rec = self.sessions.find(query, root=self.harness.workspace.root)

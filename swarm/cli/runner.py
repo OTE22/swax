@@ -576,14 +576,85 @@ class Runner:
         self.session_id = rec.session_id
         return rec
 
-    def list_sessions(self, *, all_projects: bool = False, limit: int = 30):
-        return self.sessions.list(root=self.harness.workspace.root, all_projects=all_projects, limit=limit)
+    def list_sessions(
+        self,
+        *,
+        all_projects: bool = False,
+        limit: int = 30,
+        include_archived: bool = False,
+        archived_only: bool = False,
+        tag: str = "",
+        pinned_only: bool = False,
+    ):
+        return self.sessions.list(
+            root=self.harness.workspace.root,
+            all_projects=all_projects,
+            limit=limit,
+            include_archived=include_archived,
+            archived_only=archived_only,
+            tag=tag,
+            pinned_only=pinned_only,
+        )
 
     def resume_session(self, query: str = "latest"):
         rec = self.sessions.restore(self.harness, query=query, search_all=True)
         self.session_id = rec.session_id
         self.active = self.harness.ce.todos.active_form()
         return rec
+
+    def fork_session(self, source: str = "", *, title: str = "", at_turn: int | None = None):
+        """Fork the active session (or a saved session `source`) into a new independent branch and switch to it."""
+        from swarm.sessions import todos_at
+        if source:
+            rec = self.sessions.fork_into(self.harness, source, title=title, at_turn=at_turn)
+        else:
+            before = self.harness.so_far()
+            rec, sliced = self.sessions.fork_from_harness(
+                self.harness,
+                source_session_id=self.session_id or "",
+                title=title,
+                at_turn=at_turn,
+                messages=before,
+            )
+            self.sessions._put(self.harness, sliced, todos_at(sliced, before, self.harness.ce.todos.items))
+        self.active = self.harness.ce.todos.active_form()
+        self.saved_at = time.monotonic()
+        self.session_id = rec.session_id
+        return rec
+
+    def search_sessions(
+        self,
+        query: str,
+        *,
+        all_projects: bool = False,
+        include_archived: bool = False,
+        tag: str = "",
+        limit: int = 20,
+        skipped: list | None = None,
+    ):
+        return self.sessions.search(
+            query,
+            root=self.harness.workspace.root,
+            all_projects=all_projects,
+            include_archived=include_archived,
+            tag=tag,
+            limit=limit,
+            skipped=skipped,
+        )
+
+    def pin_session(self, query: str, pinned: bool):
+        return self.sessions.set_pinned(query, pinned, root=self.harness.workspace.root)
+
+    def archive_session(self, query: str, archived: bool):
+        return self.sessions.set_archived(query, archived, root=self.harness.workspace.root)
+
+    def tag_session(self, query: str, tags: list[str], *, remove: bool = False):
+        if remove:
+            return self.sessions.remove_tags(query, tags, root=self.harness.workspace.root)
+        return self.sessions.add_tags(query, tags, root=self.harness.workspace.root)
+
+    def retitle_session(self, query: str, title: str):
+        return self.sessions.rename_title(query, title, root=self.harness.workspace.root)
 
     def delete_session(self, query: str):
         rec = self.sessions.delete(query, root=self.harness.workspace.root)

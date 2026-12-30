@@ -299,6 +299,8 @@ def _fast_parse_simple_yaml(block_lines: list[str]) -> dict | None:
             return None
         if val.startswith(("{", "[", "&", "*")):
             return None
+        if val[:1] == '"' and "\\" in val or val[:1] == "'" and "''" in val[1:-1]:
+            return None  # escapes: only YAML reads them right
         if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
             val = val[1:-1]
         elif " #" in val:
@@ -325,6 +327,9 @@ def parse_frontmatter(text):
 
 def _disk_cache_path() -> Path:
     return _paths.swax_home() / "cache" / "skills_index.json"
+
+
+_CACHE_FORMAT = 2         # one more when parse_frontmatter reads something in another way
 
 
 def _load_disk_cache() -> dict[str, dict]:
@@ -377,6 +382,7 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
         cached = disk_cache.get(key) if disk_cache is not None else None
         if (
             cached
+            and cached.get("v") == _CACHE_FORMAT
             and cached.get("mtime_ns") == st.st_mtime_ns
             and cached.get("size") == st.st_size
             and isinstance(cached.get("data"), dict)
@@ -395,7 +401,7 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
             continue
         found[entry.name] = (data, skill_file)
         if disk_cache is not None:
-            disk_cache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
+            disk_cache[key] = {"v": _CACHE_FORMAT, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
             if dirty is not None:
                 dirty[0] = True
     return found
@@ -618,6 +624,12 @@ def for_paths(file_paths: list[str] | set[str], root=None) -> list[str]:
     return matched
 
 
+def _yaml(value: str) -> str:
+    """A value for the frontmatter: as it is when it is a plain word, else in quotes."""
+    plain = re.fullmatch(r"[A-Za-z][\w./-]*(:[\w./-]+)*", value) and value.lower() not in ("true", "false", "yes", "no", "on", "off", "null", "y", "n")
+    return value if plain else json.dumps(value, ensure_ascii=False)
+
+
 def create_skill_file(
     name: str,
     description: str,
@@ -625,11 +637,14 @@ def create_skill_file(
     *,
     project: bool = False,
     fork: bool = False,
+    manual: bool = False,
     agent: str = "",
+    model: str = "",
+    allowed_tools: list[str] | None = None,
     paths: list[str] | None = None,
     root=None,
 ) -> Path:
-    """Scaffold a new `SKILL.md` folder in `~/.swax/skills/<name>/` or `<root>/.agent/skills/<name>/`."""
+    """Scaffold a lean progressive-disclosure `SKILL.md` in `~/.swax/skills/<name>/` or `<root>/.agent/skills/<name>/`."""
     clean = re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower()).strip("-")
     if not clean or len(clean) > 40:
         raise ValueError(f"Skill name {name!r} must use 1-40 lowercase letters, digits, '-' or '_'.")
@@ -639,20 +654,116 @@ def create_skill_file(
     target = folder / "SKILL.md"
     if target.exists():
         raise FileExistsError(str(target))
-    folder.mkdir(parents=True, exist_ok=True)
     desc = " ".join((description or f"Custom skill {clean}.").split())
     front = ["---", f"name: {clean}", f"description: {json.dumps(desc, ensure_ascii=False)}"]
     if fork:
         front.append("context: fork")
     if agent:
-        front.append(f"agent: {agent}")
+        front.append(f"agent: {_yaml(agent)}")
+    if model:
+        front.append(f"model: {_yaml(model)}")
+    if allowed_tools:
+        plain = all(_yaml(t) == t for t in allowed_tools)
+        front.append(f"allowed-tools: {', '.join(allowed_tools) if plain else json.dumps(allowed_tools, ensure_ascii=False)}")
     if paths:
-        front.append(f"paths: {json.dumps(list(paths))}")
+        front.append(f"paths: {json.dumps(list(paths), ensure_ascii=False)}")
+    if manual:
+        front.append("disable-model-invocation: true")
     front.append("---")
-    content = (body or f"# {clean}\n\n{desc}\n\nFollow these steps for `$ARGUMENTS`:\n1. Inspect relevant files.\n2. Apply minimal, verified changes.").strip()
+    if len("\n".join(front)) >= _FRONTMATTER_READ_BYTES:        # the end would not be read, and so none of it
+        raise ValueError("The description is too long. One or two sentences are enough: they say when the skill fits.")
+    folder.mkdir(parents=True, exist_ok=True)
+    default_body = (
+        f"# {clean}\n\n"
+        f"{desc}\n\n"
+        "Checklist for `$ARGUMENTS`:\n"
+        "1. Inspect only the relevant files first.\n"
+        "2. Apply minimal, verified changes and report concise results.\n\n"
+        "<!-- Progressive disclosure: keep SKILL.md <= 150 lines; put detailed specs in `${CLAUDE_SKILL_DIR}/references/` -->"
+    )
+    content = (body or default_body).strip()
     target.write_text("\n".join(front) + "\n\n" + content + "\n", encoding="utf-8")
     reset_cache()
     return target
+
+
+def audit_skills(root=None, *, budget: int | None = None) -> dict[str, Any]:
+    """Audit skill token overhead across all 4 tiers and return concrete optimization hints. `budget`: what the model can
+    take in, in tokens. The list in the prompt depends on it."""
+    cat = catalog(root)
+    by_source: dict[str, int] = {"mine": 0, "project": 0, "home": 0, "swax": 0}
+    for src in cat.sources.values():
+        by_source[src] = by_source.get(src, 0) + 1
+
+    # Measure prompt block using active workspace or provided root
+    if root is not None:
+        ws = workspace.Workspace(Path(root))
+        with workspace.use(ws):
+            block = skills_prompt(budget)
+    else:
+        block = skills_prompt(budget)
+
+    oversized: list[dict[str, Any]] = []
+    mine_count = sum(1 for n in cat.listed if cat.sources[n] == "mine")
+    fork_count = 0
+    path_scoped_count = len(cat.path_scoped)
+    manual_count = len(cat.for_person - cat.for_model)
+
+    for name in cat.listed:
+        p = cat.paths.get(name)
+        m = meta(name, root)
+        if m is not None and m.context == "fork":
+            fork_count += 1
+        if p is not None and p.is_file():
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            if sz > 8_192:
+                oversized.append({
+                    "name": name,
+                    "source": cat.sources.get(name, ""),
+                    "bytes": sz,
+                    "est_tokens": sz // 4,
+                    "path": str(p),
+                })
+    oversized.sort(key=lambda item: item["bytes"], reverse=True)
+
+    recommendations: list[str] = []
+    if mine_count > 10:
+        recommendations.append(
+            f"{mine_count} skills are in ~/.swax/skills/ (Hot tier, listed on every call). "
+            "Keep <= 10 daily-driver skills there and move specialized/rare skills to ~/.agents/skills/ (0 upfront tokens)."
+        )
+    if oversized:
+        top = ", ".join(f"{o['name']} (~{o['est_tokens']:,} tok)" for o in oversized[:3])
+        recommendations.append(
+            f"{len(oversized)} always-listed SKILL.md file(s) exceed 8 KB ({top}). "
+            "Trim SKILL.md to <= 150 lines and move deep reference tables into `${CLAUDE_SKILL_DIR}/references/`."
+        )
+    if cat.listed and fork_count == 0 and len(cat.listed) >= 3:
+        recommendations.append(
+            "Add `context: fork` (with `model: fast`) to heavy audit/review/research skills so intermediate tool output stays out of your main chat."
+        )
+    if cat.listed and path_scoped_count == 0 and len(cat.listed) >= 5:
+        recommendations.append(
+            "Add `paths: [\"*.sql\", ...]` to framework/domain skills or `disable-model-invocation: true` to manual workflows for 0 upfront token cost."
+        )
+    if not recommendations:
+        recommendations.append("Skill layout is lean and token-efficient.")
+
+    return {
+        "total": len(cat.skills),
+        "by_source": by_source,
+        "listed_count": len(cat.listed),
+        "prompt_chars": len(block),
+        "prompt_tokens": len(block) // 4,
+        "path_scoped": path_scoped_count,
+        "manual_only": manual_count,
+        "forked_listed": fork_count,
+        "oversized": oversized,
+        "recommendations": recommendations,
+    }
 
 
 def call(name: str, words: str) -> str | None:

@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
@@ -94,7 +95,14 @@ def write_private(path: Path, text: str) -> None:
     try:
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, path)
+        for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:                     # Windows: somebody is reading the old one just now
+                if os.name != "nt" or not wait:
+                    raise
+                time.sleep(wait)
     finally:
         tmp.unlink(missing_ok=True)
 

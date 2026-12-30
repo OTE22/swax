@@ -448,7 +448,7 @@
   // ------------------------------------------------------------- commands ---
 
   const COMMAND_GROUPS = [
-    ['Chat', 'clock', '/new /history /clear /resume /sessions /rename /export /rewind /compact /context /usage /cost /pending /steer /btw /followup /stop'],
+    ['Chat', 'clock', '/new /history /clear /resume /fork /sessions /rename /export /rewind /compact /context /usage /cost /pending /steer /btw /followup /stop'],
     ['Add to your message', 'plus', '/add /voice /find'],
     ['Model', 'chip', '/model /list /provider /effort /cache'],
     ['Code and project', 'edit', '/init /plan /review /diff /pr /autopilot /workflows /todos /memory /scratch /lsp'],

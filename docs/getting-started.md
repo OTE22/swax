@@ -183,6 +183,9 @@ The second line shows what would change, the third goes back. `/rewind save befo
 | `/compact keep the API rules` | Sums up the older part. Your own requests and the list of changed files are always kept |
 | `/cost` | Tokens, and money where the price is known |
 | `/resume` | Open an earlier chat. In VS Code also the clock icon |
+| `/fork --at 3 Try Redis` | Branch the chat (optionally from an earlier turn) into a new independent session without touching the original |
+| `/sessions search wal crc32` | Full-text search across saved chat transcripts (`--all` across all folders, `--tag` to filter) |
+| `/sessions pin 1` / `archive` / `tag` | Pin important chats to the top, archive finished ones out of the way, or tag them with `#labels` |
 | `/export` | Save the chat as a Markdown file |
 | `/find where do we handle two people pressing cancel` | Search by meaning in code, texts and earlier chats (an optional download) |
 
@@ -206,7 +209,7 @@ You can leave `/compact` to swax: it does it by itself when the memory is 80 % f
 
 What you type after the name is handed over. The text is in `.agent/commands/overdue.md`, where you can change it.
 
-**Skills** are longer instructions that swax loads when they fit. `/skills docker` searches the 82 that come with it. Yours go into `.agent/skills/<name>/SKILL.md`.
+**Skills** are longer instructions that swax loads when they fit. `/skills docker` searches the 82 that come with it, and `/skills audit` shows how many upfront tokens your skills cost. For maximum efficiency with minimal tokens: keep at most 5–10 daily-driver skills in `~/.swax/skills/`, place larger/specialized libraries in `~/.agents/skills/` (**0 upfront tokens**, still searchable), keep `SKILL.md` under ~150 lines with `${CLAUDE_SKILL_DIR}/references/` for deep docs, and use `/skills new <name> --project --fork --paths "src/**"` (or `--manual` for zero model-prompt cost) for heavy or domain-specific workflows.
 
 **Hooks** run a program of yours at fixed moments, for example after each edit: `/hooks events` shows the moments, `/hooks test` tries one.
 

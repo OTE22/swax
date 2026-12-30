@@ -155,7 +155,9 @@ a:hover { text-decoration: underline; }
 
 /* first screen */
 .hello { max-width: 460px; margin: auto; padding: 24px 18px; min-height: 100%; display: flex; flex-direction: column; justify-content: center; }
-.hello .mark { width: 74px; height: 74px; color: var(--honey); margin: 0 0 16px -6px; }
+/* large and in the middle; smaller in a low or narrow panel, so that the ideas below stay in view */
+.hello .mark { width: clamp(74px, min(46vw, 36vh - 90px), 168px); height: auto; aspect-ratio: 1; flex: none; color: var(--honey); margin: 0 auto 18px; }
+.hello > h1, .hello > p { text-align: center; } .hello > .acts { justify-content: center; }
 .hello h1 { font-size: 1.55em; line-height: 1.2; font-weight: 600; margin: 0 0 6px; text-wrap: balance; overflow-wrap: anywhere; }
 .hello p { margin: 0 0 18px; color: var(--dim); white-space: pre-line; overflow-wrap: anywhere; }
 .hello .start { display: flex; gap: 10px; align-items: center; padding: 7px 8px; margin: 0 -8px; border-radius: 6px; }

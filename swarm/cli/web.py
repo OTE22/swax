@@ -698,7 +698,10 @@ class WebCockpit:
             if net is None:
                 return {"ok": False, "error": "not connected to Swax Network"}
             handler = getattr(net.confirm, "fallback", net.confirm)
-            ok = handler.decide(req_id, body) if hasattr(handler, "decide") else False
+            try:
+                ok = handler.decide(req_id, body) if hasattr(handler, "decide") else False
+            except ValueError as exc:
+                raise _Refused(400, str(exc)) from None
             return {"ok": ok}
         if path == "/api/board":
             action = str(body.get("action") or "add_task")

@@ -1128,7 +1128,10 @@ class Runner:
         if self.borrowing is None and is_out_of_tokens(d["exc"]):
             from swarm.net.social import FriendStore
             node = self.hub.network
-            friends = (node.friends if node is not None else FriendStore()).friend_addresses()
+            try:
+                friends = (node.friends if node is not None else FriendStore()).friend_addresses()
+            except ValueError:                  # the file is damaged; /net says so
+                friends = []
             if friends:
                 join = "" if node is not None and node.connected else "join with /net on <name>, then "
                 ui.info(f"Out of tokens? You can borrow from a friend: {join}/borrow {friends[0].partition('#')[0]} 200k")

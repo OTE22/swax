@@ -206,6 +206,16 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-188 | P1 | a model could end every Python or Node program of the user to stop its own test server (`taskkill /IM python.exe`, `killall`, `Stop-Process -Name`) | refused once with the reason and with what to end instead; no pop-up; the same command again is done |
 | B-189 | P1 | a rule was put into the database file by hand and called done: a new database did not have it | swax names a trigger, index or table that no code of the program makes, and has it put into the code and tried on a new and an old database |
 | B-190 | P2 | the check of the task "booked twice" said pass although refused requests broke off and a new database had no rule | each request needs an answer, and the same rush runs on a new database |
+| B-191 | P1 | Network: a friend request with half an emoji, or a badly formed note, locked the inbox of a person who was offline, or cut a friend's line again and again | such text is refused when it is read |
+| B-192 | P1 | Network: a forged receipt could say "verified"; a saved answer could write over another skill or add settings to its header | the final answer and the status are worked out again from the signatures; nothing is overwritten |
+| B-193 | P1 | Headless and web: `"approved": "false"` (text, not a truth value) counted as yes, also for sending a question, a loan and a new friend | only `true` and `false` count; anything else is refused and the request stays open |
+| B-194 | P1 | Headless: a council could never be answered, the decision comes on the same input that was waiting for it; the same for a subagent that needs a permission | decisions are read while something waits; the order of the other lines stays |
+| B-195 | P1 | Text of a stranger or of a web page with the closing tag of its own frame went on outside it, in swax's voice, for the model | one place makes every frame and escapes its tags (`swarm/security/frames.py`) |
+| B-196 | P2 | Network: one stranger, also a blocked one, could use up a person's 120 messages a minute: each broken request was refused by itself and the refusal counted | the one answer to an open request counts for who asked |
+| B-197 | P2 | Network: a blocked person came back with a new name; a damaged friends list was taken for an empty one, and the blocks were lost | blocks go by the key; a damaged file is reported and left as it is |
+| B-198 | P2 | Relay: very long ids, tags and questions stayed in memory for ever; the full address of private people could be found out | limits on size, number and time; the same answer for private and offline |
+| B-199 | P2 | Network: endless empty frames, big control frames and floods of requests kept a program busy or filled the screen | cut off; at most 10 open requests of a friend, 3 of a stranger, 15 of all strangers |
+| B-200 | P3 | Network: errors of Python, colour codes and a warning about withdrawn requests came on the screen; one bad member spoiled a council; the log had no limit; an empty note was sent; more kinds of keys were not removed from questions | fixed, each with a test |
 
 ## Known and not fixed
 

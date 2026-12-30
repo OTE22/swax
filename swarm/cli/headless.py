@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import threading
+from collections import deque
 from typing import Any, TextIO
 
 from swarm import catalog
@@ -47,6 +48,10 @@ HUB_OPS = {
     "mcp_status", "mcp_add", "mcp_remove", "mcp_reconnect", "mcp_reload",
 }
 
+_ASKS_PEOPLE = {"net_council", "net_greet"}         # may take minutes; the next lines don't wait for it
+_LONG = {"subagent", "swarm_run"}                   # the next lines wait, but for a decision it may need itself
+_DECIDES = {"perm_decide", "net_decide"}
+
 _NEED_TEXT = {"prompt", "steer", "followup", "btw", "model"}
 
 
@@ -61,6 +66,13 @@ def _message(line: str) -> dict:
     if not isinstance(msg, dict) or not msg:
         raise ValueError('each line must be a JSON object with a "kind", or plain words')
     return msg
+
+
+def _kind(line: str) -> str:
+    try:
+        return str(_message(line).get("kind", "prompt"))
+    except ValueError:
+        return ""
 
 
 async def _model(name: Any) -> str:
@@ -87,6 +99,8 @@ class Headless:
         self.session_store = SessionStore()
         self._write_lock = threading.Lock()
         self._pending: set[concurrent.futures.Future] = set()
+        self._waiting: set[asyncio.Task] = set()
+        self._kept: deque[str | None] = deque()             # lines that came while something of _LONG ran
         self._ended: dict[str, tuple[str, str]] = {}        # session -> how its last turn ended, and the error
 
     # ------------------------------------------------------------------ out
@@ -149,15 +163,48 @@ class Headless:
                              sandbox=self.sandbox, permissions=self.permissions)
         loop, queue = asyncio.get_running_loop(), asyncio.Queue()
         threading.Thread(target=self._read_lines, args=(loop, queue), daemon=True, name="stdin").start()
-        while (line := await queue.get()) is not None:
-            if line.strip() and await self.handle(line.strip()) == "shutdown":
+        while (line := self._kept.popleft() if self._kept else await queue.get()) is not None:
+            if line.strip() and await self.take(line.strip(), queue) == "shutdown":
                 break
         else:
+            if self._waiting:
+                await asyncio.gather(*self._waiting, return_exceptions=True)
             if self._pending:                       # end of input: let running turns finish
                 await asyncio.gather(*(asyncio.wrap_future(f) for f in list(self._pending)),
                                      return_exceptions=True)
+        for task in self._waiting:
+            task.cancel()
+        await asyncio.gather(*self._waiting, return_exceptions=True)
         await self.hub.close()
         return 0
+
+    async def take(self, line: str, queue: asyncio.Queue) -> str | None:
+        """Handle a line, and read on while it may wait for a decision: the decision comes on the same stdin."""
+        kind = _kind(line)
+        if kind not in _ASKS_PEOPLE | _LONG:
+            return await self.handle(line)
+        task = asyncio.create_task(self.handle(line))
+        if kind in _ASKS_PEOPLE:
+            self._waiting.add(task)
+            task.add_done_callback(self._waiting.discard)
+            return None
+        ended = False
+        while not task.done():
+            if ended:
+                await asyncio.wait({task})
+                break
+            get = asyncio.create_task(queue.get())
+            await asyncio.wait({task, get}, return_when=asyncio.FIRST_COMPLETED)
+            if not get.done():
+                get.cancel()
+                continue
+            nxt = get.result()
+            if nxt is not None and _kind(nxt.strip()) in _DECIDES:
+                await self.handle(nxt.strip())
+            else:
+                self._kept.append(nxt)
+                ended = nxt is None
+        return task.result()
 
     async def handle(self, line: str) -> str | None:
         try:

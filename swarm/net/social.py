@@ -29,6 +29,7 @@ from swarm.net.identity import (
     Identity,
     canonical_bytes,
     fingerprint_from_pub,
+    is_key,
     verify_signature,
 )
 
@@ -63,10 +64,10 @@ class ReplayGuard:
         self._lock = threading.Lock()
 
     def check_and_record(self, nonce: str, timestamp: float) -> tuple[bool, str]:
-        if not nonce or len(nonce) < 8:
-            return False, "missing or short nonce"
+        if not 8 <= len(nonce or "") <= 128:
+            return False, "missing, short or long nonce"
         now = time.time()
-        if abs(now - float(timestamp)) > self.window:
+        if not abs(now - float(timestamp)) <= self.window:         # NaN is neither more nor less
             return False, f"timestamp outside ±{int(self.window)}s replay window"
         with self._lock:
             # Prune expired entries
@@ -83,8 +84,12 @@ class ReplayGuard:
 # ------------------------------------------------------------- Audit Log ---
 
 
+MAX_LOG_BYTES = 10 * 1024 * 1024
+
+
 class AuditLog:
-    """Append-only local JSONL audit log (`~/.swax/net_audit.jsonl`)."""
+    """Append-only local JSONL audit log (`~/.swax/net_audit.jsonl`). Strangers can cause entries, so it has a limit: a full
+    log becomes `net_audit.old.jsonl`, in place of the one before."""
 
     def __init__(self, path: Path | None = None):
         self._path = Path(path) if path is not None else None
@@ -99,17 +104,24 @@ class AuditLog:
         line = json.dumps(entry, ensure_ascii=False, default=str)
         with self._lock:
             try:
+                if self.path.is_file() and self.path.stat().st_size > MAX_LOG_BYTES:
+                    os.replace(self.path, self._old)
                 _paths.add_private(self.path, line)
             except OSError:
                 pass
 
+    @property
+    def _old(self) -> Path:
+        return self.path.with_suffix(".old.jsonl")
+
     def recent(self, limit: int = 25) -> list[dict[str, Any]]:
-        if not self.path.is_file():
-            return []
-        try:
-            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return []
+        lines: list[str] = []
+        for path in (self.path, self._old):
+            if len(lines) < limit:
+                try:
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() + lines
+                except OSError:
+                    continue
         out: list[dict[str, Any]] = []
         for raw in lines[-max(1, limit):]:
             try:
@@ -186,18 +198,21 @@ class FriendStore:
                 self.friends = {}
                 self.blocked = set()
                 return
-            try:
+            try:                    # never taken for "no friends, nobody blocked": the next change would write that down
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return
+                if not all(isinstance(raw.get(k, kind()), kind) for k, kind in (("friends", dict), ("blocked", list), ("sent_greets", dict))):
+                    raise ValueError("it holds something else")
+            except (OSError, ValueError, AttributeError) as exc:
+                raise ValueError(f"Your friends list can't be read: {self.path} ({exc}). Repair that file or restore it from a backup. "
+                                 "Without one, rename it: swax then starts a new list, and nobody is blocked any more.") from None
             self.friends = {}
-            for addr, entry in (raw.get("friends") or {}).items():
+            for addr, entry in raw.get("friends", {}).items():
                 try:
                     self.friends[addr] = FriendRecord.from_dict(entry)
                 except (KeyError, TypeError, ValueError):
                     continue
-            self.blocked = {str(x) for x in (raw.get("blocked") or []) if str(x).strip()}
-            self.sent_greets = {str(k): v for k, v in (raw.get("sent_greets") or {}).items()
+            self.blocked = {str(x) for x in raw.get("blocked", []) if str(x).strip()}
+            self.sent_greets = {str(k): v for k, v in raw.get("sent_greets", {}).items()
                                 if isinstance(v, dict)}
 
     def save(self) -> None:
@@ -242,8 +257,13 @@ class FriendStore:
     def is_friend(self, address: str) -> bool:
         return address in self.friends
 
+    def _blocks_of(self, address: str) -> set[str]:
+        """The key counts, not the name: a new name takes a second."""
+        key = address.rpartition("#")[2]
+        return {b for b in self.blocked if b == address or "#" in address and b.rpartition("#")[2] == key}
+
     def is_blocked(self, address: str) -> bool:
-        return address in self.blocked
+        return bool(self._blocks_of(address))
 
     def friend_addresses(self) -> list[str]:
         return sorted(self.friends.keys())
@@ -264,7 +284,7 @@ class FriendStore:
         fp = fingerprint_from_pub(ed25519_pub)
         if not address.endswith(f"#{fp}"):
             raise ValueError(f"Address {address!r} does not match Ed25519 key fingerprint #{fp}")
-        self.blocked.discard(address)
+        self.blocked -= self._blocks_of(address)
         existing = self.friends.get(address)
         if existing is not None:
             if existing.ed25519_pub != ed25519_pub or existing.x25519_pub != x25519_pub:
@@ -314,11 +334,10 @@ class FriendStore:
         self.save()
 
     def unblock(self, address: str) -> bool:
-        if address in self.blocked:
-            self.blocked.discard(address)
+        if theirs := self._blocks_of(address):
+            self.blocked -= theirs
             self.save()
-            return True
-        return False
+        return bool(theirs)
 
     def record_helped_them(self, address: str) -> None:
         if rec := self.friends.get(address):
@@ -344,7 +363,7 @@ class FriendStore:
 
     def trust_score(self, address: str) -> float:
         """Local Web-of-Trust score in [0.1, 5.0] (0.0 if blocked)."""
-        if address in self.blocked:
+        if self.is_blocked(address):
             return 0.0
         rec = self.friends.get(address)
         if rec is None:
@@ -552,7 +571,7 @@ def verify_claim(claim: SignedClaim, *, expected_question_hash: str = "") -> tup
         return False, "question hash mismatch"
     if sha256_hex(claim.answer) != claim.answer_hash:
         return False, "answer content hash mismatch (tampered)"
-    fp = fingerprint_from_pub(claim.author_ed_pub)
+    fp = fingerprint_from_pub(claim.author_ed_pub) if is_key(claim.author_ed_pub) else "?"
     if not claim.author.endswith(f"#{fp}"):
         return False, f"author address {claim.author!r} does not match Ed25519 fingerprint #{fp}"
     payload = _claim_signing_payload(
@@ -606,9 +625,9 @@ def create_attestation(
 def verify_attestation(att: SignedAttestation, claim: SignedClaim) -> tuple[bool, str]:
     if att.verifier == claim.author:
         return False, "self-attestation rejected"
-    if att.claim_id != claim.claim_id or att.answer_hash != claim.answer_hash:
+    if (att.claim_id, att.question_hash, att.answer_hash) != (claim.claim_id, claim.question_hash, claim.answer_hash):
         return False, "attestation does not bind to claim_id/answer_hash"
-    fp = fingerprint_from_pub(att.verifier_ed_pub)
+    fp = fingerprint_from_pub(att.verifier_ed_pub) if is_key(att.verifier_ed_pub) else "?"
     if not att.verifier.endswith(f"#{fp}"):
         return False, f"verifier address {att.verifier!r} does not match Ed25519 fingerprint #{fp}"
     payload = _attestation_signing_payload(
@@ -644,6 +663,25 @@ def build_receipt(
             seen_verifiers.add(att.verifier)
             valid.append(att)
 
+    final_answer, status, approvals, corrections, disputes = _outcome(claim, valid, quorum)
+    rid = f"rcpt-{sha256_hex(f'{claim.claim_id}:{len(valid)}:{uuid.uuid4().hex}')[:12]}"
+    return VerificationReceipt(
+        receipt_id=rid,
+        question=question,
+        question_hash=q_hash,
+        final_answer=final_answer,
+        final_answer_hash=sha256_hex(final_answer),
+        claim=claim,
+        attestations=valid,
+        quorum_status=status,
+        approvals=approvals,
+        corrections=corrections,
+        disputes=disputes,
+    )
+
+
+def _outcome(claim: SignedClaim, valid: list[SignedAttestation], quorum: int) -> tuple[str, Any, int, int, int]:
+    """What follows from the signed parts, and only from them: the final answer, the status, and the votes."""
     approvals = sum(1 for a in valid if a.verdict == "APPROVE")
     corrections = sum(1 for a in valid if a.verdict == "CORRECT")
     disputes = sum(1 for a in valid if a.verdict == "DISPUTE")
@@ -665,21 +703,7 @@ def build_receipt(
         status = "CORRECTED"
     else:
         status = "PARTIAL"
-
-    rid = f"rcpt-{sha256_hex(f'{claim.claim_id}:{len(valid)}:{uuid.uuid4().hex}')[:12]}"
-    return VerificationReceipt(
-        receipt_id=rid,
-        question=question,
-        question_hash=q_hash,
-        final_answer=final_answer,
-        final_answer_hash=sha256_hex(final_answer),
-        claim=claim,
-        attestations=valid,
-        quorum_status=status,
-        approvals=approvals,
-        corrections=corrections,
-        disputes=disputes,
-    )
+    return final_answer, status, approvals, corrections, disputes
 
 
 def verify_receipt_offline(raw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -702,6 +726,7 @@ def verify_receipt_offline(raw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
 
     verified_verifiers: list[dict[str, Any]] = []
     seen: set[str] = set()
+    signed: list[SignedAttestation] = []
     for item in raw.get("attestations") or []:
         try:
             att = SignedAttestation.from_dict(item)
@@ -713,11 +738,19 @@ def verify_receipt_offline(raw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         if not a_ok:
             return False, {"error": f"attestation from {att.verifier} invalid: {a_reason}"}
         seen.add(att.verifier)
+        signed.append(att)
         verified_verifiers.append({
             "verifier": att.verifier,
             "verdict": att.verdict,
             "model_family": att.model_family,
         })
+
+    # The final answer and the status are not signed themselves, so they must be what the signed parts add up to.
+    says = raw.get("quorum_status")
+    if final_answer != _outcome(claim, signed, 1)[0]:
+        return False, {"error": "the final answer is not the one that was signed and checked (tampered)"}
+    if says not in {_outcome(claim, signed, q)[1] for q in range(1, len(signed) + 2)}:
+        return False, {"error": f"the status {says!r} does not follow from the signed votes (tampered)"}
 
     return True, {
         "receipt_id": raw.get("receipt_id", ""),
@@ -740,15 +773,17 @@ def save_verified_skill(
     root = Path(skills_dir) if skills_dir is not None else (_paths.swax_home() / "shared_skills")
     title = " ".join(receipt.question.strip().splitlines()[:1])[:60]
     slug = _SLUG_RE.sub("-", title.lower()).strip("-")[:40] or receipt.receipt_id
-    folder = root / slug
-    folder.mkdir(parents=True, exist_ok=True)
+    folder, n = root / slug, 2
+    while folder.exists():
+        folder, n = root / f"{slug}-{n}", n + 1
+    folder.mkdir(parents=True)
 
     verifiers = [f"{a.verifier} ({a.verdict})" for a in receipt.attestations]
     clean_tags = [str(t).strip().lower() for t in (tags or []) if str(t).strip()]
     desc = f"[PoPV {receipt.quorum_status} · {receipt.approvals}✓] {title}"
     md = (
         "---\n"
-        f"name: {slug}\n"
+        f"name: {folder.name}\n"
         f"description: {json.dumps(desc)}\n"
         f"tags: {json.dumps(clean_tags)}\n"
         f"author: {json.dumps(receipt.claim.author)}\n"

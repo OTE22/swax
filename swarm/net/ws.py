@@ -22,6 +22,9 @@ from swarm.within import within
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME_BYTES = 2 * 1024 * 1024       # 2 MB cap per message
+MAX_PIECES = 4_096                      # of one message; a proxy may cut 2 MB into pieces of 4 KB, nobody into smaller ones
+MAX_CONTROL = 500                       # pings, pongs in CONTROL_SECONDS
+CONTROL_SECONDS = 10.0
 MAX_LINES = 2_000                       # open connections of one server
 MAX_LINES_PER_ADDRESS = 200             # an office behind one address fits. Not for this PC: friends over iroh come from here
 
@@ -59,6 +62,7 @@ class WebSocket:
         self._send_lock = asyncio.Lock()
         self.closed = False
         self._pongs: dict[bytes, asyncio.Future[bool]] = {}
+        self._control, self._control_since = 0, 0.0
         self.path: Callable[[], str] = lambda: ""       # over iroh: whether the line is direct
 
     def _mark_closed(self) -> None:
@@ -140,6 +144,9 @@ class WebSocket:
                 length = struct.unpack("!H", await self._reader.readexactly(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+            if opcode >= OP_CLOSE and (length > 125 or self._too_many_controls()):
+                self.abort()
+                raise WebSocketClosed("the other side does not keep to the protocol")
             if length > MAX_FRAME_BYTES:
                 await self.close(1009)
                 raise WebSocketClosed("frame too large")
@@ -151,6 +158,13 @@ class WebSocket:
         if masked:
             payload = _mask_bytes(payload, mask)
         return fin, opcode, payload
+
+    def _too_many_controls(self) -> bool:
+        now = asyncio.get_running_loop().time()
+        if now - self._control_since > CONTROL_SECONDS:
+            self._control, self._control_since = 0, now
+        self._control += 1
+        return self._control > MAX_CONTROL
 
     async def recv_text(self) -> str:
         chunks: list[bytes] = []
@@ -174,7 +188,7 @@ class WebSocket:
                 raise WebSocketClosed("peer closed")
             if opcode in (OP_TEXT, OP_BIN, OP_CONT):
                 total += len(payload)
-                if total > MAX_FRAME_BYTES:
+                if total > MAX_FRAME_BYTES or len(chunks) >= MAX_PIECES:        # empty pieces have no size, and need no end
                     await self.close(1009)
                     raise WebSocketClosed("message too large")
                 chunks.append(payload)
@@ -183,7 +197,12 @@ class WebSocket:
 
     async def recv_json(self) -> dict:
         text = await self.recv_text()
-        obj = json.loads(text)
+        try:
+            obj = json.loads(text)
+            if "\\ud" in text.lower():          # half an emoji can be read, but never be sent on
+                json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        except RecursionError:
+            raise ValueError("the message is nested too deeply") from None
         if not isinstance(obj, dict):
             raise ValueError("expected JSON object frame")
         return obj

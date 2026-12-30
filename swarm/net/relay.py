@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import sys
 import time
 from collections import Counter, deque
@@ -23,7 +22,8 @@ from collections.abc import Coroutine
 from dataclasses import dataclass, field
 
 from swarm.net.identity import (
-    FINGERPRINT_HEX,
+    ADDRESS,
+    clean_remote,
     fingerprint_from_pub,
     hello_bytes,
     normalize_handle,
@@ -48,7 +48,9 @@ MAX_WAITING_PER_SENDER = 4 * 1024 * 1024
 MAX_FRIENDS = 5_000
 VERIFY_SECONDS = 1800.0         # a person may have to say yes first
 FLOOD = 20                      # so many times the rate limit is no person and no swax: hang up
-ADDRESS = re.compile(rf"@[a-z0-9_-]{{2,24}}#[0-9a-f]{{{FINGERPRINT_HEX}}}")
+MAX_ID = 64                     # characters of a request id
+MAX_OPEN_PER_PEER = 30          # questions of one person that wait for an answer; the same for friend requests and checks
+ASK_TTL = 1800.0                # a node gives up after 15 minutes
 IDLE_TIMEOUT = 90.0             # nodes ping every 25s; a silent one is gone
 SEND_TIMEOUT = 10.0
 MAX_BACKLOG = 8 * 1024 * 1024    # for one peer that doesn't read; then it is dropped
@@ -103,6 +105,7 @@ class _PendingAsk:
     offered_to: set[str] = field(default_factory=set)
     declined_by: set[str] = field(default_factory=set)
     claimed_by: str | None = None
+    at: float = field(default_factory=time.monotonic)
 
 
 class Relay:
@@ -195,7 +198,7 @@ class Relay:
         waiting = list(self._prune_inbox(peer.address))
         items, size = [], 0
         while waiting:
-            size += len(json.dumps(waiting[0], ensure_ascii=False).encode("utf-8")) + 2
+            size += _size(waiting[0]) + 2
             if items and size > MAX_INBOX_REPLY:
                 break
             items.append(waiting.pop(0))
@@ -233,7 +236,7 @@ class Relay:
 
         fp = fingerprint_from_pub(ed_pub)
         address = f"@{handle}#{fp}"
-        tags = [str(t).strip().lower() for t in (hello.get("tags") or []) if str(t).strip()][:12]
+        tags = _tags(hello.get("tags"))
         role = "senior" if str(hello.get("role", "")).lower() == "senior" else "dev"
         status = hello.get("status", "online")
         if status not in VALID_STATUSES:
@@ -241,9 +244,9 @@ class Relay:
         visibility = str(hello.get("visibility", "public")).lower()
         if visibility not in VALID_VISIBILITIES:
             visibility = "private"
-        model_family = str(hello.get("model_family", ""))[:48]
+        model_family = _line(hello.get("model_family"), 48)
         friends = _friends(hello.get("friends"))
-        bio = str(hello.get("bio", ""))[:160]
+        bio = _line(hello.get("bio"), 160)
 
         old = self.peers.get(address)
         if old is not None and old.ws is not ws:
@@ -298,19 +301,26 @@ class Relay:
 
     # ----------------------------------------------------------- routing ---
 
-    def _resolve_direct(self, to: str) -> tuple[_Peer | None, str]:
-        target = to.strip()
+    def _resolve_direct(self, viewer: _Peer, to: str, *, greeting: bool = False) -> tuple[_Peer | None, str]:
+        """Who is private is not told: for others they are the same as somebody who isn't there. A friend request (`greeting`)
+        may go to them all the same: it is how one becomes their friend."""
+        target = to.strip()[:100]
+        nobody = f"{target} is not online, or is private"
         if target in self.peers:
-            return self.peers[target], ""
+            found = self.peers[target]
+            return (found, "") if greeting or self._can_see(viewer, found) else (None, nobody)
         # Allow bare "@handle" if exactly one peer online has that handle
         bare = target.lstrip("@").lower()
         matches = [p for p in self.peers.values() if p.handle == bare]
-        if len(matches) == 1:
+        seen = [p for p in matches if self._can_see(viewer, p)]
+        if len(matches) == 1 and (seen or greeting):
             return matches[0], ""
-        if len(matches) > 1:
-            names = ", ".join(p.address for p in matches)
-            return None, f"ambiguous handle {target!r}; specify full address ({names})"
-        return None, f"peer {target!r} is not online"
+        if len(seen) == 1 and not greeting:
+            return seen[0], ""
+        if len(seen) > 1 or (greeting and matches):
+            names = ", ".join(p.address for p in seen[:5])
+            return None, f"ambiguous handle {target!r}; specify full address" + (f" ({names})" if names else "")
+        return None, nobody
 
     def _can_see(self, viewer: _Peer, target: _Peer) -> bool:
         if viewer.address == target.address:
@@ -332,6 +342,20 @@ class Relay:
             peer.minute, peer.frames = now, 0
         peer.frames += 1
         return peer.frames > FLOOD * max(self.rate_limit, 1)
+
+    def _ends_a_request(self, peer: _Peer, msg: dict) -> bool:
+        """The one answer that an open request asks for. It is counted for who asked: else others could use up this
+        person's messages with requests that their swax refuses by itself."""
+        mtype, req_id = msg.get("type"), msg.get("req_id")
+        if not isinstance(req_id, str):
+            return False
+        if mtype in ("decline", "reply"):
+            ask = self.pending.get(req_id)
+            return ask is not None and peer.address in ask.offered_to and peer.address not in ask.declined_by
+        if mtype not in ("verify_reply", "greet_reply"):
+            return False
+        entry = (self.pending_verifies if mtype == "verify_reply" else self.pending_greets).get(req_id)
+        return entry is not None and entry[1] == peer.address and (mtype == "verify_reply" or entry[0] == msg.get("to"))
 
     def _check_rate_limit(self, peer: _Peer) -> bool:
         now = time.time()
@@ -405,9 +429,15 @@ class Relay:
         if mtype == "ping":
             await self._send_safe(peer, {"type": "pong"})
             return
-        if not self._check_rate_limit(peer):
+        if self._ends_a_request(peer, msg):
+            peer.frames -= 1
+        elif not self._check_rate_limit(peer):
             await self._send_safe(peer, {"type": "error", "req_id": msg.get("req_id"),
                                          "error": "rate_limited: too many messages"})
+            return
+        rid = msg.get("req_id")
+        if rid is not None and not (isinstance(rid, str) and len(rid) <= MAX_ID):
+            await self._send_safe(peer, {"type": "error", "error": "a request id is a text of at most 64 characters"})
             return
         if mtype in ("list_peers", "discover"):
             tag = str(msg.get("tag", "")).strip().lower()
@@ -429,9 +459,7 @@ class Relay:
             await self._send_safe(peer, {"type": "peers", "req_id": msg.get("req_id"), "peers": peers})
             return
         if mtype == "lookup_peer":
-            target, err = self._resolve_direct(str(msg.get("to", "")))
-            if target is not None and not self._can_see(peer, target):
-                target, err = None, f"peer {msg.get('to')!r} is private"
+            target, err = self._resolve_direct(peer, str(msg.get("to", "")))
             await self._send_safe(peer, {
                 "type": "peer_info",
                 "req_id": msg.get("req_id"),
@@ -443,15 +471,15 @@ class Relay:
             if msg.get("status") in VALID_STATUSES:
                 peer.status = msg["status"]
             if "tags" in msg and isinstance(msg["tags"], list):
-                peer.tags = [str(t).strip().lower() for t in msg["tags"] if str(t).strip()][:12]
+                peer.tags = _tags(msg["tags"])
             if "bio" in msg:
-                peer.bio = str(msg["bio"])[:160]
+                peer.bio = _line(msg["bio"], 160)
             if "role" in msg:
                 peer.role = "senior" if str(msg["role"]).lower() == "senior" else "dev"
             if msg.get("visibility") in VALID_VISIBILITIES:
                 peer.visibility = str(msg["visibility"])
             if "model_family" in msg:
-                peer.model_family = str(msg["model_family"])[:48]
+                peer.model_family = _line(msg["model_family"], 48)
             if "friends" in msg and isinstance(msg["friends"], list):
                 peer.friends = _friends(msg["friends"])
             await self._send_safe(peer, {"type": "status_ack", "req_id": msg.get("req_id"),
@@ -481,12 +509,12 @@ class Relay:
             target_addr = str(msg.get("to", "")).strip()
             packet = {
                 "type": "offline_message",
-                "msg_id": str(msg.get("msg_id") or os.urandom(8).hex()),
+                "msg_id": str(msg.get("msg_id") or os.urandom(8).hex())[:MAX_ID],
                 "from": peer.address,
                 "from_ed25519_pub": peer.ed25519_pub,
                 "from_x25519_pub": peer.x25519_pub,
                 "from_x25519_sig": peer.x25519_sig,
-                "kind": str(msg.get("kind", "note")),
+                "kind": str(msg.get("kind", "note"))[:20],
                 "envelope": msg.get("envelope"),
                 "sig": msg.get("sig"),
             }
@@ -514,7 +542,7 @@ class Relay:
     async def _handle_greet(self, sender: _Peer, msg: dict) -> None:
         req_id = str(msg.get("req_id", ""))
         to = str(msg.get("to", "")).strip()
-        target, err = self._resolve_direct(to)
+        target, err = self._resolve_direct(sender, to, greeting=True)
         packet = {
             "type": "incoming_greet",
             "req_id": req_id,
@@ -534,7 +562,11 @@ class Relay:
         }
         now = time.time()
         self.pending_greets = {k: v for k, v in self.pending_greets.items() if now - v[2] <= INBOX_TTL_SECONDS}
-        if req_id and req_id not in self.pending_greets:
+        if (target is not None or ADDRESS.fullmatch(to)) and sum(v[0] == sender.address for v in self.pending_greets.values()) >= 3 * MAX_OPEN_PER_PEER:
+            await self._send_safe(sender, {"type": "greet_result", "req_id": req_id, "ok": False, "status": "unavailable",
+                                           "reason": "too many of your friend requests wait for an answer"})
+            return
+        if req_id and req_id not in self.pending_greets and (target is not None or ADDRESS.fullmatch(to)):
             self.pending_greets[req_id] = (sender.address, target.address if target else to, now)
         if target is None:
             # If full address @handle#fp was given, queue it in their offline inbox!
@@ -591,9 +623,7 @@ class Relay:
     async def _handle_verify_req(self, requester: _Peer, msg: dict) -> None:
         req_id = str(msg.get("req_id", ""))
         to = str(msg.get("to", "")).strip()
-        target, err = self._resolve_direct(to)
-        if target is not None and not self._can_see(requester, target):
-            target, err = None, f"peer {to!r} is private"
+        target, err = self._resolve_direct(requester, to)
         if target is None:
             await self._send_safe(requester, {"type": "verify_result", "req_id": req_id,
                                               "ok": False, "status": "unavailable", "reason": err})
@@ -607,6 +637,10 @@ class Relay:
         if not req_id or req_id in self.pending_verifies:
             await self._send_safe(requester, {"type": "verify_result", "req_id": req_id, "ok": False,
                                               "status": "bad_request", "reason": "request id already in use"})
+            return
+        if sum(v[0] == requester.address for v in self.pending_verifies.values()) >= MAX_OPEN_PER_PEER:
+            await self._send_safe(requester, {"type": "verify_result", "req_id": req_id, "ok": False,
+                                              "status": "bad_request", "reason": "too many of your requests wait for an answer"})
             return
         self.pending_verifies[req_id] = (requester.address, target.address, now)
         await self._send_safe(target, {
@@ -634,20 +668,23 @@ class Relay:
                 "type": "verify_result",
                 "req_id": req_id,
                 "ok": bool(msg.get("ok", True)),
-                "status": str(msg.get("status", "attested")),
+                "status": _line(msg.get("status", "attested"), 40),
                 "from": verifier.address,
                 "from_ed25519_pub": verifier.ed25519_pub,
                 "from_x25519_pub": verifier.x25519_pub,
                 "from_x25519_sig": verifier.x25519_sig,
                 "envelope": msg.get("envelope"),
-                "reason": msg.get("reason", ""),
+                "reason": _line(msg.get("reason"), 200),
                 "sig": msg.get("sig"),
             })
 
     async def _handle_ask(self, asker: _Peer, msg: dict) -> None:
         req_id = str(msg.get("req_id", ""))
         to = str(msg.get("to", "")).strip()
-        tags = [str(t).strip().lower() for t in (msg.get("tags") or []) if str(t).strip()]
+        raw = msg.get("tags")           # they are signed as they are, so too many or too long ones are refused, not cut
+        if raw is not None and _size({"t": raw}) > 4096:
+            raw = to = ""
+        tags = [str(t).strip().lower() for t in (raw if isinstance(raw, list) else []) if str(t).strip()]
         if not req_id or not to:
             await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
                                           "status": "bad_request", "reason": "missing req_id or to"})
@@ -656,12 +693,15 @@ class Relay:
             await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
                                           "status": "bad_request", "reason": "request id already in use"})
             return
+        self._forget_old_asks()
+        if sum(a.asker == asker.address for a in self.pending.values()) >= MAX_OPEN_PER_PEER:
+            await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
+                                          "status": "bad_request", "reason": "too many of your questions wait for an answer"})
+            return
 
         direct = to.startswith("@")
         if direct:
-            target, err = self._resolve_direct(to)
-            if target is not None and not self._can_see(asker, target):
-                target, err = None, f"peer {to!r} is private"
+            target, err = self._resolve_direct(asker, to)
             if target is None:
                 await self._send_safe(asker, {"type": "ask_result", "req_id": req_id, "ok": False,
                                               "status": "unavailable", "reason": err})
@@ -712,6 +752,13 @@ class Relay:
         for target in targets:
             await self._send_safe(target, packet)
 
+    def _forget_old_asks(self) -> None:
+        now = time.monotonic()
+        for req_id in [k for k, a in self.pending.items() if now - a.at > ASK_TTL]:
+            ask = self.pending.pop(req_id)
+            if ask.claimed_by and (claimer := self.peers.get(ask.claimed_by)):
+                claimer.active_claims = max(0, claimer.active_claims - 1)
+
     async def _handle_claim(self, peer: _Peer, req_id: str) -> None:
         ask = self.pending.get(req_id)
         if ask is None or peer.address not in ask.offered_to:
@@ -734,6 +781,7 @@ class Relay:
         ask = self.pending.get(req_id)
         if ask is None or peer.address not in ask.offered_to:
             return
+        reason = _line(reason, 200)
         ask.declined_by.add(peer.address)
         if ask.claimed_by == peer.address:
             ask.claimed_by = None
@@ -796,6 +844,15 @@ class Relay:
 
 def _size(packet: dict) -> int:
     return len(json.dumps(packet, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def _line(text: object, most: int) -> str:
+    """What a person says about themselves: one line, safe to print."""
+    return " ".join(clean_remote(text).split())[:most]
+
+
+def _tags(raw: object) -> list[str]:
+    return [t for t in (_line(x, 32).lower() for x in (raw if isinstance(raw, list) else [])[:50]) if t][:12]
 
 
 def _friends(raw: object) -> set[str]:

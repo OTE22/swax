@@ -38,6 +38,7 @@ CODE_SECONDS = 10.0
 RETRY_SECONDS = 0.2
 CALM_SECONDS = 2.0                      # listening so long without an error: it works again
 PIECE = 64 * 1024
+MAX_AHEAD = 4 * 1024 * 1024             # read ahead of what swax has taken
 MISSING = "This swax can't connect over the internet by itself: the iroh package is missing or there is none for this system. Update swax, or use a relay with a public address."
 
 
@@ -333,6 +334,8 @@ async def dial(address: str) -> tuple[asyncio.StreamReader, Writer, Callable[[],
         try:
             while data := bytes(await inn.read(PIECE)):
                 reader.feed_data(data)
+                while len(getattr(reader, "_buffer", b"")) > MAX_AHEAD:      # the host may not fill this PC's memory
+                    await asyncio.sleep(0.02)
         except Exception:
             pass
         finally:

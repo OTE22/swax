@@ -209,9 +209,9 @@ class LoanBook:
         return sess.harness.model
 
     async def _on_loan_request(self, peer: str, msg: dict) -> None:
-        loan_id = str(msg.get("loan_id", ""))[:40]
+        loan_id = str(msg.get("loan_id", ""))
         asked = msg.get("tokens")
-        if not loan_id or loan_id in self.loans or not (asked is None or (type(asked) is int and asked > 0)):
+        if not (asked is None or (type(asked) is int and 0 < asked <= MAX_TOKENS)) or loan_id in self.loans or not self.node.take_id(loan_id):
             return
         model, room = self._lender_model(), self.room_for(peer)
 

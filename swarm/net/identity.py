@@ -27,6 +27,7 @@ from swarm import paths as _paths
 # 64 bits of the key's hash. Short enough to paste, long enough that nobody can search for
 # another key with the same address (4 hex characters took about 3 seconds to match).
 FINGERPRINT_HEX = 16
+ADDRESS = re.compile(rf"@[a-z0-9_-]{{2,24}}#[0-9a-f]{{{FINGERPRINT_HEX}}}")
 _HELLO_CONTEXT = b"swax-net-hello-v1:"
 
 
@@ -53,7 +54,16 @@ def _b64e(raw: bytes) -> str:
 
 
 def _b64d(text: str) -> bytes:
-    return base64.urlsafe_b64decode(text.encode("ascii"))
+    """Strict: other characters are an error, not skipped. A key of 32 bytes could be written with 2 MB of them."""
+    return base64.b64decode(text.encode("ascii"), altchars=b"-_", validate=True)
+
+
+def is_key(text: str) -> bool:
+    """32 bytes, written the one right way."""
+    try:
+        return len(text) == 44 and len(raw := _b64d(text)) == 32 and _b64e(raw) == text
+    except ValueError:
+        return False
 
 
 def fingerprint_from_pub(ed25519_pub_b64: str) -> str:
@@ -66,6 +76,8 @@ def canonical_bytes(obj: Any) -> bytes:
 
 
 def verify_signature(ed25519_pub_b64: str, data: bytes, sig_b64: str) -> bool:
+    if not is_key(ed25519_pub_b64):
+        return False
     try:
         pub = ed25519.Ed25519PublicKey.from_public_bytes(_b64d(ed25519_pub_b64))
         pub.verify(_b64d(sig_b64), data)
@@ -87,7 +99,7 @@ def _x25519_binding(x25519_pub_b64: str) -> bytes:
 def verify_encryption_key(ed25519_pub_b64: str, x25519_pub_b64: str, sig_b64: str) -> bool:
     """True if the owner of the Ed25519 key vouches for this encryption key. Without this check a
     relay could hand out its own key and read messages meant for someone else."""
-    return bool(x25519_pub_b64) and verify_signature(ed25519_pub_b64, _x25519_binding(x25519_pub_b64), sig_b64)
+    return is_key(x25519_pub_b64) and verify_signature(ed25519_pub_b64, _x25519_binding(x25519_pub_b64), sig_b64)
 
 
 def _derive_key(shared_secret: bytes, info: bytes) -> bytes:
@@ -168,7 +180,13 @@ class Identity:
         key = _derive_key(shared, b"swax-net-v1:" + aad.encode("utf-8"))
         plaintext = ChaCha20Poly1305(key).decrypt(
             _b64d(envelope["nonce"]), _b64d(envelope["ct"]), aad.encode("utf-8"))
-        return json.loads(plaintext.decode("utf-8"))
+        try:
+            opened = json.loads(plaintext.decode("utf-8"))
+        except RecursionError:
+            opened = None
+        if not isinstance(opened, dict):
+            raise ValueError("the envelope holds no message")
+        return opened
 
     # ------------------------------------------------------------ storage ---
 
@@ -220,6 +238,7 @@ class Identity:
 
 # ------------------------------------------------------- secret redaction ---
 
+_SECRET_NAME = r"[\w.-]{0,40}(?:api[_-]?key|access[_-]?key|private[_-]?key|secret|password|passwd|token|credential)[\w.-]{0,40}"
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("private key block",
      re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -233,11 +252,29 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("Google / Slack / AWS token",
      re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})\b"),
      "[REDACTED_CLOUD_KEY]"),
+    ("Stripe / GitLab / npm / Hugging Face key",
+     re.compile(r"\b(?:[srp]k_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{20,})"),
+     "[REDACTED_API_KEY]"),
+    ("signed token (JWT)",
+     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+     "[REDACTED_TOKEN]"),
+    ("password in an address",
+     re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s:/@\"']{0,200}:)(?!\[REDACTED)[^\s@/\"']{1,200}(?=@)"),
+     r"\1[REDACTED]"),
+    ("Basic login",
+     re.compile(r"(?i)(Authorization[\"']?\s*[:=]\s*[\"']?Basic\s+)[A-Za-z0-9+/=]{8,}"),
+     r"\1[REDACTED]"),
     ("Bearer token",
      re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
      r"\1[REDACTED_TOKEN]"),
     ("env secret assignment",
      re.compile(r"(?im)^(\s*[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|TOKEN|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)(.+)$"),
+     r"\1[REDACTED]"),
+    ("quoted secret",
+     re.compile(rf"(?i)({_SECRET_NAME}[\"']?\s{{0,20}}[:=]\s{{0,20}})([\"'])(?!\[REDACTED)[^\"'\n]{{4,}}\2"),
+     r"\1\2[REDACTED]\2"),
+    ("secret in a settings file",           # one word and nothing after it: "token: is it a JWT?" is a question
+     re.compile(rf"(?im)^(\s{{0,40}}(?:-\s)?{_SECRET_NAME}\s{{0,20}}:\s{{0,20}})(?!\[REDACTED)[^\s\"'#,{{}}\[\]]{{8,}}(?=[ \t]*(?:#.*)?$)"),
      r"\1[REDACTED]"),
     ("local user path",
      re.compile(r"(?i)(?:[A-Z]:\\Users\\[^\\\s\"']+\\|/Users/[^/\s\"']+/|/home/[^/\s\"']+/)"),
@@ -265,7 +302,8 @@ def sanitize_outbound(text: str) -> tuple[str, list[str]]:
     return redacted, hits
 
 
-_KEY_PATTERNS = [(p, r) for label, p, r in _SECRET_PATTERNS if label not in ("env secret assignment", "local user path")]
+_ONLY_OUTBOUND = {"env secret assignment", "local user path", "quoted secret", "secret in a settings file", "password in an address", "Basic login"}
+_KEY_PATTERNS = [(p, r) for label, p, r in _SECRET_PATTERNS if label not in _ONLY_OUTBOUND]
 
 
 def scrub_keys(obj: Any) -> Any:
@@ -308,12 +346,11 @@ def save_shared_skill(question: str, answer: str, tags: list[str] | None = None,
         suffix += 1
     folder.mkdir(parents=True, exist_ok=True)
     desc = " ".join(raw_title.split())[:180].replace('"', "'")
-    tag_line = ", ".join(tags or [])
     body = (
         f"---\n"
         f"name: {folder.name}\n"
         f'description: "{desc}"\n'
-        f"tags: [{tag_line}]\n"
+        f"tags: {json.dumps([' '.join(str(t).split()) for t in tags or []], ensure_ascii=False)}\n"
         f"---\n\n"
         f"# {raw_title[:120]}\n\n"
         f"## Question\n{question.strip()}\n\n"

@@ -882,11 +882,8 @@ class GuardrailEngine:
                     if cfg.taint_escalate:
                         with self._shared.lock:
                             self._shared.tainted_reason = f"{tool} matched {', '.join(inj_hits)}"
-                    out = (
-                        f"<untrusted_tool_output tool=\"{tool}\" warning=\"potential prompt injection: {', '.join(inj_hits)}\">\n"
-                        f"{out}\n"
-                        "</untrusted_tool_output>"
-                    )
+                    from swarm.security.frames import frame     # here: it loads pydantic_ai
+                    out = frame("untrusted_tool_output", out, tool=tool, warning=f"potential prompt injection: {', '.join(inj_hits)}")
 
         if notes:
             return "\n".join(notes) + "\n" + out

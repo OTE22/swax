@@ -415,16 +415,14 @@
       if (!s.box.classList.contains('live')) continue;
       s.box.classList.remove('live'); s.verb.textContent = 'Stopped:'; s.toggle(false);
     }
-    const u = e.usage || {}, said = lastText;
-    const parts = [e.reason === 'cancelled' ? 'Stopped' : '', L.duration(e.ms)];
-    if (u.totalTokens) parts.push(`${L.short(u.inputTokens)} in`, `${L.short(u.outputTokens)} out`);
-    if (u.thoughtTokens) parts.push(`${L.short(u.thoughtTokens)} thinking`);
+    const used = L.turnTokens(e.usage, e.calls), said = lastText;
+    const parts = [e.reason === 'cancelled' ? 'Stopped' : '', L.duration(e.ms), ...used.parts];
     if (e.reason === 'max_turn_requests' || e.reason === 'max_tokens') {
       const cut = e.reason === 'max_tokens';
       put(el('div.goon', { role: 'status' }, el('div', null, el('b', null, cut ? 'The answer is not complete' : 'Paused'), el('span', null, cut ? 'It reached the most that this model writes at once.' : `${e.why || 'It has made many steps.'} The work so far is kept. Check it, or let swax go on.`)),
         el('button.btn.main', { onclick: (ev) => { ev.target.disabled = true; send('send', { text: cut ? 'Continue exactly where your answer was cut off.' : 'Continue where you stopped.', images: [], files: [], selection: false }); } }, 'Continue')));
     }
-    put(el('div.foot.num', null, said && copyButton(said), el('span', null, parts.filter(Boolean).join(' · '))));
+    put(el('div.foot.num', null, said && copyButton(said), el('span', { title: used.tip }, parts.filter(Boolean).join(' · '))));
     lastText = '';
   }
 
@@ -822,7 +820,7 @@
     const u = c.usage, line = (k, v) => [el('dt', null, k), el('dd.num', null, v)], full = el('div.fullness');
     drawFullness(full, u, null); if (state.contextView) send('context');
     openPop({ kind: 'usage', head: el('div.stats', null, full, el('h4', null, 'This chat so far'),
-      el('dl', null, line('Read by the model', L.short(u.input)), u.cached > 0 && line('of which cached', L.short(u.cached)), line('Written', L.short(u.output)), u.thinking > 0 && line('of which thinking', L.short(u.thinking)), (u.cost > 0 || u.unpriced) && line('Estimated cost', u.cost > 0 ? `${u.unpriced ? 'More than ' : ''}$${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}` : 'Price unknown')),
+      el('dl', null, u.calls > 0 && line('Model calls', String(u.calls)), line(u.cached > 0 ? 'In, new' : 'In', L.short(Math.max(0, u.input - u.cached))), u.cached > 0 && line('In, cached', L.short(u.cached)), line('Out', L.short(u.output)), u.thinking > 0 && line('Out, of which thinking', L.short(u.thinking)), (u.cost > 0 || u.unpriced) && line('Estimated cost', u.cost > 0 ? `${u.unpriced ? 'More than ' : ''}$${u.cost < 0.01 ? u.cost.toFixed(4) : u.cost.toFixed(2)}` : 'Price unknown')),
       feed.childElementCount > 0 && el('button.btn', { title: 'Replaces older messages by a summary', onclick: () => { closePop(true); send('compact'); } }, icon('fold'), 'Summarize older messages')) });
   }
 
@@ -843,7 +841,7 @@
       ...(view ? [el('div.fills', null, view.parts.map((p) => (p.items && p.items.length
         ? el('details', { 'data-part': p.id, open: open.has(p.id) }, el('summary.fill', { title: `${p.title}\nShow what is in it` }, icon('down', 'i turn'), row(p)), inside(p.items))
         : el('div.fill', null, el('span.turn'), row(p)))), el('div.fill.free', null, el('span.turn'), row({ id: 'free', title: 'Free space', tokens: view.free }))),
-      el('small.dim', null, `At ${L.percent(view.trim_at, 1)} swax shortens old tool results, at ${L.percent(view.summarize_at, 1)} it summarizes older messages.`),
+      el('small.dim', null, L.autoCompact(view)),
         el('div.sizes', null, el('small.dim', null, view.limit ? `You set the most for this model to ${L.short(view.limit)} tokens.` : view.window ? `This model takes ${L.short(view.window)} tokens. swax uses all of it, less the room for the answer.` : 'Nobody says how much this model takes.'),
           el('button.btn', { title: 'A smaller chat is faster, and costs less with a paid model', onclick: () => { closePop(true); complete('/context'); } }, 'Change the size'))] : []));
   }

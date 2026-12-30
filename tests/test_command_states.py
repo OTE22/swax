@@ -177,3 +177,15 @@ def test_agents_show_tells_where_a_running_agent_is(desk, screen):
     assert "/bg peek ann" in screen() and "/agents list" in screen() and "Unknown agent" not in screen()
     cli_app.handle_command("/agents show nobody")
     assert "Unknown agent 'nobody'" in screen()
+
+
+def test_the_line_after_a_turn_says_what_came_from_the_cache():
+    """"in 1,009,957" alone looks like a mistake: each step sends the whole chat again, and the provider keeps most of it."""
+    from swarm.cli import gui
+
+    def line(**turn):
+        with gui.console.capture() as got:
+            gui.show_turn_stats({"prompt": 1_009_957, "completion": 1_799, "reasoning": 0, **turn}, 60.0, 16, "test")
+        return " ".join(got.get().split())
+    assert "16 steps" in line(cached=975_936) and "in 34,021 new + 975,936 cached · out 1,799" in line(cached=975_936)
+    assert "in 1,009,957 · out" in line(cached=0) and "in 1,009,957 · out" in line()

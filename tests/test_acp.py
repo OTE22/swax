@@ -383,3 +383,29 @@ def test_acp_real_subprocess_jsonrpc_and_fd_isolation(tmp_path):
         proc.stdin.close()
         proc.wait(timeout=15)
     assert proc.returncode == 0
+
+
+def test_the_end_of_a_turn_says_how_many_calls_its_tokens_come_from(tmp_path, monkeypatch):
+    """Each call sends the whole chat again: "1M in" was 16 calls. Without their number it looks wrong."""
+    monkeypatch.setenv("SWAX_HOME", str(tmp_path / "home"))
+
+    async def run():
+        wire = LiveWire(asyncio.get_running_loop())
+        model = scripted(*(ModelResponse(parts=[p]) for p in (ToolCallPart("list_dir", {"path": "."}, tool_call_id="a"), ToolCallPart("list_dir", {"path": "."}, tool_call_id="b"),
+                                                              TextPart("done"), TextPart("hi"))))
+        srv = ACPServer(io.StringIO(""), wire, model=model, permission_mode="yolo")
+        try:
+            await srv.handle_message({"id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+            sid = (await wire.recv_until(lambda m: m.get("id") == 1))["result"]["sessionId"]
+            said = []
+            for n in (10, 11):
+                await srv.handle_message({"id": n, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "look"}]}})
+                said.append((await wire.recv_until(lambda m, n=n: m.get("id") == n))["result"])
+            turns, whole = [r["_meta"]["swax"]["turn_usage"] for r in said], said[1]["_meta"]["swax"]["session_usage"]
+            assert [t["llm_calls"] for t in turns] == [3, 1] and whole["llm_calls"] == 4
+            assert [t["input_tokens"] for t in turns] == [r["usage"]["inputTokens"] for r in said]          # each turn has its own sum
+            assert sum(t["input_tokens"] for t in turns) == whole["input_tokens"] > 0
+        finally:
+            await srv.hub.close()
+
+    asyncio.run(run())

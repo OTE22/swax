@@ -399,3 +399,49 @@ def test_an_empty_artifact_is_not_published(tmp_path):
         with pytest.raises(ModelRetry, match="empty"):
             asyncio.run(tool("Report", nothing))
     assert not store.list_all()
+
+
+def test_no_way_publishes_an_empty_artifact(tmp_path, isolated_swax_home, monkeypatch):
+    """The tool of the model refused it, but `/artifact create html Empty ::` and the web page still made an empty version."""
+    from types import SimpleNamespace
+
+    from swarm.cli import app as cli_app
+
+    said: list[tuple[str, str]] = []
+    for kind in ("ok", "warn", "error", "info"):
+        monkeypatch.setattr(cli_app.ui, kind, lambda text, kind=kind: said.append((kind, str(text))))
+    store = ArtifactStore(root=tmp_path)
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(
+        hub=SimpleNamespace(artifacts=store), web_cockpit=None,
+        harness=SimpleNamespace(workspace=SimpleNamespace(root=tmp_path))))
+    (tmp_path / "nothing.html").write_text(" \n\n", encoding="utf-8")
+    for line in ("create html Empty ::   ", "create html Empty ::", "create html nothing.html", "create json Empty :: "):
+        cli_app.cmd_artifact(line)
+        assert said[-1][0] == "error" and "empty" in said[-1][1], line
+    assert not store.list_all()
+    cli_app.cmd_artifact("create markdown Notes :: # one")
+    for line in ("update notes ::   ", "update notes nothing.html"):
+        cli_app.cmd_artifact(line)
+        assert said[-1][0] == "error" and "empty" in said[-1][1], line
+    for kind in ("html", "markdown", "svg", "mermaid", "json"):
+        with pytest.raises(ValueError, match="empty"):
+            store.publish("Notes", "\t \n", kind=kind, artifact_id="notes")
+    assert store.get("notes").current_version == 1 and store.read_content("notes")[2] == "# one"
+    store.publish("Notes", "# two", kind="markdown", artifact_id="notes")
+    assert store.rollback("notes", 1).current_version == 3 and store.read_content("notes")[2] == "# one"
+
+
+def test_the_web_page_says_that_an_empty_artifact_is_refused(tmp_path, isolated_swax_home):
+    async def _run():
+        hub = Hub()
+        hub.artifacts.root = tmp_path
+        wc = WebCockpit(hub, host="127.0.0.1", port=0)
+        await wc.start()
+        try:
+            status, _, body = await asyncio.to_thread(_http_req, f"{wc.url}/api/artifacts", method="POST", headers={"X-Swax-Key": wc._key}, body={"title": "Empty", "content": "  "})
+            assert status == 400 and "empty" in str(body), (status, body)
+            assert not hub.artifacts.list_all()
+        finally:
+            await wc.close()
+            await hub.close()
+    asyncio.run(_run())

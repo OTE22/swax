@@ -84,7 +84,7 @@ class Session {
         if (u.cost) this.usage.cost = u.cost.amount;
         if (this._swax(u).price_unknown) this.usage.unpriced = true;
         const all = this._swax(u).session_usage;
-        if (all) Object.assign(this.usage, { input: all.input_tokens, output: all.output_tokens, thinking: all.reasoning_tokens, cached: all.cached_tokens });
+        if (all) Object.assign(this.usage, { input: all.input_tokens, output: all.output_tokens, thinking: all.reasoning_tokens, cached: all.cached_tokens, calls: all.llm_calls });
         return undefined;
       }
       default: return undefined;

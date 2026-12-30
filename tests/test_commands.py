@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -312,3 +314,71 @@ def test_a_folder_without_a_history_can_not_lose_one(tmp_path):
     (root / ".git").mkdir()
     assert all(asks(c) for c in whole)
     assert asks("rm -rf ..", root / "app") and not asks("rm -rf ../app", root / "app")       # swax was started in a folder of the repository
+
+
+def _temporary(tmp_path):
+    """A folder right in /tmp, where people unpack things and swax's own sandboxes and evals live; tmp_path where there is no /tmp."""
+    if os.name != "posix":
+        return tmp_path
+    return Path(tempfile.mkdtemp(prefix="swax-", dir="/tmp"))
+
+
+def test_a_project_in_the_temporary_folder_keeps_its_history_too(tmp_path):
+    """On Linux every path in /tmp counted as throwaway, also the project that swax works on: `rm -rf /tmp/shop` ran without a word."""
+    base = _temporary(tmp_path)
+    try:
+        root = base / "shop"
+        (root / ".git").mkdir(parents=True)
+        (root / "app").mkdir()
+        full = root.as_posix()
+
+        def verdict(command, where=root):
+            return PermissionPolicy(mode="yolo", root=where).evaluate("bash", {"command": command}, where)[0]
+        for command in (f"rm -rf {full}", f"rm -rf {full}/", f"rm -rf {full}/.git", f"rm -rf '{full}/.git/objects'", f"rm -rf {base.as_posix()}", f"find {full} -delete", f"rm -rf {full}/app/../.git",
+                        "rm -rf ../shop", 'rm -rf "$PWD"', "rm -rf ${PWD}/.git", "rm -rf $(pwd)"):
+            assert verdict(command) == "ask", command
+        assert verdict(f"rm -rf {full}", root / "app") == "ask"                 # swax was started in a folder of it
+        for command in (f"rm -rf {full}/app", f"rm -rf {full}-old", f"rm {full}/.git/index.lock", "rm -rf /tmp/clone/.git", "rm -rf /tmp/clone", "rm -rf tmp/clone/.git", "rm -rf $PWD/build"):
+            assert verdict(command) == "allow", command
+    finally:
+        if base != tmp_path:
+            shutil.rmtree(base)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Git Bash writes C:/x as /c/x")
+def test_the_way_git_bash_writes_a_drive_is_understood(tmp_path):
+    root = tmp_path / "shop"
+    (root / ".git").mkdir(parents=True)
+    full = root.as_posix()
+    full = f"/{full[0].lower()}{full[2:]}"
+    letter = full[1]                                    # `rmdir /s` on drive S: is an option, not the drive
+    for command, wanted in ((f"rm -rf {full}", "ask"), (f"rm -rf {full}/.git", "ask"), (f"rm -rf /{letter}/", "ask"), (f"rm -rf {full}/app", "allow"), (f"rmdir /{letter} /q build", "allow")):
+        assert PermissionPolicy(mode="yolo", root=root).evaluate("bash", {"command": command}, root)[0] == wanted, command
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("delete_path", {"path": ".git", "recursive": True}), ("delete_path", {"path": "./.git/"}), ("delete_path", {"path": ".git/HEAD"}), ("delete_path", {"path": "app/../.git/refs"}),
+    ("delete_path", {"path": "{root}/.git", "recursive": True}), ("delete_path", {"path": "vendor/lib/.git", "recursive": True}), ("delete_path", {"path": ".GIT", "recursive": True}),
+    ("move_path", {"src": ".git", "dst": "old-git"}), ("move_path", {"src": ".git/objects", "dst": "objects"}), ("move_path", {"src": "pre-commit", "dst": ".git/hooks/pre-commit"}),
+])
+def test_the_file_tools_ask_before_they_touch_the_history_also_with_full_access(tmp_path, tool, args):
+    """The guardrails refuse it before this, but they can be turned off."""
+    root = tmp_path / "shop"
+    (root / ".git").mkdir(parents=True)
+    args = {k: v.replace("{root}", root.as_posix()) if isinstance(v, str) else v for k, v in args.items()}
+    for mode in ("yolo", "auto-edit", "default"):
+        verdict, a, why = PermissionPolicy(mode=mode, root=root).evaluate(tool, args, root)
+        assert verdict == "ask" and a.once and a.no_way_back, (mode, why)
+    p = PermissionPolicy(mode="yolo", root=root)
+    p.add_allow(tool)
+    assert p.evaluate(tool, args, root)[0] == "ask"                             # a rule for the tool is no yes to this
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("delete_path", {"path": "build", "recursive": True}), ("delete_path", {"path": ".gitignore"}), ("delete_path", {"path": ".github", "recursive": True}), ("delete_path", {"path": ".git/index.lock"}),
+    ("move_path", {"src": ".gitignore", "dst": "old.gitignore"}), ("move_path", {"src": "a.py", "dst": "b.py"}), ("read_file", {"file_path": ".git/HEAD"}),
+])
+def test_other_files_are_deleted_and_moved_with_full_access_without_a_word(tmp_path, tool, args):
+    root = tmp_path / "shop"
+    (root / ".git").mkdir(parents=True)
+    assert PermissionPolicy(mode="yolo", root=root).evaluate(tool, args, root)[0] == "allow"

@@ -995,7 +995,7 @@ class Runner:
     def _on_done(self, d):
         u = d["usage"]
         turn = {"prompt": u.input_tokens, "completion": u.output_tokens,
-                "reasoning": u.output_reasoning_tokens or 0}
+                "cached": u.cache_read_tokens or 0, "reasoning": u.output_reasoning_tokens or 0}
         self.count(u, d.get("model", ""))
         if self.harness.history:
             try:

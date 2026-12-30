@@ -1504,7 +1504,7 @@ class ACPServer:
                     "thoughtTokens": chat.turn_usage["reasoning_tokens"],
                     "cachedReadTokens": chat.turn_usage["cached_tokens"],
                 },
-                "_meta": {"swax": {"model": h.model_name, "session_usage": dict(chat.usage), "paused": h.why_paused}},
+                "_meta": {"swax": {"model": h.model_name, "session_usage": dict(chat.usage), "turn_usage": dict(chat.turn_usage), "paused": h.why_paused}},
             })
         except ProtocolError as err:
             self.conn.fail(request_id, err.code, str(err))

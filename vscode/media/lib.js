@@ -332,6 +332,20 @@
     if (n < 999500) return (n / 1000).toFixed(n < 9950 ? 1 : 0).replace(/\.0$/, '') + 'k';
     return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
   }
+  /** When swax makes room by itself. In tokens: 80% of a large model is a lot. */
+  function autoCompact(v) {
+    const at = (share) => `${short(share * v.size)} tokens (${percent(share, 1)})`;
+    return `Auto-compact is on: at ${at(v.trim_at)} swax shortens old tool results, at ${at(v.summarize_at)} it summarizes older messages.`;
+  }
+  /** What a turn has used, for the line under it. Each call of the model reads the whole chat again: "1M in" alone looks wrong. */
+  function turnTokens(u, calls) {
+    if (!u || !u.totalTokens) return { parts: [], tip: '' };
+    const all = u.inputTokens || 0, cached = Math.min(all, u.cachedReadTokens || 0), many = calls > 1;
+    const parts = [cached ? `in ${short(all - cached)} new + ${short(cached)} cached` : `in ${short(all)}`, `out ${short(u.outputTokens)}`, u.thoughtTokens && `${short(u.thoughtTokens)} thinking`, many && `${calls} calls`];
+    const tip = [many ? `swax called the model ${calls} times. Each call reads the whole chat again: ${short(all)} tokens in all.` : `The model read ${short(all)} tokens.`,
+      cached ? `${short(cached)} of them came from the provider's cache, which usually costs much less.` : ''];
+    return { parts: parts.filter(Boolean), tip: tip.filter(Boolean).join('\n') };
+  }
   function duration(ms) {
     const s = Math.max(0, ms) / 1000;
     if (s < 10) return s.toFixed(1).replace(/\.0$/, '') + 's';
@@ -474,6 +488,6 @@
     return Object.entries(input || {}).filter(([k, v]) => says(k, v)).map(([k, v]) => `${k.replace(/_/g, ' ')}: ${(typeof v === 'string' ? v : JSON.stringify(v, null, 2)).replace(/\r?\n|\r/g, '\n    ')}`).join('\n');
   }
 
-  const api = { inputLines, typedFile, typedFirst, commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, percent, duration, plainOutput, rank };
+  const api = { inputLines, typedFile, typedFirst, commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, autoCompact, turnTokens, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

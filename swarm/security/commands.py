@@ -326,8 +326,28 @@ def destroys(command: str) -> str:
 
 _HISTORY = re.compile(r"(?i)(?:^|/)\.git(?:/|$)")
 _HISTORY_IN_CODE = re.compile(r"(?i)[\"'/\\]\.git(?![\w.-])")
+_HERE = re.compile(r"(?i)\$\{?PWD\}?|\$\(pwd\)|`pwd`")
 _RUNS_ANOTHER = {"cmd", "powershell", "pwsh", "bash", "sh", "xargs", "find"}
 _ONLY_SOME = ("-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex")
+
+
+def _really(path: str | Path, folders: dict[str, str] | None = None) -> str:
+    """Where it is. A link at its end is not followed: deleting that deletes only the link."""
+    folder, last = os.path.split(os.path.abspath(path))
+    folders = {} if folders is None else folders            # a command may name thousands of files of one folder
+    if folder not in folders:
+        folders[folder] = os.path.realpath(folder)
+    return os.path.normcase(os.path.join(folders[folder], last))
+
+
+def in_history(path: str, root: Path) -> bool:
+    """Whether this file or folder of the project is a .git, or in one."""
+    names = [clean_name(path)]
+    try:
+        names.append((Path(root) / names[0]).resolve().relative_to(Path(root).resolve()).as_posix())        # app/../.git, GIT~1
+    except (OSError, ValueError):
+        pass
+    return not names[0].endswith(".lock") and any(_HISTORY.search(os.path.normpath(n).replace("\\", "/")) for n in names)
 
 
 def loses_history(command: str, root: Path) -> str:
@@ -336,23 +356,31 @@ def loses_history(command: str, root: Path) -> str:
     script = next(pattern for label, pattern in _WHOLE if label == "delete files from a script")
     if script.search(command) and _HISTORY_IN_CODE.search(command):
         return why
-    top = os.path.normcase(os.path.abspath(root))
+    folders: dict[str, str] = {}
+    top = _really(root)
     kept = next((d for d in (Path(top), *Path(top).parents) if (d / ".git").exists()), None)      # the folder with the history, if there is one
     kept = os.path.normcase(kept) if kept else ""
 
     def is_history(word: str, forced: bool) -> bool:
-        name = clean_name(word).replace("\\", "/")
-        if not name or name.startswith("-") or _THROWAWAY.search(name) and not os.path.isabs(name) or name.startswith("/tmp/") or name.endswith(".lock"):
+        name = clean_name(_HERE.sub(".", word))
+        if not name or name.startswith("-") or name.endswith(".lock"):
+            return False
+        if os.name == "nt" and re.match(r"/[a-zA-Z]/", name):        # Git Bash. `/s` alone is an option of rmdir
+            name = f"{name[1]}:{name[2:]}"
+        full = os.path.isabs(name)
+        at = _really(os.path.join(root, os.path.expanduser(name)), folders)
+        if kept and (kept == at or kept.startswith(at.rstrip("\\/") + os.sep)):
+            return True                 # first of all: the project itself may be in a temporary folder
+        if full and kept and at.startswith(kept.rstrip("\\/") + os.sep):
+            name = os.path.relpath(at, kept).replace("\\", "/")
+        elif name.startswith("/tmp/"):
+            return False
+        if _THROWAWAY.search(name) and not os.path.isabs(name):
             return False
         last = name.rstrip("/").rsplit("/", 1)[-1]
         if _HISTORY.search(name) or last.startswith(".") and re.search(r"[*?\[]", last) and fnmatch(".git", last):
             return True
-        if not kept:
-            return False
-        if forced and name in ("*", "./*"):
-            return kept == top
-        at = os.path.normcase(os.path.abspath(os.path.join(root, os.path.expanduser(name))))
-        return kept == at or kept.startswith(at.rstrip("\\/") + os.sep)
+        return bool(kept) and forced and name in ("*", "./*") and kept == top
 
     found = [w for w in re.split(r"[\s|]+", command) if _HISTORY.search(clean_name(w).replace("\\", "/"))] if "xargs" in command else []
     for p in everything(command):

@@ -557,7 +557,7 @@ class Swax {
     const end = { k: 'end', reason: 'end_turn' };
     try {
       const r = await this.client.request('session/prompt', { sessionId: s.id, prompt: message.blocks });
-      end.reason = r.stopReason; end.usage = r.usage; end.why = r._meta?.swax?.paused || '';
+      end.reason = r.stopReason; end.usage = r.usage; end.calls = r._meta?.swax?.turn_usage?.llm_calls; end.why = r._meta?.swax?.paused || '';
     } catch (e) {
       end.reason = 'error';
       s.add({ k: 'error', text: inEditorWords(e.message), key: e.code === NO_KEY || /API key/i.test(e.message) });

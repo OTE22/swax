@@ -142,6 +142,19 @@ test('where commands run is said plainly, and Docker is offered only when it is 
   assert.deepEqual(L.sandboxItems(inside)[2].change, { network: true });
 });
 
+test('auto-compact says in tokens when it starts', () => {
+  assert.equal(L.autoCompact({ size: 983616, trim_at: 0.6, summarize_at: 0.8 }), 'Auto-compact is on: at 590k tokens (60%) swax shortens old tool results, at 787k tokens (80%) it summarizes older messages.');
+});
+
+test('the tokens of a turn say how often the model was called and what came from the cache', () => {
+  const t = L.turnTokens({ inputTokens: 1009957, cachedReadTokens: 975936, outputTokens: 1799, totalTokens: 1011756, thoughtTokens: 0 }, 16);
+  assert.deepEqual(t.parts, ['in 34k new + 976k cached', 'out 1.8k', '16 calls']);
+  assert.match(t.tip, /16 times.*whole chat again: 1M tokens in all\.\n976k of them/);
+  assert.deepEqual(L.turnTokens({ inputTokens: 13774, outputTokens: 105, totalTokens: 13879, thoughtTokens: 40 }, 1).parts, ['in 14k', 'out 105', '40 thinking']);
+  assert.deepEqual(L.turnTokens({ inputTokens: 500, cachedReadTokens: 900, outputTokens: 5, totalTokens: 505 }).parts, ['in 0 new + 500 cached', 'out 5']);      // an older swax names no calls
+  for (const none of [undefined, {}, { totalTokens: 0 }]) assert.deepEqual(L.turnTokens(none, 0), { parts: [], tip: '' });
+});
+
 test('the steps in a page can be read, and a password is not shown', () => {
   assert.equal(L.pageSteps({ url: 'http://127.0.0.1:8000', steps: ['type "Username" = admin', 'type "Password" = secret=1', 'click "Log in"'], width: 390 }),
     'http://127.0.0.1:8000\n1. type "Username" = admin\n2. type "Password" = ••••\n3. click "Log in"\nWindow: 390 px wide');

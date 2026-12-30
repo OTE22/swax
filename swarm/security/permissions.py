@@ -275,6 +275,10 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
 
     typed = target.partition("<- ")[2] if tool == "bash_input" else target if tool in _SHELLS else ""
     lost = _commands.loses_history(typed, root) if typed else ""
+    if tool == "delete_path" and _commands.in_history(target, root):
+        lost = "deletes from the git history (.git): commits and branches that are nowhere else"
+    elif tool == "move_path" and (_commands.in_history(src, root) or _commands.in_history(dst, root)):
+        lost = "moves files of the git history (.git): git may not find the commits and branches afterwards"
 
     rule_key = f"{tool}:{target}" if target else tool
     return ToolAssessment(

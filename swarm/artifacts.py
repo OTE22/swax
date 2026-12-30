@@ -249,6 +249,8 @@ class ArtifactStore:
         norm_kind = normalize_kind(kind)
         title_clean = (title or "").strip() or "Untitled Artifact"
         text = str(content or "")
+        if not text.strip() and rollback_from is None:
+            raise ValueError("The content is empty.")
         raw_bytes = text.encode("utf-8")
         if len(raw_bytes) > MAX_ARTIFACT_BYTES:
             raise ValueError(

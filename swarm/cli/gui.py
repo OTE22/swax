@@ -1170,7 +1170,7 @@ def show_turn_stats(turn, seconds, steps, model, context=None):
         ("  ", ""),
         (f"{steps} step{'s' if steps != 1 else ''}", "dim"), (" · ", "dim"),
         (f"{seconds:.1f}s", "dim"), (" · ", "dim"),
-        (f"in {turn['prompt']:,}", "dim"), (" · ", "dim"),
+        (f"in {turn['prompt'] - turn['cached']:,} new + {turn['cached']:,} cached" if turn.get("cached") else f"in {turn['prompt']:,}", "dim"), (" · ", "dim"),
         (f"out {turn['completion']:,}", "dim"), (" · ", "dim"),
         (f"reasoning {turn['reasoning']:,}", "dim"), (" · ", "dim"),
         (short_model(model), "dim"),

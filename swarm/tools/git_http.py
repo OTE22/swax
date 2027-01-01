@@ -10,6 +10,9 @@ import json
 import subprocess
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 from swarm import workspace
@@ -39,6 +42,37 @@ def git_status(path: str = "") -> str:
     return out.strip() or "(clean working tree)"
 
 
+_LEFT_OUT: ContextVar[Callable[[str], bool] | None] = ContextVar("swax_diff_left_out", default=None)
+
+
+@contextmanager
+def leaving_out(kept: Callable[[str], bool] | None) -> Iterator[None]:
+    """git_diff shows nothing of the files for which `kept` is true: read_file would not show them either."""
+    token = _LEFT_OUT.set(kept)
+    try:
+        yield
+    finally:
+        _LEFT_OUT.reset(token)
+
+
+def _not_to_show(args: list[str], spec: list[str]) -> list[str] | str:
+    """The changed files that are left out, from the top of the repository. A text: what went wrong."""
+    kept = _LEFT_OUT.get()
+    if kept is None:
+        return []
+    code, listed, err = _git(*args, "--name-status", "-z", *spec)
+    top = _git("rev-parse", "--show-toplevel")[1].strip()
+    if code != 0 or not top:
+        return (err or listed or "git does not say where the repository begins").strip()
+    words, out = listed.split("\0"), []
+    while len(words) > 1:
+        kind = words.pop(0)
+        names = [words.pop(0) for _ in range(2 if kind[:1] in "RC" else 1) if words]       # old and new name of a file that was moved
+        if any(kept(f"{top}/{n}") for n in names):
+            out += names
+    return out
+
+
 def git_diff(path: str = "", staged: bool = False, base: str = "", max_lines: int = 300) -> str:
     """Unified git diff (working tree, staged, or against a base branch/ref such as 'main')."""
     args = ["diff"]
@@ -48,18 +82,23 @@ def git_diff(path: str = "", staged: bool = False, base: str = "", max_lines: in
         return f"Error: {base.strip()!r} is not a branch or commit."
     if base.strip():
         args.append(base.strip())
-    if path.strip():
-        args.extend(["--", path.strip()])
-    code, out, err = _git(*args)
+    spec = ["--", path.strip()] if path.strip() else []
+    hidden = _not_to_show(args, spec)
+    if isinstance(hidden, str):
+        return f"Error: git diff failed: {hidden}"
+    if hidden:
+        spec = ["--", path.strip() or ":/", *(f":(top,exclude,literal){n}" for n in hidden)]
+    code, out, err = _git(*args, *spec)
     if code != 0:
         return f"Error: git diff failed: {(err or out).strip()}"
+    note = f"\n[changed too, but not shown, because of a rule of the user or as they hold secrets: {', '.join(hidden[:20])}{' ...' if len(hidden) > 20 else ''}]" if hidden else ""
     if not out.strip():
-        return "(no diff)"
+        return "(no diff)" + note
     lines = out.splitlines()
     cap = max(20, min(int(max_lines), 1000))
     if len(lines) <= cap:
-        return "\n".join(lines)
-    return "\n".join(lines[:cap]) + f"\n… [{len(lines) - cap} more diff lines omitted; narrow with `path` or raise `max_lines`]"
+        return "\n".join(lines) + note
+    return "\n".join(lines[:cap]) + f"\n… [{len(lines) - cap} more diff lines omitted; narrow with `path` or raise `max_lines`]" + note
 
 
 def git_log(limit: int = 15, path: str = "") -> str:

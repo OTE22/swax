@@ -26,6 +26,12 @@ TABS = [
 TAB_INDEX = {"all": 0, "free": 1, "paid": 2, "plan": 3, "local": 4, "connected": 5}
 
 
+def _say(console):
+    """Prints a text as it is: what a server or a system says can have [brackets] in it."""
+    from rich.markup import escape
+    return (lambda text: console.print(escape(text))) if console is not None else print
+
+
 def _provider_of(spec: str):
     from swarm.providers import resolve
     try:
@@ -81,7 +87,7 @@ def model_choices(entries: list[catalog.Entry], recent: list[str], active: str |
 
 
 def choose_model(*, active: str | None = None, tab: str = "all", provider: str | None = None,
-                 console=None, input=None, output=None, live: bool = True) -> str | None:
+                 console=None, input=None, output=None, live: bool = True, find: str = "") -> str | None:
     """The /list picker. Returns the chosen spec (its key is set up), or None."""
     entries, status = catalog.all_models(live=live)
     if provider:
@@ -91,7 +97,7 @@ def choose_model(*, active: str | None = None, tab: str = "all", provider: str |
             return None
     choices = model_choices(entries, [] if provider else catalog.recent_models(), active)
     title = "Select model" + (f" · {auth.PROVIDER_BY_ID[provider].name}" if provider in auth.PROVIDER_BY_ID else "")
-    picked = pick(title, choices, tabs=TABS, tab=TAB_INDEX.get(tab, 0), hint=status, allow_typed=True,
+    picked = pick(title, choices, tabs=TABS, tab=TAB_INDEX.get(tab, 0), hint=status, allow_typed=True, find=find,
                   input=input, output=output)
     if picked is None:
         return None
@@ -115,7 +121,7 @@ def ensure_key(spec: str, *, console=None, input=None, output=None) -> bool:
 
 def connect_provider(prov: auth.ProviderEntry, *, console=None, input=None, output=None) -> bool:
     """Ask for this provider's base URL (if it has one) and key, and save them. False if cancelled."""
-    say = console.print if console is not None else print
+    say = _say(console)
     base_url = None
     if prov.base_url_env:
         current = (auth.load_auth().get(prov.id) or {}).get("base_url") or prov.default_base_url
@@ -140,6 +146,11 @@ def connect_provider(prov: auth.ProviderEntry, *, console=None, input=None, outp
     except ValueError as exc:
         say(f"  This address can't be used: {exc}")
         return False
+    except OSError as exc:
+        say(f"  Nothing was saved: {exc.strerror or exc}")
+        return False
+    if said := auth.kept_config():
+        say(f"  {said}")
     say(f"  {prov.name}: saved" + (f" · the key is in {vault.name()}" if key else ""))
     status = test_provider(prov.id, say=say, input=input, output=output)
     if status.state in (adapters.REFUSED, adapters.EXHAUSTED):
@@ -212,7 +223,7 @@ def provider_choices() -> list[Choice]:
 
 def connect(*, provider: str | None = None, active: str | None = None, console=None, input=None, output=None) -> str | None:
     """The /provider connect flow: pick a provider, set its key, then pick one of its models."""
-    say = console.print if console is not None else print
+    say = _say(console)
     pid = provider or pick("Connect a provider", provider_choices(), hint=f"keys are kept in {vault.name()}",
                            input=input, output=output)
     if pid is None:
@@ -233,6 +244,9 @@ def connect(*, provider: str | None = None, active: str | None = None, console=N
                 catalog.forget_list(pid)
             except vault.VaultError as exc:
                 say(f"  {exc} The key was not removed.")
+                return None
+            except OSError as exc:
+                say(f"  The key was not removed: {exc.strerror or exc}")
                 return None
             still = auth.key_source(pid)
             say(f"  Removed the saved {prov.name} key." + (" A key from the environment / .env still applies." if still else ""))

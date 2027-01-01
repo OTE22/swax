@@ -46,6 +46,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import dataclasses
+import difflib
 import ipaddress
 import json
 import math
@@ -64,6 +66,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from swarm import paths as _paths
+from swarm.tools import processes
 
 VALID_EVENTS = (
     "SessionStart",
@@ -536,6 +539,67 @@ def _is_claude_source(source: str) -> bool:
     return "/.claude/settings" in norm
 
 
+_TYPE_NEEDS = {"command": ("command",), "http": ("url",), "prompt": ("prompt",), "agent": ("prompt",), "mcp_tool": ("server", "tool")}
+
+
+def event_name(typed: str) -> str:
+    """The event that is meant, in any case; what was typed if there is none."""
+    return next((e for e in VALID_EVENTS if e.lower() == typed.lower()), typed)
+
+
+def _unknown_event(name: str) -> str:
+    near = difflib.get_close_matches(name.lower(), [e.lower() for e in VALID_EVENTS], n=1)
+    return f"there is no event {name!r}" + (f", did you mean {event_name(near[0])}?" if near else ". /hooks events shows all")
+
+
+def _filter_mistake(matcher: str, if_expr: str) -> str:
+    """Why a matcher or an `if` can never match anything, "" if they are fine. A guard that never runs looks like one that found nothing."""
+    if re.search(r"[|()^$+]", matcher):             # without these it is a pattern like *.py, and no regular expression
+        try:
+            re.compile(matcher)
+        except re.error as exc:
+            return f"the matcher {matcher!r} is no valid pattern ({exc})"
+    if if_expr and not _IF_EXPR_RE.match(if_expr):
+        return f"the `if` {if_expr!r} is not understood. Write it like Bash(git *)"
+    return ""
+
+
+def _mistakes(mapping: dict[str, Any], *, claude: bool, whole_file: bool) -> list[str]:
+    """What in these hooks would be passed over in silence. Claude Code has events and types that swax does not have: no mistake there."""
+    out: list[str] = []
+
+    def entry(ev: str, item: Any, outer: dict[str, Any]) -> None:
+        if not isinstance(item, dict):
+            out.append(f"{ev}: a hook must be an object, not {json.dumps(item)[:60]}")
+            return
+        if isinstance(item.get("hooks"), list):
+            for one in item["hooks"]:
+                entry(ev, one, {k: item[k] for k in ("matcher", "if") if k in item})
+            return
+        kind = str(item.get("type") or "command").strip().lower()
+        if kind not in _TYPE_NEEDS:
+            if not claude:
+                out.append(f"{ev}: there is no type {kind!r}, only {', '.join(_TYPE_NEEDS)}")
+            return
+        if missing := [k for k in _TYPE_NEEDS[kind] if not str(item.get(k) or "").strip()]:
+            out.append(f"{ev}: a hook of the type {kind} has no \"{missing[0]}\"")
+            return
+        both = {**outer, **item}
+        if why := _filter_mistake(str(both.get("matcher", "*")), str(both.get("if") or "").strip()):
+            out.append(f"{ev}: {why}")
+
+    for ev, entries in mapping.items():
+        if ev not in VALID_EVENTS:
+            if not claude and (not whole_file or isinstance(entries, list)):        # beside the events a file may hold notes of its owner
+                out.append(_unknown_event(str(ev)))
+        elif not isinstance(entries, list):
+            out.append(f"{ev}: a list [ ... ] of hooks is expected")
+        else:
+            for item in entries:
+                entry(ev, item, {})
+    return out
+
+
 def _parse_entry(
     ev: str,
     item: dict[str, Any],
@@ -684,6 +748,33 @@ def parse_hooks_mapping(mapping: dict[str, Any], source: str, *, scope_id: str =
     return out
 
 
+def _read_hooks_file(path: Path) -> dict[str, Any]:
+    """The whole file. ValueError says in plain words what is wrong with it."""
+    text = path.read_bytes()
+    try:
+        raw = json.loads(text.decode("utf-8-sig").strip() or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"There is a mistake in {path}: {exc.msg}, line {exc.lineno}, column {exc.colno}.") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"There is a mistake in {path}: it is no readable JSON.") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Not understood in {path}: the file must be an object {{ ... }}.")
+    if "hooks" in raw and not isinstance(raw["hooks"], dict):
+        raise ValueError(f"Not understood in {path}: \"hooks\" must be an object {{ ... }} with the names of events.")
+    return raw
+
+
+def _save_hooks_file(path: Path, data: dict[str, Any]) -> None:
+    """Whole or not at all. A file of the project stays as readable for others as it was."""
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600 if path.parent == _paths.swax_home().resolve() else 0o644
+    _paths.write_private(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if os.name != "nt" and mode != 0o600:
+        os.chmod(path, mode)
+
+
 class HookManager:
     """Loads global + trusted project hooks and executes matching hooks safely with timeout."""
 
@@ -692,6 +783,8 @@ class HookManager:
         self.hooks: dict[str, list[HookSpec]] = {e: [] for e in VALID_EVENTS}
         self._scoped: dict[str, dict[str, list[HookSpec]]] = {}
         self._bg_tasks: set[asyncio.Task] = set()
+        self.problems: list[str] = []               # what in the files is not understood: a guard that is off must not look as if it were on
+        self._good: dict[Path, dict[str, Any]] = {}     # what was last read from each file
         self.disabled: bool = False
         self.config_disabled: bool = False
         self._harness: Any = None
@@ -728,6 +821,7 @@ class HookManager:
     def reload(self) -> int:
         self.hooks = {e: [] for e in VALID_EVENTS}
         self.config_disabled = False
+        self.problems = []
         total = 0
         seen: set[Path] = set()
         for cfg in self.config_paths():
@@ -736,16 +830,20 @@ class HookManager:
                 continue
             seen.add(rp)
             try:
-                raw = json.loads(rp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(raw, dict):
-                continue
+                raw = _read_hooks_file(rp)
+            except (OSError, ValueError) as exc:
+                raw = self._good.get(rp)
+                kept = " The hooks that were read from it before stay on." if raw else " None of its hooks run."
+                self.problems.append(f"{exc}{kept}" if isinstance(exc, ValueError) else f"{rp} can't be read: {exc.strerror or exc}.{kept}")
+                if raw is None:
+                    continue
+            else:
+                self._good[rp] = raw
             if raw.get("disableAllHooks") is True:
                 self.config_disabled = True
-            mapping = raw.get("hooks") if isinstance(raw.get("hooks"), dict) else raw
-            if not isinstance(mapping, dict):
-                continue
+            nested = isinstance(raw.get("hooks"), dict)
+            mapping = raw["hooks"] if nested else raw
+            self.problems += [f"Not understood in {rp}: {m}" for m in _mistakes(mapping, claude=_is_claude_source(str(rp)), whole_file=not nested)]
             for ev, parsed in parse_hooks_mapping(mapping, str(rp)).items():
                 self.hooks[ev].extend(parsed)
                 total += len(parsed)
@@ -853,20 +951,28 @@ class HookManager:
             msg = f"hook not run: {exc}"
             return HookResult(event=spec.event, command=spec.command, ok=False, exit_code=-1,
                               output=msg, blocked=spec.block_on_fail, reason=msg)
+        limit = max(1.0, spec.timeout)
         try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=self.root,
+            proc, job = processes.start(
+                cmd, shell=True, cwd=self.root, at_end=True,
                 env={
                     **os.environ,
                     **{f"SWAX_HOOK_{k.upper()}": v.replace("\0", "") for k, v in values.items()},
                     "CLAUDE_PROJECT_DIR": str(self.root),
                 },
-                input=json.dumps(payload, ensure_ascii=False, default=str),
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=max(1.0, spec.timeout),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             )
-            stdout = (proc.stdout or "").strip()
-            stderr = (proc.stderr or "").strip()
+            try:
+                stdout, stderr = proc.communicate(json.dumps(payload, ensure_ascii=False, default=str), timeout=limit)
+            except BaseException:
+                processes.end(proc, job)            # the shell alone is not enough: what it started would go on, and hold us here
+                try:
+                    proc.communicate(timeout=1)
+                except Exception:
+                    pass
+                raise
+            processes.release(proc, job)
+            stdout, stderr = (stdout or "").strip(), (stderr or "").strip()
             combined = ((stdout + ("\n" + stderr if stderr else "")) if stdout else stderr).strip()[:MAX_HOOK_OUTPUT_CHARS]
             rc = proc.returncode
             if rc == 0:
@@ -899,7 +1005,7 @@ class HookManager:
                 reason=(combined or f"exit {rc}") if blocked else "",
             )
         except subprocess.TimeoutExpired:
-            msg = f"hook timed out after {spec.timeout:.0f}s"
+            msg = f"hook timed out after {limit:g}s"
             return HookResult(
                 event=spec.event, command=cmd, ok=False, exit_code=-1,
                 output=msg, blocked=spec.block_on_fail, reason=msg if spec.block_on_fail else "",
@@ -1032,7 +1138,7 @@ class HookManager:
                 output="mcp_tool hook requires an active Harness", blocked=False,
             )
         mcp = getattr(self._harness.toolbox, "mcp", None)
-        client = mcp.clients.get(spec.mcp_server) if mcp is not None else None
+        client = mcp.clients.get(spec.mcp_server.strip().lower().replace("-", "_")) if mcp is not None else None
         if client is None or not getattr(client, "connected", False):
             msg = f"MCP server {spec.mcp_server!r} is not connected"
             return HookResult(
@@ -1183,8 +1289,7 @@ def init_hooks_file(root: str | Path | None = None, *, global_scope: bool = Fals
     target = (_paths.swax_home() / "hooks.json") if global_scope else (r / ".agent" / "hooks.json")
     if target.exists():
         raise FileExistsError(f"Hooks config already exists at {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(STARTER_HOOKS_CONFIG, indent=2) + "\n", encoding="utf-8")
+    _save_hooks_file(target, STARTER_HOOKS_CONFIG)
     return target
 
 
@@ -1204,27 +1309,28 @@ def add_hook_entry(
     global_scope: bool = False,
 ) -> Path:
     """Append a Claude-compatible hook entry to `<root>/.agent/hooks.json` or `~/.swax/hooks.json`."""
+    event, hook_type = event_name(event), hook_type.lower()
     if event not in VALID_EVENTS:
         raise ValueError(f"Unknown event {event!r}. Valid events: {', '.join(VALID_EVENTS)}")
+    if hook_type not in ("command", "http", "prompt", "agent"):
+        raise ValueError(f"There is no type {hook_type!r}, only command, http, prompt and agent")
+    if why := _filter_mistake(matcher or "*", if_expr) or (_check_http_url(url) if hook_type == "http" else ""):
+        raise ValueError(why)
     r = Path(root).resolve() if root is not None else Path.cwd().resolve()
     target = (_paths.swax_home() / "hooks.json") if global_scope else (r / ".agent" / "hooks.json")
     data: dict[str, Any] = {}
     if target.is_file():
         try:
-            loaded = json.loads(target.read_text(encoding="utf-8"))
+            data = _read_hooks_file(target)
         except ValueError as exc:
             raise ValueError(f"Refusing to overwrite invalid JSON in {target}: {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise ValueError(f"Refusing to overwrite {target}: top-level JSON value must be an object.")
-        data = loaded
-    hooks_obj = data.setdefault("hooks", {})
-    if not isinstance(hooks_obj, dict):
-        hooks_obj = {}
-        data["hooks"] = hooks_obj
+    if "hooks" not in data and any(e in data for e in VALID_EVENTS):
+        hooks_obj = data                        # the events stand at the top here; beside a "hooks" they would not be read any more
+    else:
+        hooks_obj = data.setdefault("hooks", {})
     ev_list = hooks_obj.setdefault(event, [])
     if not isinstance(ev_list, list):
-        ev_list = []
-        hooks_obj[event] = ev_list
+        raise ValueError(f"{event} in {target} is no list [ ... ], and adding to it would lose what is there. Repair it first")
 
     handler: dict[str, Any] = {"type": hook_type}
     if hook_type == "http":
@@ -1243,8 +1349,7 @@ def add_hook_entry(
         handler["statusMessage"] = status_message
 
     ev_list.append({"matcher": matcher or "*", "hooks": [handler]})
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _save_hooks_file(target.resolve(), data)
     return target
 
 
@@ -1254,10 +1359,13 @@ def remove_hook_by_index(hm: HookManager, index: int) -> dict[str, Any]:
     if index < 1 or index > len(rows):
         raise IndexError(f"Hook index {index} out of range (1..{len(rows)})")
     target_row = rows[index - 1]
+    shown = [s for ev in VALID_EVENTS for s in hm._specs_for(ev)][index - 1]
     src_path = Path(target_row["source"])
     if not src_path.is_file():
         raise FileNotFoundError(f"Hook source file not found: {src_path}")
-    raw = json.loads(src_path.read_text(encoding="utf-8"))
+    if shown.scope_id:
+        raise ValueError(f"It belongs to a skill or an agent and ends with it. It is written in {src_path}")
+    raw = _read_hooks_file(src_path)
     hooks_obj = raw.get("hooks") if isinstance(raw.get("hooks"), dict) else raw
     ev_list = hooks_obj.get(target_row["event"])
     if not isinstance(ev_list, list):
@@ -1268,6 +1376,10 @@ def remove_hook_by_index(hm: HookManager, index: int) -> dict[str, Any]:
         1 for r in rows[:index - 1]
         if r["source"] == target_row["source"] and r["event"] == target_row["event"]
     )
+    now = parse_hooks_mapping({target_row["event"]: ev_list}, str(src_path)).get(target_row["event"], [])
+    if len(now) <= same_pos or now[same_pos] != dataclasses.replace(shown, _fired_ok=False):
+        hm.reload()
+        raise LookupError(f"{src_path} was changed in the meantime, so #{index} may be another hook now. Nothing was removed. /hooks shows the new list")
     seen_pos = 0
     removed = False
     new_ev_list: list[Any] = []
@@ -1311,6 +1423,6 @@ def remove_hook_by_index(hm: HookManager, index: int) -> dict[str, Any]:
     if not removed:
         raise LookupError(f"Could not locate hook #{index} inside {src_path}")
     hooks_obj[target_row["event"]] = new_ev_list
-    src_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    _save_hooks_file(src_path, raw)
     hm.reload()
     return target_row

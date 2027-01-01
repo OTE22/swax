@@ -159,6 +159,11 @@ def _checked(g: dict[str, Any], root: Path) -> list[dict[str, Any]]:
 _IMPORT = re.compile(r"\s*(?:import|from|use|using|#\s*include|(?:const|let|var)\b.*\brequire\()")
 
 
+def _as_folder(name: str) -> str:
+    """The name of a case may be auth/login."""
+    return re.sub(r"[^\w.-]+", "-", name)[:40]
+
+
 def _new_folder(parent: Path, name: str) -> Path:
     """Two runs that end in the same second get a folder each."""
     parent.mkdir(parents=True, exist_ok=True)
@@ -336,6 +341,22 @@ def allow_suite(suite: str | Path, *, once: bool = False) -> None:
     trust.learn(resolve_suite(suite), _digest(load_suite(suite)[1]), once=once)
 
 
+def suite_at(path: str | Path) -> dict[str, Any]:
+    """The suite that new cases are added to, {} if there is none. A file that is something else is never written over."""
+    target = Path(path)
+    if not target.exists():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        raw = None
+    if isinstance(raw, list) and raw and all(isinstance(c, dict) and "prompt" in c for c in raw):
+        raw = {"cases": raw}
+    if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
+        raise ValueError(f"{target} is not a suite of eval cases, so it was not touched. Give another name.")
+    return raw
+
+
 def _digest(cases: list[EvalCase]) -> str:
     return hashlib.sha256(json.dumps([asdict(c) for c in cases], sort_keys=True).encode()).hexdigest()
 
@@ -351,13 +372,44 @@ def _files_of(folder: Path) -> dict[str, str]:
 
 def _folder_case(folder: Path) -> EvalCase:
     """`base` in case.json names a folder next to it, whose files the case starts with; its own `app/` lies over them."""
-    raw = {"id": folder.name} | json.loads((folder / "case.json").read_text(encoding="utf-8"))
+    raw = {"id": folder.name} | _read_json(folder / "case.json", dict, "an object with a prompt and graders")
     base = (folder.parent / str(raw["base"])).resolve() if raw.get("base") else None
     if base is not None and not base.is_relative_to(folder.parent.resolve()):
         raise ValueError(f"case {folder.name}: its base is outside of the suite")
     raw["setup_files"] = {**(_files_of(base) if base else {}), **_files_of(folder / "app"), **(raw.get("setup_files") or {})}
     raw["check_files"] = {**(_files_of(folder.parent / "_check") if (folder.parent / "_check").is_dir() else {}), **_files_of(folder / "check")}
-    return EvalCase.from_dict(raw)
+    return _case(raw, 1, folder / "case.json")
+
+
+def _read_json(file: Path, kind: type | tuple[type, ...], wanted: str) -> Any:
+    try:
+        raw = json.loads(file.read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        raise ValueError(f"{file} can't be read: {exc.strerror or exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        where = f" in line {exc.lineno}: {exc.msg}" if isinstance(exc, json.JSONDecodeError) else ""
+        raise ValueError(f"There is a mistake in {file}{where}") from exc
+    if not isinstance(raw, kind):
+        raise ValueError(f"{file} must be {wanted}.")
+    return raw
+
+
+def _case(raw: Any, number: int, file: Path) -> EvalCase:
+    name = f"case {number} in {file}"
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} is not an object like {{\"id\": ..., \"prompt\": ...}}.")
+    if missing := [k for k in ("id", "prompt") if not str(raw.get(k) or "").strip()]:
+        raise ValueError(f"{name} has no {' and no '.join(missing)}.")
+    try:
+        return EvalCase.from_dict(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} ({raw['id']}) has a wrong value: {exc}") from exc
+
+
+def _read_baseline(path: str | Path) -> dict[str, Any]:
+    if not Path(path).is_file():
+        raise ValueError(f"There is no baseline {path}. Nothing was run. --save-baseline {path} makes one.")
+    return _read_json(Path(path), dict, "a report that was saved with --save-baseline")
 
 
 def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
@@ -374,27 +426,33 @@ def load_suite(path: str | Path) -> tuple[str, list[EvalCase]]:
             _, sub_cases = load_suite(fp)
             cases.extend(sub_cases)
         return p_name or p.name, cases
-    raw = json.loads(p.read_text(encoding="utf-8"))
-    if isinstance(raw, list):
-        return p.stem, [EvalCase.from_dict(c) for c in raw]
-    return str(raw.get("name") or p.stem), [EvalCase.from_dict(c) for c in (raw.get("cases") or [])]
+    raw = _read_json(p, (list, dict), 'a list of cases, or an object with "cases"')
+    listed = raw if isinstance(raw, list) else raw.get("cases") or []
+    if not isinstance(listed, list):
+        raise ValueError(f'"cases" in {p} is not a list.')
+    cases = [_case(c, n, p) for n, c in enumerate(listed, 1)]
+    if twice := sorted({c.id for c in cases if sum(c.id == d.id for d in cases) > 1}):
+        raise ValueError(f"{p} has a case twice: {', '.join(twice)}. Give each one a name of its own.")
+    return (p.stem if isinstance(raw, list) else str(raw.get("name") or p.stem)), cases
 
 
 def compare_with_baseline(current_report: dict[str, Any], baseline_report: dict[str, Any]) -> dict[str, Any]:
     """Compare a new eval run against a saved baseline to flag regressions, fixes, and efficiency drift."""
-    cur_by_id = {r["case_id"]: r for r in (current_report.get("results") or []) if was_run(r)}
-    base_by_id = {r["case_id"]: r for r in (baseline_report.get("results") or []) if was_run(r)}
+    now_rows, old_rows = ([r for r in (rep.get("results") or []) if was_run(r)] for rep in (current_report, baseline_report))
+    models = [{str(r.get("model", "")) for r in rows} for rows in (now_rows, old_rows)]
+    each = bool(models[0] & models[1]) and len(models[0] | models[1]) > 1       # the same model against itself, where there are several
 
-    regressions: list[str] = []
-    fixes: list[str] = []
-    for cid, cur in cur_by_id.items():
-        prev = base_by_id.get(cid)
-        if prev is None:
-            continue
-        if prev.get("passed") and not cur.get("passed"):
-            regressions.append(cid)
-        elif not prev.get("passed") and cur.get("passed"):
-            fixes.append(cid)
+    def passes(rows: list[dict[str, Any]]) -> dict[str, bool]:
+        """A case that was run several times passed when it passed every time."""
+        out: dict[str, bool] = {}
+        for r in rows:
+            key = f"{r['case_id']} ({r.get('model')})" if each else str(r["case_id"])
+            out[key] = out.get(key, True) and bool(r.get("passed"))
+        return out
+
+    cur, prev = passes(now_rows), passes(old_rows)
+    regressions = [k for k, ok in cur.items() if k in prev and prev[k] and not ok]
+    fixes = [k for k, ok in cur.items() if k in prev and not prev[k] and ok]
 
     cur_sum = current_report.get("summary") or {}
     base_sum = baseline_report.get("summary") or {}
@@ -434,12 +492,13 @@ class EvalRunner:
 
     async def run_case(self, case: EvalCase, *, model: Any, offline: bool = False) -> CaseResult:
         started = time.perf_counter()
-        if missing := [x for x in case.needs if shutil.which(x) is None]:
-            why = f"this computer has no {', '.join(missing)}"
+        missing = [x for x in case.needs if shutil.which(x) is None]
+        if missing or offline and not case.offline_script:
+            why = f"this computer has no {', '.join(missing)}" if missing else "it has no offline_script, so it needs a model: /eval run"
             return CaseResult(case_id=case.id, category=case.category, model=str(model if isinstance(model, str) else getattr(model, "model_name", "custom")), passed=False,
                               score=0.0, steps=0, tokens=0, seconds=0.0, tools_used=[], guardrail_blocks=[], error=why,
                               grader_results=[{"type": "not_run", "passed": False, "detail": why}])
-        with tempfile.TemporaryDirectory(prefix=f"swax-eval-{case.id}-", ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"swax-eval-{_as_folder(case.id)}-", ignore_cleanup_errors=True) as tmp:
             root = Path(tmp).resolve()
             _put(root, case.setup_files, case.id)
             if case.setup and (made := await asyncio.to_thread(_run, case.setup, root, 60)).returncode:
@@ -559,7 +618,7 @@ class EvalRunner:
             tokens = h.ce.tokens(h.history)
             history_text = str(h.history)
             if self.keep is not None:
-                to = _new_folder(Path(self.keep), f"{case.id}-{time.strftime('%H%M%S')}")
+                to = _new_folder(Path(self.keep), f"{_as_folder(case.id)}-{time.strftime('%H%M%S')}")
                 try:
                     await asyncio.to_thread(shutil.copytree, root, to, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "nul"))
                 except OSError as exc:          # a file nobody can copy does not end the other cases
@@ -626,6 +685,10 @@ class EvalRunner:
         """`limit`: only so many cases. `only`: the ones with these names. `trials`: how often each is run;
         a model does not do the same thing twice, so one good run proves little. `on_start(case, number, total)` and `on_result(result, number, total)` hear of each."""
         from swarm.evals import harbor
+        # what can only go wrong at the end is looked at before the first case
+        base = _read_baseline(baseline_path) if baseline_path is not None else None
+        if save_baseline_path is not None and Path(save_baseline_path).is_dir():
+            raise ValueError(f"{save_baseline_path} is a folder. --save-baseline needs the name of a file. Nothing was run.")
         in_containers = harbor.is_harbor(suite_path)
         cases: list[Any]
         if in_containers:
@@ -634,7 +697,10 @@ class EvalRunner:
         else:
             suite_name, cases = load_suite(suite_path)
         if category:
+            there = sorted({c.category for c in cases})
             cases = [c for c in cases if c.category.lower() == category.strip().lower()]
+            if not cases:
+                raise ValueError(f"No case of the category {category!r} in {suite_path}. There are: {', '.join(there)}")
         if only and (unknown := sorted(set(only) - {c.id for c in cases})):
             raise ValueError(f"No case {', '.join(unknown)} in {suite_path}. There are: {', '.join(c.id for c in cases)}")
         cases = [c for c in cases if not only or c.id in only]
@@ -720,12 +786,19 @@ class EvalRunner:
             "results": all_results,
         }
 
-        if baseline_path is not None and Path(baseline_path).is_file():
-            base = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+        if base is not None:
             report["baseline_diff"] = compare_with_baseline(report, base)
 
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        report_file = self.reports_dir / f"{report['run_id']}.json"
+        run_id, n = report["run_id"], 1
+        while True:                             # two runs that end in the same second keep a report each
+            report_file = self.reports_dir / f"{report['run_id']}.json"
+            try:
+                report_file.touch(exist_ok=False)
+                break
+            except FileExistsError:
+                n += 1
+                report["run_id"] = f"{run_id}_{n}"
         report_file.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
         report["report_path"] = str(report_file)
 

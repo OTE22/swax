@@ -340,23 +340,37 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
         my_label = bridge.name if bridge is not None else me
         my_root = str(hub.sessions[me].workspace.root) if me in hub.sessions else ""
 
+        async def to_window(peer) -> str:
+            hub.events.publish(me, "peer_message", {"from": my_label, "to": peer.name, "text": body,
+                                                    "scope": "cross_session", "wait": wait})
+            waits = wait and bridge is not None and peer.name not in bridge.waiting_for
+            if waits:
+                bridge.waiting_for.add(peer.name)
+            try:
+                res = await send_cross_session_message(
+                    peer, sender_name=my_label, sender_root=my_root,
+                    text=body, wait=wait, timeout=timeout_seconds,
+                )
+            except ValueError as exc:
+                raise ModelRetry(f"Not sent: {exc}.") from exc
+            except (OSError, asyncio.TimeoutError) as exc:
+                return f"Error messaging local session `{peer.name}`: it does not answer ({type(exc).__name__}). Its window may just have been closed."
+            finally:
+                if waits:
+                    bridge.waiting_for.discard(peer.name)
+            if not res.get("ok"):
+                return f"Error messaging local session `{peer.name}`: {res.get('error', 'unknown error')}"
+            if wait and "reply" in res:
+                return f"## Reply from session `{peer.name}`\n{res['reply'] or '(no reply)'}"
+            return f"Delivered cross-session message to `{peer.name}` ({res.get('delivered', 'sent')}, status={res.get('status', 'ok')})."
+
         # 1. Explicit `session:<name>` or `@<local-session>` (without `#`) matching a live local swax terminal
         is_explicit_local_term = target.startswith("session:")
         is_at_without_fp = target.startswith("@") and "#" not in target
         if is_explicit_local_term or (is_at_without_fp and target not in hub.sessions):
             peer = find_local_session(target, exclude_instance=my_inst)
             if peer is not None:
-                hub.events.publish(me, "peer_message", {"from": my_label, "to": peer.name, "text": body,
-                                                        "scope": "cross_session", "wait": wait})
-                res = await send_cross_session_message(
-                    peer, sender_name=my_label, sender_root=my_root,
-                    text=body, wait=wait, timeout=timeout_seconds,
-                )
-                if not res.get("ok"):
-                    return f"Error messaging local session `{peer.name}`: {res.get('error', 'unknown error')}"
-                if wait and "reply" in res:
-                    return f"## Reply from session `{peer.name}`\n{res['reply'] or '(no reply)'}"
-                return f"Delivered cross-session message to `{peer.name}` ({res.get('delivered', 'sent')}, status={res.get('status', 'ok')})."
+                return await to_window(peer)
             if is_explicit_local_term:
                 raise ModelRetry(f"No live local swax session named {target!r}. Call list_peers() to see reachable sessions.")
 
@@ -381,17 +395,7 @@ def messaging_toolset(hub: "Hub", me: str) -> FunctionToolset:
             # 4. Fallback: check other live local swax terminals on this PC by bare session name!
             peer = find_local_session(target, exclude_instance=my_inst)
             if peer is not None:
-                hub.events.publish(me, "peer_message", {"from": my_label, "to": peer.name, "text": body,
-                                                        "scope": "cross_session", "wait": wait})
-                res = await send_cross_session_message(
-                    peer, sender_name=my_label, sender_root=my_root,
-                    text=body, wait=wait, timeout=timeout_seconds,
-                )
-                if not res.get("ok"):
-                    return f"Error messaging local session `{peer.name}`: {res.get('error', 'unknown error')}"
-                if wait and "reply" in res:
-                    return f"## Reply from session `{peer.name}`\n{res['reply'] or '(no reply)'}"
-                return f"Delivered cross-session message to `{peer.name}` ({res.get('delivered', 'sent')}, status={res.get('status', 'ok')})."
+                return await to_window(peer)
 
             local_peers = [n for n, s in hub.sessions.items() if n != me and not s.sandboxed]
             hint = f"Hub agents: {', '.join(local_peers)}." if local_peers else "No other Hub agents running."

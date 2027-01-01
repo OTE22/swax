@@ -26,6 +26,7 @@ Security model:
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import hmac
 import html as _html
@@ -33,6 +34,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import signal
 import time
 import urllib.error
 import urllib.request
@@ -46,7 +49,10 @@ from urllib.parse import parse_qs, urlsplit
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm import paths as _paths
-from swarm.within import within
+from swarm.auth import _changing, _read_object
+from swarm.security.sandbox import scrub_env
+from swarm.tools import processes
+from swarm.within import end_server, within
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
@@ -55,11 +61,15 @@ CHANNEL_TOOL_NAMES = ["channel_reply", "list_channels"]
 DEFAULT_FAKECHAT_PORT = 8791
 DEFAULT_WEBHOOK_PORT = 8792
 PAIRING_TTL_SECONDS = 600.0
+MAX_PENDING_PAIRINGS = 20        # of one channel: everybody can write to a Telegram bot
+MAX_KEPT_MESSAGES = 200
 MAX_CHANNEL_BODY_BYTES = 512 * 1024
 MAX_CHANNEL_CLIENTS = 64
 CHANNEL_RATE_WINDOW = 60.0
 CHANNEL_RATE_LIMIT = 180
 CHANNEL_AUTH_FAIL_LIMIT = 30
+_FRAME_RE = re.compile(r"<(\s*/?\s*)channel\b", re.IGNORECASE)
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
 _ATTR_KEY_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _PERM_VERDICT_RE = re.compile(r"^\s*(allow|yes|approve|ok|deny|no|reject)\s+([a-zA-Z0-9_-]{3,20})\s*$", re.IGNORECASE)
@@ -96,8 +106,8 @@ def format_channel_xml(
         if not clean_k or clean_k in ("source", "chat_id", "sender_id"):
             continue
         attrs.append(f'{clean_k}="{_esc_attr(str(v))}"')
-    # Neutralize accidental closing `</channel>` inside untrusted body text
-    safe_body = str(content or "").replace("</channel>", "</channel_text>")
+    # what a stranger writes must not end the frame, or open one in the name of somebody else
+    safe_body = _FRAME_RE.sub(r"<\1channel_text", str(content or ""))
     return f"<channel {' '.join(attrs)}>\n{safe_body}\n</channel>"
 
 
@@ -133,26 +143,28 @@ class AllowlistStore:
         return _paths.channels_dir() / "allowlist.json"
 
     def _read(self) -> dict[str, list[str]]:
-        if not self.path.is_file():
-            return {}
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(raw, dict):
-            return {}
+            raw = _read_object(self.path) or {}
+        except OSError:
+            raw = {}
         return {
             str(k): [str(x) for x in v if str(x).strip()]
             for k, v in raw.items()
             if isinstance(v, list)
         }
 
-    def _write(self, data: dict[str, list[str]]) -> None:
-        _paths.write_private(self.path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+    @property
+    def problem(self) -> str:
+        """Why nobody is on the lists although there is a file."""
+        try:
+            return "" if _read_object(self.path) is not None else f"There is a mistake in {self.path}, so nobody is allowed until it is repaired."
+        except OSError as exc:
+            return f"{self.path} can't be read: {exc.strerror or exc}"
 
     def list_senders(self, channel: str | None = None) -> dict[str, list[str]]:
         data = self._read()
         if channel is not None:
+            channel = channel.strip().lower()
             return {channel: list(data.get(channel, []))}
         return data
 
@@ -160,29 +172,27 @@ class AllowlistStore:
         sid = str(sender_id or "").strip()
         if not sid:
             return False
-        allowed = self._read().get(channel, [])
+        allowed = self._read().get(channel.strip().lower(), [])
         return sid in allowed
 
     def add(self, channel: str, sender_id: str) -> bool:
         sid = str(sender_id or "").strip()
         if not sid:
             raise ValueError("sender_id cannot be empty")
-        data = self._read()
-        lst = data.setdefault(channel, [])
-        if sid in lst:
-            return False
-        lst.append(sid)
-        self._write(data)
-        return True
+        with _changing(self.path) as data:
+            key = channel.strip().lower()
+            there = data[key] if isinstance(data.get(key), list) else []
+            new = sid not in map(str, there)
+            data[key] = [*there, sid] if new else there
+        return new
 
     def remove(self, channel: str, sender_id: str) -> bool:
         sid = str(sender_id or "").strip()
-        data = self._read()
-        lst = data.get(channel, [])
-        if sid not in lst:
+        if not self.is_allowed(channel, sid):
             return False
-        lst.remove(sid)
-        self._write(data)
+        with _changing(self.path) as data:
+            key = channel.strip().lower()
+            data[key] = [s for s in data.get(key) or [] if str(s) != sid]
         return True
 
 
@@ -196,6 +206,7 @@ class BaseChannel:
         self.name = name
         self.permission_relay = permission_relay
         self.running = False
+        self.problem = ""                      # why it does not work just now
         self.main = ""                         # the session that gets the messages; "" = the manager's
         self.last_chats: dict[str, str] = {}   # sender_id -> last chat_id (for permission relay targeting)
 
@@ -237,6 +248,7 @@ class BaseChannel:
             "kind": self.kind,
             "running": self.running,
             "endpoint": self.endpoint,
+            "problem": self.problem,
             "permission_relay": self.permission_relay,
             "paired_senders": self.manager.allowlist.list_senders(self.name).get(self.name, []),
         }
@@ -332,6 +344,41 @@ async def _write_http(
     await writer.drain()
 
 
+class LocalHttpChannel(BaseChannel):
+    """A channel that other programs of this computer reach under a port."""
+
+    host = "127.0.0.1"
+    port = 0
+    any_port = False                # nobody asked for this one: take the next that is free (another swax may have it)
+
+    def __init__(self, manager: ChannelManager, name: str, *, permission_relay: bool = False):
+        super().__init__(manager, name, permission_relay=permission_relay)
+        self._server: asyncio.Server | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+
+    async def start(self) -> None:
+        for port in (*range(self.port, min(self.port + 10, 65536)), 0) if self.any_port else (self.port,):
+            try:
+                self._server = await asyncio.start_server(self._handle, self.host, port)
+                break
+            except OSError as exc:
+                if self.any_port and port:
+                    continue
+                if exc.errno in (errno.EADDRINUSE, 10048):
+                    raise ValueError(f"port {port} is already in use. Take another one, or leave --port out") from exc
+                if exc.errno in (errno.EACCES, 10013):
+                    raise ValueError(f"the system does not allow port {port}. Take another one, or leave --port out") from exc
+                raise
+        self.port = int(self._server.sockets[0].getsockname()[1])
+        self.running = True
+
+    async def stop(self) -> None:
+        self.running = False
+        server, self._server = self._server, None
+        if server is not None:
+            await end_server(server, self._writers)
+
+
 # ── 1. Fakechat Local Dev Channel ─────────────────────────────────────────────────────────────
 
 _FAKECHAT_HTML = """<!doctype html>
@@ -353,12 +400,13 @@ _FAKECHAT_HTML = """<!doctype html>
   form { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--border); background:#0f1623; }
   input, button { font:inherit; border-radius:8px; padding:8px 11px; border:1px solid var(--border); }
   input { background:#0b1120; color:var(--fg); }
+  #note { font-size:12px; color:var(--muted); } #note.bad { color:#fca5a5; }
   #sender { width:140px; } #text { flex:1; }
   button { background:#0284c7; color:#fff; border:none; font-weight:600; cursor:pointer; }
 </style>
 </head>
 <body>
-<header><h1>✦ SWAX Fakechat Dev Channel</h1><span style="font-size:12px;color:#94a3b8">Local testing bridge</span></header>
+<header><h1>✦ SWAX Fakechat Dev Channel</h1><span id="note">Local testing bridge</span></header>
 <div id="msgs"></div>
 <form id="f">
   <input id="sender" value="dev-user" placeholder="sender_id" />
@@ -368,9 +416,15 @@ _FAKECHAT_HTML = """<!doctype html>
 <script nonce="@NONCE@">
 const msgs = document.getElementById('msgs');
 function esc(s){ return String(s||'').replace(/[&<>"']/g, c => '&#'+c.charCodeAt(0)+';'); }
+const note = document.getElementById('note'), said = note.textContent;
+function tell(bad){ note.textContent = bad || said; note.className = bad ? 'bad' : ''; }
 async function load(){
-  const r = await fetch('/messages');
-  const d = await r.json();
+  let d;
+  try {
+    const r = await fetch('/messages');
+    if (!r.ok) return tell(r.status === 401 ? 'This page is old. Open the link that swax shows now.' : 'swax is busy, trying again…');
+    d = await r.json(); tell('');
+  } catch (_) { return tell('swax cannot be reached. Trying again…'); }
   msgs.innerHTML = (d.messages||[]).map(m => `<div class="m ${m.direction==='in'?'in':'out'}"><div class="meta">${esc(m.sender_id||m.direction)} · ${esc(m.ts)}</div>${esc(m.text)}</div>`).join('');
   msgs.scrollTop = msgs.scrollHeight;
 }
@@ -379,8 +433,11 @@ document.getElementById('f').addEventListener('submit', async ev => {
   const text = document.getElementById('text').value.trim();
   const sender_id = document.getElementById('sender').value.trim() || 'dev-user';
   if (!text) return;
-  document.getElementById('text').value = '';
-  await fetch('/send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sender_id, chat_id:sender_id, content:text})});
+  try {
+    const r = await fetch('/send', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sender_id, chat_id:sender_id, content:text})});
+    if (!r.ok) return tell('Not sent. Please try again.');
+    if (document.getElementById('text').value.trim() === text) document.getElementById('text').value = '';
+  } catch (_) { return tell('Not sent: swax cannot be reached.'); }
   load();
 });
 load();
@@ -390,7 +447,7 @@ setInterval(load, 1500);
 </html>"""
 
 
-class FakechatChannel(BaseChannel):
+class FakechatChannel(LocalHttpChannel):
     """Local interactive dev/demo chat bridge on 127.0.0.1 (just like Claude Code's fakechat plugin)."""
 
     kind = "fakechat"
@@ -402,7 +459,6 @@ class FakechatChannel(BaseChannel):
         self.port = port
         self.secret = secret or secrets.token_urlsafe(18)
         self.rate_limit = max(1, int(rate_limit))
-        self._server: asyncio.Server | None = None
         self._clients = 0
         self._req_times: deque[float] = deque()
         self._auth_fail_times: deque[float] = deque()
@@ -427,18 +483,6 @@ class FakechatChannel(BaseChannel):
             given = cookies.get(self._cookie_name, "").strip()
         return bool(given) and hmac.compare_digest(given.encode("utf-8"), self.secret.encode("utf-8"))
 
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, self.host, self.port)
-        self.port = int(self._server.sockets[0].getsockname()[1])
-        self.running = True
-
-    async def stop(self) -> None:
-        self.running = False
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-
     async def send_reply(self, chat_id: str, text: str) -> bool:
         self.messages.append({
             "direction": "out",
@@ -447,12 +491,12 @@ class FakechatChannel(BaseChannel):
             "text": text,
             "ts": _utc_now(),
         })
-        if len(self.messages) > 200:
-            self.messages = self.messages[-200:]
+        del self.messages[:-MAX_KEPT_MESSAGES]
         return True
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._clients += 1
+        self._writers.add(writer)
         try:
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
@@ -505,6 +549,7 @@ class FakechatChannel(BaseChannel):
                 content = str(data.get("content") or data.get("text") or "").strip()
                 meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
                 self.messages.append({"direction": "in", "chat_id": chat_id, "sender_id": sender_id, "text": content, "ts": _utc_now()})
+                del self.messages[:-MAX_KEPT_MESSAGES]
                 res = await self.manager.handle_inbound(
                     self, sender_id=sender_id, chat_id=chat_id, content=content, meta=meta,
                 )
@@ -525,6 +570,7 @@ class FakechatChannel(BaseChannel):
                 pass
         finally:
             self._clients -= 1
+            self._writers.discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -534,7 +580,7 @@ class FakechatChannel(BaseChannel):
 
 # ── 2. Authenticated Webhook Push Channel ─────────────────────────────────────────────────────
 
-class WebhookChannel(BaseChannel):
+class WebhookChannel(LocalHttpChannel):
     """Local authenticated HTTP webhook push receiver (Bearer secret or X-Hub-Signature-256 HMAC)."""
 
     kind = "webhook"
@@ -546,7 +592,6 @@ class WebhookChannel(BaseChannel):
         self.port = port
         self.secret = secret or secrets.token_urlsafe(24)
         self.rate_limit = max(1, int(rate_limit))
-        self._server: asyncio.Server | None = None
         self._clients = 0
         self._req_times: deque[float] = deque()
         self._auth_fail_times: deque[float] = deque()
@@ -570,24 +615,14 @@ class WebhookChannel(BaseChannel):
             return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
         return False
 
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, self.host, self.port)
-        self.port = int(self._server.sockets[0].getsockname()[1])
-        self.running = True
-
-    async def stop(self) -> None:
-        self.running = False
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
-
     async def send_reply(self, chat_id: str, text: str) -> bool:
         self.outbox.append({"chat_id": chat_id, "text": text, "ts": _utc_now()})
+        del self.outbox[:-MAX_KEPT_MESSAGES]
         return True
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._clients += 1
+        self._writers.add(writer)
         try:
             if self._clients > MAX_CHANNEL_CLIENTS:
                 return
@@ -644,6 +679,7 @@ class WebhookChannel(BaseChannel):
                 pass
         finally:
             self._clients -= 1
+            self._writers.discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -655,6 +691,20 @@ class WebhookChannel(BaseChannel):
 
 
 # ── 3. Pure-Stdlib Telegram Bot Long-Polling Channel ──────────────────────────────────────────
+
+def _telegram_parts(text: str) -> list[str]:
+    """Telegram takes 4,096 units in one message (an emoji is two): cut where a line ends."""
+    parts = []
+    while text.strip():
+        cut = 4000
+        while len(text[:cut].encode("utf-16-le", "surrogatepass")) // 2 > 4096:
+            cut = cut * 3 // 4
+        if len(text) > cut and (line := text.rfind("\n", cut // 2, cut)) > 0:
+            cut = line
+        parts.append(text[:cut])
+        text = text[cut:].removeprefix("\n")
+    return [p for p in parts if p.strip()]
+
 
 class TelegramChannel(BaseChannel):
     """Pure-stdlib Telegram Bot API channel (sender-ID pairing, two-way reply, permission relay)."""
@@ -668,10 +718,11 @@ class TelegramChannel(BaseChannel):
         self.api_base = api_base.rstrip("/")
         self._task: asyncio.Task | None = None
         self._offset = 0
+        self.bot = ""
 
     @property
     def endpoint(self) -> str:
-        return "telegram-bot-api (long-polling)"
+        return f"https://t.me/{self.bot}" if self.bot else "telegram-bot-api (long-polling)"
 
     def _api_call_sync(self, method: str, payload: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
         parsed = urlsplit(self.api_base)
@@ -690,6 +741,13 @@ class TelegramChannel(BaseChannel):
     async def start(self) -> None:
         if not self.token:
             raise ValueError("Telegram channel requires TELEGRAM_BOT_TOKEN env var or --token <TOKEN>.")
+        try:
+            me = await asyncio.to_thread(self._api_call_sync, "getMe", {}, 10.0)
+        except urllib.error.HTTPError as exc:
+            raise ValueError("Telegram does not know this token" if exc.code in (401, 404) else f"Telegram answered with an error ({exc.code})") from None
+        except OSError as exc:
+            raise ValueError(f"Telegram can't be reached: {getattr(exc, 'reason', None) or exc}") from None
+        self.bot = str((me.get("result") or {}).get("username") or "")
         self.running = True
         self._task = asyncio.create_task(self._poll_loop(), name=f"channel-{self.name}")
 
@@ -707,17 +765,16 @@ class TelegramChannel(BaseChannel):
         if not self.token:
             return False
         try:
-            res = await asyncio.to_thread(
-                self._api_call_sync,
-                "sendMessage",
-                {"chat_id": chat_id, "text": str(text)[:4000]},
-                15.0,
-            )
-            return bool(res.get("ok"))
+            for part in _telegram_parts(str(text)):
+                res = await asyncio.to_thread(self._api_call_sync, "sendMessage", {"chat_id": chat_id, "text": part}, 15.0)
+                if not res.get("ok"):
+                    return False
+            return True
         except Exception:
             return False
 
     async def _poll_loop(self) -> None:
+        wait = 2.0
         while self.running:
             try:
                 data = await asyncio.to_thread(
@@ -726,6 +783,7 @@ class TelegramChannel(BaseChannel):
                     {"offset": self._offset, "timeout": 20, "allowed_updates": ["message"]},
                     30.0,
                 )
+                self.problem, wait = "", 2.0
                 for upd in data.get("result") or []:
                     self._offset = max(self._offset, int(upd.get("update_id", 0)) + 1)
                     msg = upd.get("message") or {}
@@ -748,8 +806,12 @@ class TelegramChannel(BaseChannel):
                     )
             except asyncio.CancelledError:
                 return
-            except Exception:
-                await asyncio.sleep(2.0)
+            except Exception as exc:
+                code = getattr(exc, "code", 0)
+                self.problem = ("another program reads the messages of this bot too (another swax?), so some do not arrive here" if code == 409
+                                else "Telegram does not accept the token any more" if code in (401, 404) else "Telegram can't be reached, trying again")
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 60.0)
 
 
 # ── 4. Claude-Compatible Stdio MCP Channel Server ─────────────────────────────────────────────
@@ -821,15 +883,20 @@ class MCPChannel(BaseChannel):
 
     async def start(self) -> None:
         if not self.command:
-            raise ValueError("MCP channel requires a command list.")
-        self._proc = await asyncio.create_subprocess_exec(
-            *self.command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(self.cwd),
-            limit=MAX_CHANNEL_BODY_BYTES,
-        )
+            raise ValueError("an mcp channel needs the program to start: --cmd '...'")
+        program = shutil.which(self.command[0]) or shutil.which(self.command[0], path=str(self.cwd)) or self.command[0]       # npx is npx.cmd on Windows
+        # swax's own keys are none of its business; the token of a bot is
+        env = scrub_env(extra_allow={k for k in os.environ if k.upper().endswith("_BOT_TOKEN")})
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                program, *self.command[1:],
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                cwd=str(self.cwd), limit=MAX_CHANNEL_BODY_BYTES, env=env, start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            raise ValueError(f"the program {self.command[0]!r} could not be started: {exc.strerror or exc}") from exc
+        self._popen = self._proc._transport.get_extra_info("subprocess")
+        self._job = processes.make_job(self._popen)
         self.running = True
         self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"mcp-channel-err-{self.name}")
         self._reader_task = asyncio.create_task(self._read_loop(), name=f"mcp-channel-{self.name}")
@@ -848,9 +915,27 @@ class MCPChannel(BaseChannel):
             # Record server support, but NEVER enable permission_relay without explicit user opt-in!
             self.server_supports_permission_relay = isinstance(exp, dict) and "claude/channel/permission" in exp
             await self._send_json({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                await asyncio.sleep(0.2)                # its last words may still be on the way
             await self.stop()
-            raise
+            if not isinstance(exc, Exception):
+                raise
+            why = self.last_stderr.strip()[-300:]
+            late = isinstance(exc, asyncio.TimeoutError)
+            raise (TimeoutError if late else RuntimeError)(
+                ("it did not answer within 15 seconds" if late else "its program ended") + (f": {why}" if why else "")) from exc
+
+    def _end_all(self, sig: int) -> None:
+        """Also what it started itself: npx is not the server, only its parent."""
+        if os.name == "nt":
+            processes.end(self._popen, self._job)
+            self._job = None
+        else:
+            try:
+                os.killpg(self._proc.pid, sig)
+            except ProcessLookupError:
+                pass
 
     async def stop(self) -> None:
         self.running = False
@@ -871,13 +956,10 @@ class MCPChannel(BaseChannel):
                     pass
                 setattr(self, attr, None)
         if self._proc is not None:
-            try:
-                self._proc.terminate()
-                await within(self._proc.wait(), 3.0)
-            except Exception:
+            for sig, patience in ((signal.SIGTERM, 3.0), (getattr(signal, "SIGKILL", signal.SIGTERM), 2.0)):
                 try:
-                    self._proc.kill()
-                    await within(self._proc.wait(), 2.0)
+                    await asyncio.to_thread(self._end_all, sig)
+                    await within(self._proc.wait(), patience)
                 except Exception:
                     pass
             self._proc = None
@@ -973,6 +1055,8 @@ class MCPChannel(BaseChannel):
         except asyncio.CancelledError:
             return
         finally:
+            if self.running:
+                self.problem = "its program has ended"
             self.running = False
             for fut in list(self._pending_rpc.values()):
                 if not fut.done():
@@ -1030,6 +1114,7 @@ class ChannelManager:
 
     def approve_pairing(self, channel: str, code: str) -> PendingPairing:
         self._prune_pairings()
+        channel = channel.strip().lower()
         key = (channel, code.strip().upper())
         p = self.pending_pairings.pop(key, None)
         if p is None:
@@ -1074,6 +1159,8 @@ class ChannelManager:
                 None,
             )
             if existing is None:
+                if sum(p.channel == ch.name for p in self.pending_pairings.values()) >= MAX_PENDING_PAIRINGS:
+                    return {"ok": False, "accepted": False, "error": "too many people wait to be paired"}       # and no answer: it would feed a flood
                 code = _new_pair_code()
                 existing = PendingPairing(code=code, channel=ch.name, sender_id=sid, chat_id=cid, display_name=display_name)
                 self.pending_pairings[(ch.name, code)] = existing
@@ -1132,8 +1219,12 @@ class ChannelManager:
     ) -> BaseChannel:
         k = (kind or "").strip().lower()
         ch_name = (name or k).strip().lower()
-        if ch_name in self.channels and self.channels[ch_name].running:
-            raise ValueError(f"Channel {ch_name!r} is already running.")
+        if not _NAME_RE.fullmatch(ch_name) and k in ("fakechat", "webhook", "telegram", "mcp"):
+            raise ValueError(f"{ch_name!r} can't be the name of a channel. Use letters, digits, - and _")
+        if ch_name in self.channels:
+            if self.channels[ch_name].running:
+                raise ValueError(f"Channel {ch_name!r} is already running.")
+            await self.stop_channel(ch_name)            # its program ended by itself
         ch: BaseChannel
         if k == "fakechat":
             ch = FakechatChannel(
@@ -1157,12 +1248,14 @@ class ChannelManager:
             raise ValueError(f"Unknown channel kind {kind!r}. Choose one of: fakechat, webhook, telegram, mcp")
 
         ch.main = main
+        ch.any_port = port is None
         await ch.start()
         self.channels[ch_name] = ch
         self.hub.events.publish("channels", "channel_started", ch.describe())
         return ch
 
     async def stop_channel(self, name: str) -> bool:
+        name = name.strip().lower()
         ch = self.channels.pop(name, None)
         if ch is None:
             return False
@@ -1186,6 +1279,7 @@ class ChannelManager:
         return False
 
     async def send_reply(self, channel: str, chat_id: str, text: str, *, enforce_paired: bool = False) -> bool:
+        channel = channel.strip().lower()
         ch = self.channels.get(channel)
         if ch is None or not ch.running:
             raise KeyError(f"Channel {channel!r} is not running.")

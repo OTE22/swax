@@ -346,3 +346,36 @@ def test_switching_models_while_borrowing(tmp_path):
     h.use_borrowed_model(BorrowedModel(None, loan))
     h.set_model("test:x")
     assert h.own_model is h.model and json.dumps(h.model_name)
+
+
+def test_parse_tokens_of_a_number_without_end():
+    with pytest.raises(ValueError, match="between"):
+        parse_tokens("9" * 400)
+
+
+@pytest.mark.parametrize("bad", ['{"daily_limit": 5000, "loans": [{"loan_id": "a", "peer": "@x#1", "side": "lent", "granted": "many", "calls": 1, "expires": 9e9, "created": 1}]}',
+                                 '{"daily_limit": 5000, "loans": [{"loan_id": "a"}]}', "[]", "{"])
+def test_a_broken_list_of_loans_is_kept_and_lends_nothing(tmp_path, bad):
+    p = tmp_path / "loans.json"
+    p.write_text(bad, encoding="utf-8")
+    book = LoanBook(None, p)
+    assert book.daily_limit == 0 and not any(ln.problem() == "" for ln in book.loans.values())
+    book.set_limit(10_000)
+    assert json.loads(p.read_text(encoding="utf-8"))["daily_limit"] == 10_000
+    assert any(f != p and f.read_text(encoding="utf-8") == bad for f in tmp_path.iterdir())
+
+
+def test_what_was_lent_today_still_counts_when_two_windows_write(tmp_path):
+    p = tmp_path / "loans.json"
+    one, two = LoanBook(None, p), LoanBook(None, p)
+    now = time.time()
+    one.loans["a"] = Loan("a", "@sam#1", "lent", 100_000, 10, now + 3600, now)
+    one.save()
+    two.loans["b"] = Loan("b", "@sam#1", "lent", 100_000, 10, now + 3600, now)
+    two.save()
+    again = LoanBook(None, p)
+    assert set(again.loans) == {"a", "b"} and again.room_for("@sam#1") == 300_000
+    one.loans["a"].used = 500
+    one.save()
+    two.save()
+    assert LoanBook(None, p).loans["a"].used == 500

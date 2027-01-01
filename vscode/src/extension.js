@@ -435,6 +435,7 @@ class Swax {
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
       else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; s.summary = p.on && p.parts > 1 ? `part ${p.part} of ${p.parts}` : ''; this.refresh(); }
+      else if (p.kind === 'compact_failed') { s.add({ k: 'note', text: `Not summarized: ${p.text}.` }); }
       else if (p.kind === 'compacted') { s.cache = null; s.add({ k: 'note', text: 'Older messages were summarized to make room.' }); if (s === this.active) this.refreshBudget(); }
       else if (p.kind === 'outside_changes') s.add({ k: 'note', text: 'Files changed outside swax while it worked — swax saw the diff and will reconcile before editing.' });
       else if (p.kind === 'pruned') this.log.appendLine(`Pruned ${p.count || 0} superseded tool output(s): ${p.before || 0} -> ${p.after || 0} tokens`);
@@ -1049,6 +1050,7 @@ class Swax {
       s.model = now.id || id;
       s.models = [{ modelId: s.model, name: now.name || id }, ...s.models.filter((x) => x.modelId !== s.model)];
       if (now.fullName) s.add({ k: 'note', text: `Model changed to ${now.fullName} (${now.provider}).` });
+      if (now.note) s.add({ k: 'note', text: now.note });                // it could not be saved, or the settings had a mistake
       this.refresh(); this.askEffort(s); this.refreshBudget();
     } catch (e) {
       if (e.code !== NO_KEY) throw e;

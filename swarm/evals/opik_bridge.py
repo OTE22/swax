@@ -177,19 +177,18 @@ class OpikClient:
         """Probe OPIK_URL_OVERRIDE, default local ports and running Docker Opik containers, all at the same time.
 
         The first one in that order that answers is taken. When none does, the first one is named, with all in "tried"."""
-        candidates: list[str] = []
-        if url_override:
-            candidates.append(url_override.rstrip("/"))
-        env_url = os.environ.get("OPIK_URL_OVERRIDE", "").strip()
-        if env_url and env_url.rstrip("/") not in candidates:
-            candidates.append(env_url.rstrip("/"))
-        candidates += [c for c in DEFAULT_CANDIDATE_URLS if c not in candidates]
+        env_url = os.environ.get("OPIK_URL_OVERRIDE", "").strip().rstrip("/")
+        if url_override:                        # that one and no other: chats go there. The address in the browser has no /api
+            named = url_override.strip().rstrip("/")
+            candidates = [named] if named.endswith("/api") else [f"{named}/api", named]
+        else:
+            candidates = list(dict.fromkeys([*([env_url] if env_url else []), *DEFAULT_CANDIDATE_URLS]))
         pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="opik-look")
         try:
             def ask(urls: list[str]) -> list:
                 return [(client, pool.submit(client.ping)) for client in (cls(u, project=project) for u in urls)]
 
-            in_docker = pool.submit(cls._discover_docker_urls)
+            in_docker = pool.submit((lambda: []) if url_override else cls._discover_docker_urls)
             asked = ask(candidates)
             for client, answer in asked:
                 if answer.result()["ok"]:
@@ -350,13 +349,18 @@ class OpikClient:
         if exp_items and exp_ok:
             self._request("POST", "v1/private/experiments/items", {"experiment_items": exp_items})
 
+        total = len(report.get("results") or [])
+        lost = [f"{logged_traces} of {total} traces arrived"] if logged_traces < total else []
+        lost += ["the experiment was not made"] if not exp_ok else []
+        lost += ["the dataset was not made"] if not ds_ok else []
         return {
-            "ok": logged_traces > 0 or ds_ok or exp_ok,
+            "ok": not lost,
+            **({"error": ", ".join(lost)} if lost else {}),
             "url": self.ui_url,
             "dataset": dataset_name,
             "experiment": exp_name,
             "traces_logged": logged_traces,
-            "total_cases": len(report.get("results") or []),
+            "total_cases": total,
         }
 
     # ----------------------------------- Pull Failing Traces -> Regressions
@@ -378,7 +382,7 @@ class OpikClient:
             low_score = any(
                 isinstance(s, dict)
                 and s.get("name") in ("turn_success", "tests_passed", "eval_pass", "guardrail_clean")
-                and float(s.get("value", 1.0)) < 1.0
+                and isinstance(s.get("value"), (int, float)) and s["value"] < 1.0
                 for s in scores
             )
             if has_err or "fail" in tags or low_score:
@@ -392,7 +396,15 @@ class OpikClient:
         project: str | None = None,
         limit: int = 25,
     ) -> dict[str, Any]:
-        """Export failing/low-scoring Opik traces into a swax Eval Harness regression JSON suite."""
+        """Export failing/low-scoring Opik traces into a swax Eval Harness regression JSON suite.
+
+        A suite that is there gets the new ones added; what the person changed in it stays. Any other file is left alone."""
+        target = Path(out_path)
+        from swarm.evals.runner import suite_at
+        try:
+            there = suite_at(target)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "count": 0, "path": str(target)}
         ok, failing, err = self.fetch_failing_traces(project=project, size=limit * 2)
         if not ok:
             return {"ok": False, "error": err, "count": 0, "path": str(out_path)}
@@ -402,12 +414,14 @@ class OpikClient:
             inp = t.get("input") or {}
             prompt = ""
             if isinstance(inp, dict):
-                prompt = str(inp.get("prompt") or inp.get("question") or inp.get("case_id") or "")
+                prompt = str(inp.get("prompt") or inp.get("question") or "")
             else:
-                prompt = str(inp)
+                prompt = str(inp or "")
             if not prompt.strip():
                 continue
-            tid = str(t.get("id") or f"opik-{idx}")[:12]
+            tid = str(t.get("id") or f"opik-{idx}")         # whole: traces of the same moment begin alike
+            if any(isinstance(c, dict) and ((c.get("metadata") or {}).get("opik_trace_id") == t.get("id") or c.get("id") == f"opik_reg_{tid}") for c in there.get("cases", [])):
+                continue
             err_msg = ""
             if isinstance(t.get("error_info"), dict):
                 err_msg = str(t["error_info"].get("message") or "")[:120]
@@ -424,14 +438,16 @@ class OpikClient:
                 "metadata": {"opik_trace_id": t.get("id"), "original_error": err_msg},
             })
 
-        target = Path(out_path)
+        if not cases:
+            return {"ok": True, "count": 0, "path": str(target), "source": self.base_url}
         target.parent.mkdir(parents=True, exist_ok=True)
         suite = {
+            **there,
             "suite": "opik_regressions",
             "source": self.base_url,
             "project": project or self.project,
             "exported_at": _now_iso(),
-            "cases": cases,
+            "cases": [*there.get("cases", []), *cases],
         }
         target.write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
         return {"ok": True, "count": len(cases), "path": str(target), "source": self.base_url}

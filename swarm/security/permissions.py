@@ -19,6 +19,7 @@ Rule syntax (fnmatch):
     "read_file"          exact tool name
     "bash:pytest*"       tool name + argument prefix/glob (matches command/path/url)
     "mcp_*"              glob across tool names
+    "Bash(git push *)"   the style of Claude Code is understood too (security/rules.py)
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from difflib import get_close_matches
 from fnmatch import fnmatch
@@ -36,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from swarm import paths as _paths
 from swarm.security import commands as _commands
+from swarm.security import rules as _rules
 from swarm.tools import computer as _computer
 from swarm.tools.ask import TOOL as ASK_USER
 from swarm.workspace import Workspace
@@ -264,6 +266,9 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
         outside = (not _is_inside(src, root)) or (not _is_inside(dst, root))
         sensitive = _secret(src, root) or _secret(dst, root)
         suggested = tool
+    elif tool == "git_diff":
+        target = str(args.get("path") or "").strip()
+        suggested = tool
     elif tool == "channel_reply":
         ch = str(args.get("channel") or "").strip()
         cid = str(args.get("chat_id") or "").strip()
@@ -455,6 +460,10 @@ class PermissionPolicy:
 
     def __post_init__(self) -> None:
         self._mode_of_file = False
+        self.problems: list[str] = []                # what is wrong with the files, for the user
+        self._as_written: list[tuple[str, str]] = []
+        self._seen: tuple = ()
+        self._before_plan: tuple[str, bool] = ("default", False)        # the mode that plan mode took the place of, and if a file had set it
         self._refused: set[tuple[str, str]] = set()  # the steps the user has said no to since they last wrote something
         if self.root is not None:
             self.load()
@@ -463,80 +472,170 @@ class PermissionPolicy:
     def config_path(self) -> Path | None:
         return (Path(self.root) / ".agent" / "permissions.json") if self.root is not None else None
 
-    def load(self) -> None:
-        from swarm import paths as _paths
+    def _sources(self) -> list[Path]:
+        """The files with rules, each once: those for all projects first."""
+        found = [*_paths.global_permissions_paths(), *([self.config_path] if self.config_path is not None else [])]
+        return list(dict.fromkeys(p.resolve() for p in found))
 
+    @staticmethod
+    def _look_of(files: list[Path]) -> tuple:
+        def look(p: Path) -> tuple[int, int]:
+            try:
+                s = p.stat()
+                return s.st_mtime_ns, s.st_size
+            except OSError:
+                return 0, 0
+        return tuple(map(look, files))
+
+    def _read_files(self) -> tuple[dict[str, list[str]], str | None]:
+        """(the rules of all files in our words, the mode). Fills `problems`."""
         from swarm.security import trust
 
-        allow: list[str] = []
-        deny: list[str] = []
-        ask: list[str] = []
-        mode_from_file: str | None = None
-
-        sources: list[Path] = list(_paths.global_permissions_paths())
-        if self.config_path is not None:
-            sources.append(self.config_path)
-
-        seen: set[Path] = set()
-        for p in sources:
-            rp = p.resolve()
-            if rp in seen or not rp.is_file():
-                continue
-            seen.add(rp)
-            try:
-                raw = json.loads(rp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(raw, dict):
-                continue
+        problems: list[str] = []
+        rules: dict[str, list[str]] = {kind: [] for kind in _rules.KINDS}
+        written: list[tuple[str, str]] = []
+        mode: str | None = None
+        files = self._sources()
+        self._seen = self._look_of(files)
+        for p in files:
+            raw, wrong = _rules.read(p)
+            if wrong:
+                problems.append(wrong)
             # A project that somebody else wrote may forbid more, never allow more.
-            known = self.config_path is None or rp != self.config_path.resolve() or trust.trusted(self.root)
-            for r in raw.get("allow", []) if known else []:
-                s = str(r).strip()
-                if s and s not in allow:
-                    allow.append(s)
-            for r in raw.get("deny", []):
-                s = str(r).strip()
-                if s and s not in deny:
-                    deny.append(s)
-            for r in raw.get("ask", []):
-                s = str(r).strip()
-                if s and s not in ask:
-                    ask.append(s)
-            if raw.get("mode") in VALID_MODES and (known or raw["mode"] == "plan"):
-                mode_from_file = raw["mode"]
+            known = self.config_path is None or p != self.config_path.resolve() or trust.trusted(self.root)
+            for kind in _rules.KINDS:
+                for r in _rules.listed(raw, kind, p, problems):
+                    if kind == "allow" and not known:
+                        continue
+                    written.append((kind, r))
+                    rules[kind] += [u for u in _rules.understood(r, kind) if u not in rules[kind]]
+            named = raw.get("mode")
+            if isinstance(named, str) and named in VALID_MODES:
+                mode = named if known or named == "plan" else mode
+            elif named is not None:
+                problems.append(f"The mode {json.dumps(named)[:40]} in {p} is none of {', '.join(VALID_MODES)}.")
+        self.problems, self._as_written = problems, written
+        return rules, mode
 
-        if allow:
-            self.allow_rules = allow
-        if deny:
-            self.deny_rules = deny
-        if ask:
-            self.ask_rules = ask
+    def load(self) -> None:
+        rules, mode_from_file = self._read_files()
+        if rules["allow"]:
+            self.allow_rules = rules["allow"]
+        if rules["deny"]:
+            self.deny_rules = rules["deny"]
+        if rules["ask"]:
+            self.ask_rules = rules["ask"]
         if mode_from_file and self.mode == "default":
             self.mode = mode_from_file  # type: ignore[assignment]
             self._mode_of_file = True
 
-    def save(self, *, global_scope: bool = False) -> Path | None:
-        from swarm import paths as _paths
+    def _look_again(self) -> None:
+        """Somebody changed a file while swax runs: what it forbids now counts at once. What it allows waits for the next start."""
+        if self.root is None or self._look_of(self._sources()) == self._seen:
+            return
+        rules, _ = self._read_files()
+        self.deny_rules += [r for r in rules["deny"] if r not in self.deny_rules]
+        self.ask_rules += [r for r in rules["ask"] if r not in self.ask_rules]
+
+    def dead_rules(self, tools: Iterable[str] = (), servers: Iterable[str] = ()) -> list[str]:
+        """What to tell the user about rules in the files that no tool call ever fits."""
+        tools, servers = list(tools), list(servers)
+        ours = [(kind, r) for kind, r in self._as_written if _rules.understood(r, kind) == [r]]
+        return _rules.dead(ours, lambda r: rule_problem(r, tools, servers))
+
+    def save(self, *, global_scope: bool = False, without: str = "") -> Path | None:
+        """Put the rules of this chat with those in the file. What else is in it stays as it is, and so does what another window wrote.
+        `without`: a rule to take out."""
+        from contextlib import nullcontext
+
+        from swarm.auth import _changing
+        from swarm.security import trust
 
         p = (_paths.swax_home() / "permissions.json") if global_scope else self.config_path
         if p is None:
             return None
-        from contextlib import nullcontext
-        from swarm.security import trust
-
         p.parent.mkdir(parents=True, exist_ok=True)
-        data = {"mode": self.mode, "allow": self.allow_rules, "deny": self.deny_rules, "ask": self.ask_rules}
+        # Plan mode is for now: the next start is not read-only because a rule was saved meanwhile.
+        mode = self._before_plan[0] if self.mode == "plan" and not self._mode_of_file else self.mode
+        raw, _ = _rules.read(p)                 # also a file with a comment in it, or with a mistake: what forbids stays
+        of_all: dict[str, set[str]] = {kind: set() for kind in _rules.KINDS}
+        for other in _paths.global_permissions_paths() if not global_scope else []:
+            theirs, _ = _rules.read(other)
+            for kind in _rules.KINDS:
+                of_all[kind].update(u for r in _rules.listed(theirs, kind, other, []) for u in _rules.understood(r, kind))
         with nullcontext() if global_scope else trust.kept(self.root):
-            p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            with _changing(p, lambda: dict(raw)) as data:
+                if not self._mode_of_file:      # or else it is in one of the files already
+                    data["mode"] = mode
+                for kind in _rules.KINDS:
+                    there = [r for r in _rules.listed(data, kind, p, []) if not (without and without in (r, *_rules.understood(r, kind)))]
+                    known = of_all[kind].union(there, *(_rules.understood(r, kind) for r in there))
+                    data[kind] = there + [r for r in getattr(self, f"{kind}_rules") if r not in known]
+            self._seen = self._look_of(self._sources())
         return p
+
+    def remove(self, rule: str) -> list[str]:
+        """Take a rule out everywhere. Where it was: "this chat", "this project", "all projects"."""
+        r, was = rule.strip(), []
+        mine = (self.session_allow, self.session_deny, self.session_ask)
+        if any(r in rules for rules in mine):
+            was.append("this chat")
+        for p, name in [(self.config_path, "this project"), *((g, "all projects") for g in _paths.global_permissions_paths())]:
+            if p is None or name in was:
+                continue
+            raw, _ = _rules.read(p)
+            if any(r in (w, *_rules.understood(w, kind)) for kind in _rules.KINDS for w in _rules.listed(raw, kind, p, [])):
+                was.append(name)
+        for rules in (*mine, self.allow_rules, self.deny_rules, self.ask_rules):
+            if r in rules:
+                rules.remove(r)
+        if "this project" in was:
+            self.save(without=r)
+        if "all projects" in was:
+            self._take_out_of_all(r)
+        return was
+
+    def _take_out_of_all(self, rule: str) -> None:
+        from swarm.auth import _changing
+        for p in _paths.global_permissions_paths():
+            raw, _ = _rules.read(p)
+            if not raw:
+                continue
+            with _changing(p, lambda raw=raw: dict(raw)) as data:
+                for kind in _rules.KINDS:
+                    if kind in data:
+                        data[kind] = [w for w in _rules.listed(data, kind, p, []) if rule not in (w, *_rules.understood(w, kind))]
+        self._read_files()
+
+    def keeps_from_diff(self, root: Path) -> "Callable[[str], bool]":
+        """For git_diff: whether the words of this file are not for the model. The same as for read_file."""
+        def kept(path: str) -> bool:
+            a = assess_tool("read_file", {"file_path": path}, root)
+            if any(matches_rule(r, a, root) for r in (*self.deny_rules, *self.session_deny, *self.ask_rules, *self.session_ask)):
+                return True
+            return a.sensitive_file and self.mode != "yolo"
+        return kept
 
     def set_mode(self, mode: str) -> PermissionMode:
         m = mode.strip().lower()
         if m not in VALID_MODES:
             raise ValueError(f"Permission mode must be one of: {', '.join(VALID_MODES)}")
+        if m == "plan" and self.mode != "plan":
+            self._before_plan = (self.mode, self._mode_of_file)
         self.mode = m  # type: ignore[assignment]
         self._mode_of_file = False
+        return self.mode
+
+    @property
+    def before_plan(self) -> str:
+        """The mode that comes back when plan mode ends."""
+        return self._before_plan[0]
+
+    def leave_plan(self) -> PermissionMode:
+        """Back to the mode before plan mode, and no wider: a mode that a file had set is still one of the file."""
+        mode, of_file = self._before_plan
+        self.set_mode(mode)
+        self._mode_of_file = of_file
         return self.mode
 
     @property
@@ -633,7 +732,8 @@ class PermissionPolicy:
         return checks
 
     def evaluate(self, tool: str, args: dict[str, Any], root: Path) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
-        """Pure synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
+        """Synchronous policy evaluation returning ('allow'|'ask'|'deny', assessment, reason)."""
+        self._look_again()
         a = assess_tool(tool, args, root)
         if a.step is not None:
             return self._evaluate_computer(a, a.step)
@@ -641,7 +741,7 @@ class PermissionPolicy:
 
         # 1. Explicit DENY rules always win (even in yolo or session-approved mode)
         for rule in (*self.deny_rules, *self.session_deny):
-            if matches_rule(rule, a, root):
+            if matches_rule(rule, a, root) or tool == "git_diff" and a.target and matches_rule(rule, assess_tool("read_file", {"file_path": a.target}, root), root):
                 return "deny", a, f"blocked by deny rule {rule!r}"
             for direction, redir_target, synth_list in redir_checks:
                 if any(matches_rule(rule, synth, root) for synth in synth_list):
@@ -650,9 +750,11 @@ class PermissionPolicy:
 
         # 2. Plan mode: strictly read-only
         if self.mode == "plan":
-            if a.category == "read" and not a.sensitive_file and not a.outside_workspace:
-                return "allow", a, "read-only allowed in plan mode"
-            return "deny", a, "blocked in read-only 'plan' mode (switch with /permissions default)"
+            if a.category != "read":
+                return "deny", a, "blocked in read-only 'plan' mode (the user ends it with /plan off)"
+            if a.sensitive_file or a.outside_workspace:
+                what = "files with secrets" if a.sensitive_file else "what is outside of the project"
+                return "deny", a, f"blocked in read-only 'plan' mode, which does not read {what} (the user ends it with /plan off)"
 
         # 3. Explicit ALWAYS-ASK rules force confirmation every time
         for rule in (*self.ask_rules, *self.session_ask):
@@ -662,6 +764,9 @@ class PermissionPolicy:
                 if any(matches_rule(rule, synth, root) for synth in synth_list):
                     kind_lbl = "output" if direction == "out" else "input"
                     return "ask", a, f"{kind_lbl} redirection ({redir_target}) requires confirmation (always-ask rule {rule!r})"
+
+        if self.mode == "plan":
+            return "allow", a, "read-only allowed in plan mode"
 
         # 4. Session-wide execution control (approved | always-ask | deny)
         is_safe_read = a.category == "read" and not a.sensitive_file and not a.outside_workspace
@@ -929,8 +1034,8 @@ class NarrowedPolicy(PermissionPolicy):
     def prompter(self, prompter: PermissionPrompter | None) -> None:
         self.__dict__["_prompter"] = prompter
 
-    def save(self, *, global_scope: bool = False) -> Path | None:
-        return self.base.save(global_scope=global_scope)
+    def save(self, *, global_scope: bool = False, without: str = "") -> Path | None:
+        return self.base.save(global_scope=global_scope, without=without)
 
 
 _MODES_BY_POWER = ("plan", "default", "auto-edit", "yolo")
@@ -940,5 +1045,5 @@ def _of_the_base(name: str) -> property:
     return property(lambda self: getattr(self.base, name), lambda self, value: setattr(self.base, name, value))
 
 
-for _name in ("session_policy", "root", "allow_rules", "deny_rules", "ask_rules", "session_allow", "session_deny", "session_ask", "_mode_of_file", "_refused"):
+for _name in ("session_policy", "root", "allow_rules", "deny_rules", "ask_rules", "session_allow", "session_deny", "session_ask", "_mode_of_file", "_before_plan", "_refused", "problems", "_as_written", "_seen"):
     setattr(NarrowedPolicy, _name, _of_the_base(_name))

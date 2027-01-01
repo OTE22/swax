@@ -94,8 +94,9 @@ class Program:
                 answer = json.loads(line)
             except ValueError:
                 continue
+            number = answer.pop("id", 0) if isinstance(answer, dict) else 0        # a library may print what looks like an answer
             with self.lock:
-                future = self.waiting.pop(answer.pop("id", 0), None)
+                future = self.waiting.pop(number, None) if isinstance(number, int) else None
             if future is not None:
                 future.set_result(answer)
         with self.lock:                                         # it has ended
@@ -136,8 +137,18 @@ class Program:
     def close(self) -> None:
         with self.lock:
             p, self.process = self.process, None
-        if p is not None and p.poll() is None:
-            p.kill()
+        if p is None or p.poll() is not None:
+            return
+        try:
+            p.stdin.close()                                     # it ends by itself then. On Windows its python is a starter for the real
+        except OSError:                                         # one, which would live on for a moment, with the index open
+            pass
+        for wait in (2, 5):
+            try:
+                p.wait(wait)
+                return
+            except subprocess.TimeoutExpired:
+                p.kill()
 
 
 program = Program()
@@ -181,7 +192,10 @@ def files_of(root: Path) -> list[list[str]]:
     for folder, before, only in ((paths.sessions_root() / paths.project_key(root), "chat:", "chat"), (added_folder(root), ADDED, "")):
         for path in folder.glob("*.json") if only else folder.glob("*"):
             if (kind := only or kind_of(path.name)) and path.is_file():
-                mark, _, when = _mark(path)
+                try:
+                    mark, _, when = _mark(path)
+                except OSError:                                 # deleted just now
+                    continue
                 out.append((when, [before + (path.stem if only else path.name), str(path), kind, mark]))
     out.sort(key=lambda x: -x[0])
     return [entry for _, entry in out]
@@ -190,6 +204,8 @@ def files_of(root: Path) -> list[list[str]]:
 def add(root: Path, source: str | Path, name: str = "") -> dict[str, Any]:
     """Keeps a copy of something the user gave, and reads it now. The same file twice is kept once."""
     source = Path(source)
+    if source.is_dir():
+        raise SearchError(f"{source.name or source} is a folder. Add its files one by one")
     kind = kind_of(name or source.name)
     if not kind:
         raise SearchError(f"{name or source.name} can't be searched. These can: texts and code, pictures, sound and video")
@@ -250,8 +266,17 @@ def forget(root: Path) -> None:
     """The index of this project and the copies of what was added. The project itself stays as it is."""
     program.close()
     for end in ("", "-wal", "-shm"):
-        Path(_index(root) + end).unlink(missing_ok=True)
+        for wait in (0.1, 0.3, 0.6, 0):
+            try:
+                Path(_index(root) + end).unlink(missing_ok=True)
+                break
+            except OSError:
+                if not wait:
+                    raise SearchError("Not everything could be deleted: another program uses the index, perhaps another swax. Close it and try again") from None
+                time.sleep(wait)
     shutil.rmtree(added_folder(root), ignore_errors=True)
+    if added_folder(root).exists():
+        raise SearchError(f"Not everything could be deleted: another program uses a file in {added_folder(root)}")
 
 
 def rank(text: str, options: list[str]) -> list[float]:
@@ -277,6 +302,9 @@ def waiting(answer: dict[str, Any]) -> str:
     return f"{answer['left']} files are still being read; search again in a while for the rest." if answer.get("left") else ""
 
 
+_CODES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|[\x80-\x9f]")
+
+
 def as_text(answer: dict[str, Any], lines: int = 14) -> str:
     out = []
     for kind, hits in answer["hits"].items():       # nearest kind first
@@ -288,7 +316,8 @@ def as_text(answer: dict[str, Any], lines: int = 14) -> str:
             if hit["text"]:
                 body = hit["text"].split("\n")
                 out += ["    " + line[:200] for line in body[:lines]] + ([f"    … {len(body) - lines} more lines"] if len(body) > lines else [])
-    return "\n".join([*(out or ["Nothing found."]), *filter(None, [waiting(answer)])])
+    text = "\n".join([*(out or ["Nothing found."]), *filter(None, [waiting(answer)])])
+    return "".join(c if c >= " " and c != "\x7f" or c in "\n\t" else " " for c in _CODES.sub("", text))       # a file can have codes for the terminal in it
 
 
 _checked = (0.0, False)

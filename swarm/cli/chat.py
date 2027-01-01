@@ -158,12 +158,22 @@ class Chat:
     def forget_offer(self) -> None:
         self._offered = ""
 
+    def send_draft(self, send) -> bool:
+        """/chat send. False if there is none. One that could not be sent stays."""
+        if self.draft is None or self.draft[0] != self.peer:
+            return False
+        draft, self.draft = self.draft, None
+        if send(draft[1]) is None and (not self._kept or self._kept[-1] != draft):
+            self.draft = self.draft or draft
+            ui.info("Your draft is still there: /chat send tries again, /chat drop removes it.")
+        return True
+
     def _ask_theirs(self, question: str) -> None:
         peer, who = self.peer, self.name
         try:
             future = self.runner.net_ask_agent(peer, question)
         except Exception as exc:
-            ui.warn(f"Not sent to {who}: {exc}")
+            ui.warn(f"Not sent to {who}: {ui.escape(str(exc))}")
             return
         self._remember(peer, True, "you → their agent", question)
         ui.info(f"Asked for {who}'s agent. {who} decides, and checks the answer first, so it can take a few minutes.")
@@ -176,7 +186,7 @@ class Chat:
             if res.get("redactions"):
                 ui.warn(f"Removed before sending: {', '.join(res['redactions'])}.")
             if "answer" not in res:
-                ui.warn(f"No answer from {who}'s agent. {res['error']}")
+                ui.warn(f"No answer from {who}'s agent. {ui.escape(str(res['error']))}")
                 return
             label = {True: f"{who}'s agent", False: who}.get(res["drafted"], f"{who} or their agent")
             self.receive(peer, res["answer"], label)
@@ -203,7 +213,7 @@ class Chat:
         try:
             future = self.runner.net_say(peer, text)
         except Exception as exc:
-            ui.warn(f"Not sent to {who}: {exc}")
+            ui.warn(f"Not sent to {who}: {ui.escape(str(exc))}")
             return None
         if not again:
             self._remember(peer, True, "you", text)
@@ -219,21 +229,21 @@ class Chat:
             ui.info(f"Connected again. Sending {len(kept)} waiting message{'s' if len(kept) > 1 else ''}.")
 
     def _sent(self, future, peer: str, who: str, text: str) -> None:
-        start = text[:60] + ("…" if len(text) > 60 else "")
+        start = ui.escape(text[:60] + ("…" if len(text) > 60 else ""))
         try:
             res = future.result()
         except TimeoutError:
             ui.warn(f"The relay didn't confirm your message, so {who} may not have it: {start}")
             return
         except Exception as exc:
-            ui.warn(f"Not sent to {who}: {exc or type(exc).__name__}. Your message was: {start}")
+            ui.warn(f"Not sent to {who}: {ui.escape(str(exc) or type(exc).__name__)}. Your message was: {start}")
             return
         if res.get("redactions"):
             ui.warn(f"Removed before sending: {', '.join(res['redactions'])}.")
         if res.get("delivered"):
             self._told_away.discard(peer)
         elif not res.get("queued"):
-            ui.warn(f"Not sent: {res.get('reason') or 'too many messages already wait'} ({who}). Your message was: {start}")
+            ui.warn(f"Not sent: {ui.escape(str(res.get('reason') or 'too many messages already wait'))} ({who}). Your message was: {start}")
         elif peer not in self._told_away:
             self._told_away.add(peer)
             ui.info(f"{who} is offline. Your messages wait for them for up to 24 hours.")

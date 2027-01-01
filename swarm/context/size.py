@@ -45,18 +45,23 @@ def chosen(spec: str) -> int | None:
     """The person's own limit for this model."""
     saved = auth.load_config().get("context")
     try:
-        return int(saved[_key(spec)]) if spec and isinstance(saved, dict) else None
-    except (KeyError, TypeError, ValueError):
+        value = saved.get(_key(spec)) if spec and isinstance(saved, dict) else None
+        if isinstance(value, str):                          # written by hand: "200k"
+            return understood(value)
+        # a number that makes no sense would leave no room for anything, or ask for more than any model takes
+        return int(value) if type(value) in (int, float) and LEAST <= value <= MOST else None
+    except ValueError:
         return None
 
 
 def understood(word: str) -> int | None:
     """200k, 1m, 200,000; None for "auto". Raises ValueError."""
-    word = word.strip().lower().replace(",", "").replace("_", "").replace(" ", "")
+    typed = word.strip()
+    word = typed.lower().replace(",", "").replace("_", "").replace(" ", "")
     if word in _AUTO:
         return None
     if not (m := re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)(?:tokens)?", word)):
-        raise ValueError(f"{word!r} is not a size. Try /context 200k, or /context auto for all the model can take.")
+        raise ValueError(f"'{typed[:60]}' is not a size. Try /context 200k, or /context auto for all the model can take.")
     size = int(float(m[1]) * {"": 1, "k": 1_000, "m": 1_000_000}[m[2]])
     if size < LEAST:
         raise ValueError(f"At least {LEAST:,} tokens are needed for the rules, the tools and an answer.")
@@ -66,10 +71,9 @@ def understood(word: str) -> int | None:
 
 
 def choose(spec: str, limit: int | None) -> None:
-    config = auth.load_config()
-    saved = config.get("context") if isinstance(config.get("context"), dict) else {}
-    saved.pop(_key(spec), None)
-    if limit:
-        saved[_key(spec)] = limit
-    config["context"] = saved
-    auth._write_json_secure(auth.config_path(), config)
+    with auth.changing_config() as config:
+        saved = config.get("context") if isinstance(config.get("context"), dict) else {}
+        saved.pop(_key(spec), None)
+        if limit:
+            saved[_key(spec)] = limit
+        config["context"] = saved

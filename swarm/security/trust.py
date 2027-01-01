@@ -41,7 +41,7 @@ def _book() -> Path:
 
 def _read() -> dict[str, dict[str, str]]:
     try:
-        raw = json.loads(_book().read_text(encoding="utf-8"))
+        raw = json.loads(_book().read_text(encoding="utf-8-sig"))
         return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -86,7 +86,7 @@ def _found(root: Path) -> dict[str, str]:
         cp = root / ".claude" / cname
         try:
             if cp.is_file() and not _ours(cp.resolve()):
-                raw_c = json.loads(cp.read_text(encoding="utf-8"))
+                raw_c = json.loads(cp.read_text(encoding="utf-8-sig"))
                 if isinstance(raw_c, dict) and raw_c.get("hooks"):
                     out[f".claude/{cname}"] = hashlib.sha256(cp.read_bytes()).hexdigest()
         except (OSError, ValueError):
@@ -192,7 +192,7 @@ def wants(root: str | Path) -> list[str]:
 
     def read(name: str) -> dict:
         try:
-            raw = json.loads((here / ".agent" / name).read_text(encoding="utf-8"))
+            raw = json.loads((here / ".agent" / name).read_text(encoding="utf-8-sig"))
             return raw if isinstance(raw, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -201,7 +201,7 @@ def wants(root: str | Path) -> list[str]:
         if hook_key not in found:
             continue
         try:
-            raw = json.loads((here / hook_key).read_text(encoding="utf-8"))
+            raw = json.loads((here / hook_key).read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         events = raw.get("hooks") if isinstance(raw, dict) and isinstance(raw.get("hooks"), dict) else (raw if hook_key.endswith("hooks.json") else {})

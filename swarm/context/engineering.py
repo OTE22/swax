@@ -601,6 +601,7 @@ class Inbox:
     queued: dict[str, tuple[str, str]] = field(default_factory=dict)   # enqueue_id -> (kind, text)
     wrapped: dict[str, str] = field(default_factory=dict)              # enqueue_id -> text as sent to the model
     early: list[tuple[str, str, str, str]] = field(default_factory=list)  # (kind, text, wrapped, priority) before attach
+    held: list[str] = field(default_factory=list)                      # follow-ups that wait until the checks are through
 
 
 # ------------------------------------------------------------- capability ---
@@ -1280,8 +1281,11 @@ class ContextEngineering(AbstractCapability[Any]):
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name not in ("bash", "powershell", "run_tests"):
             around = await asyncio.to_thread(self.freshness.folders, args) if call.tool_name in WRITE_TOOLS else []
+            from swarm.tools.git_http import leaving_out
+            no_words_of = self.permissions.keeps_from_diff(workspace.current().root) if call.tool_name == "git_diff" and self.permissions is not None else None
             try:
-                result = await run_tool(args)
+                with leaving_out(no_words_of):
+                    result = await run_tool(args)
             finally:
                 self.freshness.note_folders(around)
             if call.tool_name == "web_search" and self.search_elsewhere is not None and str(result).startswith(REFUSED_START):
@@ -1300,6 +1304,8 @@ class ContextEngineering(AbstractCapability[Any]):
     def _user_spoke(self) -> None:
         if self.permissions is not None:
             self.permissions.forget_refusals()
+
+    compact_wanted: str | None = None       # /compact during a turn, not done yet: what to focus on, "" for nothing
 
     def begin_turn(self) -> None:
         """Mark a turn as starting so early /steer, /btw, /followup are buffered until attach(run)."""
@@ -1324,6 +1330,8 @@ class ContextEngineering(AbstractCapability[Any]):
             self.inbox.run = run
             self.inbox.accepting = True
             self.inbox.skip_tools = False
+            if self.compact_wanted is not None:             # asked for before this run began
+                run.request_compaction(reason="manual", focus=self.compact_wanted or None)
             early = list(self.inbox.early)
             self.inbox.early.clear()
             for kind, text, wrapped, priority in early:
@@ -1352,6 +1360,29 @@ class ContextEngineering(AbstractCapability[Any]):
             self.inbox.wrapped.clear()
             self.inbox.early.clear()
         return left
+
+    def between_runs(self, left: list[tuple[str, str]]) -> None:
+        """The model has answered, but the turn goes on: checks run, or another try starts. Messages are still taken, and what
+        was too late for the last run is kept."""
+        with self.inbox.lock:
+            self.inbox.accepting = True
+            self.inbox.held += [text for kind, text in left if kind == "followup"]
+            self.inbox.early[:0] = [(kind, text, (STEER_NOTE if kind == "steer" else BTW_NOTE) + text, "asap") for kind, text in left if kind != "followup"]
+
+    def last_words(self) -> list[str]:
+        """What still waits when the work is done, to go on with. With nothing there, the turn ends: nothing is taken any more."""
+        with self.inbox.lock:
+            waiting = self.inbox.held + [text for _, text, _, _ in self.inbox.early]
+            self.inbox.held.clear()
+            self.inbox.early.clear()
+            self.inbox.accepting, self.inbox.skip_tools = bool(waiting), False
+        return waiting
+
+    def drop_queued(self) -> None:
+        """After /stop, and when a turn ends in another way."""
+        self.detach()
+        with self.inbox.lock:
+            self.inbox.held.clear()
 
     @property
     def busy(self) -> bool:
@@ -1409,7 +1440,7 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def pending(self) -> list[tuple[str, str]]:
         with self.inbox.lock:
-            return list(self.inbox.queued.values()) + [(k, t) for k, t, _, _ in self.inbox.early]
+            return [("followup", t) for t in self.inbox.held] + list(self.inbox.queued.values()) + [(k, t) for k, t, _, _ in self.inbox.early]
 
     async def on_event(self, ctx, *, event) -> None:
         if isinstance(event, EnqueuedMessagesEvent):
@@ -1495,6 +1526,8 @@ class ContextEngineering(AbstractCapability[Any]):
         """Level 2: the oldest messages become one summary; the recent ones stay word for word."""
         messages = request.messages
         force = request.reason in ("manual", "context_overflow")
+        if request.reason == "manual":
+            self.compact_wanted = None
         before = self.meter.tokens(messages)
         # The kept tail must stay exactly as given (Pydantic AI checks it), so no trimming here:
         # process_history trims it at the next request if it is still too big.
@@ -1626,8 +1659,13 @@ class ContextEngineering(AbstractCapability[Any]):
             run = self.inbox.run
         if run is None:
             return False
+        self.want_compact(focus)
         run.request_compaction(reason="manual", focus=focus or None)
         return True
+
+    def want_compact(self, focus: str = "") -> None:
+        """Asked for during a turn. It stays wanted until it was done: after the last answer there is no next request."""
+        self.compact_wanted = "; ".join(dict.fromkeys(filter(None, (self.compact_wanted, focus))))
 
     async def compact_idle(self, agent: Agent, messages: list[ModelMessage], focus: str = "",
                            model: Any = None) -> list[ModelMessage]:

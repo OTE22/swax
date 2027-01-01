@@ -222,6 +222,8 @@ def parse_agent_markdown(text: str, *, fallback_name: str = "", source: AgentSou
     perm_map = {"acceptEdits".lower(): "auto-edit", "bypassPermissions".lower(): "yolo", "dontAsk".lower(): "default"}
     perm_mode = perm_map.get(perm_raw, perm_raw)
     if perm_mode not in PERMISSION_RANK:
+        if perm_raw and path is not None:
+            warnings.warn(f"Agent {path}: there is no permissionMode {perm_raw!r}, so it works with yours. Write {', '.join(PERMISSION_RANK)}", RuntimeWarning, stacklevel=2)
         perm_mode = ""
     omit_mem = _parse_bool(meta.get("omitMemory", meta.get("omitClaudeMd", meta.get("omit_memory"))), False)
     omit_git = _parse_bool(meta.get("omitGit", meta.get("omit_git")), omit_mem)
@@ -428,6 +430,14 @@ def discover_agents(root: str | Path | None = None) -> dict[str, AgentDef]:
         merged.setdefault(name, spec)
 
     return merged
+
+
+def mistakes(root: str | Path | None = None) -> list[str]:
+    """What is wrong with the files of agents."""
+    with warnings.catch_warnings(record=True) as said:
+        warnings.simplefilter("always")
+        discover_agents(root)
+    return list(dict.fromkeys(str(w.message) for w in said))
 
 
 def get_agent(name: str, root: str | Path | None = None) -> AgentDef | None:

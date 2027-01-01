@@ -1,6 +1,7 @@
 """What swax writes is laid out and checked before anything is run (context/edits.py, tools/lsp.py)."""
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -237,3 +238,57 @@ def test_the_stand_in_of_rustup_is_no_server(here, monkeypatch, tmp_path):
     (tmp_path / ".rustup" / "toolchains" / "stable" / "bin").mkdir(parents=True)
     (tmp_path / ".rustup" / "toolchains" / "stable" / "bin" / "rust-analyzer.exe").write_text("")
     assert lsp.find("rust-analyzer") == str(fake)
+
+
+# --------------------------------------------- servers that answer something else ---
+
+STRANGE = """import json, re, sys
+start, form, told, raw = (json.loads(x) for x in sys.argv[1:5])
+def send(m):
+    data = json.dumps({"jsonrpc": "2.0", **m}).encode() if isinstance(m, dict) else m.encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\\r\\n\\r\\n" % len(data) + data); sys.stdout.buffer.flush()
+while True:
+    size = 0
+    while (line := sys.stdin.buffer.readline()) not in (b"\\r\\n", b""):
+        size = int(line.split(b":")[1]) if line.lower().startswith(b"content-length") else size
+    if not size: break
+    m = json.loads(sys.stdin.buffer.read(size)); method = m.get("method")
+    if method == "initialize": send({"id": m["id"], "result": start})
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        for r in raw: send(r if isinstance(r, str) else json.dumps({"jsonrpc": "2.0", **r}))
+        send({"method": "textDocument/publishDiagnostics", "params": {"uri": m["params"]["textDocument"]["uri"], "diagnostics": told}})
+    elif "Formatting" in str(method) or "formatting" in str(method): send({"id": m["id"], "result": form})
+"""
+CAN = {"capabilities": {"documentFormattingProvider": True}}
+
+
+@pytest.mark.parametrize("start, form, told, raw", [
+    (CAN, [{"newText": "x"}], [{"message": "no range", "severity": 1}], []),
+    (CAN, [{"range": {"start": {"line": -5, "character": -1}, "end": {"line": 9999, "character": 9999}}, "newText": None}], [{"range": None, "message": None}], []),
+    (CAN, "text", "text", []),
+    (CAN, {"a": 1}, {"a": 1}, []),
+    (CAN, [None, 5], [None, 5, "x"], []),
+    ([], None, None, []),
+    ({"capabilities": []}, [], [], []),
+    ({"capabilities": {"diagnosticProvider": True, "documentFormattingProvider": True}}, [], [], []),
+    (CAN, [], [], ["[]", "5", "null", '"x"']),
+    (CAN, [], [], [{"method": "textDocument/publishDiagnostics"}, {"method": "textDocument/publishDiagnostics", "params": {}}, {"id": 5, "method": "workspace/configuration"},
+                   {"id": 6, "method": "workspace/configuration", "params": {"items": [None]}}, {"id": 7, "method": "client/registerCapability", "params": {"registrations": None}}]),
+    (CAN, [], [], ["{broken"]),
+])
+def test_a_server_that_answers_nonsense_stops_no_edit(here, monkeypatch, tmp_path, capfd, start, form, told, raw):
+    file = tmp_path / "strange.py"
+    file.write_text(STRANGE, encoding="utf-8")
+    monkeypatch.setattr(lsp, "GROUPS", ((lsp.Server("strange", (sys.executable, str(file), *map(json.dumps, (start, form, told, raw))), {".ts": "typescript"}),),))
+    out = edit(Edits(), here, "write_file", file_path="a.ts", content="let a = 1\n")
+    assert (here / "a.ts").read_text() == "let a = 1\n" and "Error" not in str(out)
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_the_good_part_of_an_answer_is_used(here, monkeypatch, tmp_path):
+    file = tmp_path / "strange.py"
+    file.write_text(STRANGE, encoding="utf-8")
+    good = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "message": "'}' expected.", "severity": 1, "code": 1005}
+    monkeypatch.setattr(lsp, "GROUPS", ((lsp.Server("strange", (sys.executable, str(file), *map(json.dumps, (CAN, [], [None, {"message": "x"}, good], ["[]"]))), {".ts": "typescript"}),),))
+    [p] = lsp.Local(here).problems(here / "a.ts", "let a = {\n")
+    assert p.line == 1 and p.stops(".ts")

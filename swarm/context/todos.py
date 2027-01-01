@@ -53,7 +53,8 @@ class TodoList:
 
     def active_form(self) -> str | None:
         """What the agent is doing right now, for the status line."""
-        return next((t.activeForm or t.content for t in self.items if t.status == "in_progress"), None)
+        from swarm.sessions import plain
+        return next((plain(t.activeForm or t.content)[:200] for t in self.items if t.status == "in_progress"), None)
 
     def to_dicts(self) -> list[dict]:
         return [t.model_dump() for t in self.items]

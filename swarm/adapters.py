@@ -11,6 +11,8 @@ Names, prices and limits are what the provider says. What it does not say stays 
 from __future__ import annotations
 
 import json
+import math
+import re
 import select
 import socket
 import threading
@@ -73,9 +75,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _number(value: Any) -> float | None:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return n if math.isfinite(n) else None
+
+
+_CODES = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.")      # what a terminal carries out
 
 
 def _count(value: Any) -> int | None:
@@ -303,14 +309,33 @@ class Adapter:
         """The window a local server really runs this model with, which can be far smaller than the model's own."""
         return None
 
+    def read(self, m: Any) -> Model | None:
+        """`model` for an entry as it came over the network or from a file: None if it is none. Names are shown in a
+        terminal, so without the codes that one carries out; an id with such codes could not be typed or checked."""
+        try:
+            found = self.model(m)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            return None
+        if found is None or not found.id.isprintable():
+            return None
+        found.name = " ".join("".join(c if c.isprintable() else " " for c in _CODES.sub("", found.name)).split())[:200]
+        return found
+
+    def listed(self) -> list[dict[str, Any]]:
+        """`raw`, or a Refusal if the answer is something else."""
+        try:
+            return self.raw()
+        except (AttributeError, TypeError, KeyError):
+            raise Refusal(FAILED, "the answer is not a list of models") from None
+
     def models(self) -> list[Model]:
-        return [x for x in map(self.model, self.raw()) if x is not None]
+        return [x for x in map(self.read, self.listed()) if x is not None]
 
     def check(self, model: str = "") -> str:
         """A request that needs the key. Raises Refusal."""
         if self.open_list:
             return self.say_hello(model)
-        self.raw()
+        self.listed()
         return ""
 
     def say_hello(self, model: str) -> str:
@@ -335,6 +360,13 @@ class Adapter:
     def usage(self) -> list[tuple[str, str]] | None:
         """[(what, how much)], or None if this provider does not tell."""
         return None
+
+    def used(self) -> list[tuple[str, str]] | None:
+        """`usage`, or a Refusal if the answer is something else."""
+        try:
+            return self.usage()
+        except (AttributeError, TypeError, ValueError, KeyError):
+            raise Refusal(FAILED, "the answer about the usage can not be read") from None
 
 
 class OpenRouter(Adapter):
@@ -534,7 +566,7 @@ def _known() -> dict[str, Any]:
         key = (str(p), st.st_mtime_ns, st.st_size)
         if _known_cache is not None and _known_cache[0] == key:
             return dict(_known_cache[1])
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
         out = data if isinstance(data, dict) else {}
         _known_cache = (key, out)
         return dict(out)
@@ -542,25 +574,36 @@ def _known() -> dict[str, Any]:
         return {}
 
 
+_remembering = threading.Lock()                             # the lists of several providers are fetched at the same time
+
+
 def remember(id: str, status: Status | None) -> None:
     global _known_cache
-    known = _known()
-    known.pop(id, None)
-    if status is not None:
-        known[id] = asdict(status)
-    _status_file().parent.mkdir(parents=True, exist_ok=True)
-    auth._write_json_secure(_status_file(), known)
-    _known_cache = None
+    with _remembering:
+        known = dict(_known())
+        known.pop(id, None)
+        if status is not None:
+            known[id] = asdict(status)
+        try:
+            _status_file().parent.mkdir(parents=True, exist_ok=True)
+            auth._write_json_secure(_status_file(), known)
+        except OSError:
+            pass                                            # a full disk: only the note about the last test is lost
+        _known_cache = None
+
+
+def _switched_off() -> list[str]:
+    saved = auth.load_config().get("disabled_providers")
+    return [str(p) for p in saved] if isinstance(saved, list) else []
 
 
 def disabled(id: str) -> bool:
-    return id in (auth.load_config().get("disabled_providers") or [])
+    return id in _switched_off()
 
 
 def set_enabled(id: str, on: bool) -> None:
-    cfg = auth.load_config()
-    cfg["disabled_providers"] = sorted({*(cfg.get("disabled_providers") or [])} - {id} | (set() if on else {id}))
-    auth._write_json_secure(auth.config_path(), cfg)
+    with auth.changing_config() as cfg:
+        cfg["disabled_providers"] = sorted({*_switched_off()} - {id} | (set() if on else {id}))
 
 
 def status(id: str) -> Status:
@@ -572,7 +615,7 @@ def status(id: str) -> Status:
         return Status(MISSING)
     last = _known().get(id)
     if isinstance(last, dict) and last.get("state"):
-        return Status(str(last["state"]), str(last.get("detail") or ""), float(last.get("at") or 0))
+        return Status(str(last["state"]), str(last.get("detail") or ""), _number(last.get("at")) or 0.0)
     return Status(UNTESTED)
 
 

@@ -24,6 +24,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import threading
@@ -33,6 +34,7 @@ from contextvars import ContextVar
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from difflib import get_close_matches
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Literal
@@ -51,25 +53,32 @@ def _now_iso() -> str:
 # ----------------------------------------- Layer 1: DLP & Secret Scanner ---
 
 _SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("PEM_PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----")),
+    # also one that was cut off before its end, with or without line numbers
+    ("PEM_PRIVATE_KEY", re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+                                   r"|(?:\s+(?:\d+\s*[|:\t\u2192 ]\s*)?[A-Za-z0-9+/=]{40,}(?![^\s]))+)")),
     ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
-    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b")),
     ("OPENROUTER_KEY", re.compile(r"\bsk-or-v1-[A-Za-z0-9]{20,}\b")),
+    ("OPENAI_KEY", re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b")),
     ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b")),
     ("GITHUB_PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
     ("STRIPE_SECRET", re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
-    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{14,}\b")),
+    ("SLACK_TOKEN", re.compile(r"\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{14,}\b")),
+    ("GITLAB_TOKEN", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("HUGGINGFACE_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("GROQ_KEY", re.compile(r"\bgsk_[A-Za-z0-9]{40,}\b")),
+    ("NPM_TOKEN", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("SENDGRID_KEY", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}")),
     ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("DB_URL_PASSWORD", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]+:[^@\s/]{4,}@[^\s/]+")),
+    ("DB_URL_PASSWORD", re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mssql|mongodb|rediss?|amqps?)(?:\+\w+)?://[^:\s/@]*:[^@\s/]{4,}@[^\s/]+")),
 ]
 
 
 # What a text must contain for its pattern to match. Looking for that first is much faster, and most
 # tool results contain none of it.
 _SECRET_SIGNS: dict[str, tuple[str, ...]] = {
-    "PEM_PRIVATE_KEY": ("PRIVATE KEY-----",),
+    "PEM_PRIVATE_KEY": ("PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"),
     "ANTHROPIC_KEY": ("sk-ant-",),
     "OPENAI_KEY": ("sk-",),
     "OPENROUTER_KEY": ("sk-or-v1-",),
@@ -77,10 +86,15 @@ _SECRET_SIGNS: dict[str, tuple[str, ...]] = {
     "GITHUB_TOKEN": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
     "GITHUB_PAT": ("github_pat_",),
     "STRIPE_SECRET": ("k_live_", "k_test_"),
-    "SLACK_TOKEN": ("xox",),
+    "SLACK_TOKEN": ("xox", "xapp-"),
+    "GITLAB_TOKEN": ("glpat-",),
+    "HUGGINGFACE_TOKEN": ("hf_",),
+    "GROQ_KEY": ("gsk_",),
+    "NPM_TOKEN": ("npm_",),
+    "SENDGRID_KEY": ("SG.",),
     "GOOGLE_API_KEY": ("AIza",),
     "JWT_TOKEN": (".eyJ",),
-    "DB_URL_PASSWORD": ("postgres://", "postgresql://", "mysql://", "mongodb://", "mongodb+srv://", "redis://", "amqp://"),
+    "DB_URL_PASSWORD": ("postgres", "mysql", "mariadb", "mssql", "mongodb", "redis", "amqp"),
 }
 
 
@@ -180,6 +194,11 @@ _BLOCKED_METADATA_HOSTS = {
 }
 
 
+def _site(rule: str) -> str:
+    """The host in a rule for a site, also when it was written as an address: https://Evil.com/ is evil.com."""
+    return re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(rule).strip().lower()).partition("/")[0].rstrip(".")
+
+
 class SSRFGuard:
     """Blocks cloud metadata / link-local SSRF targets and enforces domain allow/deny policies."""
 
@@ -213,10 +232,11 @@ class SSRFGuard:
         except (ValueError, OSError):
             pass
         for pat in (deny_domains or []):
-            if fnmatch(host, pat.lower()):
+            site = _site(pat)
+            if site and (fnmatch(host, site) or fnmatch(host, f"*.{site.removeprefix('*.')}") or host == site.removeprefix("*.")):    # www.evil.com is evil.com
                 return False, f"domain {host!r} matched deny_domains rule {pat!r}"
         if allow_domains:
-            if not any(fnmatch(host, pat.lower()) for pat in allow_domains):
+            if not any(fnmatch(host, _site(pat)) for pat in allow_domains):
                 return False, f"domain {host!r} not in allow_domains ({', '.join(allow_domains)})"
         return True, ""
 
@@ -387,6 +407,45 @@ def _edit_path(args: dict[str, Any]) -> str:
     return str(args.get("file_path") or args.get("path") or args.get("dst") or "").replace("\\", "/")
 
 
+# An example of an .env file is made to be shared, and a key in it is still found
+_ENV_EXAMPLE = re.compile(r"\.env\.(?:example|sample|template|dist)", re.I)
+_SWITCHES = ("dlp_redact_outputs", "dlp_block_writes", "dlp_block_http", "injection_scan", "taint_escalate", "ssrf_block_metadata", "ssrf_block_private_ips")
+_NUMBERS = ("doom_loop_threshold", "max_files_per_turn", "max_lines_deleted_per_edit", "max_session_tokens")
+_LISTS = ("allow_domains", "deny_domains", "protected_paths")
+_CODE_MODES = ("off", "warn", "block")
+
+
+def _checked(raw: dict[str, Any], where: Path, problems: list[str]) -> dict[str, Any]:
+    """What can be used of a guardrails.json. A wrong value never turns a guard off, and never stops swax: it is told."""
+    good: dict[str, Any] = {}
+    for key, value in raw.items():
+        wanted = ""
+        if key == "profile":
+            value = value.strip().lower() if isinstance(value, str) else value
+            wanted = "" if value in VALID_PROFILES else "one of " + ", ".join(VALID_PROFILES)
+        elif key == "code_safety_mode":
+            wanted = "" if value in _CODE_MODES else "one of " + ", ".join(_CODE_MODES)
+        elif key in _SWITCHES:
+            wanted = "" if isinstance(value, bool) else "true or false"
+        elif key in _NUMBERS:
+            wanted = "" if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else "a whole number, 0 for no limit"
+        elif key in _LISTS:
+            value = [value] if isinstance(value, str) else value
+            if isinstance(value, list) and all(isinstance(x, str) for x in value):
+                value = [x.strip() for x in value if x.strip()]
+            else:
+                wanted = "a list of texts"
+        elif not key.startswith(("$", "_", "//")):
+            near = get_close_matches(key, [*_SWITCHES, *_NUMBERS, *_LISTS, "profile", "code_safety_mode"], n=1)
+            problems.append(f"{where}: swax does not know {key[:60]!r}, so it does nothing." + (f" Did you mean {near[0]!r}?" if near else ""))
+            continue
+        if wanted:
+            problems.append(f"{where}: {key!r} must be {wanted}, not {json.dumps(value, default=str)[:40]}. It does not count.")
+        elif key in _SWITCHES + _NUMBERS + _LISTS + ("profile", "code_safety_mode"):
+            good[key] = value
+    return good
+
+
 @dataclass
 class GuardrailDecision:
     allowed: bool
@@ -429,6 +488,8 @@ class GuardrailEngine:
 
         # Per-agent doom-loop detector (kept separate for each helper)
         self._recent_calls: deque[str] = deque(maxlen=12)
+        self.problems: list[str] = []          # what is wrong in the files, for the person
+        self._of_files: dict[str, Any] = {}    # the lists and the token limit in them: they hold for every profile
         self.load()
 
     @property
@@ -549,6 +610,7 @@ class GuardrailEngine:
         child._audit_lock = self._audit_lock
         child._is_child = True
         child._recent_calls = deque(maxlen=12)
+        child.problems, child._of_files = [], self._of_files
         return child
 
     def forget_repeats(self) -> None:
@@ -563,13 +625,24 @@ class GuardrailEngine:
 
     def over_file_cap(self, tool: str, args: dict[str, Any]) -> int:
         """How many files were edited this turn, if this call would go over the limit. Otherwise 0."""
-        path = _edit_path(args) if tool in EDITS else ""
+        path = self._one_file(_edit_path(args)) if tool in EDITS else ""
         if not path or self.config.max_files_per_turn <= 0:
             return 0
         with self._shared.lock:
             full = not self._shared.any_files and (
                 len(self._shared.edited_files_turn) >= self.config.max_files_per_turn + self._shared.more_files)
             return len(self._shared.edited_files_turn) if full and path not in self._shared.edited_files_turn else 0
+
+    def _one_file(self, path: str) -> str:
+        """a.py, ./a.py and the whole path of it are the same file."""
+        if not path:
+            return ""
+        from swarm.security.commands import clean_name
+        try:
+            whole = Path(os.path.normpath(self.root / clean_name(path))).resolve()
+            return whole.relative_to(self.root).as_posix() if whole.is_relative_to(self.root) else whole.as_posix()
+        except (OSError, ValueError):
+            return path
 
     async def offer_more_files(self, tool: str, args: dict[str, Any], permissions: Any, seen: bool = False) -> None:
         """A long task reached the limit: ask the person whether it may go on. Without a person, it is blocked.
@@ -613,8 +686,18 @@ class GuardrailEngine:
         p = (profile or "").strip().lower()
         if p not in VALID_PROFILES:
             raise ValueError(f"Guardrail profile must be one of: {', '.join(VALID_PROFILES)}")
-        self.config = GuardrailConfig.for_profile(p)
+        self.config = self._with_files(GuardrailConfig.for_profile(p))
         return self.config
+
+    def _with_files(self, config: GuardrailConfig) -> GuardrailConfig:
+        """Another profile does not forget the sites and files that the person forbade, or their limit."""
+        if config.profile == "off":
+            return config
+        for key, value in self._of_files.items():
+            if key == "protected_paths":
+                value = list(dict.fromkeys([*config.protected_paths, *value]))
+            setattr(config, key, list(value) if isinstance(value, list) else value)
+        return config
 
     def load(self) -> None:
         """Merge optional overrides from `~/.swax/guardrails.json` and `<root>/.agent/guardrails.json`."""
@@ -622,31 +705,47 @@ class GuardrailEngine:
         from swarm.security import trust
         if not trust.trusted(self.root):
             sources.pop()
+        from swarm.security.rules import without_comments
         seen: set[Path] = set()
+        self.problems, self._of_files = [], {}
+        found: list[dict[str, Any]] = []
         for p in sources:
-            rp = p.resolve()
-            if rp in seen or not rp.is_file():
-                continue
-            seen.add(rp)
             try:
-                raw = json.loads(rp.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                rp = p.resolve()
+                if rp in seen or not rp.is_file():
+                    continue
+                seen.add(rp)
+                text = rp.read_text(encoding="utf-8-sig")
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.problems.append(f"{p} can't be read ({type(exc).__name__}), so nothing in it counts.")
                 continue
+            if not text.strip():
+                continue
+            try:
+                raw = json.loads(text)
+            except (ValueError, RecursionError) as exc:
+                try:
+                    raw = json.loads(without_comments(text))
+                except (ValueError, RecursionError):
+                    line = f" in line {exc.lineno}" if isinstance(exc, json.JSONDecodeError) else ""
+                    self.problems.append(f"There is a mistake in {rp}{line}, so nothing in it counts. Please repair it.")
+                    continue
             if not isinstance(raw, dict):
+                self.problems.append(f"{rp} is not an object like {{\"profile\": \"strict\"}}, so nothing in it counts.")
                 continue
-            if raw.get("profile") in VALID_PROFILES and self.config.profile == "standard":
-                self.config = GuardrailConfig.for_profile(raw["profile"])
-            for key in (
-                "dlp_redact_outputs", "dlp_block_writes", "dlp_block_http",
-                "injection_scan", "taint_escalate", "ssrf_block_metadata", "ssrf_block_private_ips",
-                "doom_loop_threshold", "max_files_per_turn", "max_lines_deleted_per_edit",
-                "max_session_tokens", "code_safety_mode",
-            ):
-                if key in raw:
-                    setattr(self.config, key, raw[key])
-            for list_key in ("allow_domains", "deny_domains", "protected_paths"):
-                if isinstance(raw.get(list_key), list):
-                    setattr(self.config, list_key, [str(x) for x in raw[list_key] if str(x).strip()])
+            found.append(_checked(raw, rp, self.problems))
+        # the profile first: that of a project must not wipe out what the person switched on everywhere
+        if self.config.profile == "standard" and (named := [g["profile"] for g in found if "profile" in g]):
+            self.config = GuardrailConfig.for_profile(named[0])
+        for good in found:
+            for key, value in good.items():
+                if key == "profile":
+                    continue
+                if key in ("deny_domains", "protected_paths"):          # a project adds to what is forbidden everywhere
+                    value = list(dict.fromkeys([*self._of_files.get(key, []), *value]))
+                if key in _LISTS or key == "max_session_tokens":
+                    self._of_files[key] = value
+                setattr(self.config, key, list(value) if isinstance(value, list) else value)
 
     def _audit(self, layer: str, action: str, detail: dict[str, Any]) -> None:
         entry = {"ts": _now_iso(), "profile": self.config.profile, "layer": layer, "action": action, **detail}
@@ -667,9 +766,11 @@ class GuardrailEngine:
         out: list[dict[str, Any]] = []
         for raw in lines[-max(1, limit):]:
             try:
-                out.append(json.loads(raw))
-            except ValueError:
+                row = json.loads(raw)
+            except (ValueError, RecursionError):
                 continue
+            if isinstance(row, dict):
+                out.append(row)
         return out
 
     # ---------------------------------------------- Pre-Tool Guardrail Gate ---
@@ -688,7 +789,8 @@ class GuardrailEngine:
             used_tokens = self._shared.session_tokens
             if cfg.max_session_tokens > 0 and used_tokens >= cfg.max_session_tokens:
                 self._shared.violation_count += 1
-                reason = f"session token budget reached ({used_tokens:,} / {cfg.max_session_tokens:,})"
+                reason = (f"session token budget reached ({used_tokens:,} / {cfg.max_session_tokens:,}). "
+                          "The user can raise max_session_tokens in guardrails.json, or choose another profile with /guardrails.")
                 self._audit("budget", "block", {"tool": tool, "reason": reason})
                 return GuardrailDecision(allowed=False, reason=reason, layer="budget")
 
@@ -707,10 +809,10 @@ class GuardrailEngine:
                 return GuardrailDecision(allowed=False, reason=reason, layer="doom_loop")
 
         # Layer 2 (taint gate): if session was tainted by indirect prompt injection in strict mode
-        if cfg.taint_escalate and tool in (
-            "bash", "powershell", "bash_background", "write_file", "str_replace",
-            "multi_edit", "delete_path", "http_request", "open_page", "send_message", "channel_reply",
-        ):
+        if cfg.taint_escalate and (tool in (
+            "bash", "powershell", "bash_background", "bash_input", "write_file", "str_replace", "multi_edit", "delete_path", "move_path",
+            "http_request", "open_page", "web_fetch", "run_tests", "send_message", "channel_reply",
+        ) or tool not in UNTRUSTED_OUTPUT_TOOLS and _from_strangers(tool)):        # an MCP server or an app can carry something out too
             with self._shared.lock:
                 taint = self._shared.tainted_reason
                 if taint:
@@ -749,7 +851,7 @@ class GuardrailEngine:
                 )
                 if not ok_url:
                     self.violation_count += 1
-                    self._audit("ssrf", "block", {"tool": tool, "url": url, "reason": url_reason})
+                    self._audit("ssrf", "block", {"tool": tool, "url": DLPScanner.redact(url)[0], "reason": url_reason})
                     return GuardrailDecision(allowed=False, reason=url_reason, layer="ssrf")
             if cfg.dlp_block_http:
                 body_blob = f"{url}\n{args.get('body', '')}\n{json.dumps(args.get('headers') or {}, default=str)}"
@@ -776,6 +878,8 @@ class GuardrailEngine:
                     pass
                 for cand in candidates:
                     for pat in cfg.protected_paths:
+                        if pat == ".env.*" and _ENV_EXAMPLE.fullmatch(Path(cand).name):
+                            continue
                         pat_base = pat[:-2] if pat.endswith("/*") else ""
                         if cand and (fnmatch(cand, pat) or fnmatch(Path(cand).name, pat) or (pat_base and (cand == pat_base or cand.endswith("/" + pat_base)))):
                             self.violation_count += 1
@@ -794,7 +898,7 @@ class GuardrailEngine:
                                   + "Don't try other files: stop here, and tell the user what is done and what is left.")
                         self._audit("blast_radius", "block", {"tool": tool, "path": path})
                         return GuardrailDecision(allowed=False, reason=reason, layer="blast_radius")
-                    self._shared.edited_files_turn.add(path)
+                    self._shared.edited_files_turn.add(self._one_file(path))
 
             # Collect text being written for DLP + deletion size + static code safety
             written_text = ""
@@ -910,4 +1014,5 @@ class GuardrailEngine:
             "max_lines_deleted_per_edit": c.max_lines_deleted_per_edit,
             "code_safety_mode": c.code_safety_mode,
             "audit_path": str(self.audit_path),
+            "problems": list(self.problems),
         }

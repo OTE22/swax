@@ -15,7 +15,10 @@ Every configured MCP server (stdio child process or streamable HTTP/SSE) is wrap
 from __future__ import annotations
 
 import asyncio
+import functools
+import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -25,7 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 
 from swarm.security.sandbox import scrub_env
@@ -60,6 +63,104 @@ def expand_env(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: expand_env(v) for k, v in value.items()}
     return value
+
+
+_SECRET = r"(?:key|token|secret|passw|passphrase|pwd|auth|credential|signature|bearer)"
+_SECRET_VALUE = re.compile(rf"(?i)((?:^|[\s?&;])[-\w.]*{_SECRET}(?!\w*error)[-\w.]*\s*[=:]\s*)[^\s&#]+(?:(?<=bearer)\s+\S+|(?<=basic)\s+\S+)?")
+_SECRET_FLAG = re.compile(rf"(?i)^--?[-\w]*{_SECRET}[-\w]*$")
+_SECRET_NAME = re.compile(rf"(?i){_SECRET}")
+_LOGIN = re.compile(r"(://)[^/\s@]+@")
+
+
+def hide(text: str) -> str:
+    """An address or a command as it may be shown: without the passwords and keys that stand in it."""
+    from swarm.net.identity import scrub_keys
+    return scrub_keys(_SECRET_VALUE.sub(r"\1***", _LOGIN.sub(r"\1***@", text)))
+
+
+@functools.cache
+def _own_tools() -> frozenset[str]:
+    from swarm.context.engineering import LOCAL_TOOLS
+    from swarm.security import permissions as pm
+    from swarm.tools import computer
+    return frozenset({*LOCAL_TOOLS, *pm.READ_TOOLS, *pm.WRITE_TOOLS, *pm.EXEC_TOOLS, *pm.SWARM_TOOLS, *computer.TOOLS,
+                      computer.TURN_ON, pm.ASK_USER})
+
+
+def tool_name(server: str, raw: str, taken=()) -> str:
+    """The name the model sees. Never the name of a tool of swax (server "read" with the tool "file": the rules for
+    read_file would count for it), never the same twice, and only what every provider accepts."""
+    full = f"{server}_{raw}"
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", full)
+    if name in _own_tools():
+        name = f"mcp_{name}"
+    if len(name) > 64:
+        name = f"{name[:55]}_{hashlib.sha256(full.encode()).hexdigest()[:8]}"
+    first, n = name, 2
+    while name in taken:
+        name, n = f"{first[:61]}_{n}", n + 1
+    return name
+
+
+def check_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        good = parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        good = False
+    if not good:
+        raise ValueError(f"{hide(url)!r} is not an address that swax can use: it must start with http:// or https:// and name a host")
+    return url
+
+
+def _seconds(entry: dict[str, Any], key: str, default: float) -> float:
+    raw = entry.get(key)
+    if raw is None:
+        return default
+    try:
+        value = math.nan if isinstance(raw, bool) else float(raw)
+    except (TypeError, ValueError, OverflowError):
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid timeout: '{key}' must be a number of seconds over 0, not {raw!r}")
+    return value
+
+
+def _texts(entry: dict[str, Any], key: str) -> dict[str, str] | None:
+    raw = entry.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"'{key}' must look like {{\"NAME\": \"value\"}}")
+    out = {}
+    for name, value in raw.items():
+        if not isinstance(value, (str, int, float)):
+            raise ValueError(f"{name!r} in '{key}' must be a text")
+        out[name] = str(value).lower() if isinstance(value, bool) else str(value)
+    return out
+
+
+def _spec_of(name: str, entry: Any) -> MCPServerSpec:
+    """One entry of an mcpServers file. ValueError says what is wrong with it."""
+    clean = normalize_server_name(name)
+    if not isinstance(entry, dict):
+        raise ValueError("it must be a JSON object")
+    entry = expand_env(entry)
+    waits = {"connect_timeout": _seconds(entry, "connectTimeout", DEFAULT_CONNECT_TIMEOUT), "call_timeout": _seconds(entry, "timeout", DEFAULT_CALL_TIMEOUT)}
+    if command := entry.get("command"):
+        if not isinstance(command, str):
+            raise ValueError("'command' must be a text; its words go into 'args'")
+        args, cwd = entry.get("args"), entry.get("cwd")
+        if args is not None and not isinstance(args, list):
+            raise ValueError("'args' must be a list of strings")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ValueError("'cwd' must be the path of a folder")
+        args = [str(a) for a in args or []]
+        return MCPServerSpec(name=clean, kind="stdio", target=" ".join([command, *args]), command=command, args=args,
+                             env=_texts(entry, "env"), cwd=os.path.expanduser(cwd) if cwd else None, **waits)
+    if url := entry.get("url"):
+        return MCPServerSpec(name=clean, kind="http", target=str(url), url=check_url(str(url)), headers=_texts(entry, "headers"), **waits)
+    raise ValueError("it needs a 'command' or a 'url'")
 
 
 def normalize_mcp_result(result: Any) -> Any:
@@ -97,7 +198,13 @@ def _extract_content_item(item: Any) -> str | None:
         if item.get("type") == "resource" and isinstance(item.get("resource"), dict):
             res = item["resource"]
             return str(res.get("text") or f"[MCP resource {res.get('uri', '')}]")
+        if item.get("type") == "resource_link":
+            return f"[MCP link {item.get('name', '')}: {item.get('uri', '')}]"
+        if item.get("type") == "audio":
+            return f"[MCP audio ({item.get('mimeType', 'audio')}, {len(str(item.get('data', '')))} base64 chars)]"
         return None
+    if isinstance(getattr(item, "data", None), bytes):          # Pydantic AI's own picture, sound or file
+        return f"[MCP {getattr(item, 'media_type', 'file')}, {len(item.data):,} bytes]"
     # Pydantic / dataclass MCP content objects (e.g. mcp.types.TextContent)
     itype = getattr(item, "type", None)
     if itype == "text" and hasattr(item, "text"):
@@ -146,6 +253,15 @@ class MCPServerSpec:
             return ""
         return f". The server said: {lines[-1][:300]}" if lines else ""
 
+    def hide(self, text: str) -> str:
+        """Text about this server without its passwords and keys, however it was given them."""
+        args = list(self.args)
+        known = [after for flag, after in zip(args, args[1:]) if _SECRET_FLAG.match(flag) and not after.startswith("-")]
+        known += [v for more in (self.env, self.headers) for k, v in (more or {}).items() if _SECRET_NAME.search(k)]
+        for value in sorted((v for v in known if len(v) > 3), key=len, reverse=True):
+            text = text.replace(value, "***")
+        return hide(text)
+
     def open_secret(self) -> str:
         """Headers (often a key) that go through a network where others can read them."""
         host = (urlsplit(self.url).hostname or "").lower() if self.url.lower().startswith("http://") else ""
@@ -193,6 +309,7 @@ class ManagedMCPClient:
 
     def __init__(self, spec: MCPServerSpec, *, toolset_factory=None):
         self.spec = spec
+        self.from_file = False          # read from an mcp.json, and not added by hand or by the editor
         self._factory = toolset_factory or spec.build_toolset
         self._toolset: AbstractToolset | None = None
         self._lock = asyncio.Lock()
@@ -213,18 +330,20 @@ class ManagedMCPClient:
         """Connect with timeout; never raises on failure (records status='offline' & last_error)."""
         async with self._lock:
             await self._close_unlocked()
-            ts = self._factory()
+            ts = None
             try:
+                ts = self._factory()
                 await within(ts.__aenter__(), timeout=timeout or self.spec.connect_timeout)
             except BaseException as exc:
                 try:
-                    await within(ts.__aexit__(type(exc), exc, exc.__traceback__), timeout=5.0)
+                    if ts is not None:
+                        await within(ts.__aexit__(type(exc), exc, exc.__traceback__), timeout=5.0)
                 except Exception:
                     pass
                 self._toolset = None
                 self.status = "offline"
                 why = f"{type(exc).__name__}: {exc}" if str(exc) else f"no answer within {timeout or self.spec.connect_timeout:.0f} s"
-                self.last_error = f"{why}{self.spec.last_words()}{self.spec.kept_back()}"
+                self.last_error = self.spec.hide(f"{why}{self.spec.last_words()}") + self.spec.kept_back()
                 self.timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -238,10 +357,16 @@ class ManagedMCPClient:
             try:
                 if hasattr(ts, "list_tools"):
                     listed = await within(ts.list_tools(), timeout=self.spec.connect_timeout)
-                    self.tool_names = [f"{self.spec.name}_{getattr(t, 'name', str(t))}" for t in listed]
+                    self._name([getattr(t, "name", str(t)) for t in listed])
             except Exception:
                 pass
             return True
+
+    def _name(self, raw: list[str]) -> None:
+        names: list[str] = []
+        for name in raw:
+            names.append(tool_name(self.spec.name, name, names))
+        self.tool_names = names
 
     async def close(self) -> None:
         async with self._lock:
@@ -258,17 +383,32 @@ class ManagedMCPClient:
                 pass
 
     async def list_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
-        if not self.connected or self._toolset is None:
-            return {}
+        for attempt in range(2):
+            if not self.connected or self._toolset is None:
+                return {}
+            try:
+                tools = await within(self._toolset.get_tools(ctx), timeout=self.spec.connect_timeout)
+                self._name(list(tools))
+                return tools
+            except Exception as exc:
+                if attempt == 0 and not isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and await self.connect():
+                    continue                    # it ended between two requests: one new start, else its tools are gone for good
+                self.errors += 1
+                self.last_error = self.spec.hide(f"{type(exc).__name__}: {exc}")
+                self.status = "offline"
+        return {}
+
+    async def call_tool(self, name: str, tool_args: dict[str, Any]) -> Any:
+        """One call from swax itself (a hook), not from the model. Raises when it goes wrong."""
+        ts = self._toolset
+        if ts is None:
+            raise ConnectionError(f"MCP server {self.spec.name!r} is not connected")
+        self.calls += 1
         try:
-            tools = await within(self._toolset.get_tools(ctx), timeout=self.spec.connect_timeout)
-            self.tool_names = [f"{self.spec.name}_{name}" for name in tools]
-            return tools
-        except Exception as exc:
+            return normalize_mcp_result(await ts.direct_call_tool(name, tool_args))      # type: ignore[attr-defined]
+        except Exception:
             self.errors += 1
-            self.last_error = f"{type(exc).__name__}: {exc}"
-            self.status = "offline"
-            return {}
+            raise
 
     async def call(self, raw_name: str, tool_args: dict[str, Any], ctx: RunContext[Any],
                    raw_tool: ToolsetTool[Any]) -> Any:
@@ -296,14 +436,21 @@ class ManagedMCPClient:
             except asyncio.TimeoutError:
                 self.errors += 1
                 self.last_error = f"tool {raw_name!r} timed out after {self.spec.call_timeout:.0f}s"
-                return f"Error: MCP server {self.spec.name!r} {self.last_error}"
+                return (f"Error: MCP server {self.spec.name!r} {self.last_error}"
+                        + ("" if _only_reads(raw_tool) else ". It may have been done all the same: look before you do it again"))
             except Exception as exc:
-                if attempt == 0 and _looks_transient(exc):
-                    self.last_error = f"reconnecting after {type(exc).__name__}: {exc}"
-                    if await self.connect():
+                lost = _lost(exc)
+                if attempt == 0 and lost:
+                    back = await self.connect()
+                    if lost == "after sending" and not _only_reads(raw_tool):
+                        self.errors += 1
+                        now = "It is connected again" if back else f"It is offline now ({self.last_error})"
+                        return (f"Error: MCP server {self.spec.name!r} went away during {raw_name!r}. It may have been done: "
+                                f"look before you do it again. {now}.")
+                    if back:
                         continue
                 self.errors += 1
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.last_error = self.spec.hide(f"{type(exc).__name__}: {exc}")
                 return f"Error: MCP server {self.spec.name!r} tool {raw_name!r}: {self.last_error}"
         return f"Error: MCP server {self.spec.name!r} failed."
 
@@ -311,14 +458,34 @@ class ManagedMCPClient:
         return {
             "name": self.spec.name,
             "kind": self.spec.kind,
-            "target": self.spec.target,
+            "target": self.spec.hide(self.spec.target),
             "status": self.status,
             "tools": list(self.tool_names),
             "calls": self.calls,
             "errors": self.errors,
-            "error": self.last_error,
+            "error": self.spec.hide(self.last_error),
             "warning": self.spec.open_secret(),
         }
+
+
+def _only_reads(tool: ToolsetTool[Any]) -> bool:
+    """Does the server say that a second call does no harm?"""
+    said = (tool.tool_def.metadata or {}).get("annotations") or {}
+    return bool(said.get("readOnlyHint") or said.get("idempotentHint"))
+
+
+def _lost(exc: BaseException) -> str:
+    """"before sending": the server never got the call, so it may be sent again. "after sending": nobody knows whether it
+    was done. "" : the server is there and answered, whatever words ("closed", "connection") stand in its answer."""
+    text = str(exc).strip().lower()
+    if isinstance(exc, ModelRetry):                 # how Pydantic AI passes on an error that came over the connection
+        if exc.__cause__ is None or type(exc.__cause__).__name__ == "ToolError":
+            return ""
+        return {"connection closed": "after sending", "session terminated": "before sending"}.get(text, "")
+    if (isinstance(exc, (BrokenPipeError, ConnectionRefusedError)) or type(exc).__name__ in ("ClosedResourceError", "BrokenResourceError", "ConnectError")
+            or "broken pipe" in text or "not connected" in text):
+        return "before sending"
+    return "after sending" if _looks_transient(exc) else ""
 
 
 def _looks_transient(exc: BaseException) -> bool:
@@ -350,6 +517,17 @@ class MCPManager(AbstractToolset[Any]):
         self._routes: dict[str, tuple[str, str, ToolsetTool[Any]]] = {}
         self._enter_depth: int = 0
         self._late: dict[str, asyncio.Task] = {}        # servers that are still starting
+        self.problems: list[str] = []                   # entries of the files that can't be used, and why
+        self.disabled: list[str] = []                   # switched off in the files
+
+    def notes(self) -> list[str]:
+        """What /mcp says besides the servers that are there."""
+        out = list(self.problems)
+        if self.disabled:
+            out.append(f"Switched off in the file (\"disabled\": true): {', '.join(self.disabled)}")
+        if self.config_path is not None and self.config_path.is_file() and not _may_use(self.config_path):
+            out.append(f"{self.config_path} is not used: this folder is not trusted. Start swax here again and say yes to use it")
+        return out
 
     @property
     def _entered(self) -> bool:
@@ -391,51 +569,39 @@ class MCPManager(AbstractToolset[Any]):
             connect_timeout=connect_timeout, call_timeout=call_timeout,
         ), replace=replace)
 
-    def load_config(self, path: str | Path | None = None, *, replace: bool = False) -> list[ManagedMCPClient]:
+    def load_config(self, path: str | Path | None = None, *, replace: bool = False, skip_bad: bool = False) -> list[ManagedMCPClient]:
+        """Add every server of an mcpServers file. An entry that can't be used raises ValueError and nothing is added;
+        with skip_bad it is left out, and self.problems says why."""
         target = Path(path) if path is not None else self.config_path
         if target is None or not target.is_file():
             return []
         self.config_path = target
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
+            raw = json.loads(target.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"{target} can't be read: {exc}") from None
         if not isinstance(raw, dict) or not isinstance(raw.get("mcpServers", {}), dict):
             raise ValueError(f'{target} must look like {{"mcpServers": {{...}}}}')
-        specs: list[MCPServerSpec] = []
+        specs: dict[str, MCPServerSpec] = {}
         for name, entry in (raw.get("mcpServers") or {}).items():
-            if not isinstance(entry, dict):
-                raise ValueError(f"MCP server {name!r} in {target} must be a JSON object")
-            if entry.get("disabled"):
+            if isinstance(entry, dict) and entry.get("disabled") in (True, "true"):
+                self.disabled.append(name)
                 continue
-            entry = expand_env(entry)
             try:
-                raw_ct = entry.get("connectTimeout", DEFAULT_CONNECT_TIMEOUT)
-                raw_tt = entry.get("timeout", DEFAULT_CALL_TIMEOUT)
-                c_timeout = float(DEFAULT_CONNECT_TIMEOUT if raw_ct is None else raw_ct)
-                t_timeout = float(DEFAULT_CALL_TIMEOUT if raw_tt is None else raw_tt)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"MCP server {name!r} in {target} has invalid timeout: {exc}") from None
-            if entry.get("command"):
-                raw_args = entry.get("args")
-                if raw_args is not None and not isinstance(raw_args, list):
-                    raise ValueError(f"MCP server {name!r} in {target}: 'args' must be a list of strings")
-                specs.append(MCPServerSpec(
-                    name=name, kind="stdio",
-                    target=" ".join([str(entry["command"]), *[str(a) for a in (raw_args or [])]]),
-                    command=str(entry["command"]), args=[str(a) for a in (raw_args or [])],
-                    env=entry.get("env") if isinstance(entry.get("env"), dict) else None,
-                    cwd=entry.get("cwd"), connect_timeout=c_timeout, call_timeout=t_timeout,
-                ))
-            elif entry.get("url"):
-                specs.append(MCPServerSpec(
-                    name=name, kind="http", target=str(entry["url"]), url=str(entry["url"]),
-                    headers=entry.get("headers") if isinstance(entry.get("headers"), dict) else None,
-                    connect_timeout=c_timeout, call_timeout=t_timeout,
-                ))
-            else:
-                raise ValueError(f"MCP server {name!r} in {target} needs a 'command' or a 'url'")
-        return [self.register(spec, replace=replace) for spec in specs]
+                spec = _spec_of(name, entry)
+                if spec.name in specs:
+                    raise ValueError(f"there is another one named {spec.name!r} (capitals and dashes do not count)")
+            except ValueError as exc:
+                why = f"MCP server {name!r} in {target}: {exc}"
+                if not skip_bad:
+                    raise ValueError(why) from None
+                self.problems.append(why)
+                continue
+            specs[spec.name] = spec
+        added = [self.register(spec, replace=replace) for spec in specs.values()]
+        for client in added:
+            client.from_file = True
+        return added
 
     # ------------------------------------------------------ live lifecycle ---
 
@@ -481,7 +647,8 @@ class MCPManager(AbstractToolset[Any]):
         return client.describe()
 
     async def reload_config(self, path: str | Path | None = None) -> list[dict[str, Any]]:
-        """Re-read .agent/mcp.json (preserving global MCP servers) and reconnect live."""
+        """Re-read the mcp.json of every folder and the one of this folder, and reconnect live. A file that can't be read
+        raises ValueError and changes nothing. Servers that are in no file (/mcp add, the editor) stay."""
         from swarm import paths as _paths
 
         target = Path(path) if path is not None else self.config_path
@@ -489,18 +656,18 @@ class MCPManager(AbstractToolset[Any]):
         probe = MCPManager()
         for gpath in _paths.global_mcp_paths():
             if gpath.is_file():
-                try:
-                    probe.load_config(gpath)
-                except ValueError:
-                    pass
+                probe.load_config(gpath, replace=True, skip_bad=True)
         if target is not None and target.is_file() and _may_use(target):
-            probe.load_config(target, replace=True)
+            probe.load_config(target, replace=True, skip_bad=True)
+        by_hand = {name: c for name, c in self.clients.items() if not c.from_file and name not in probe.clients}
 
         await self.close_all()
         self.clients.clear()
         self._routes.clear()
         for client in probe.clients.values():
-            self.register(client.spec, replace=True)
+            self.register(client.spec, replace=True).from_file = True
+        self.clients.update(by_hand)
+        self.problems, self.disabled = probe.problems, probe.disabled
         self.config_path = target
         if self._entered:
             await self.connect_all()
@@ -535,14 +702,17 @@ class MCPManager(AbstractToolset[Any]):
             if not client.connected:
                 continue
             raw_tools = await client.list_tools(ctx)
+            names: list[str] = []
             for raw_name, tool in raw_tools.items():
-                prefixed = f"{server_name}_{raw_name}"
+                prefixed = tool_name(server_name, raw_name, out)
+                names.append(prefixed)
                 new_routes[prefixed] = (server_name, raw_name, tool)
                 out[prefixed] = replace(
                     tool,
                     toolset=self,
                     tool_def=replace(tool.tool_def, name=prefixed),
                 )
+            client.tool_names = names or client.tool_names
         self._routes = new_routes
         return out
 

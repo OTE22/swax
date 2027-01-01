@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm.cli import gui as ui
+from swarm.context import scratch
 from swarm.hub import Hub, SessionBusy, TurnEnded
 from swarm.security.permissions import PermissionPolicy
 from swarm.security.sandbox import Sandbox
@@ -216,12 +217,12 @@ class Runner:
 
     def opik_start(self, url: str | None = None, project: str | None = None) -> dict:
         from swarm.evals.opik_bridge import OpikClient, OpikTracer
+        client, ping = OpikClient.auto_detect(url, project)
+        if not ping.get("ok"):
+            return ping                         # the one that runs goes on
         if self.opik_tracer is not None:
             self.opik_tracer.stop()
             self.opik_tracer = None
-        client, ping = OpikClient.auto_detect(url, project)
-        if not ping.get("ok"):
-            return ping
         tracer = OpikTracer(self.hub, client, session_name=self.name)
         tracer.start()
         self.opik_tracer = tracer
@@ -550,10 +551,12 @@ class Runner:
     # --------------------------------------------------------- live MCP ops
 
     def mcp_add(self, name: str, target_words: list[str]) -> dict:
-        from swarm.tools.mcp_client import MCPServerSpec
+        from swarm.tools.mcp_client import MCPServerSpec, check_url
         first = target_words[0]
-        if first.startswith(("http://", "https://")):
-            spec = MCPServerSpec(name=name, kind="http", target=first, url=first)
+        if "://" in first:
+            if len(target_words) > 1:
+                raise ValueError("nothing may follow an address. Headers and waiting times go into an mcp.json")
+            spec = MCPServerSpec(name=name, kind="http", target=first, url=check_url(first))
         else:
             args = target_words[1:]
             spec = MCPServerSpec(name=name, kind="stdio", target=" ".join(target_words),
@@ -567,15 +570,28 @@ class Runner:
         return self.call(self.harness.toolbox.mcp.reconnect(name), timeout=60)
 
     def mcp_reload(self) -> list[dict]:
-        return self.call(self.harness.toolbox.mcp.reload_config(), timeout=30)
+        return self.call(self.harness.toolbox.mcp.reload_config(), timeout=150)
 
     # --------------------------------------------------- persistent sessions
 
     def save_session(self, title: str = ""):
         rec = self.sessions.save(self.harness, session_id=self.session_id, title=title, messages=self.harness.so_far())
         self.saved_at = time.monotonic()
+        if self.session_id and rec.session_id != self.session_id and rec.forked_from == self.session_id:
+            ui.warn(f"Another swax window went on with this chat too. Nothing is lost: what was said there stays in {ui.escape(self.session_id)}, "
+                    f"and this window goes on in a chat of its own, {ui.escape(rec.session_id)}.")
         self.session_id = rec.session_id
         return rec
+
+    def _autosave(self) -> None:
+        try:
+            self.save_session()
+            self.save_failed = False
+        except Exception as exc:
+            self.saved_at = time.monotonic()
+            if not getattr(self, "save_failed", False):                 # once, not at every step
+                self.save_failed = True
+                ui.warn(f"This chat could not be saved ({ui.escape(getattr(exc, 'strerror', None) or str(exc))}). It is tried again after every turn.")
 
     def list_sessions(
         self,
@@ -586,6 +602,7 @@ class Runner:
         archived_only: bool = False,
         tag: str = "",
         pinned_only: bool = False,
+        unreadable: list | None = None,
     ):
         return self.sessions.list(
             root=self.harness.workspace.root,
@@ -595,10 +612,13 @@ class Runner:
             archived_only=archived_only,
             tag=tag,
             pinned_only=pinned_only,
+            unreadable=unreadable,
         )
 
     def resume_session(self, query: str = "latest"):
         rec = self.sessions.restore(self.harness, query=query, search_all=True)
+        if rec.session_id != self.session_id:
+            scratch.change_plan(self.session_id, rec.session_id)
         self.session_id = rec.session_id
         self.active = self.harness.ce.todos.active_form()
         return rec
@@ -608,6 +628,8 @@ class Runner:
         from swarm.sessions import todos_at
         if source:
             rec = self.sessions.fork_into(self.harness, source, title=title, at_turn=at_turn)
+            if rec.forked_from != self.session_id:
+                scratch.change_plan(self.session_id)
         else:
             before = self.harness.so_far()
             rec, sliced = self.sessions.fork_from_harness(
@@ -658,8 +680,12 @@ class Runner:
         return self.sessions.rename_title(query, title, root=self.harness.workspace.root)
 
     def delete_session(self, query: str):
-        rec = self.sessions.delete(query, root=self.harness.workspace.root)
-        if rec.session_id == self.session_id:
+        rec = self.sessions.find(query, root=self.harness.workspace.root, guess=False)
+        mine = rec.session_id == self.session_id
+        if mine and self.busy:
+            raise ValueError("This chat is open and the agent works in it, so it would be saved again. Use /stop first.")
+        rec = self.sessions.delete(rec.path, root=self.harness.workspace.root)
+        if mine:
             self.session_id = None
         return rec
 
@@ -784,6 +810,12 @@ class Runner:
             return
         if event.kind == "budget_exceeded":
             ui.warn(str(event.data.get("reason") or "Spending cap reached."))
+            return
+        if event.kind == "hooks_problem":
+            ui.warn(ui.escape(str(event.data.get("text") or "")))
+            return
+        if event.kind == "checks_skipped":
+            ui.info(ui.escape(str(event.data.get("text") or "")))
             return
         if event.kind == "gates_start":
             ui.show_agent_line("gates", "✅", "checking: " + ", ".join(map(str, event.data.get("gates") or [])), dim=True)
@@ -1000,10 +1032,7 @@ class Runner:
         doing = self.active or "Thinking"
         ui.set_status(f"{doing}… (step {d['step']})")
         if d["step"] > 1 and time.monotonic() - self.saved_at > 20:      # a long job must survive a crash or a closed window
-            try:
-                self.save_session()
-            except Exception:
-                self.saved_at = time.monotonic()
+            self._autosave()
 
     def _on_text_delta(self, d):
         delta = d.get("delta", "")
@@ -1103,7 +1132,7 @@ class Runner:
 
     def _on_subagent_done(self, d):
         if d.get("usage") is not None:
-            self.count(d["usage"], d.get("model", ""))
+            self.count(d["usage"], d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
         state = "partial" if d.get("partial") else ("stopped" if d.get("cancelled") else "done")
         ui.show_agent_line(d["id"], "✓" if state == "done" else "!",
                            f"{state} · {d['steps']} step{'s' if d['steps'] != 1 else ''} · {d['seconds']:.1f}s",
@@ -1115,19 +1144,13 @@ class Runner:
                 "cached": u.cache_read_tokens or 0, "reasoning": u.output_reasoning_tokens or 0}
         self.count(u, d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
         if self.harness.history:
-            try:
-                self.save_session()
-            except Exception:
-                pass
+            self._autosave()
         ui.show_turn_stats(turn, d["seconds"], d["steps"], d["model"], context=(d["tokens"], d["budget"]))
 
     def _on_spent(self, d):
         """A turn that was stopped, paused or failed: its tokens count like any other's."""
         self.count(d["usage"], d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
-        try:
-            self.save_session()
-        except Exception:
-            pass
+        self._autosave()
 
     def _on_stopped(self, d):
         ui.show_stopped()

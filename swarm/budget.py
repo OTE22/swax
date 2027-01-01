@@ -80,10 +80,11 @@ _SPEC_BAD_RE = re.compile(r"[\x00-\x1f\x7f\s\u200b-\u200f\u202a-\u202e\u2060-\u2
 _COMPLEX_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("deep reasoning", re.compile(r"(?i)\b(?:ultrathink|think\s+deeply|deep\s+dive|first\s+principles)\b")),
     ("architecture/design", re.compile(r"(?i)\b(?:architect(?:ure)?|redesign|system\s+design|from\s+scratch|full[- ]?stack|production[- ]?ready)\b")),
-    ("multi-file refactor", re.compile(r"(?i)\b(?:refactor|migrate|migration|across\s+(?:the\s+)?(?:all|multiple|entire)|whole\s+codebase)\b")),
+    ("multi-file refactor", re.compile(r"(?i)\b(?:refactor(?:s|ed|ing)?|migrat(?:e|es|ed|ing|ion|ions)|rewrit(?:e|ing)\s+(?:the\s+)?(?:whole|entire)|across\s+(?:the\s+)?(?:all|multiple|entire)|whole\s+codebase)\b")),
     ("debugging/concurrency", re.compile(r"(?i)\b(?:race\s+condition|deadlock|concurren(?:cy|t)|memory\s+leak|root\s+cause|heisenbug|flaky|profiler?|benchmark)\b")),
     ("security audit", re.compile(r"(?i)\b(?:security\s+(?:audit|review|hardening)|vulnerabilit(?:y|ies)|penetration|threat\s+model|ssrf|xss|sqli|injection)\b")),
-    ("stack trace", re.compile(r"(?:Traceback \(most recent call last\)|^\s*File \".+\", line \d+|\b(?:AssertionError|RuntimeError|Segmentation fault|PANIC)\b)", re.M)),
+    ("stack trace", re.compile(r"(?:Traceback \(most recent call last\)|^\s*File \".+\", line \d+|\b(?:AssertionError|RuntimeError|Segmentation fault|PANIC)\b"
+                               r"|^\s+at\s\S.*[:(]\S*\d|^goroutine \d+ \[|^panic: |\bpanicked at\b|^Exception in thread )", re.M)),
 )
 _MEDIUM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("implementation/feature", re.compile(r"(?i)\b(?:implement|build\s+a|add\s+support|write\s+tests?\s+for|integration\s+test|endpoint|schema)\b")),
@@ -255,6 +256,8 @@ def _valid_usd(val: Any) -> float | None:
         raise ValueError(f"Invalid USD amount: {val!r}") from None
     if not math.isfinite(num) or num < 0 or num > _MAX_USD:
         raise ValueError(f"USD cap must be between $0 and ${_MAX_USD:,.0f}.")
+    if 0 < num < 0.000001:                      # it would be rounded to 0, and 0 means "no cap"
+        raise ValueError("USD cap must be at least $0.000001.")
     return None if num == 0 else round(num, 6)
 
 
@@ -302,8 +305,12 @@ def parse_usd_arg(raw: str) -> float | None:
         return None
     if s.startswith("$"):
         s = s[1:].strip()
+    elif s.endswith(("$", "usd")):
+        s = s.removesuffix("$").removesuffix("usd").strip()
     if not s:
         raise ValueError(f"Invalid USD amount: {raw!r}")
+    if re.fullmatch(r"\d+,\d{1,2}", s):
+        raise ValueError(f"Invalid USD amount: {raw!r}. Write it with a point: {s.replace(',', '.')}")
     return _valid_usd(s)
 
 
@@ -610,23 +617,43 @@ class PoolEntry:
         )
 
 
-def _parse_pool_list(raw: Any, *, strict: bool = False) -> list[PoolEntry]:
+def pool_warning(entry: PoolEntry) -> str:
+    """A price swax knows, and a tag that says there is none: the caps in dollars would never see that money."""
+    rates = costs.pricing_for(entry.spec)
+    if entry.cost not in ("local", "free") or not rates or not any(rates[:2]) or infer_pool_cost(entry.spec) == entry.cost:
+        return ""
+    return (f"{entry.spec} has a price (${rates[0]:g} in, ${rates[1]:g} out for a million tokens), but it is registered as {entry.cost}: "
+            "it counts as $0, so a spending cap never stops it. If you do pay for it, register it as paid.")
+
+
+def _parse_pool_list(raw: Any, *, strict: bool = False, wrong: list[str] | None = None) -> list[PoolEntry]:
     if not raw:
         return []
     if not isinstance(raw, list):
         if strict:
             raise ValueError("pool must be a list of model entries.")
+        if wrong is not None:
+            wrong.append("pool: it must be a list")
         return []
     if strict and len(raw) > MAX_POOL_SIZE:
         raise ValueError(f"Model pool can hold at most {MAX_POOL_SIZE} entries.")
+    wrong = [] if wrong is None else wrong
+    if len(raw) > MAX_POOL_SIZE:
+        wrong.append(f"pool: only the first {MAX_POOL_SIZE} of {len(raw)} models are used")
     out: list[PoolEntry] = []
-    for item in raw[:MAX_POOL_SIZE]:
+    for nr, item in enumerate(raw[:MAX_POOL_SIZE], 1):
         try:
             entry = item if isinstance(item, PoolEntry) else PoolEntry.from_dict(item, strict=strict)
-        except ValueError:
+        except ValueError as exc:
             if strict:
                 raise
+            wrong.append(f"pool model {nr}: {exc}")
             continue
+        if not strict and isinstance(item, dict):
+            try:                                    # taken, but with a guess in place of what was written
+                PoolEntry.from_dict(item, strict=True)
+            except ValueError as exc:
+                wrong.append(f"pool model {nr}: {exc}")
         if any(_same_spec(entry.spec, existing.spec) for existing in out):
             continue
         out.append(entry)
@@ -739,6 +766,7 @@ class BudgetPolicy:
     pool: list[PoolEntry] = field(default_factory=list)
     cache_sticky_tokens: int = _DEFAULT_CACHE_STICKY_TOKENS
     route_subagents: bool = True
+    odd: str = ""                   # the same for the strategy and the pool: said, but no reason to stop
     unreadable: str = ""            # what is wrong with the file of the user: the caps in it are not known then
 
     def has_caps(self) -> bool:
@@ -815,7 +843,8 @@ class BudgetPolicy:
                 wrong.append(f"{name}: {exc}")
                 return None
 
-        pool = _parse_pool_list(data.get("pool"), strict=strict)
+        odd: list[str] = [] if raw_mode in ROUTE_MODE_ALIASES else [f"route_mode: {raw_mode[:40]!r} is not one of single, smart, eco"]
+        pool = _parse_pool_list(data.get("pool"), strict=strict, wrong=odd)
         route_sub = _parse_bool(data.get("route_subagents", True), default=True)
 
         return cls(
@@ -833,6 +862,7 @@ class BudgetPolicy:
             cache_sticky_tokens=cache_sticky,
             route_subagents=route_sub,
             unreadable="; ".join(wrong),
+            odd="; ".join(odd),
         )
 
 
@@ -858,13 +888,16 @@ def load_policy() -> BudgetPolicy:
     return BudgetPolicy(unreadable=why or "unknown reason")
 
 
-def _keep_broken(path: Path) -> None:
+def _keep_broken(path: Path) -> str:
     """A file with a mistake in it is put aside before a new one takes its place: the user may want to repair it."""
     try:
         if path.is_file() and not path.is_symlink():
-            shutil.copy2(path, path.with_name(f"{path.name}.broken-{datetime.datetime.now():%Y%m%d-%H%M%S}"))
+            copy = path.with_name(f"{path.name}.broken-{datetime.datetime.now():%Y%m%d-%H%M%S}")
+            shutil.copy2(path, copy)
+            return str(copy)
     except OSError:
         pass
+    return ""
 
 
 def save_policy(policy: BudgetPolicy) -> None:
@@ -887,7 +920,7 @@ def _read_daily() -> tuple[dict[str, dict[str, Any]], str]:
         try:
             if not p.is_file():
                 return {}, ""
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
             days = raw.get("days") if isinstance(raw, dict) else None
             if not isinstance(days, dict):
                 raise ValueError("expected {\"days\": {...}}")
@@ -960,18 +993,14 @@ def record_daily_spend(
 
 
 def reset_today_spend() -> None:
-    """Clear today's daily ledger counter (explicit user action via `/budget reset-daily`)."""
+    """Clear today's daily ledger counter (explicit user action via `/budget reset-daily`). OSError when it stays as it was."""
     day = _utc_today()
-    with _DAILY_LOCK:
-        try:
-            with _file_lock(daily_spend_path()):
-                days, problem = _read_daily()
-                if problem:
-                    _keep_broken(daily_spend_path())
-                days.pop(day, None)
-                _write_json_atomic(daily_spend_path(), {"days": days})
-        except OSError:
-            pass
+    with _DAILY_LOCK, _file_lock(daily_spend_path()):
+        days, problem = _read_daily()
+        if problem:
+            _keep_broken(daily_spend_path())
+        days.pop(day, None)
+        _write_json_atomic(daily_spend_path(), {"days": days})
 
 
 # --------------------------------------------------------- live guardrail check ---
@@ -1024,6 +1053,12 @@ class RouteDecision:
         }
 
 
+def _other_script(text: str) -> bool:
+    """Arabic, Chinese, Russian, …: the word lists here are English and say nothing about it."""
+    letters = [c for c in text if c.isalpha()]
+    return len(letters) >= 15 and sum(ord(c) > 0x24F for c in letters) > len(letters) / 2
+
+
 def classify_prompt(
     prompt: str,
     *,
@@ -1053,6 +1088,8 @@ def classify_prompt(
     for label, pat in _COMPLEX_PATTERNS[1:]:
         if pat.search(text):
             return "strong", f"complex task ({label})"
+    if _other_script(text):
+        return "strong", "how hard it is can't be told in this language"
     return "fast", "routine task (auto-escalates if needed)"
 
 
@@ -1083,6 +1120,8 @@ def classify_pool_tier(
     for label, pat in _COMPLEX_PATTERNS[1:]:
         if pat.search(text):
             return "strong", f"complex task ({label})"
+    if _other_script(text):
+        return "strong", "how hard it is can't be told in this language"
     if has_images:
         return "balanced", "image input — selecting vision-capable pool model"
     if len(text) > 350:
@@ -1478,6 +1517,8 @@ class BudgetController:
     _warned_scopes: set[str] = field(default_factory=set, repr=False)
     _last_mtime: int = field(default=-1, repr=False)
     _said_unpriced: bool = field(default=False, repr=False)
+    _live: dict[Any, tuple[float, int]] = field(default_factory=dict, repr=False)     # turns that run now: helpers share the caps
+    lost: str = ""                              # settings of a file with a mistake that the last change left behind
 
     def __post_init__(self) -> None:
         if self._last_mtime == -1 and not _isolated_in_unit_test():
@@ -1531,8 +1572,14 @@ class BudgetController:
                         self._take(load_policy())
                 new_pol, result = mutate_fn(self.policy)
                 if new_pol is not None:
-                    if load_policy().unreadable:
-                        _keep_broken(p)
+                    was = load_policy()
+                    bad = "; ".join(filter(None, [was.unreadable, was.odd]))
+                    if bad:
+                        copy = _keep_broken(p)
+                        now = new_pol.to_dict()
+                        gone = [w for w in bad.split("; ") if now.get(w.partition(":")[0]) is None or w in was.odd]
+                        if gone:
+                            self.lost = f"{p.name} had a mistake in it, so this is not as it was written any more: {'; '.join(g.rstrip('.') for g in gone)}." + (f" The old file is kept as {copy}." if copy else "")
                     _write_json_atomic(p, new_pol.to_dict())
                     self.policy = new_pol
                     try:
@@ -1723,11 +1770,16 @@ class BudgetController:
             self.bypass_once = False
             return val
 
-    def check_live(self, *, turn_usd: float, turn_tokens: int, bypass: bool = False, priced: bool = True) -> BudgetCheck:
+    def check_live(self, *, turn_usd: float, turn_tokens: int, bypass: bool = False, priced: bool = True,
+                   who: Any = None) -> BudgetCheck:
         """Check live turn/session/daily spend before a model call. Returns exceeded/warning info."""
         self.reload_if_changed()
         with self._lock:
             pol = self.policy
+            other_usd = sum(u for k, (u, _) in self._live.items() if k != who)
+            other_tok = sum(t for k, (_, t) in self._live.items() if k != who)
+            if who is not None:
+                self._live[who] = (max(0.0, turn_usd), max(0, turn_tokens))
             if pol.unreadable and not bypass:
                 return BudgetCheck(
                     exceeded=True, scope="unreadable",
@@ -1735,15 +1787,15 @@ class BudgetController:
                            "Repair the file, or set them again with `/budget` (`/budget off` for none). `/budget allow-once` lets one message through.")
             if bypass or not pol.has_caps():
                 return BudgetCheck()
-            sess_usd = self.session_usd + max(0.0, turn_usd)
-            sess_tok = self.session_tokens + max(0, turn_tokens)
+            sess_usd = self.session_usd + other_usd + max(0.0, turn_usd)
+            sess_tok = self.session_tokens + other_tok + max(0, turn_tokens)
             today = today_spend() if pol.daily_usd is not None else {"usd": 0.0}
             if today.get("problem"):
                 return BudgetCheck(
                     exceeded=True, scope="daily_usd",
                     reason=f"{daily_spend_path()} cannot be read ({today['problem']}), so it is not known what was spent today. "
                            "`/budget reset-daily` starts the day again from zero.")
-            daily_usd = today["usd"] + max(0.0, turn_usd)
+            daily_usd = today["usd"] + other_usd + max(0.0, turn_usd)
 
             checks: list[tuple[str, float, float, str]] = []
             if pol.turn_usd is not None:
@@ -1802,6 +1854,7 @@ class BudgetController:
         router_saved_usd: float = 0.0,
         routed_fast: bool = False,
         escalated: bool = False,
+        who: Any = None,
     ) -> dict[str, Any]:
         """Commit completed turn spend to both session counters and persistent daily ledger."""
         safe_usd = max(0.0, float(usd)) if math.isfinite(float(usd)) else 0.0
@@ -1809,6 +1862,7 @@ class BudgetController:
         safe_tok = max(0, int(tokens))
         safe_calls = max(0, int(calls))
         with self._lock:
+            self._live.pop(who, None)
             self.session_usd = round(self.session_usd + safe_usd, 6)
             self.session_tokens += safe_tok
             self.session_calls += safe_calls
@@ -1834,6 +1888,7 @@ class BudgetController:
                     **e.to_dict(),
                     "effective_vision": e.effective_vision(),
                     "effective_context": e.effective_context(),
+                    "note": pool_warning(e),
                 }
                 for e in pol.pool
             ]
@@ -1841,6 +1896,7 @@ class BudgetController:
                 "policy": pol.to_dict(),
                 "has_caps": pol.has_caps(),
                 "problem": pol.unreadable or str(daily.get("problem") or ""),
+                "odd": pol.odd,
                 "session": {
                     "usd": round(self.session_usd, 6),
                     "tokens": self.session_tokens,

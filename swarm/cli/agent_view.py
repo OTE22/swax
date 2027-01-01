@@ -230,6 +230,9 @@ def collect_items(runner: Any = None) -> list[AgentViewItem]:
             can_stop=(rec.status == "working"),
         ))
 
+    from swarm.cli.gui import no_codes
+    for it in items:                                    # what a model or a command wrote must not steer the terminal
+        it.status_label, it.preview, it.peek_lines = no_codes(it.status_label), no_codes(it.preview), [no_codes(ln) for ln in it.peek_lines]
     items.sort(key=lambda it: (BUCKET_ORDER[it.bucket], 0 if it.is_main else 1, it.id))
     return items
 
@@ -467,8 +470,11 @@ def open_agent_view(
             return
         if sel.source == "bg":
             if sel.can_stop:
-                bg_agents.stop_record(sel.id)
-                state["notice"] = f"Stopped background agent {sel.id}."
+                try:
+                    bg_agents.stop_record(sel.id)
+                    state["notice"] = f"Stopped background agent {sel.id}."
+                except RuntimeError as exc:
+                    state["notice"] = f"Not stopped: {exc}"
             else:
                 bg_agents.record_path(sel.id).unlink(missing_ok=True)
                 bg_agents.log_file_for(sel.id).unlink(missing_ok=True)

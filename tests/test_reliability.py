@@ -661,8 +661,9 @@ def test_models_openrouter_no_longer_has_are_left_out(monkeypatch):
 # ------------------------------------------------------------------------ 8. /mcp ---
 
 def test_mcp_add_keeps_quoted_paths_and_hashes_whole(monkeypatch):
+    from swarm.tools.mcp_client import MCPManager
     calls = []
-    runner = SimpleNamespace(harness=SimpleNamespace(toolbox=SimpleNamespace(mcp=None)),
+    runner = SimpleNamespace(harness=SimpleNamespace(toolbox=SimpleNamespace(mcp=MCPManager())),
                              mcp_add=lambda name, words: calls.append((name, words)) or {"status": "connected", "name": name, "tools": []})
     monkeypatch.setattr(cli_app, "runner", runner)
     cli_app.cmd_mcp(r'add files "C:\Program Files\nodejs\npx.cmd" -y server "D:\My Docs" #1 end')

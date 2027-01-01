@@ -441,8 +441,12 @@ class Toolbox:
     def _load(self, path: Path) -> None:
         """A damaged list of servers must not keep swax from starting: it is left out, and said which file it is."""
         try:
-            self.mcp.load_config(path, replace=True)
+            before = len(self.mcp.problems)
+            self.mcp.load_config(path, replace=True, skip_bad=True)
+            for why in self.mcp.problems[before:]:
+                print(f"swax: left out: {why}", file=sys.stderr)
         except ValueError as exc:
+            self.mcp.problems.append(str(exc))
             print(f"swax: its MCP servers are left out: {exc}", file=sys.stderr)
 
     # -- adding MCP servers (managed by self.mcp for fault isolation & hot-reload) --
@@ -458,7 +462,7 @@ class Toolbox:
         client = self.mcp.add_stdio(clean, command, args, env=env, cwd=cwd,
                                     connect_timeout=connect_timeout, call_timeout=call_timeout)
         self._enable_mcp = True
-        return ToolSource(client.spec.name, "stdio", client.spec.target, self.mcp, client.tool_names)
+        return ToolSource(client.spec.name, "stdio", client.spec.hide(client.spec.target), self.mcp, client.tool_names)
 
     def add_http(self, name: str, url: str, *, headers: dict[str, str] | None = None,
                  connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
@@ -470,13 +474,13 @@ class Toolbox:
         client = self.mcp.add_http(clean, url, headers=headers,
                                    connect_timeout=connect_timeout, call_timeout=call_timeout)
         self._enable_mcp = True
-        return ToolSource(client.spec.name, "http", client.spec.target, self.mcp, client.tool_names)
+        return ToolSource(client.spec.name, "http", client.spec.hide(client.spec.target), self.mcp, client.tool_names)
 
     def load_config(self, path: str | Path = MCP_CONFIG) -> list[ToolSource]:
         """Add every server in an mcpServers JSON file. ${VAR} and ${VAR:-default} are expanded."""
         clients = self.mcp.load_config(path)
         self._enable_mcp = True
-        return [ToolSource(c.spec.name, c.spec.kind, c.spec.target, self.mcp, c.tool_names) for c in clients]
+        return [ToolSource(c.spec.name, c.spec.kind, c.spec.hide(c.spec.target), self.mcp, c.tool_names) for c in clients]
 
     def remove(self, name: str) -> bool:
         if self.sources.pop(name, None) is not None:

@@ -79,6 +79,20 @@ def normalize_tags(raw_tags: Any) -> list[str]:
     return out
 
 
+_STEERS = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.?|[\u202a-\u202e\u2066-\u2069]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+MAX_TITLE_LEN = 120
+
+
+def plain(text: str) -> str:
+    """One line without what could colour, clear or rename the terminal it is shown in."""
+    return _CONTROL.sub(" ", _STEERS.sub("", text)).strip()
+
+
+class DamagedChat(FileNotFoundError):
+    """The file of a chat is there and can't be read. Nobody may take its place."""
+
+
 @dataclass
 class SessionRecord:
     session_id: str
@@ -96,6 +110,7 @@ class SessionRecord:
     archived: bool = False
     forked_from: str = ""
     fork_turn: int = 0
+    save_id: str = ""                   # of the last save of the messages: tells a window that another one went on with the chat
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,7 +202,7 @@ def _first_user_title(messages: list[ModelMessage]) -> str:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
                 text = _without_attachments(for_people(user_text(part.content)))
-                first = " ".join(text.strip().splitlines()[:1]).strip()
+                first = plain(" ".join(text.strip().splitlines()[:1]))
                 if first:
                     return first[:80]
     return UNTITLED
@@ -302,7 +317,7 @@ def _extract_raw_part_text(part: dict[str, Any]) -> tuple[str, str]:
 
 
 def _make_snippet(text: str, terms: list[str], *, radius: int = 65, max_len: int = 180) -> str:
-    flat = " ".join(text.split())
+    flat = " ".join(plain(text).split())
     if not flat:
         return ""
     low = flat.lower()
@@ -332,14 +347,14 @@ def last_exchange(messages: list[ModelMessage], max_chars: int = 120) -> tuple[s
         if not last_assistant:
             for p in reversed(parts):
                 if isinstance(p, TextPart) and (p.content or "").strip():
-                    last_assistant = " ".join(p.content.strip().split())[:max_chars]
+                    last_assistant = " ".join(plain(p.content).split())[:max_chars]
                     break
         if not last_user:
             for p in reversed(parts):
                 if isinstance(p, UserPromptPart):
                     txt = p.content if isinstance(p.content, str) else str(p.content)
                     if txt.strip():
-                        last_user = " ".join(txt.strip().split())[:max_chars]
+                        last_user = " ".join(plain(txt).split())[:max_chars]
                         break
         if last_user and last_assistant:
             break
@@ -454,7 +469,7 @@ def _read_meta(file_path: Path) -> SessionRecord | None:
             return None
         return SessionRecord(
             session_id=str(raw["session_id"]),
-            title=str(raw.get("title") or "(untitled session)"),
+            title=plain(str(raw.get("title") or "")) or UNTITLED,
             root=str(raw.get("root") or ""),
             model=str(raw.get("model") or ""),
             created_at=str(raw.get("created_at") or ""),
@@ -468,6 +483,7 @@ def _read_meta(file_path: Path) -> SessionRecord | None:
             archived=raw.get("archived") is True,
             forked_from=str(raw.get("forked_from") or ""),
             fork_turn=_safe_int(raw.get("fork_turn"), 0),
+            save_id=str(raw.get("save_id") or ""),
         )
     except (OSError, ValueError, TypeError):
         return None
@@ -489,6 +505,7 @@ def _build_payload(
     fork_turn: int,
     todos: list[dict[str, Any]],
     messages: list[dict[str, Any]],
+    save_id: str = "",
 ) -> dict[str, Any]:
     """Build canonical session JSON payload with all metadata BEFORE `"messages"` for fast `_read_head()`."""
     return {
@@ -506,6 +523,7 @@ def _build_payload(
         "archived": bool(archived),
         "forked_from": str(forked_from or ""),
         "fork_turn": int(fork_turn or 0),
+        "save_id": save_id or uuid.uuid4().hex[:12],
         "todos": todos,
         "messages": messages,
     }
@@ -572,6 +590,9 @@ class SessionStore:
         turns = _count_turns(history)
         todos_data = harness.ce.todos.to_dicts() if todos is None else [t.model_dump() for t in todos]
         sid = _SAFE_ID.sub("-", (session_id or "").strip()).strip("-") or self._unique_session_id(folder)
+        seen: dict[str, str] = harness.__dict__.setdefault("seen_saves", {})       # file: the save_id this window knows
+        moved: dict[str, str] = harness.__dict__.setdefault("moved_chats", {})
+        sid = moved.get(str(folder / f"{sid}.json"), sid)
         target = folder / f"{sid}.json"
 
         existing_created = ""
@@ -591,9 +612,24 @@ class SessionStore:
                 existing_archived = prev.archived
                 existing_forked_from = prev.forked_from
                 existing_fork_turn = prev.fork_turn
+                if seen.get(str(target), prev.save_id) != prev.save_id:
+                    # Another window went on with this chat. Both keep what was said in them: this one in a chat of its own.
+                    own = self._unique_session_id(folder, label="fork", avoid=sid)
+                    moved[str(target)] = own
+                    existing_created, existing_pinned, existing_archived = "", False, False
+                    existing_title = existing_title and self._fork_title(existing_title, "", None)
+                    existing_forked_from, existing_fork_turn = sid, 0
+                    sid, target = own, folder / f"{own}.json"
+            else:
+                with contextlib.suppress(OSError):          # damaged: kept beside, somebody may still get something out of it
+                    os.replace(target, target.with_name(f"{target.name}.damaged"))
+        elif (came := getattr(harness, "opened_chat", None)) is not None and came.session_id == sid and Path(came.path) != target:
+            existing_created, existing_tags = came.created_at, list(came.tags)          # a chat of another folder goes on here
+            existing_title = came.title if came.title != UNTITLED else ""
+            existing_forked_from, existing_fork_turn = came.forked_from, came.fork_turn
 
         now = _now_iso()
-        resolved_title = (title or "").strip() or existing_title or _first_user_title(history)
+        resolved_title = plain(title or "")[:MAX_TITLE_LEN].strip() or existing_title or _first_user_title(history)
         resolved_tags = normalize_tags(existing_tags if tags is None else tags)
         resolved_pinned = existing_pinned if pinned is None else bool(pinned)
         resolved_archived = existing_archived if archived is None else bool(archived)
@@ -621,6 +657,7 @@ class SessionStore:
         )
 
         _paths.write_private(target, json.dumps(payload, indent=2, ensure_ascii=False))
+        seen[str(target)] = payload["save_id"]
 
         return SessionRecord(
             session_id=sid,
@@ -650,8 +687,9 @@ class SessionStore:
         archived_only: bool = False,
         tag: str = "",
         pinned_only: bool = False,
+        unreadable: list[Path] | None = None,
     ) -> list[SessionRecord]:
-        """List saved sessions sorted pinned-first, then newest-first."""
+        """List saved sessions sorted pinned-first, then newest-first. Files that can't be read are added to `unreadable`."""
         records: list[SessionRecord] = []
         if all_projects:
             if not self.root_dir.is_dir():
@@ -673,6 +711,8 @@ class SessionStore:
         for fp in files:
             rec = _read_meta(fp)
             if rec is None:
+                if unreadable is not None and fp.exists():
+                    unreadable.append(fp)
                 continue
             if archived_only:
                 if not rec.archived:
@@ -695,8 +735,10 @@ class SessionStore:
         root: str | Path | None = None,
         search_all: bool = True,
         include_archived: bool = False,
+        guess: bool = True,
     ) -> SessionRecord:
-        """Resolve 'latest', 1-based index, exact ID, ID prefix/suffix, or title substring to a SessionRecord."""
+        """Resolve 'latest', 1-based index, exact ID, ID prefix/suffix, or title substring to a SessionRecord.
+        What fits several chats is a ValueError that names them. Without `guess` a piece of a title is not enough."""
         q = (query or "").strip()
         ql = q.lower()
         scopes = [False, True] if search_all else [False]
@@ -713,6 +755,9 @@ class SessionStore:
                     return max(found, key=lambda r: (r.updated_at, r.session_id))
             raise FileNotFoundError("No saved sessions found yet.")
 
+        if q.endswith(".json") and Path(q).is_file() and self.root_dir in Path(q).resolve().parents:       # a row of the list
+            if (rec := _read_meta(Path(q))) is not None:
+                return rec
         # 0. 1-based numeric index from the /sessions or /resume list, which leaves archived chats out
         if q.isdigit():
             for everywhere in scopes:
@@ -725,14 +770,20 @@ class SessionStore:
             for archived in dict.fromkeys((include_archived, True)):
                 for everywhere in scopes:
                     found = pool(everywhere, archived)
-                    # 2. Prefix or suffix match on ID (e.g. short hex suffix)
-                    for rec in found:
-                        if rec.session_id.lower().startswith(ql) or rec.session_id.lower().endswith(ql):
-                            return rec
-                    # 3. Substring match on ID or title
-                    for rec in found:
-                        if ql in rec.session_id.lower() or ql in rec.title.lower():
-                            return rec
+                    # 2. Prefix or suffix match on ID (e.g. short hex suffix), 3. the whole title, 4. a piece of the ID or title
+                    for fits in ([r for r in found if r.session_id.lower().startswith(ql) or r.session_id.lower().endswith(ql)],
+                                 [r for r in found if r.title.lower() == ql],
+                                 [r for r in found if ql in r.session_id.lower() or ql in r.title.lower()]):
+                        if len(fits) == 1 and (guess or ql in fits[0].session_id.lower() or ql == fits[0].title.lower()):
+                            return fits[0]
+                        if fits:
+                            names = "; ".join(f"{r.session_id} ({r.title[:50]})" for r in fits[:6]) + ("; …" if len(fits) > 6 else "")
+                            raise ValueError(f"{query!r} fits {len(fits)} chats: {names}. Say which one by its ID." if len(fits) > 1
+                                             else f"{query!r} is only a piece of a title. If you mean {names}, say its ID.")
+        if not _SAFE_ID.search(q):
+            for file in (self.project_dir(root if root is not None else Path.cwd()) / f"{q}.json", *(self.root_dir.glob(f"*/{q}.json") if search_all else ())):
+                if file.is_file():
+                    raise DamagedChat(f"The file of this chat can't be read, it is damaged: {file}")
         raise FileNotFoundError(f"No saved session matching {query!r}.")
 
     def exact(self, session_id: str, *, root: str | Path | None = None, search_all: bool = True) -> SessionRecord | None:
@@ -758,7 +809,10 @@ class SessionStore:
         """Load a saved session's metadata, validated Pydantic AI messages, and todos."""
         rec = self.find(query, root=root, search_all=search_all, include_archived=include_archived)
         raw = _read_all(Path(rec.path))
-        messages = list(ModelMessagesTypeAdapter.validate_python(raw.get("messages") or []))
+        try:
+            messages = list(ModelMessagesTypeAdapter.validate_python(raw.get("messages") or []))
+        except ValueError:
+            raise DamagedChat(f"The messages of this chat can't be read, its file is damaged: {rec.path}") from None
         todos: list[Todo] = []
         for item in raw.get("todos") or []:
             try:
@@ -785,6 +839,8 @@ class SessionStore:
 
     @staticmethod
     def _put(harness: "Harness", messages: list[ModelMessage], todos: list[Todo]) -> None:
+        if callable(forget := getattr(harness, "clear", None)):
+            forget(keep_changes=True)               # wishes, proofs and errors of the chat before are not those of this one
         harness.history = messages
         harness.ce.freshness = type(harness.ce.freshness)()
         if hasattr(harness, "_warm_cache") and isinstance(harness._warm_cache, dict):
@@ -797,12 +853,16 @@ class SessionStore:
     @staticmethod
     def opened(harness: "Harness", rec: SessionRecord) -> None:
         """An archived chat that is opened stays archived until something new is said in it: see `_save`."""
+        harness.__dict__.setdefault("seen_saves", {})[rec.path] = rec.save_id
+        harness.__dict__.setdefault("moved_chats", {}).pop(rec.path, None)
+        harness.opened_chat = rec
         harness.from_archive = (rec.session_id, rec.message_count) if rec.archived else ("", 0)
 
     def fork_into(self, harness: "Harness", query: str, *, title: str = "", at_turn: int | None = None) -> SessionRecord:
         """Fork a saved session and go on with the fork in this Harness."""
         rec, messages, todos = self.fork(query, root=harness.workspace.root, title=title, at_turn=at_turn)
         self._put(harness, messages, todos)
+        self.opened(harness, rec)
         return rec
 
     def update_meta(
@@ -845,10 +905,10 @@ class SessionStore:
 
         new_title = rec.title
         if title is not None:
-            cleaned_title = title.strip()
+            cleaned_title = plain(title)
             if not cleaned_title:
                 raise ValueError("Session title cannot be empty.")
-            new_title = cleaned_title[:120]
+            new_title = cleaned_title[:MAX_TITLE_LEN]
 
         new_pinned = rec.pinned if pinned is None else bool(pinned)
         new_archived = rec.archived if archived is None else bool(archived)
@@ -885,6 +945,7 @@ class SessionStore:
             fork_turn=_safe_int(raw.get("fork_turn"), rec.fork_turn),
             todos=raw_todos,
             messages=raw_messages,
+            save_id=rec.save_id,
         )
         _paths.write_private(fp, json.dumps(payload, indent=2, ensure_ascii=False))
         return SessionRecord(
@@ -926,7 +987,7 @@ class SessionStore:
 
     def _fork_title(self, base_title: str, custom_title: str, at_turn: int | None) -> str:
         if custom_title and custom_title.strip():
-            return custom_title.strip()[:120]
+            return plain(custom_title)[:MAX_TITLE_LEN]
         clean = re.sub(r"\s*\(fork(?:\s+@t\d+)?\)\s*$", "", (base_title or UNTITLED).strip()) or UNTITLED
         suffix = f" (fork @t{at_turn})" if at_turn is not None else " (fork)"
         return (clean[: max(1, 120 - len(suffix))] + suffix).strip()
@@ -993,6 +1054,7 @@ class SessionStore:
             archived=False,
             forked_from=src.session_id,
             fork_turn=eff_turn,
+            save_id=payload["save_id"],
         )
         return rec, sliced, todos
 
@@ -1158,7 +1220,7 @@ class SessionStore:
         return [m for _, m in ranked[: max(1, int(limit))]]
 
     def delete(self, query: str, *, root: str | Path | None = None) -> SessionRecord:
-        rec = self.find(query, root=root, search_all=True)
+        rec = self.find(query, root=root, search_all=True, guess=False)
         with _only_one(Path(rec.path).parent):
             Path(rec.path).unlink(missing_ok=True)
         return rec

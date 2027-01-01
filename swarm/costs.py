@@ -85,9 +85,14 @@ def estimate_cost(
     return round(cost, 6), round(saved, 6)
 
 
+def money(amount: float) -> str:
+    """"$0.0123". What is less than the last digit is not nothing."""
+    return "<$0.0001" if 0 < amount < 0.0001 else f"${amount:,.4f}"
+
+
 def spend(cost: float, unknown: int) -> str:
     """"$0.0123", and what is missing in it."""
     if not unknown:
-        return f"${cost:.4f}"
+        return money(cost)
     calls = f"{unknown} call{'s' if unknown != 1 else ''} with an unknown price"
-    return f"${cost:.4f} + {calls}" if cost else f"unknown ({calls})"
+    return f"{money(cost)} + {calls}" if cost else f"unknown ({calls})"

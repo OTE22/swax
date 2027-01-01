@@ -255,3 +255,46 @@ def test_pictures_and_sound_lie_near_their_words(model, tmp_path):
     beep, speech = model.text([f"task: search result | query: {t}" for t in ("a constant electronic beep tone", "a person telling a story")])
     s = model.sound(e.hear(str(tone(tmp_path / "t.wav", 3))))
     assert float(s @ beep) > float(s @ speech)
+
+
+# ------------------------------------------------------------ a damaged index ---
+
+class Plain:
+    """Instead of the model: every piece of text is the same vector."""
+
+    def pieces(self, name, path, kind, wait=lambda: None, known=None):
+        yield 1, 1, np.ones(e.DIM, np.float32), ""
+
+    def text(self, texts):
+        return np.ones((len(texts), e.DIM), np.float32)
+
+
+def read(engine, db, files):
+    engine.sync(str(db), files)
+    for _ in range(200):
+        if not engine.state(str(db))["left"]:
+            break
+        time.sleep(0.02)
+    return engine.state(str(db))
+
+
+@pytest.mark.parametrize("damage", [b"this is no database at all " * 300, b"SQLite format 3\0" + b"\xff" * 5000])
+def test_a_damaged_index_is_made_anew(tmp_path, damage):
+    db, file = tmp_path / "i" / "p.db", tmp_path / "a.txt"
+    db.parent.mkdir()
+    db.write_bytes(damage)
+    file.write_text("hello")
+    engine = e.Engine(tmp_path)
+    engine.model = Plain()
+    assert read(engine, db, [["a.txt", str(file), "text", "1"]])["files"] == {"text": 1}
+    assert engine.search(str(db), "hello")["hits"]["text"][0]["name"] == "a.txt"
+    engine.anew(str(db))
+    assert engine.state(str(db))["files"] == {} and read(engine, db, [["a.txt", str(file), "text", "1"]])["files"] == {"text": 1}
+
+
+def test_nobody_waits_for_an_index_that_can_not_be_written(tmp_path, monkeypatch):
+    engine = e.Engine(tmp_path)
+    engine.model = Plain()
+    monkeypatch.setattr(e.Index, "put", lambda *a, **k: (_ for _ in ()).throw(e.sqlite3.OperationalError("database or disk is full")))
+    got = read(engine, tmp_path / "p.db", [[f"{n}.txt", "x", "text", "1"] for n in range(5)])
+    assert got["left"] == 0 and got["problems"] == [("the index", "database or disk is full")]

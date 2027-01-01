@@ -26,6 +26,7 @@ MAX_HARD_TOOL_CHARS = 100_000   # hard ceiling even for NEVER_OFFLOAD tools (rea
 PREVIEW_LINES = 15          # lines kept from the start and from the end
 PREVIEW_LINE_CHARS = 200    # long lines in the preview are cut
 PLAN_LINES = 20             # top of plan.md shown in every request
+PLAN_CHARS = 4_000          # ... and never more than this of it, however long its lines are
 PROMPT_HEAD, PROMPT_TAIL = 6_000, 3_000   # characters kept from a message too long for the model
 PROMPT_FILE_CHARS = 400_000 # a very long message goes to files of this size, all of them small enough for grep
 KEEP_SESSIONS = 5           # older session folders are deleted at startup
@@ -200,22 +201,45 @@ def save_prompt(text):
 def plan_top():
     """The first PLAN_LINES non-empty-trailing lines of plan.md, or '' if there is none."""
     try:
-        text = plan_file().read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+        raw = plan_file().read_bytes()
+    except OSError:
         return ""
+    for encoding in ("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "cp1252"):
+        try:
+            text = raw.decode(encoding).strip()
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", "replace").strip()
     lines = text.splitlines()
     top = "\n".join(lines[:PLAN_LINES])
-    if len(lines) > PLAN_LINES:
+    if len(top) > PLAN_CHARS:
+        top = f"{top[:PLAN_CHARS]}…\n… ({len(text) - PLAN_CHARS:,} more characters in the file)"
+    elif len(lines) > PLAN_LINES:
         top += f"\n… ({len(lines) - PLAN_LINES} more lines in the file)"
     return top
 
 
 def clear_plan():
+    """False when there is none. OSError when it is there and can't be deleted."""
     try:
         plan_file().unlink()
         return True
-    except OSError:
+    except FileNotFoundError:
         return False
+
+
+def change_plan(before, after=""):
+    """plan.md belongs to one conversation: it is put aside for the chat `before`, and the one of `after` is brought back."""
+    plan = plan_file()
+    try:
+        if plan.exists():
+            plan.replace(plan.with_name(f"plan-{before or 'unsaved'}.md"))
+        if after and (kept := plan.with_name(f"plan-{after}.md")).exists():
+            kept.replace(plan)
+    except OSError:
+        pass                                # open in an editor: it stays where it is
 
 
 def files():

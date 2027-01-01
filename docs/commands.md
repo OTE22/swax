@@ -21,7 +21,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | [`/fork`](#fork) | Branch this or a saved session: /fork [title] [--at N] [--from <id>] |
 | [`/sessions`](#sessions) | Saved sessions (~/.swax): /sessions [--all\|--archived\|--pinned\|--tag] \| search \| fork \| pin \| archive \| tag \| save \| delete |
 | [`/rename`](#rename) | Rename this session for cross-session messaging: /rename <name> |
-| [`/export`](#export) | Export chat transcript: /export [--json] [filename] |
+| [`/export`](#export) | Export chat transcript: /export [--json] [--force] [filename] |
 | [`/rewind`](#rewind) | Time-travel checkpoints: /rewind [id \| list \| diff <id> \| save [label]] |
 | [`/compact`](#compact) | Shrink the history now: /compact [what to focus on] |
 | [`/context`](#context) | What fills the context window. /context 200k: use less of it |
@@ -45,7 +45,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | Command | What it does |
 |---|---|
 | [`/model`](#model) | The model in use, or switch: /model [<provider>/<id> \| default] |
-| [`/list`](#list) | Choose a model: /list [free \| paid \| plan \| local \| connected \| <provider>] |
+| [`/list`](#list) | Choose a model: /list [free \| paid \| plan \| local \| connected] [<provider>] [<part of a name>] |
 | [`/provider`](#provider) | Providers and keys: /provider [connect \| list \| test \| refresh \| usage \| disconnect ...] |
 | [`/route`](#route) | Smart Cost Router (fast/strong auto-escalation): /route [auto \| eco \| off \| fast <model> \| test <prompt>] |
 | [`/budget`](#budget) | Hard USD/token spending caps & daily spend ledger: /budget [turn\|session\|daily <$amt\|off>] |
@@ -166,7 +166,7 @@ Restore a previously saved session's full conversation history and todo list int
 | `(no args)` | Open a searchable picker of this folder's saved sessions (on a non-interactive terminal: resume the latest). |
 | `latest` | Resume the most recent saved session for this folder. |
 | `list` | Print the saved sessions table. |
-| `<session_id\|title>` | Resume by exact ID, short ID prefix/suffix, or title substring. |
+| `<session_id\|title>` | Resume by exact ID, short ID prefix/suffix, or title. When several fit, they are listed. |
 
 Examples:
 
@@ -204,7 +204,7 @@ Examples:
 List, search, fork, pin, archive, tag, save, delete, or inspect persistent conversation sessions stored globally in `~/.swax/sessions/`.
 
 ```text
-/sessions [--all] [--archived] [--pinned] [--tag <t>] | search <q> | fork [<id>] [--at N] [title] | pin|unpin|archive|unarchive <id> | tag|untag <id> <t...> | title <id> <name> | save [title] | delete <id> | paths
+/sessions [--all] [--archived] [--pinned] [--tag <t>] [--limit <n>] | search <q> | fork [<id>] [--at N] [title] | pin|unpin|archive|unarchive <id> | tag|untag <id> <t...> | title <id> <name> | save [title] | resume <id> | delete <id> | paths
 ```
 
 | Part | Meaning |
@@ -214,6 +214,7 @@ List, search, fork, pin, archive, tag, save, delete, or inspect persistent conve
 | `--archived` | Show archived sessions (use with `search` to search archived transcripts too). |
 | `--pinned` | Show only pinned sessions. |
 | `--tag <tag>` | Filter sessions (or search results) by tag. |
+| `--limit <n>` | Show up to this many (30 by itself; the list says when there are more). |
 | `search <query>` | Full-text search across saved session titles and message transcripts. Every word must be there; put `"words in quotes"` for a phrase, or for something that looks like an option. |
 | `fork [<id>] [--at N] [title]` | Branch a session (optionally from turn N) into a new independent session. Not while the agent works. |
 | `pin\|unpin <id>` | Pin or unpin a session so it stays at the top of `/sessions`. |
@@ -221,7 +222,7 @@ List, search, fork, pin, archive, tag, save, delete, or inspect persistent conve
 | `tag\|untag <id> <t1> [t2 ...]` | Add or remove lowercase `#tags` on a saved session. |
 | `title <id> <new title>` | Rename a saved session's title. |
 | `save [title]` | Save or rename the current conversation session right now. |
-| `delete <id>` | Delete a saved session by ID or title prefix. |
+| `delete <id>` | Delete a saved session by its ID, a piece of the ID, its row number or its whole title. Nothing is deleted when several fit. |
 | `paths` | Show all resolved `~/.swax` global home, skill, MCP, permission, and session paths. |
 
 Examples:
@@ -234,7 +235,7 @@ Examples:
 - `/sessions tag 1 bugfix urgent`: Tag session #1 with `#bugfix` and `#urgent`.
 - `/sessions fork 1 --at 3 Alt Approach`: Fork session #1 from turn 3 with a custom title.
 
-*Good to know:* Alias: `/session`. Sessions auto-save after every turn. Archived sessions are skipped by `swax -c` / `/resume latest`. Also: `/session`.
+*Good to know:* Alias: `/session`. Sessions auto-save after every turn. Archived sessions are skipped by `swax -c` / `/resume latest`. When two windows go on with the same chat, the second one gets a chat of its own, so nothing that was said is lost. Also: `/session`.
 
 ### /rename
 
@@ -261,12 +262,13 @@ Examples:
 Export the current conversation transcript (user prompts, assistant replies, tool calls, and todos) to a clean Markdown (`.md`) or JSON (`--json`) file.
 
 ```text
-/export [--json] [filename]
+/export [--json] [--force] [filename]
 ```
 
 | Part | Meaning |
 |---|---|
-| `--json` | Export full structured Pydantic AI message history and todos as JSON. |
+| `--json` | Export full structured Pydantic AI message history and todos as JSON. A name that ends in `.json` does the same. |
+| `--force` | Write over a file that is there. An earlier export is written over without it. |
 | `[filename]` | Output path; must be inside the workspace. Defaults to `swax-chat-YYYYMMDD-HHMMSS.md`. |
 
 Examples:
@@ -275,7 +277,7 @@ Examples:
 - `/export notes/auth-session.md`: Save the transcript to a specific Markdown file.
 - `/export --json transcript.json`: Export machine-readable JSON history.
 
-*Good to know:* Works anytime without interrupting or clearing your active conversation.
+*Good to know:* Works anytime without interrupting or clearing your active conversation. Keys and passwords in the chat are hidden in the file, as long as the guardrails hide them elsewhere.
 
 ### /rewind
 
@@ -498,7 +500,7 @@ Examples:
 Choose a model from a searchable list: the models of your providers as they list them themselves, every OpenRouter model, and those on this computer, with class, price, context and abilities as far as the provider says so. Choosing one switches to it.
 
 ```text
-/list [free | paid | plan | local | connected | <provider>]
+/list [free | paid | plan | local | connected] [<provider>] [<part of a name>]
 ```
 
 | Part | Meaning |
@@ -514,6 +516,7 @@ Choose a model from a searchable list: the models of your providers as they list
 Examples:
 
 - `/list free`: Free models.
+- `/list free qwen`: Free models with qwen in the name.
 - `/list anthropic`: The models of your Anthropic account.
 
 *Good to know:* Alias: `/models`. Lists are kept for 24 hours; `/provider refresh` gets new ones. A model whose class is not shown has a price its provider does not tell programs. You can also type an id that is not listed and press Enter. Also: `/models`.
@@ -586,10 +589,10 @@ Configure hard spending caps (per-turn USD, per-session USD, daily USD across al
 |---|---|
 | `(no args) / status` | Show active caps, session spend, daily UTC ledger, and Smart Router stats. |
 | `turn <$amt\|off>` | Set or clear the maximum USD allowed for a single turn (e.g. `/budget turn 0.50`). |
-| `session <$amt\|off>` | Set or clear the maximum USD allowed for this session (e.g. `/budget session 2.00`). |
+| `session <$amt\|off>` | Set or clear the maximum USD allowed for this session (e.g. `/budget session 2.00`). It counts since swax was started: `/clear` does not set it back, and a chat resumed later starts at zero. |
 | `daily <$amt\|off>` | Set or clear the daily UTC USD cap shared across all swax sessions on this PC. |
 | `tokens <turn\|session> <N\|off>` | Set a hard token cap (supports `50k`, `250k`, `1m`, or `off`) even for unknown-price models. |
-| `warn <pct>` | Set the soft warning threshold percentage (default `80`). |
+| `warn <pct>` | Set the soft warning threshold, 10 to 100 percent (default `80`). |
 | `allow-once` | Allow the next turn to bypass a reached spending cap once. |
 | `reset-daily` | Reset today's accumulated UTC daily spend counter to `$0.00`. |
 | `off` | Clear all active USD and token spending caps. |
@@ -893,7 +896,7 @@ Inspect offloaded large tool outputs saved in this session's scratch folder and 
 | Part | Meaning |
 |---|---|
 | `(no args)` | List offloaded scratch files and display the top of `plan.md`. |
-| `clear-plan` | Delete `plan.md` for this session. |
+| `clear-plan` | Delete `plan.md` for this session. (It belongs to one conversation: `/resume` and `/clear` put it aside.) |
 
 Examples:
 
@@ -1194,7 +1197,7 @@ Examples:
 Inspect or change the 4-mode tool permission engine, session-wide execution control (`approved` | `always-ask` | `deny`), and allow/ask/deny rules.
 
 ```text
-/permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny <rule>]
+/permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny|remove <rule>]
 ```
 
 | Part | Meaning |
@@ -1205,6 +1208,7 @@ Inspect or change the 4-mode tool permission engine, session-wide execution cont
 | `allow <rule>` | Save a persistent allow rule using fnmatch syntax (`tool` or `tool:what it runs`, e.g. `bash:pytest*`, `mcp_*`). A rule that names no real tool is refused. |
 | `ask <rule> [--save]` | Force confirmation every time for matching tools (overrides auto-allow / session-approved). |
 | `deny <rule>` | Save a persistent deny rule (always wins, even in `yolo` or `session approved`). |
+| `remove <rule>` | Take a rule out again: from this chat, this project and the file for all projects. |
 | `allow-once \| allow-session \| allow-always \| always-ask \| deny-session \| deny-req <id>` | Respond to a pending permission prompt over CLI/SSH. |
 
 Examples:
@@ -1217,7 +1221,7 @@ Examples:
 - `/perm deny bash:rm -rf*`: Block dangerous `rm -rf` commands even in yolo mode.
 - `/perm deny *:git push*`: Block `git push` in every shell tool: bash, powershell and background commands.
 
-*Good to know:* Alias: `/perm`. Startup flag: `swax --permissions auto-edit` or `swax --yolo`. Also: `/perm`.
+*Good to know:* Alias: `/perm`. Startup flag: `swax --permissions auto-edit` or `swax --yolo`. The rules are in `.agent/permissions.json` (this project) and `~/.swax/permissions.json` (all projects); rules in the style of Claude Code, such as `Bash(git push *)`, work there too. Also: `/perm`.
 
 ### /apps
 
@@ -1279,7 +1283,7 @@ Examples:
 - `/guardrails audit`: Inspect recent blocked or redacted events.
 - `/guardrails clear-taint`: Resume write/exec tools after inspecting a quarantined output.
 
-*Good to know:* Alias: `/guard`. Customize per-project rules in `.agent/guardrails.json` or globally in `~/.swax/guardrails.json`. Startup flag: `swax --guardrails strict`. Also: `/guard`.
+*Good to know:* Alias: `/guard`. Customize per-project rules in `.agent/guardrails.json` or globally in `~/.swax/guardrails.json`: `deny_domains`, `protected_paths` and `max_session_tokens` in them hold for every profile except `off`, and a project can only add to what you forbade everywhere. Startup flag: `swax --guardrails strict`. Also: `/guard`.
 
 ### /sandbox
 
@@ -1305,7 +1309,7 @@ Examples:
 - `/sandbox net on`: Temporarily allow network access for `pip`/`npm` installs inside the sandbox.
 - `/sandbox image node:22-slim`: Use Node 22 image for container sandbox runs.
 
-*Good to know:* Alias: `/sb`. Secret env vars (`API_KEY`, `TOKEN`, `PASSWORD`, etc.) are automatically scrubbed in every sandbox mode except `off`. Also: `/sb`.
+*Good to know:* Alias: `/sb`. Secret env vars (`..._KEY`, `TOKEN`, `PASSWORD`, `..._PAT`, etc.) are automatically scrubbed in every sandbox mode except `off`. An address that holds a password, such as `DATABASE_URL`, stays, as programs need it. Also: `/sb`.
 
 ### /docker
 
@@ -1382,16 +1386,16 @@ Examples:
 Manage MCP (Model Context Protocol) servers live mid-session without restarting the agent (fault-isolated with per-call timeouts and automatic reconnect).
 
 ```text
-/mcp [status | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]
+/mcp [status | list | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]
 ```
 
 | Part | Meaning |
 |---|---|
-| `(no args) / status` | Show every configured MCP server, health, discovered tools, and call/error counts. |
-| `add <name> <url\|command [args...]>` | Connect a new HTTP or stdio MCP server live. |
+| `(no args) / status / list` | Show every configured MCP server, health, discovered tools, and call/error counts, and the entries of `mcp.json` that can't be used, with the reason. |
+| `add <name> <url\|command [args...]>` | Connect a new HTTP or stdio MCP server live. It is there until swax ends: write it into `mcp.json` to have it every time. |
 | `reconnect <name>` | Reconnect a failed or offline MCP server. |
-| `remove <name>` | Disconnect and remove an MCP server. |
-| `reload` | Reload `.agent/mcp.json` (and global `~/.swax/mcp.json`). |
+| `remove <name>` | Disconnect and remove an MCP server. One that stands in `mcp.json` is back at the next start. |
+| `reload` | Reload `.agent/mcp.json` (and global `~/.swax/mcp.json`). Servers added by hand stay. A file that can't be read changes nothing. |
 
 Examples:
 
@@ -1401,7 +1405,7 @@ Examples:
 - `/mcp reconnect docs`: Reconnect an offline server after restarting it.
 - `/mcp reload`: Reload changes made to `.agent/mcp.json`.
 
-*Good to know:* Global MCP servers in `~/.swax/mcp.json` work in every folder; project `.agent/mcp.json` overrides on duplicate names.
+*Good to know:* Global MCP servers in `~/.swax/mcp.json` work in every folder; project `.agent/mcp.json` overrides on duplicate names. When a server goes away in the middle of a call, only a tool that says it just reads is called again; for others the model is told that it may have been done.
 
 ### /hooks
 
@@ -1737,7 +1741,7 @@ Flight Recorder & Session Replay: inspect failing sessions step-by-step, reprodu
 |---|---|
 | `(no args) / list [--failed]` | List recorded session tapes in `~/.swax/replays/` (optionally only failing ones). |
 | `inspect [tape_id\|latest\|latest-failed]` | Show step-by-step post-mortem timeline highlighting tool errors & guardrail blocks. |
-| `run [tape_id\|latest] [profile]` | Replay recorded model steps deterministically offline through your current Harness & guardrails. |
+| `run [tape_id\|latest] [profile]` | Replay recorded model steps offline through your current Harness & guardrails, on a copy of the project: your files are not touched, and commands that could reach out of the copy are not run. |
 | `export-eval <tape_id> [out.json]` | Convert a recorded failure into a secret-scrubbed regression Eval Case JSON. |
 
 Examples:
@@ -1759,10 +1763,10 @@ Run the swax Eval Harness (coding benchmarks, guardrail red-team suites, regress
 
 | Part | Meaning |
 |---|---|
-| `offline [suite_path]` | Run deterministic offline regression suites (default: `evals/`) with zero API cost. |
+| `offline [suite_path]` | Run deterministic offline regression suites (default: `evals/`) with zero API cost. A case without an `offline_script` is not run. |
 | `run <suite_path>` | Run live evals against the active model or `--models m1,m2`. |
 | `--models m1,m2` | Benchmark multiple models side-by-side in one leaderboard. |
-| `--baseline FILE` | Compare against a saved baseline JSON and flag any regressions or token drift. |
+| `--baseline FILE` | Compare against a saved baseline JSON and flag any regressions or token drift. With `--trials`, a case counts as passed when it passed every time. |
 | `--trust` | Allow a suite that swax didn't bring. Its cases run commands; asked again when they change. |
 | `--save-baseline FILE` | Save this run's report as a baseline for future regression checks. |
 

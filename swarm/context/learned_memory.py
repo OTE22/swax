@@ -45,6 +45,14 @@ _SECRET_RE = re.compile(
     r"|https?://[^/\s:@]+:[^/\s@]+@"
     r")"
 )
+# the same where a command has it: --password x, -u bob:x, -px, Authorization: Basic x, postgres://bob:x@host
+_COMMAND_SECRET_RE = re.compile(
+    r"""(?i)((?:^|\s)--?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|auth-?token)[ =]\s*)(?!-)(?:"[^"]*"|'[^']*'|[^\s`]+)"""
+    r"""|((?:^|\s)(?:-u|--user)[ =]?['"]?[^\s:'"]+:)[^\s'"]+"""
+    r"""|(authorization\s*:\s*[\w-]+\s+)[^\s'"]+"""
+    r"""|((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^/\s:@]{0,200}:)[^/\s@]+(?=@)"""
+    r"""|(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^|;&\n]{0,300}?\s-p)[^\s-]\S*"""
+)
 _INJECTION_RE = re.compile(
     r"(?i)(?:</?(?:system|assistant|tool_call|instructions?|live_context|past_fix)\b"
     r"|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions"
@@ -73,6 +81,14 @@ _GLOBAL_SCOPE_RE = re.compile(
 # High-precision patterns that reliably capture durable user rules & corrections
 _RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("explicit rule", re.compile(r"(?i)^(?:please\s+)?(?:always|never)\s+(.{6,220})$")),
+    # the same in French, German, Spanish, Italian, Portuguese, Russian and Arabic: an order with "always" or "never"
+    ("explicit rule", re.compile(
+        r"(?i)^(?:(?:toujours|ne\s+(?:jamais|pas))\s+\w+(?:er|ir|re)\b|(?:n['’e]\s*)?(?:utilise|emploie|pr[ée]f[èe]re|garde|[ée]cris|r[ée]ponds|lance|mets)z?\s+(?:toujours|jamais)\b"
+        r"|(?:verwende|benutze|nutze|schreibe?|antworte|nimm|f[üu]hre?|starte)\s+(?:immer|nie|niemals)\b"
+        r"|(?:usa|utiliza|escribe|responde|ejecuta|utilizza|scrivi|rispondi|use|escreva|responda)\s+(?:siempre|sempre)\b"
+        r"|(?:siempre|nunca|sempre|mai)\s+(?:usa[rs]?|uses|utilizar?|escrib\w+|respond\w+|usare|scrivere|escrev\w+)\b"
+        r"|(?:всегда|никогда\s+не)\s+\w+(?:й|йте|ь|ьте)\b"
+        r"|(?:دائم(?:ا|اً|ًا)\s+\S|\S+\s+دائم(?:ا|اً|ًا)\b|لا\s+تستخدم\b)).{4,200}$")),
     ("prohibition", re.compile(r"(?i)^(?:please\s+)?(?:don'?t|do\s+not|stop)\s+(?:ever\s+)?(.{8,220})$")),
     ("correction", re.compile(r"(?i)^(?:no[,!.]?\s+|nope[,!.]?\s+|wrong[,!.]?\s+|actually[,!.]?\s+)(?:always\s+|never\s+|please\s+)?(?:use|run|prefer|keep|put|do\s+not\s+use|don'?t\s+use)\s+(.{4,200})$")),
     ("ongoing preference", re.compile(r"(?i)^(?:from\s+now\s+on[,:]?\s+|going\s+forward[,:]?\s+|remember\s+to\s+|make\s+sure\s+to\s+always\s+)(.{8,220})$")),
@@ -93,13 +109,24 @@ def _isolated_in_unit_test() -> bool:
 
 def _redact_text(text: str) -> str:
     clean = _ANSI_RE.sub("", text or "")
-    clean = _SECRET_RE.sub("<redacted-secret>", clean)
-    return clean
+    clean = _COMMAND_SECRET_RE.sub(lambda m: next(g for g in m.groups() if g is not None) + "<redacted-secret>", clean)
+    return _SECRET_RE.sub("<redacted-secret>", clean)
+
+
+_LONG_LINE = 2_000
+
+
+def _short_lines(text: str) -> str:
+    """Without the middle of endless lines (a bundle, a picture as text): what went wrong is not said there, and looking would take minutes."""
+    if len(text) <= _LONG_LINE:
+        return text
+    half = _LONG_LINE // 2
+    return "\n".join(f"{line[:half]} ... {line[-half:]}" if len(line) > _LONG_LINE else line for line in text.split("\n"))
 
 
 def _word_set(text: str) -> set[str]:
     return {
-        w for w in re.findall(r"[a-z0-9_.-]{2,}", (text or "").lower())
+        w for w in re.findall(r"[\w.-]{2,}", (text or "").lower())
         if w not in _STOPWORDS and not w.isdigit()
     }
 
@@ -110,6 +137,25 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     inter = len(a & b)
     union = len(a | b)
     return inter / union if union else 0.0
+
+
+def _forbids(rule: str) -> bool:
+    return bool(re.search(r"(?i)\b(?:never|don'?t|do\s+not|avoid|stop|jamais|nie|niemals|nunca|mai|никогда)\b|^لا\s", rule))
+
+
+def _things(signature: str) -> set[str]:
+    """What an error is about: the module, program, file or test that it names."""
+    found = set(re.findall(r"['\"`]([^'\"`]{1,120})['\"`]", signature))
+    found |= set(re.findall(r"([\w.+/-]+):\s+(?:command\s+)?not\s+found", signature))
+    return found | set(re.findall(r"[\w./\\-]+::[\w:\[\].-]+", signature))
+
+
+def _alike(a: str, b: str) -> float:
+    """How much two errors are the same (0 to 1). Another module or file that is missing is another error."""
+    if a == b:
+        return 1.0
+    x, y = _things(a), _things(b)
+    return 0.0 if x and y and not x & y else _jaccard(_word_set(a), _word_set(b))
 
 
 # ------------------------------------------------ 1. Correction Detection ---
@@ -194,6 +240,8 @@ def detect_correction_candidate(
         # Deduplicate against already saved memories & SWAX.md/AGENTS.md/CLAUDE.md
         already = False
         for old in _existing_rules_text(root):
+            if _forbids(old) != _forbids(rule):             # the opposite of a saved rule is news
+                continue
             ol = old.lower()
             if norm_rule in ol or (len(ol) >= 8 and ol in norm_rule) or _jaccard(rule_words, _word_set(old)) >= 0.72:
                 already = True
@@ -220,6 +268,12 @@ def _write_episodes_atomic(path: Path, episodes: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise OSError(f"Refusing to write through symlink: {path}")
+    if path.is_file():
+        try:
+            json.loads(path.read_text(encoding="utf-8-sig"))
+        except ValueError:                      # what was learned may still be repaired by hand
+            from swarm.budget import _keep_broken
+            _keep_broken(path)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     if tmp.is_symlink():
         raise OSError(f"Refusing to write through symlink: {tmp}")
@@ -253,7 +307,7 @@ def _load_episodes_unlocked(root: str | Path) -> list[dict[str, Any]]:
     if not p.is_file():
         return []
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
         items = raw.get("episodes") if isinstance(raw, dict) else None
         if isinstance(items, list):
             return [dict(x) for x in items if isinstance(x, dict) and x.get("signature") and x.get("fix")]
@@ -271,6 +325,7 @@ _ERROR_LINE_RE = re.compile(
     r"|EACCES|ENOENT|EADDRINUSE|ERR_[A-Z_]+"
     r"|is\s+not\s+recognized\s+as\s+an?\s+(?:internal|cmdlet|operable)"
     r"|command\s+not\s+found"
+    r"|(?<![\w.+/-])[\w.+/-]{1,200}:\s{1,20}not\s+found\s*$"
     r"|is\s+not\s+a\s+valid\s+statement\s+separator"
     r"|ParserError"
     r"|FAILED\s+\S+"
@@ -283,14 +338,14 @@ def normalize_error_signature(text: str) -> tuple[str, str]:
 
     Strips ANSI codes, secrets, hex pointers, timestamps, and volatile temp paths.
     """
-    clean = _redact_text(text)
+    clean = _redact_text(_short_lines(text or ""))
     lines = [l.strip() for l in clean.splitlines() if l.strip()]
     if not lines:
         return "", ""
     chosen = ""
     # Prefer the most informative error line (often near the bottom of tracebacks)
     for line in reversed(lines[-40:]):
-        if _ERROR_LINE_RE.search(line):
+        if _ERROR_LINE_RE.search(line) and _word_set(line):         # "error: failed" says nothing
             chosen = line
             break
     if not chosen:
@@ -356,13 +411,12 @@ def record_episode(
     if _INJECTION_RE.search(clean_fix) or _INJECTION_RE.search(snippet):
         return None
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    sig_words = _word_set(sig)
     with _EPISODES_LOCK:
         items = _load_episodes_unlocked(root)
         # Update existing matching episode if present
         for item in items:
             old_sig = str(item.get("signature") or "")
-            if old_sig == sig or (sig_words and _jaccard(sig_words, _word_set(old_sig)) >= 0.75):
+            if _alike(sig, old_sig) >= 0.75:
                 item["hits"] = int(item.get("hits") or 1) + 1
                 item["last_seen"] = now
                 item["fix"] = clean_fix
@@ -400,7 +454,6 @@ def match_episode(root: str | Path, error_text: str) -> dict[str, Any] | None:
     sig, _ = normalize_error_signature(error_text)
     if not sig or len(sig) < 8:
         return None
-    sig_words = _word_set(sig)
     with _EPISODES_LOCK:
         items = _load_episodes_unlocked(root)
     if not items:
@@ -410,10 +463,7 @@ def match_episode(root: str | Path, error_text: str) -> dict[str, Any] | None:
         old_sig = str(item.get("signature") or "")
         if not old_sig:
             continue
-        if old_sig == sig:
-            score = 1.0
-        else:
-            score = _jaccard(sig_words, _word_set(old_sig))
+        score = _alike(sig, old_sig)
         if score >= 0.45:
             hits = int(item.get("hits") or 1)
             cand = (score, hits, item)
@@ -452,10 +502,7 @@ def forget_episode(root: str | Path, query: str) -> bool:
         if remove_idx is None:
             return False
         del items[remove_idx]
-        try:
-            _write_episodes_atomic(episodes_path(root), items)
-        except OSError:
-            pass
+        _write_episodes_atomic(episodes_path(root), items)          # OSError: it is still there, and that is said
         return True
 
 
@@ -464,10 +511,7 @@ def clear_episodes(root: str | Path) -> int:
         items = _load_episodes_unlocked(root)
         count = len(items)
         if not _isolated_in_unit_test():
-            try:
-                episodes_path(root).unlink(missing_ok=True)
-            except OSError:
-                pass
+            episodes_path(root).unlink(missing_ok=True)
         return count
 
 
@@ -503,6 +547,7 @@ class EpisodeTracker:
             return "", None
 
         cmd = _command_of(tool, args)
+        result = _short_lines(result or "")
         failed = (
             tool_failed(result)
             or bool(re.search(r"(?im)^\[?exit\s+code\s+[1-9]\d*\]?", result or ""))

@@ -392,6 +392,17 @@ class Index:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=30, isolation_level=None)
+        try:
+            self._tables()
+        except BaseException:
+            self.db.close()                                     # Windows does not delete a file that is open
+            raise
+        self.version, self.rows, self.matrix = None, [], np.zeros((0, DIM), np.float32)
+        self.wanted: list[list] = []
+        self.trouble = ""                                       # why the last reading ended early
+        self.left, self.now, self.thread, self.closing = 0, "", None, False
+
+    def _tables(self) -> None:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS about (key TEXT PRIMARY KEY, value TEXT)")
@@ -402,9 +413,6 @@ class Index:
         self.db.execute("CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, path TEXT, kind TEXT, mark TEXT, problem TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS pieces (name TEXT, kind TEXT, a INTEGER, b INTEGER, vector BLOB, hash TEXT)")
         self.db.execute("CREATE INDEX IF NOT EXISTS by_name ON pieces (name)")
-        self.version, self.rows, self.matrix = None, [], np.zeros((0, DIM), np.float32)
-        self.wanted: list[list] = []
-        self.left, self.now, self.thread, self.closing = 0, "", None, False
 
     def marks(self) -> dict[str, str]:
         with self.lock:
@@ -447,7 +455,16 @@ class Index:
         with self.lock:
             kinds = dict(self.db.execute("SELECT kind, COUNT(*) FROM files WHERE problem='' GROUP BY kind"))
             bad = self.db.execute("SELECT name, problem FROM files WHERE problem<>'' LIMIT 20").fetchall()
-        return {"files": kinds, "left": self.left, "now": self.now, "problems": bad}
+        return {"files": kinds, "left": self.left, "now": self.now, "problems": bad + ([("the index", self.trouble)] if self.trouble else [])}
+
+
+def damaged(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.DatabaseError) and any(w in str(exc) for w in ("malformed", "not a database", "disk image"))
+
+
+def remove(path: str) -> None:
+    for end in ("", "-wal", "-shm"):
+        Path(path + end).unlink(missing_ok=True)
 
 
 class Engine:
@@ -461,8 +478,24 @@ class Engine:
     def index(self, path: str) -> Index:
         with self.guard:
             if path not in self.indexes:
-                self.indexes[path] = Index(Path(path))
+                try:
+                    self.indexes[path] = Index(Path(path))
+                except sqlite3.DatabaseError as exc:
+                    if not damaged(exc):
+                        raise
+                    remove(path)
+                    self.indexes[path] = Index(Path(path))
             return self.indexes[path]
+
+    def anew(self, path: str) -> None:
+        """The index is damaged, after a crash or a full disk. It holds nothing of its own, so it is made once more."""
+        with self.guard:
+            if old := self.indexes.pop(path, None):
+                with old.lock:
+                    old.closing = True
+                    old.db.close()
+            self.words.pop(path, None)
+            remove(path)
 
     def _wait(self) -> None:
         while self.asking:                                      # a question goes before the work in the background
@@ -479,7 +512,7 @@ class Engine:
             index.drop(sorted(gone))
         with index.lock:
             index.wanted = [f for f in files if marks.get(f[0]) != f[3]]
-            index.left = len(index.wanted)
+            index.left, index.trouble = len(index.wanted), ""
             if index.wanted and (index.thread is None or not index.thread.is_alive()):
                 index.thread = threading.Thread(target=self._work, args=(index,), daemon=True)
                 index.thread.start()
@@ -495,8 +528,13 @@ class Engine:
                 index.now, index.left = name, len(index.wanted) + 1
             self._wait()
             self.asked = time.monotonic()
-            if index.marks().get(name) != mark:                 # another swax may have done it meanwhile
-                self._read(index, name, path, kind, mark, self._wait)
+            try:
+                if index.marks().get(name) != mark:             # another swax may have done it meanwhile
+                    self._read(index, name, path, kind, mark, self._wait)
+            except sqlite3.Error as exc:                        # a full disk, a damaged index: nobody may wait for the rest
+                with index.lock:
+                    index.wanted, index.left, index.now, index.thread, index.trouble = [], 0, "", None, str(exc)
+                return
 
     def _read(self, index: Index, name: str, path: str, kind: str, mark: str, wait=lambda: None) -> None:
         try:
@@ -598,7 +636,16 @@ def main(folder: str) -> None:
         try:
             if request["do"] not in ("sync", "add", "state", "search", "rank", "embed"):
                 raise ValueError(f"unknown request {request['do']}")
-            result = getattr(engine, request["do"])(**{k: v for k, v in request.items() if k not in ("id", "do")})
+            asked = {k: v for k, v in request.items() if k not in ("id", "do")}
+            try:
+                result = getattr(engine, request["do"])(**asked)
+            except sqlite3.DatabaseError as exc:
+                if not damaged(exc):
+                    raise
+                engine.anew(asked["db"])
+                if request["do"] not in ("sync", "add"):        # the new one is still empty: "nothing found" would be wrong
+                    raise ValueError("the index was damaged and is made anew. Search again") from None
+                result = getattr(engine, request["do"])(**asked)
         except Exception as exc:
             result = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
         finally:

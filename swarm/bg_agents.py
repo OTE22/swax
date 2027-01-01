@@ -40,6 +40,7 @@ class BgAgentRecord:
     guardrail_profile: str = "standard"
     status: BgStatus = "working"
     pid: int = 0
+    pid_started: str = ""           # when that process began: the system gives an old number to another program
     started_at: float = 0.0
     updated_at: float = 0.0
     finished_at: float = 0.0
@@ -54,8 +55,10 @@ class BgAgentRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BgAgentRecord":
-        fields = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in data.items() if k in fields})
+        """TypeError, ValueError: this is no record."""
+        kinds = {"str": str, "int": int, "float": float, "bool": bool}
+        known = {k: kinds.get(str(f.type), str)(data[k]) for k, f in cls.__dataclass_fields__.items() if data.get(k) is not None}
+        return cls(**known)
 
 
 def bg_dir() -> Path:
@@ -116,19 +119,50 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def load_record(agent_id: str, *, reconcile: bool = True) -> BgAgentRecord | None:
-    p = record_path(agent_id)
-    if not p.is_file():
-        return None
+def pid_started(pid: int) -> str:
+    """When this process began, as the system writes it; "" if it is not there or can't be asked."""
+    if pid <= 0:
+        return ""
     try:
-        rec = BgAgentRecord.from_dict(json.loads(p.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wintypes.HANDLE
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ""
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                ok = k32.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(t) for t in times))
+                return str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime) if ok else ""
+            finally:
+                k32.CloseHandle(wintypes.HANDLE(handle))
+        stat = Path(f"/proc/{int(pid)}/stat")
+        if stat.is_file():
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()      # the times count from the start of the computer
+            return f"{boot}:{stat.read_text().rpartition(')')[2].split()[19]}"
+        return subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _is_running(rec: BgAgentRecord) -> bool:
+    return _pid_alive(rec.pid) and (not rec.pid_started or pid_started(rec.pid) == rec.pid_started)
+
+
+def load_record(agent_id: str, *, reconcile: bool = True) -> BgAgentRecord | None:
+    from swarm.auth import _read_object
+    try:
+        rec = BgAgentRecord.from_dict(_read_object(record_path(agent_id)) or {})
+    except (OSError, ValueError, TypeError, OverflowError):
         return None
-    if reconcile and rec.status in ("working", "needs_input") and rec.pid and not _pid_alive(rec.pid):
+    if reconcile and rec.status in ("working", "needs_input") and rec.pid and not _is_running(rec):
         rec.status = "stopped"
         rec.finished_at = rec.finished_at or time.time()
         if not rec.error:
-            rec.error = "process exited before writing final status"
+            last = read_log(agent_id, tail=1).strip()
+            rec.error = "process exited before writing final status" + (f": {last[:200]}" if last and not last.startswith("prompt:") else "")
         try:
             save_record(rec)
         except OSError:
@@ -139,7 +173,13 @@ def load_record(agent_id: str, *, reconcile: bool = True) -> BgAgentRecord | Non
 def list_records(*, reconcile: bool = True) -> list[BgAgentRecord]:
     out: list[BgAgentRecord] = []
     d = bg_dir()
-    for p in sorted(d.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+
+    def age(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:                     # removed by another window just now
+            return 0.0
+    for p in sorted(d.glob("*.json"), key=age, reverse=True):
         if p.name.endswith(".tmp"):
             continue
         rec = load_record(p.stem, reconcile=reconcile)
@@ -160,21 +200,41 @@ def read_log(agent_id: str, *, tail: int = 60) -> str:
 
 
 def stop_record(agent_id: str) -> BgAgentRecord | None:
+    """End a working agent. One that has finished stays as it is. RuntimeError: it could not be ended."""
     rec = load_record(agent_id, reconcile=True)
-    if rec is None:
-        return None
+    if rec is None or rec.status not in ("working", "needs_input"):
+        return rec
     if rec.pid and _pid_alive(rec.pid):
+        if not rec.pid_started:
+            raise RuntimeError(f"an older swax started it and did not note enough to know it again. If process {rec.pid} is still this agent, end it yourself")
         try:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(rec.pid), "/T", "/F"], capture_output=True, timeout=10)
+            elif os.getpgid(rec.pid) == rec.pid:
+                os.killpg(rec.pid, signal.SIGTERM)          # with the commands it runs
             else:
                 os.kill(rec.pid, signal.SIGTERM)
         except Exception:
             pass
+        until = time.monotonic() + 5
+        while _is_running(rec) and time.monotonic() < until:
+            time.sleep(0.05)
+        if _is_running(rec) and os.name != "nt" and not _is_zombie(rec.pid):
+            try:
+                (os.killpg if os.getpgid(rec.pid) == rec.pid else os.kill)(rec.pid, signal.SIGKILL)
+            except OSError:
+                pass
     rec.status = "stopped"
     rec.finished_at = time.time()
     save_record(rec)
     return rec
+
+
+def _is_zombie(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
 
 
 def prune_records(*, include_stopped: bool = True) -> int:
@@ -221,6 +281,10 @@ def launch_detached(
         raise ValueError("Provide a non-empty prompt to launch a background agent.")
 
     base_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    if agent:
+        from swarm.context import agents_def
+        if agents_def.get_agent(agent, base_root) is None:
+            raise ValueError(f"Unknown agent {agent!r}. Available agents: {', '.join(sorted(agents_def.discover_agents(base_root)))}")
     agent_id = f"bg-{uuid.uuid4().hex[:6]}"
     use_wt = is_git_repo(base_root) if worktree == "auto" else bool(worktree)
     work_root = base_root
@@ -256,7 +320,8 @@ def launch_detached(
     save_record(rec)
 
     popen_kwargs: dict[str, Any] = {
-        "cwd": str(work_root),
+        # not in the project: Python would take a json.py that lies there for its own. main() goes to the project
+        "cwd": str(Path(__file__).resolve().parent.parent),
         "stdin": subprocess.DEVNULL,
         "env": {**os.environ, "PYTHONIOENCODING": "utf-8"},
     }
@@ -278,7 +343,10 @@ def launch_detached(
             stderr=subprocess.STDOUT,
             **popen_kwargs,
         )
-    rec.pid = int(proc.pid)
+    now_there = load_record(agent_id, reconcile=False)
+    if now_there is not None and (now_there.pid or now_there.status != "working"):
+        return now_there                    # it was quicker than we are: its own words count
+    rec.pid, rec.pid_started = int(proc.pid), pid_started(int(proc.pid))
     save_record(rec)
     return rec
 
@@ -290,7 +358,7 @@ async def execute_worker(agent_id: str, *, model_override: Any = None) -> BgAgen
     rec = load_record(agent_id, reconcile=False)
     if rec is None:
         raise FileNotFoundError(f"Unknown background agent {agent_id!r}")
-    rec.pid = os.getpid()
+    rec.pid, rec.pid_started = os.getpid(), pid_started(os.getpid())
     rec.status = "working"
     save_record(rec)
 
@@ -340,6 +408,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="swarm.bg_agents")
     parser.add_argument("--run", required=True, metavar="AGENT_ID")
     args = parser.parse_args(argv)
+    there = load_record(args.run, reconcile=False)
+    if there is not None:
+        os.chdir(there.root)
     rec = asyncio.run(execute_worker(args.run))
     return 0 if rec.status == "done" else 1
 

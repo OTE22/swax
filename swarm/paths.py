@@ -90,22 +90,27 @@ def ensure_home_dirs() -> Path:
 
 def put_in_place(tmp: Path, path: Path) -> None:
     """The finished file takes the place of the old one. Windows refuses that while somebody reads the old one: wait a moment."""
-    for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if os.name != "nt" or not wait:
-                raise
-            time.sleep(wait)
+    try:
+        for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or not wait or path.is_dir():
+                    raise
+                time.sleep(wait)
+    except OSError:
+        tmp.unlink(missing_ok=True)             # nothing half done is left behind
+        raise
 
 
-def write_private(path: Path, text: str) -> None:
+def write_private(path: Path, text: str | bytes) -> None:
     """Whole or not at all, and at no moment readable for other users of this computer."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{os.urandom(4).hex()}.tmp")
     try:
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with open(fd, "wb") if isinstance(text, bytes) else open(fd, "w", encoding="utf-8") as f:
             f.write(text)
         put_in_place(tmp, path)
     finally:

@@ -24,7 +24,7 @@ NOTES = {"off": "Answers without thinking first. The fastest", "on": "Thinks bef
          "minimal": "Hardly thinks. Fast", "low": "Thinks a little. For simple tasks", "medium": "Between speed and care",
          "high": "Thinks longer. For hard tasks", "xhigh": "Thinks much longer, and costs more",
          "max": "Thinks as long as it can. The slowest, and costs the most"}
-OWN = ("", "auto", "automatic", "default")                  # the user's words for "as the model likes"
+OWN = ("", "auto", "automatic", "default", "reset")                  # the user's words for "as the model likes"
 GRADED = ("low", "medium", "high")
 ALWAYS_THINK = ("claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6")       # Anthropic answers "disabled" with an error
 
@@ -137,7 +137,7 @@ def understood(word: str, can: Choices) -> str:
     norm = " ".join(raw.lower().replace("-", " ").split())
     if not raw or norm in OWN[1:]:
         return ""
-    names = {"none": "off", **{x: x for x in ORDER}, **{label.lower(): x for x, label in LABELS.items()}}
+    names = {"none": "off", "x high": "xhigh", "mid": "medium", **{x: x for x in ORDER}, **{label.lower(): x for x, label in LABELS.items()}}
     if (level := names.get(norm)) and level in can.levels:
         return level
     raise ValueError(f"This model has no effort {norm!r}. It has: {', '.join(can.levels)}, or default." if can.levels
@@ -153,13 +153,12 @@ def view(model: Any, spec: str) -> dict[str, Any]:
 
 def choose(spec: str, level: str) -> None:
     """From the next message on, in every chat with this model."""
-    config = auth.load_config()
-    saved = config.get("effort") if isinstance(config.get("effort"), dict) else {}
-    saved.pop(_key(spec), None)
-    if level:
-        saved[_key(spec)] = level
-    config["effort"] = saved
-    auth._write_json_secure(auth.config_path(), config)
+    with auth.changing_config() as config:
+        saved = config.get("effort") if isinstance(config.get("effort"), dict) else {}
+        saved.pop(_key(spec), None)
+        if level:
+            saved[_key(spec)] = level
+        config["effort"] = saved
 
 
 def highest(model: Any, spec: str) -> str:

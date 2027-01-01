@@ -203,6 +203,8 @@ def test_rule1_empty_history_and_scratch_cleanup_via_task_tool(tmp_path):
         assert "subagent_start" in kinds
         assert "subagent_tool" in kinds
         assert "subagent_done" in kinds
+        done = next(d for k, d in events if k == "subagent_done")
+        assert done["turn_usd"] == 0.0 and isinstance(done["priced"], bool)      # its own count, as the budget has it
 
         # Disposable scratch dir was cleaned up (no leftover sub-* dirs)
         scratch_root = tmp_path / ".agent" / "scratch"

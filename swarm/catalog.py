@@ -70,8 +70,12 @@ def entry(m: Model, source: str = "live") -> Entry:
 
 
 def parse_openrouter(data: dict) -> list[Entry]:
-    parse = adapters.ADAPTERS["openrouter"].model
-    return [entry(m) for m in map(parse, data.get("data") or []) if m is not None]
+    parse, listed = adapters.ADAPTERS["openrouter"].read, data.get("data") if isinstance(data, dict) else None
+    return [entry(m) for m in map(parse, listed if isinstance(listed, list) else []) if m is not None]
+
+
+def _fresh(fetched_at: float) -> bool:
+    return 0 <= time.time() - fetched_at < CACHE_SECONDS    # one from the future: the clock was wrong, then or now
 
 
 _openrouter_mem: tuple[tuple[str, int, int], float, list[Entry]] | None = None
@@ -81,7 +85,7 @@ def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[l
     """(models, status line). Uses the cache when it is fresh; falls back to a stale cache offline."""
     global _openrouter_mem
     path = _cache_file()
-    cached = None
+    fetched_at, old = 0.0, []
     mem_hit = None
     try:
         st = path.stat()
@@ -92,36 +96,37 @@ def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[l
         key = None
     if mem_hit is not None and not refresh:
         age = time.time() - mem_hit[1]
-        if age < CACHE_SECONDS:
+        if _fresh(mem_hit[1]):
             models = list(mem_hit[2])
             return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
     try:
         if key is not None:
             cached = json.loads(path.read_text(encoding="utf-8"))
+        fetched_at, old = float(cached.get("fetched_at") or 0), parse_openrouter(cached.get("data"))
     except Exception:
-        cached = None
-    fetched_at = float((cached or {}).get("fetched_at", 0))
+        fetched_at, old = 0.0, []
     age = time.time() - fetched_at
-    if cached and age < CACHE_SECONDS and not refresh:
-        models = parse_openrouter(cached.get("data") or {})
+    if old and _fresh(fetched_at) and not refresh:
+        models = old
         if key is not None:
             _openrouter_mem = (key, fetched_at, list(models))
         return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
     try:
         data = _get_json(OPENROUTER_MODELS_URL, timeout)
         now = time.time()
-        _paths.write_private(path, json.dumps({"fetched_at": now, "data": data}))     # whole, also if swax ends now
         models = parse_openrouter(data)
+        if not models:                                      # "I am busy" is an answer too: it must not take the place of the list
+            raise ValueError("no models in the answer")
         try:
+            _paths.write_private(path, json.dumps({"fetched_at": now, "data": data}))     # whole, also if swax ends now
             st2 = path.stat()
             _openrouter_mem = ((str(path), st2.st_mtime_ns, st2.st_size), now, list(models))
         except OSError:
             pass
         return models, f"OpenRouter: {len(models)} models (live)"
     except Exception as exc:
-        if cached:
-            models = parse_openrouter(cached.get("data") or {})
-            return models, f"OpenRouter: {len(models)} models (offline, using an old list)"
+        if old:
+            return old, f"OpenRouter: {len(old)} models (offline, using an old list)"
         return [], f"OpenRouter live list unavailable ({type(exc).__name__}); showing the built-in list"
 
 
@@ -179,7 +184,7 @@ def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model
         found = ollama_models(refresh=refresh)
         return [e.info for e in found if e.info], "" if found else "Ollama is not running, or has no models"
     models, when = cached_models(provider)
-    if models and not refresh and time.time() - when < CACHE_SECONDS:
+    if models and not refresh and _fresh(when):
         return models, ""
     adapter = adapters.ADAPTERS[provider]
     try:
@@ -189,9 +194,14 @@ def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model
             adapters.remember(provider, exc.status)
         old = f", showing the list of {int((time.time() - when) // 3600)} hours ago" if models else ""
         return models, f"{adapter.entry.name}: {exc}{old}"
+    if not fresh and models and not adapter.local:
+        return models, f"{adapter.entry.name}: no models in the answer, showing the old list"
     path = _list_file(provider)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    auth._write_json_secure(path, {"fetched_at": time.time(), "address": adapter.address(), "models": [asdict(m) for m in fresh]})
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        auth._write_json_secure(path, {"fetched_at": time.time(), "address": adapter.address(), "models": [asdict(m) for m in fresh]})
+    except OSError:
+        pass                                                # a full disk: the list is used all the same, and fetched again next time
     if not adapter.open_list:                               # the list needed the key, so the key works
         adapters.remember(provider, adapters.Status(adapters.CONNECTED, "", time.time()))
     return fresh, ""
@@ -199,7 +209,10 @@ def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model
 
 def forget_list(provider: str) -> None:
     if provider != "openrouter":                            # that one is public, and the prices come from it
-        _list_file(provider).unlink(missing_ok=True)
+        try:
+            _list_file(provider).unlink(missing_ok=True)
+        except OSError:
+            pass                                            # another program reads it just now; it is fetched again in a day
 
 
 def find(provider: str, model: str, *, fetch: bool = True) -> Model | None:
@@ -295,7 +308,7 @@ def parse_choice(text: str) -> str:
     `default`. Raises Unknown."""
     import re
     from swarm.providers import ALIASES
-    s = text.strip()
+    s = text.strip().strip("\"'`<>, ")                       # as it was copied from a page or a file
     low = s.lower()
     if low == "default":
         if spec := auth.load_default_model():
@@ -485,14 +498,14 @@ def all_models(*, live: bool = True, refresh: bool = False) -> tuple[list[Entry]
 # ------------------------------------------------------------------ recent ---
 
 def recent_models() -> list[str]:
-    return [str(s) for s in auth.load_config().get("recent_models") or [] if str(s).strip()][:MAX_RECENT]
+    saved = auth.load_config().get("recent_models")
+    return [s for s in saved if isinstance(s, str) and s.strip()][:MAX_RECENT] if isinstance(saved, list) else []
 
 
 def add_recent(spec: str) -> None:
-    cfg = auth.load_config()
-    recent = [s for s in cfg.get("recent_models") or [] if not same_model(s, spec)]
-    cfg["recent_models"] = [spec, *recent][:MAX_RECENT]
-    auth._write_json_secure(auth.config_path(), cfg)
+    with auth.changing_config() as cfg:
+        recent = [s for s in recent_models() if not same_model(s, spec)]
+        cfg["recent_models"] = [spec, *recent][:MAX_RECENT]
 
 
 _ORIG_OLLAMA_MODELS = ollama_models

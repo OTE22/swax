@@ -21,7 +21,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from pydantic_ai.messages import TextPart, ToolCallPart, UserPromptPart
 
@@ -37,7 +37,7 @@ def _git(root: Path, *args: str, timeout: int = 15, ends: bool = False) -> tuple
         proc = subprocess.run(
             ["git", "-c", "core.quotepath=off", "-c", "color.ui=false", *args],
             cwd=str(root),
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},      # only to look: never in the way of a git that works now
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LANGUAGE": "en"},      # only to look: never in the way of a git that works now
             capture_output=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
@@ -46,6 +46,8 @@ def _git(root: Path, *args: str, timeout: int = 15, ends: bool = False) -> tuple
         if not ends:
             out = out.replace("\r\n", "\n")
         return proc.returncode, out.strip("\n" if ends else "\r\n")             # not the space before the first line of `git status --short`
+    except subprocess.TimeoutExpired:
+        return 1, f"git took longer than {timeout} seconds"
     except Exception as exc:
         return 1, f"{type(exc).__name__}: {exc}"
 
@@ -175,7 +177,8 @@ def _keep_copy(root: Path, target: Path) -> Path | None:
     old = target.read_bytes()
     if not old.strip() or hashlib.sha256(old.replace(b"\r\n", b"\n")).hexdigest() in _read(_paths.swax_home() / "guides.txt"):
         return None
-    copy = _paths.swax_home() / "replaced" / f"{re.sub(r'[^\w-]+', '-', root.name)[:40]}-SWAX-{time.strftime('%Y%m%d-%H%M%S')}.md"
+    project = re.sub(r"[^\w-]+", "-", root.name)[:40]          # not inside the f-string: Python 3.11 can't read that
+    copy = _paths.swax_home() / "replaced" / f"{project}-SWAX-{time.strftime('%Y%m%d-%H%M%S')}.md"
     copy.parent.mkdir(parents=True, exist_ok=True)
     n = 1
     while copy.exists():
@@ -571,6 +574,24 @@ def _is_commit(root: Path, word: str) -> bool:
         _git(root, "rev-parse", "--verify", "-q", f"{e}^{{commit}}", timeout=5)[0] == 0 for e in ends)
 
 
+def _no_work_tree(root: Path) -> str:
+    """Why git can't look at this folder, "" if it can."""
+    rc, said = _git(root, "rev-parse", "--is-inside-work-tree", timeout=5)
+    if rc == 0:
+        return "" if said == "true" else "This is a git repository without a working tree (or its .git folder): there are no files to look at."
+    if said.startswith("FileNotFoundError") and Path(root).is_dir():
+        return "Git is not installed, or not on the PATH."
+    if "dubious ownership" in said:
+        return f'Git does not open this repository, as its folder belongs to another user. If you trust it: git config --global --add safe.directory "{Path(root).as_posix()}"'
+    return said if "took longer" in said else "Not inside a git repository."
+
+
+def _why(said: str) -> str:
+    """What git says went wrong, without its warnings."""
+    lines = [line.removeprefix("fatal: ").removeprefix("error: ") for line in said.splitlines() if line.strip() and not line.startswith(("warning:", "hint:"))]
+    return " ".join(lines) or "git diff failed"
+
+
 def _named_in(root: Path, words: list[str]) -> tuple[list[str], list[str]]:
     """The commits and the paths among the words of a command. After `--` there are only paths. ValueError if one is neither."""
     commits: list[str] = []
@@ -595,9 +616,8 @@ def get_git_diff(root: Path, *, staged: bool = False, stat: bool = False,
                  target: str | list[str] = "", width: int = 120) -> dict[str, Any]:
     """Return git status + diff output for `/diff` without invoking the LLM. `target`: files, folders, patterns, and commits."""
     root = Path(root).resolve()
-    rc_check, _ = _git(root, "rev-parse", "--is-inside-work-tree", timeout=5)
-    if rc_check != 0:
-        return {"ok": False, "message": "Not inside a git repository.", "diff": "", "status": ""}
+    if why := _no_work_tree(root):
+        return {"ok": False, "message": why, "diff": "", "status": ""}
 
     try:
         commits, paths = _named_in(root, [target] if isinstance(target, str) else list(target))
@@ -608,7 +628,7 @@ def get_git_diff(root: Path, *, staged: bool = False, stat: bool = False,
     extra = [*(["--cached"] if staged else []), *([f"--stat={max(40, width)}"] if stat else [])]
     rc, diff_out = _git(root, *DIFF, *extra, *commits, "--", *paths, ends=True)
     if rc != 0:
-        return {"ok": False, "message": diff_out or "git diff failed", "diff": "", "status": status_out}
+        return {"ok": False, "message": _why(diff_out), "diff": "", "status": status_out}
     diff_out = _line_ends(diff_out)
     more, ignored = 0, bool(paths) and _git(root, "check-ignore", "-q", "--", *(p.removeprefix(":(literal)") for p in paths))[0] == 0
     if paths and not staged and not commits:            # git diff itself says nothing about new files
@@ -626,18 +646,26 @@ MOST_NEW = 150                                          # names of new files in 
 MOST_OF_A_DIFF = 40_000                                 # characters in a review
 
 
-def _fit(diff: str) -> tuple[str, list[str], int]:
-    """(the diff as far as it fits, always whole lines; the files that are missing or cut in it; how many files it has)."""
+def _file_of(part: str) -> str:
+    """The file that this part of a diff is about."""
+    named = re.search(r"(?m)^\+\+\+ b/(.+?)\t?$", part) or re.search(r"(?m)^--- a/(.+?)\t?$", part) or re.search(r"^diff --git a/.+? b/(.+)", part) or re.search(r"^diff --\w+ (.+)", part)
+    return named[1] if named else "?"
+
+
+def _fit(diff: str) -> tuple[str, list[str], int, list[str]]:
+    """(the diff as far as it fits, always whole lines; the files that are missing or cut in it; how many files it has;
+    the files that git shows no text of). The small ones get in first: one lock file must not push all of the code out."""
     parts = [p for p in re.split(r"(?m)^(?=diff --(?:git|cc|combined) )", diff) if p.strip()]
-    kept, left, room = [], [], MOST_OF_A_DIFF
-    for part in parts:
+    kept, left, room = {}, set(), MOST_OF_A_DIFF
+    for n in sorted(range(len(parts)), key=lambda n: len(parts[n])):
+        part = parts[n]
         if len(part) > room:
-            named = re.search(r"(?m)^\+\+\+ b/(.+?)\t?$", part) or re.search(r"(?m)^--- a/(.+?)\t?$", part) or re.search(r"^diff --git a/.+? b/(.+)", part) or re.search(r"^diff --\w+ (.+)", part)
-            left.append(named[1] if named else "?")
+            left.add(n)
             part = part[:room].rpartition("\n")[0] + "\n... [cut here]\n" if room > 2_000 else ""
-        kept.append(part)
+        kept[n] = part
         room -= len(part)
-    return "".join(kept), left, len(parts)
+    return ("".join(kept[n] for n in range(len(parts))), [_file_of(parts[n]) for n in sorted(left)], len(parts),
+            [_file_of(p) for p in parts if re.search(r"(?m)^Binary files .* differ$", p)])
 
 
 def build_review_prompt(root: Path, *, staged: bool = False, base: str | list[str] = "", redact: bool = True) -> tuple[str | None, str]:
@@ -646,15 +674,26 @@ def build_review_prompt(root: Path, *, staged: bool = False, base: str | list[st
     return res["prompt"], res["error"]
 
 
-def review_of(root: Path, words: list[str], *, staged: bool = False, redact: bool = True) -> dict[str, Any]:
-    """{prompt, error, notes}: what the model is asked for `/review`, and what the person should know about it."""
+def _was_secret(root: Path, prefix: str, against: list[str]) -> set[str]:
+    """Files that got their text from one with secrets: `.env`, renamed to settings.txt, has the same keys in it."""
+    from swarm.security.commands import is_secret
+
+    rc, said = _git(root, *DIFF, "-M40%", "-C40%", "--no-relative", "--name-status", "--diff-filter=RC", "-z", *against)
+    rest = said.split("\0") if rc == 0 else []
+    return {new.removeprefix(prefix) for old, new in zip(rest[1::3], rest[2::3]) if is_secret(old) and new.startswith(prefix)}
+
+
+def review_of(root: Path, words: list[str], *, staged: bool = False, redact: bool = True,
+              denied: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    """{prompt, error, notes}: what the model is asked for `/review`, and what the person should know about it.
+    `denied`: says of a file whether a rule of the person keeps the model from reading it."""
     from swarm.security.commands import is_secret
     from swarm.security.guardrails import DLPScanner
 
     root = Path(root).resolve()
     no = lambda why: {"prompt": None, "error": why, "notes": []}
-    if _git(root, "rev-parse", "--is-inside-work-tree", timeout=5)[0]:
-        return no("Not inside a git repository.")
+    if why := _no_work_tree(root):
+        return no(why)
     try:
         commits, paths = _named_in(root, words)
     except ValueError as exc:
@@ -677,15 +716,26 @@ def review_of(root: Path, words: list[str], *, staged: bool = False, redact: boo
     if paths:
         label += " in " + ", ".join(f"`{p.removeprefix(':(literal)')}`" for p in paths)
 
-    rc, names = _git(root, *DIFF, "--name-only", "--no-renames", "-z", *against, "--", *paths)
+    # Opened in a folder of a bigger repository: only what is in this folder, with the names it has from here.
+    prefix = _git(root, "rev-parse", "--show-prefix")[1]
+    rc, names = _git(root, *DIFF, "--no-relative", "--name-only", "--no-renames", "-z", *against, "--", *paths)
+    if rc != 0 and "no merge base" in names:
+        one, two = (re.split(r"\.{2,3}", base) + ["HEAD"])[:2] if ".." in base else (base, "HEAD")
+        return no(f"{one or 'HEAD'} and {two or 'HEAD'} have no common commit to start from. /review {one or 'HEAD'}..{two or 'HEAD'} compares them as they are.")
     if rc != 0:
-        return no(f"Could not compute git diff ({names}).")
-    changed = [n for n in names.split("\0") if n]
-    hidden = [n for n in changed if is_secret(n)]       # swax does not read these to the model anywhere else either
-    where = paths or [":(top)"] if hidden else paths
-    rc, diff = _git(root, *DIFF, *against, "--", *where, *(f":(top,exclude,literal){n}" for n in hidden)) if len(hidden) < len(changed) else (0, "")
+        return no(f"Could not compute git diff ({_why(names)}).")
+    everywhere = {n for n in names.split("\0") if n}
+    changed = sorted(n.removeprefix(prefix) for n in everywhere if n.startswith(prefix))
+    outside = len(everywhere) - len(changed)
+    moved = _was_secret(root, prefix, against) if changed else set()
+    hidden = [n for n in changed if is_secret(n) or n in moved]       # swax does not read these to the model anywhere else either
+    barred = [n for n in changed if n not in hidden and denied and denied(n)]
+    out = [*hidden, *barred]
+    rc, diff = _git(root, *DIFF, "--relative", *against, "--", *(paths or ["."]), *(f":(exclude,literal){n}" for n in out), ends=True) if len(out) < len(changed) else (0, "")
     if rc != 0:
-        return no(f"Could not compute git diff ({diff}).")
+        return no(f"Could not compute git diff ({_why(diff)}).")
+    diff = re.sub(r"(?m)^\* Unmerged path .*\n?", "", diff)
+    torn = sorted({n for n in _git(root, "diff", "--name-only", "--relative", "--diff-filter=U", "-z", "--", *paths)[1].split("\0") if n}) if not base else []
     new: list[str] = []
     if not staged and not base:
         rc, listed = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *paths)
@@ -694,19 +744,29 @@ def review_of(root: Path, words: list[str], *, staged: bool = False, redact: boo
             if is_secret(n):
                 if n not in hidden:
                     hidden.append(n)
+            elif denied and denied(n):
+                barred.append(n)
             else:
                 new.append(n)
-    later = [line for line in _git(root, "status", "--short", "--", *paths)[1].splitlines() if line] if base and ".." not in base else []
+    later = [line for line in _git(root, "status", "--short", "--", *(paths or ["."]))[1].splitlines() if line] if base and ".." not in base else []
     if not diff.strip() and not new:
         if hidden:
-            return no(f"Only files with secrets were changed ({', '.join(hidden)}): swax does not send them to a model.")
+            return no(f"Only files with secrets were changed ({', '.join(hidden[:10])}{' ...' if len(hidden) > 10 else ''}): swax does not send them to a model.")
+        if barred:
+            return no(f"Your deny rules keep the model from reading what was changed ({', '.join(barred[:10])}{' ...' if len(barred) > 10 else ''}).")
+        if torn:
+            return no(f"{', '.join(torn[:10])}: there is a merge conflict, so nothing of it is staged. /review looks at the files as they are now.")
+        if paths and _git(root, "check-ignore", "-q", "--", *(p.removeprefix(":(literal)") for p in paths))[0] == 0:
+            return no(f"git ignores {', '.join(p.removeprefix(':(literal)') for p in paths)}, so there is no diff to review.")
+        if outside:
+            return no(f"No {label} to review in this folder. {outside} changed files are in other folders of the repository: open swax there.")
         clean = ": everything is committed, the working tree is clean" if against == ["HEAD"] and not paths else ""
         return no(f"No {label} to review{clean}" + (f". {len(later)} changed files are not committed yet: /review looks at them." if later else "."))
 
-    diff = seen(diff)
+    diff = seen(_line_ends(diff))
     if redact:
         diff, _ = DLPScanner.redact(diff)
-    shown, left, count = _fit(diff)
+    shown, left, count, blind = _fit(diff)
     say = lambda name: json.dumps(name, ensure_ascii=False) if not _plain(name) else name
     more = []
     # By name only: what is in them comes through read_file, with its rules about secrets.
@@ -716,10 +776,17 @@ def review_of(root: Path, words: list[str], *, staged: bool = False, redact: boo
                     + (f"\n- ... and {len(new) - MOST_NEW} more" if len(new) > MOST_NEW else ""))
     if left:
         more.append("Not in the diff above, or only in part, as it is too long. Look at them with git_diff, one path at a time"
-                    f"{' (staged=True)' if staged else f' (base={base!r})' if base else ''}, and say which you did not look at:\n"
+                    f"{' (staged=True)' if staged else f' (base={against[0]!r})' if base else ''}, and say which you did not look at:\n"
                     + "\n".join(f"- {say(n)}" for n in left[:MOST_NEW]) + (f"\n- ... and {len(left) - MOST_NEW} more" if len(left) > MOST_NEW else ""))
     if hidden:
         more.append("Changed too, but left out as they hold secrets (say if they should not be in git at all):\n" + "\n".join(f"- {say(n)}" for n in hidden[:MOST_NEW]))
+    if barred:
+        more.append("Changed too, but rules of the person keep you from reading them. Do not open them another way:\n" + "\n".join(f"- {say(n)}" for n in barred[:MOST_NEW]))
+    if blind:
+        more.append("Git shows no text of these files. Some may be text all the same (UTF-16): open those with read_file, and say which you did not look at:\n"
+                    + "\n".join(f"- {say(n)}" for n in blind[:MOST_NEW]))
+    if torn:
+        more.append("These files have a merge conflict that is not resolved yet; say what each side wants:\n" + "\n".join(f"- {say(n)}" for n in torn[:MOST_NEW]))
     if later:
         more.append(f"{len(later)} more changed files are not committed yet and not part of this review.")
     fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", shown)), default=0))
@@ -745,6 +812,12 @@ def review_of(root: Path, words: list[str], *, staged: bool = False, redact: boo
         notes.append(f"The diff is too long for one message: the model is told to open {len(left)} of the files itself.")
     if hidden:
         notes.append(f"Not sent, as they hold secrets: {', '.join(hidden[:10])}{' ...' if len(hidden) > 10 else ''}")
+    if barred:
+        notes.append(f"Not sent, as your deny rules say: {', '.join(barred[:10])}{' ...' if len(barred) > 10 else ''}")
+    if torn:
+        notes.append(f"Merge conflict, not resolved yet: {', '.join(torn[:10])}{' ...' if len(torn) > 10 else ''}")
+    if outside:
+        notes.append(f"{outside} changed files are outside of this folder and not part of it: open swax in the top folder of the repository for all.")
     if later:
         notes.append(f"{len(later)} changed files are not committed and not part of it: /review looks at those.")
     return {"prompt": prompt, "error": "", "notes": notes, "label": label}
@@ -774,9 +847,27 @@ def _export_target(ws_root: Path, out_path: str | Path) -> Path:
     target = (ws_root / raw).resolve()
     if not target.is_relative_to(ws_root):
         raise ValueError(f"/export only writes inside the workspace ({ws_root}).")
-    if target.is_dir():
+    if own := next((p for p in target.relative_to(ws_root).parts if p.lower() in (".git", ".agent")), None):
+        raise ValueError(f"/export does not write into {own}: git and swax read what is in there.")
+    if target.is_dir() or str(out_path).endswith(("/", "\\")):
         raise ValueError(f"'{out_path}' is a folder. Add a file name.")
     return target
+
+
+def _is_export(file: Path) -> bool:
+    """A file that /export wrote earlier."""
+    try:
+        with file.open(encoding="utf-8", errors="replace") as f:
+            start = f.read(200)
+    except OSError:
+        return False
+    return start.startswith("# swax Conversation Export (") or re.match(r'\{\s*"exported_at": "', start) is not None
+
+
+def _in_code(text: str) -> str:
+    """Between backticks, also when there are some in it."""
+    fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+    return f"{fence}{text}{fence}"
 
 
 def export_conversation(
@@ -784,13 +875,42 @@ def export_conversation(
     out_path: str | Path | None = None,
     *,
     as_json: bool = False,
+    force: bool = False,
+    redact: bool = False,
+    found: list[str] | None = None,
 ) -> Path:
-    """Export the active Harness conversation history + todos to Markdown or JSON."""
+    """Export the active Harness conversation history + todos to Markdown or JSON.
+
+    `force`: also over a file that is no earlier export. `redact`: without keys and passwords; their kinds go to `found`."""
+    from swarm.security.guardrails import DLPScanner
+
     ws_root = harness.workspace.root.resolve()
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    as_json = as_json or str(out_path or "").lower().endswith(".json")
     ext = ".json" if as_json else ".md"
-    target = _export_target(ws_root, out_path or f"swax-chat-{stamp}{ext}")
+    if out_path:
+        plain_name = re.search(r"\.[A-Za-z]\w{0,9}$|[/\\]$", str(out_path)) is None and not (ws_root / out_path).is_dir()
+        target = _export_target(ws_root, f"{out_path}{ext}" if plain_name else out_path)
+        if target.exists() and not force and not _is_export(target):
+            raise ValueError(f"{target.relative_to(ws_root).as_posix()} exists and is not an export of swax. Take another name, or add --force to write over it.")
+    else:
+        n, target = 1, _export_target(ws_root, f"swax-chat-{stamp}{ext}")
+        while target.exists():
+            n += 1
+            target = target.with_name(f"swax-chat-{stamp}-{n}{ext}")
     target.parent.mkdir(parents=True, exist_ok=True)
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            value = value.encode("utf-8", "replace").decode("utf-8")         # half of a pair of signs: no file can hold it
+            if redact:
+                value, kinds = DLPScanner.redact(value)
+                if found is not None:
+                    found.extend(k for k in kinds if k not in found)
+            return value
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        return [clean(v) for v in value] if isinstance(value, (list, tuple)) else value
 
     msgs = harness.so_far() if hasattr(harness, "so_far") else harness.history
     if as_json:
@@ -802,7 +922,7 @@ def export_conversation(
             "todos": harness.ce.todos.to_dicts(),
             "messages": plain(msgs),
         }
-        target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        target.write_text(json.dumps(clean(payload), indent=2, ensure_ascii=False), encoding="utf-8")
         return target
 
     lines = [
@@ -824,7 +944,8 @@ def export_conversation(
             elif isinstance(part, TextPart) and (part.content or "").strip():
                 lines.extend(["## Assistant", "", part.content.strip(), ""])
             elif isinstance(part, ToolCallPart):
-                lines.append(f"> Tool call: `{part.tool_name}({part.args_as_json_str()[:160]})`")
+                args = clean(part.args_as_json_str())
+                lines.append("> Tool call: " + _in_code(f"{part.tool_name}({args[:160]}{' ... [cut]' if len(args) > 160 else ''})"))
                 lines.append("")
     todos = harness.ce.todos.to_dicts()
     if todos:
@@ -834,7 +955,7 @@ def export_conversation(
             lines.append(f"- [{mark}] {t.get('content', '')}")
         lines.append("")
 
-    target.write_text("\n".join(lines), encoding="utf-8")
+    target.write_text(clean("\n".join(lines)), encoding="utf-8")
     return target
 
 
@@ -852,7 +973,8 @@ def cost_summary(runner) -> dict[str, Any]:
                           ("cached", "cache_read_tokens"), ("reasoning", "output_reasoning_tokens")):
             t[key] = t.get(key, 0) + (getattr(u, name, 0) or 0)
         est_cost, saved = _costs.estimate_cost(model_name, input_tokens=u.input_tokens or 0, output_tokens=u.output_tokens or 0,
-                                               cached_tokens=u.cache_read_tokens or 0, cache_write_tokens=u.cache_write_tokens or 0)
+                                               cached_tokens=u.cache_read_tokens or 0, cache_write_tokens=u.cache_write_tokens or 0,
+                                               cache_write_1h_tokens=getattr(u, "cache_write_1h_tokens", 0) or 0)
         live_usd = getattr(runner.harness, "live_turn_usd", None)
         cost = float(live_usd) if isinstance(live_usd, (int, float)) else est_cost
         t["cost_usd"], t["cache_saved_usd"] = t.get("cost_usd", 0.0) + cost, t.get("cache_saved_usd", 0.0) + saved

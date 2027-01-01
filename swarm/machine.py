@@ -236,7 +236,8 @@ IMAGES = (              # official images; these five also bring git
     (("Cargo.toml",), "rust:1", (".rs",)),
     (("Gemfile",), "ruby:3", (".rb",)),
 )
-IMAGE_NAME = re.compile(r"[a-z0-9][\w.-]*(?::\d+)?(?:/[\w.-]+)*(?::[\w.-]+)?(?:@sha256:[a-f0-9]{64})?")
+_PART = r"[a-z0-9]+(?:(?:\.|__?|-+)[a-z0-9]+)*"                 # as Docker has it: no capitals, and a sign only between two letters
+IMAGE_NAME = re.compile(rf"(?:[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?/)?{_PART}(?:/{_PART})*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?(?:@sha256:[a-f0-9]{{64}})?")
 
 
 def valid_image(name: str) -> bool:
@@ -277,7 +278,7 @@ def _walk(root: Path, depth: int = 3):
 def docker_state(timeout: float = 5) -> tuple[bool, str]:
     """(running, detail)"""
     from swarm.security.sandbox import _docker_daemon_info
-    ready, detail, _, _ = _docker_daemon_info(timeout=timeout)
+    ready, detail, _, _ = _docker_daemon_info(timeout=timeout, force=True)     # now, not what it was up to 30 seconds ago
     return ready, detail
 
 
@@ -335,7 +336,7 @@ async def offer_docker(sandbox, permissions, emit: Callable[[str, dict], None]) 
     async with sandbox.docker_lock:
         if sandbox.docker_ready or sandbox.docker_refused:
             return
-        await asyncio.to_thread(sandbox.refresh)
+        await asyncio.to_thread(sandbox.refresh, force=True)
         if sandbox.docker_ready or not sandbox.docker_installed:
             return
         from swarm.security.permissions import PermissionDecision, PermissionRequest, ToolAssessment
@@ -352,7 +353,7 @@ async def offer_docker(sandbox, permissions, emit: Callable[[str, dict], None]) 
         end = time.monotonic() + START_SECONDS
         while not problem and time.monotonic() < end:   # /stop can end this wait
             if (await asyncio.to_thread(docker_state))[0]:
-                await asyncio.to_thread(sandbox.refresh)
+                await asyncio.to_thread(sandbox.refresh, force=True)
                 break
             await asyncio.sleep(2)
         if not sandbox.docker_ready:

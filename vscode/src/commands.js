@@ -8,21 +8,27 @@ const LINE = /^(\/[a-z?][\w?-]*)(?:\s+([^]*))?$/i;
 const normCommand = (line) => String(line || '').trim().replace(/\s+/g, ' ').replace(/^\S+/, (w) => w.toLowerCase());
 const FIND_WORDS = ['status', 'setup', 'stop', 'on', 'off', 'add', 'forget'];
 const TABS = { connected: 'Ready', free: 'Free', paid: 'Paid', plan: 'Plan', local: 'Local', all: 'All' };
+/** Only what stands in it: every object also knows words like "constructor". */
+const of = (table, word) => (Object.hasOwn(table, word) ? table[word] : undefined);
 const KEEP = { '5m': '5m', '5': '5m', '1h': '1h', '1': '1h', automatic: '', auto: '', off: '' };
 // The ones that only an editor has: the terminal can't describe them.
 const OWN = {
   '/new': 'Start a new chat', '/history': 'Open an earlier chat', '/mode': 'Choose what swax may do without asking: /mode [default | auto-edit | plan | yolo]', '/add': 'Add files, pictures, voice or video to your message',
   '/voice': 'Speak a message instead of typing it', '/cache': 'Choose how long the provider keeps the prompt: /cache [5m | 1h | automatic]', '/mask': 'Hide personal data from the model: /mask [on | off]',
+  '/verbose': 'Show the full output of every step: /verbose [on | off]',
   '/computer': 'Let swax use your apps: /computer [on | off]', '/restart': 'Restart swax', '/settings': 'Open the settings', '/usage': 'Show context and tokens',
 };
+
+const ALONE = ['/new', '/clear', '/exit', '/quit', '/restart', '/settings', '/voice'];
 
 /** What a typed line means: {do: ..., ...}. null: it is a message, not a command. */
 function route(line) {
   const m = LINE.exec(line.trim());
   if (!m) return null;
   const word = m[1].toLowerCase(), rest = (m[2] || '').trim(), first = rest.split(/\s+/)[0].toLowerCase(), more = rest.split(/\s+/).length > 1;
-  const swax = { do: 'swax' }, onOff = { on: true, off: false }[rest.toLowerCase()];
-  if (['--describe', '--help', '-h'].includes(first)) return OWN[word] && word !== '/usage' ? { do: 'about', text: OWN[word] } : swax;
+  const swax = { do: 'swax' }, onOff = of({ on: true, off: false }, rest.toLowerCase());
+  if (['--describe', '--help', '-h'].includes(first)) return OWN[word] && !['/usage', '/verbose'].includes(word) ? { do: 'about', text: OWN[word] } : swax;
+  if (rest && ALONE.includes(word)) return { do: 'about', text: `${word} takes nothing after it, so nothing was done. Send “${rest.length > 80 ? `${rest.slice(0, 80)}…` : rest}” as a message of its own.` };
   switch (word) {
     case '/new': case '/clear': return { do: 'new' };
     case '/exit': case '/quit': return { do: 'exit' };
@@ -30,16 +36,16 @@ function route(line) {
     case '/resume': return rest ? swax : { do: 'show', what: 'history' };
     case '/help': case '/?': return { do: 'show', what: 'commands' };
     case '/usage': return { do: 'show', what: 'usage' };
-    case '/model': return !rest ? { do: 'usedModel' } : first === 'list' || TABS[first] ? { do: 'show', what: 'models', find: TABS[first] || '' } : { do: 'model', id: rest };
-    case '/list': case '/models': return { do: 'show', what: 'models', find: TABS[first] || rest };
+    case '/model': return !rest ? { do: 'usedModel' } : first === 'list' || of(TABS, first) ? { do: 'show', what: 'models', find: of(TABS, first) || '' } : { do: 'model', id: rest };
+    case '/list': case '/models': return { do: 'show', what: 'models', find: [of(TABS, first) || first, ...rest.split(/\s+/).slice(1)].join(' ') };
     case '/connect': case '/login': case '/setup': case '/auth': case '/key': return !rest ? { do: 'providers' } : { do: 'provider', act: 'connect', id: first, more };
     case '/provider': case '/providers':
       if (!rest || (first === 'connect' && !more)) return { do: 'providers' };
       return ['connect', 'test', 'disconnect'].includes(first) && more ? { do: 'provider', act: first, id: rest.split(/\s+/)[1].toLowerCase(), more: rest.split(/\s+/).length > 2 } : swax;
-    case '/mode': return rest ? { do: 'mode', id: first } : { do: 'show', what: 'modes' };
-    case '/permissions': case '/perm': return first === 'yolo' ? { do: 'yolo' } : swax;
+    case '/mode': return more ? { do: 'about', text: OWN[word] } : rest ? { do: 'mode', id: first } : { do: 'show', what: 'modes' };
+    case '/permissions': case '/perm': return first === 'yolo' && !more ? { do: 'yolo' } : swax;
     case '/compact': return { do: 'compact', text: rest };
-    case '/cache': return !rest ? { do: 'show', what: 'cache' } : first in KEEP ? { do: 'cache', keep: KEEP[first] } : { do: 'about', text: OWN[word] };
+    case '/cache': return !rest ? { do: 'show', what: 'cache' } : !more && of(KEEP, first) !== undefined ? { do: 'cache', keep: KEEP[first] } : { do: 'about', text: OWN[word] };
     case '/sandbox': case '/sb': return rest ? swax : { do: 'show', what: 'sandbox' };
     case '/effort': return rest ? swax : { do: 'show', what: 'effort' };
     case '/add': return { do: 'add' };
@@ -53,7 +59,7 @@ function route(line) {
     case '/find': return first === 'setup' && !more ? { do: 'findSetup' } : FIND_WORDS.includes(first) && (!more || first === 'setup' || first === 'add') ? swax : { do: 'find', text: rest };
     case '/net': case '/chat': return rest ? swax : { do: 'show', what: 'network' };
     case '/stop': return { do: 'stop' };
-    case '/verbose': return { do: 'show', what: 'verbose' };
+    case '/verbose': return rest && onOff === undefined ? { do: 'about', text: OWN[word] } : { do: 'show', what: 'verbose', on: onOff };
     case '/restart': return { do: 'restart' };
     case '/settings': return { do: 'settings' };
     default: return swax;
@@ -80,7 +86,7 @@ class Commands {
     switch (to.do) {
       case 'new': await h.newChat(); return;
       case 'exit': await h.quit(); return;
-      case 'show': if (to.what === 'network') await h.network.open(); else h.post({ t: 'show', what: to.what, find: to.find, tab: to.tab }); return;
+      case 'show': if (to.what === 'network') await h.network.open(); else h.post({ t: 'show', what: to.what, find: to.find, tab: to.tab, on: to.on }); return;
       case 'about': s.add({ k: 'note', text: to.text }); return;
       case 'model': await h.setModel(to.id); return;
       case 'usedModel': await h.usedModel(); return;

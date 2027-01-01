@@ -434,3 +434,19 @@ def test_an_editor_hears_why_a_long_turn_paused(home, monkeypatch):
             assert answer["stopReason"] == "max_turn_requests" and "circles" in answer["_meta"]["swax"]["paused"]
 
     asyncio.run(run())
+
+
+def test_the_editor_is_told_when_the_model_can_not_be_saved(home, monkeypatch):
+    monkeypatch.setattr(catalog, "all_models", lambda **kw: ([catalog.Entry("test", "Test model", "test", "free")], ""))
+
+    async def run():
+        async with Client(home, "test") as c:
+            await c.new()
+            choose = lambda: c.call("session/set_model", {"sessionId": c.sid, "modelId": "test"})
+            auth.config_path().parent.mkdir(parents=True, exist_ok=True)
+            auth.config_path().write_text('{"mine": 1,,}', encoding="utf-8")
+            assert "config.json.broken-" in (await choose())["result"]["_meta"]["swax"]["note"]
+            assert "note" not in (await choose())["result"]["_meta"]["swax"]
+            monkeypatch.setattr(auth, "_write_json_secure", lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+            assert "Permission denied" in (await choose())["result"]["_meta"]["swax"]["note"]
+    asyncio.run(run())

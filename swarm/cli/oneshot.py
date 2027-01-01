@@ -119,7 +119,7 @@ async def run_oneshot(
     """Run a single headless prompt and return `{answer, model, steps, tokens, seconds, session_id, guardrail_blocks}`."""
     from swarm.context import agents_def as _agents_def
     from swarm.harness import base_prompt
-    from swarm.sessions import SessionStore
+    from swarm.sessions import DamagedChat, SessionStore
     from swarm.tools import processes
     from swarm.tools.subagent import restrict_permissions
     from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
@@ -165,7 +165,7 @@ async def run_oneshot(
             print(f"swax: {what}, going on in {max(1, round(data['seconds']))}s", file=sys.stderr)
         elif kind == "model_switched":
             print(f"swax: {data['from']} is not answering, using {data['to']} (also free)", file=sys.stderr)
-        elif kind == "went_on":
+        elif kind in ("went_on", "hooks_problem"):
             print(f"swax: {data['text']}", file=sys.stderr)
         if bus is not None:
             bus.publish("oneshot", kind, data)
@@ -232,6 +232,8 @@ async def run_oneshot(
             rec = store.restore(h, query=session_id, search_all=True)
             active_sid = rec.session_id
             resumed_from = rec.session_id
+        except DamagedChat:
+            raise
         except FileNotFoundError:
             active_sid = session_id
 

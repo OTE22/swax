@@ -79,7 +79,7 @@ def parse_tokens(text: str) -> int:
     digits = raw[:-1] if scale > 1 else raw
     if not digits.replace(".", "", 1).isdecimal() or not digits.isascii():
         raise ValueError(f"{text!r} is not a number of tokens. Write it like 200k, 1.5m or 50000.")
-    n = int(float(digits) * scale)
+    n = int(min(float(digits) * scale, 10.0 ** 15))         # float() makes infinity of 400 digits
     if not MIN_TOKENS <= n <= MAX_TOKENS:
         raise ValueError(f"Choose between {MIN_TOKENS:,} and {MAX_TOKENS:,} tokens.")
     return n
@@ -164,26 +164,42 @@ class LoanBook:
         return self._path or (_paths.swax_home() / "loans.json")
 
     def load(self) -> None:
+        from swarm.auth import _read_object
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            self.daily_limit = max(0, int(raw.get("daily_limit", DEFAULT_DAILY_LIMIT)))
-            known = {f.name for f in dataclasses.fields(Loan)}
-            for item in raw.get("loans") or []:
-                loan = Loan(**{k: v for k, v in item.items() if k in known})
-                self.loans[loan.loan_id] = loan
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError, AttributeError):
+            raw = _read_object(self.path)
+            if raw is None:
+                raise ValueError("there is a mistake in it")
+            self.daily_limit, self.loans = _read_book(raw)
+        except (OSError, ValueError, TypeError, OverflowError):
             self.daily_limit = 0            # unreadable: lend nothing until the user sets a limit again
 
-    def save(self) -> None:
+    def save(self, *, limit: int | None = None) -> None:
+        """Together with what another swax window wrote since: what was lent there counts here too.
+        `limit`: a new daily limit. Then an OSError is raised if it can't be saved."""
+        from swarm.auth import _changing, _kept
+        from swarm.budget import _keep_broken
         cutoff = time.time() - 30 * 86_400
         with self._lock:
-            keep = [asdict(ln) for ln in self.loans.values() if ln.created > cutoff]
             try:
-                _paths.write_private(self.path, json.dumps({"daily_limit": self.daily_limit, "loans": keep}, indent=2))
+                with _changing(self.path, lambda: {"daily_limit": 0}) as data:
+                    try:
+                        theirs, there = _read_book(data)
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        copy = _keep_broken(self.path)
+                        _kept.append((self.path.name, copy))
+                        if not copy:
+                            raise OSError(f"{self.path} can't be read, and could not be put aside") from exc
+                        theirs, there = 0, {}
+                    for loan_id, other in there.items():
+                        mine = self.loans.setdefault(loan_id, other)
+                        mine.used, mine.calls_used = max(mine.used, other.used), max(mine.calls_used, other.calls_used)
+                        mine.ended = mine.ended or other.ended
+                    self.daily_limit = theirs if limit is None else limit
+                    data.clear()
+                    data.update(daily_limit=self.daily_limit, loans=[asdict(ln) for ln in self.loans.values() if ln.created > cutoff])
             except OSError:
-                pass
+                if limit is not None:
+                    raise
 
     def _event(self, kind: str, **data) -> None:
         self.node.hub.events.publish("network", kind, data)
@@ -191,8 +207,7 @@ class LoanBook:
     # ------------------------------------------------------------- lender ---
 
     def set_limit(self, tokens: int) -> None:
-        self.daily_limit = tokens
-        self.save()
+        self.save(limit=tokens)
 
     def room_for(self, peer: str) -> int:
         """How much this friend may still borrow today. Unused parts of ended loans don't count."""
@@ -224,6 +239,8 @@ class LoanBook:
             return await refuse("they are not lending")
         if model is None:
             return await refuse("they have no model of their own to lend right now")
+        self.save()                     # with what another window of ours lent them today
+        room = self.room_for(peer)
         if room < MIN_TOKENS:
             return await refuse("you have reached their daily limit")
         if not hasattr(self.node.confirm, "confirm_loan"):
@@ -527,6 +544,22 @@ class BorrowedModel(Model):
 
 
 # ---------------------------------------------------------------- helpers ---
+
+def _read_book(raw: dict) -> tuple[int, dict[str, Loan]]:
+    """The daily limit and the loans in the file. ValueError or TypeError if there is a mistake in it."""
+    known = {f.name: f.type for f in dataclasses.fields(Loan)}
+    kinds = {"str": str, "int": int, "float": (int, float)}
+    loans = {}
+    for item in raw.get("loans") or []:
+        if not isinstance(item, dict):
+            raise TypeError("a loan is not an object")
+        loan = Loan(**{k: v for k, v in item.items() if k in known})
+        for name, kind in known.items():
+            if not isinstance(getattr(loan, name), kinds[kind]):
+                raise TypeError(name)
+        loans[loan.loan_id] = loan
+    return max(0, int(raw.get("daily_limit", DEFAULT_DAILY_LIMIT))), loans
+
 
 def _estimate_tokens(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False)) // 4 + 1

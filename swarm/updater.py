@@ -11,6 +11,7 @@ Supports all installation methods cleanly:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -134,9 +135,10 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120,
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},        # nobody is there to answer it
         )
         out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-        return proc.returncode, out
+        return proc.returncode, re.sub(r"(\w+://)[^/\s@'\"]+@", r"\1", out)     # the address of a clone may hold a password
     except FileNotFoundError:
         return 127, f"command not found: {cmd[0]}"
     except subprocess.TimeoutExpired:
@@ -153,10 +155,10 @@ def local_version_info(repo_root: Path | None = None, *, which_fn=shutil.which,
     if (root / ".git").exists():
         rc, out = _run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=root, timeout=10, run_fn=run_fn)
         if rc == 0:
-            sha = out.splitlines()[0].strip()
+            sha = (out.splitlines() or [""])[0].strip()
         rc2, out2 = _run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, timeout=10, run_fn=run_fn)
         if rc2 == 0:
-            branch = out2.splitlines()[0].strip()
+            branch = (out2.splitlines() or [""])[0].strip()
     return {
         "version": package_version(),
         "method": method,
@@ -184,8 +186,11 @@ def check_for_updates(
             return {**info, "ok": False, "up_to_date": None, "behind": 0, "commits": [],
                     "message": f"Failed to reach origin: {err}"}
         _, latest_out = _run_cmd(["git", "rev-parse", "--short", "origin/main"], cwd=root, timeout=10, run_fn=run_fn)
-        latest_sha = latest_out.splitlines()[0].strip() if latest_out else ""
-        _, cnt_out = _run_cmd(["git", "rev-list", "--count", "HEAD..origin/main"], cwd=root, timeout=10, run_fn=run_fn)
+        latest_sha = (latest_out.splitlines() or [""])[0].strip()
+        rc, cnt_out = _run_cmd(["git", "rev-list", "--count", "HEAD..origin/main"], cwd=root, timeout=10, run_fn=run_fn)
+        if rc != 0:
+            return {**info, "ok": False, "latest_sha": latest_sha, "up_to_date": None, "behind": 0, "commits": [],
+                    "message": f"git can't compare this copy with origin/main: {cnt_out}"}
         behind = int(cnt_out.strip()) if cnt_out.strip().isdigit() else 0
         commits: list[str] = []
         if behind > 0:
@@ -211,7 +216,7 @@ def check_for_updates(
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         latest_sha = str(data.get("sha", ""))[:7]
-        commit_msg = str((data.get("commit") or {}).get("message", "")).splitlines()[0][:80]
+        commit_msg = (str((data.get("commit") or {}).get("message", "")).splitlines() or [""])[0][:80]
         return {
             **info,
             "ok": True,
@@ -268,7 +273,9 @@ def run_update(
         return check_for_updates(repo_root, which_fn=which_fn, run_fn=run_fn)
 
     root = (repo_root or _package_root()).resolve()
-    chosen = detect_install_method(root, which_fn=which_fn) if norm == "auto" else norm
+    installed_with = detect_install_method(root, which_fn=which_fn)
+    chosen = installed_with if norm == "auto" else norm
+    before = local_version_info(root, which_fn=which_fn, run_fn=run_fn)["sha"] if chosen == "git" else ""
     cmds = build_update_commands(chosen, which_fn=which_fn)
     cwd = root if chosen == "git" else None
     if chosen == "git" and repo_root is None and Path(sys.prefix).resolve() != (root / ".venv").resolve() and which_fn("uv"):
@@ -296,23 +303,27 @@ def run_update(
         "sha": after["sha"],
         "commands": [" ".join(c) for c in cmds],
         "output": "\n\n".join(outputs),
-        "message": f"swax updated cleanly via {chosen}" + (f" ({after['sha']})" if after["sha"] else "") + ". Restart swax to load the new code.",
+        "message": (f"Installed with {chosen}. This is another copy: the swax that runs now came with {installed_with}, and it was not changed. /update updates it."
+                    if chosen != installed_with else
+                    f"swax was already at the newest version ({before}). Its packages were checked." if before and before == after["sha"] else
+                    f"swax updated cleanly via {chosen}" + (f" ({after['sha']})" if after["sha"] else "") + ". Restart swax to load the new code."),
         "restart_required": True,
     }
 
 
 def print_update_result(res: dict[str, Any], console=None) -> None:
     from rich.console import Console
+    from rich.markup import escape
     from rich.panel import Panel
 
     c = console or Console()
     ok = bool(res.get("ok"))
-    lines = [res.get("message", "")]
+    lines = [escape(str(res.get("message", "")))]
     if res.get("commits"):
         lines.append("\nNew commits:")
-        lines.extend(f"  • {line}" for line in res["commits"])
+        lines.extend(f"  • {escape(str(line))}" for line in res["commits"])
     if res.get("output"):
-        tail = "\n".join(res["output"].splitlines()[-14:])
+        tail = escape("\n".join(res["output"].splitlines()[-14:]))
         lines.append(f"\n[dim]{tail}[/]")
     title = f"⬆ swax update · {res.get('method', 'auto')}"
     c.print(Panel("\n".join(lines).strip(), title=title, border_style="green" if ok else "red"))

@@ -324,12 +324,17 @@ class Headless:
                 self.reply(rid, self.sandbox.describe())
                 return None
             if kind == "sandbox_set":
+                from swarm.machine import valid_image
+                if not isinstance(msg.get("allow_network", False), bool):
+                    raise ValueError("allow_network must be true or false")
+                if "docker_image" in msg and not valid_image(str(msg["docker_image"])):
+                    raise ValueError(f"{msg['docker_image']!r} is not the name of a container image")
+                if "mode" in msg:                       # the one that can fail goes first: all of it or nothing
+                    self.sandbox.set_mode(str(msg["mode"]))
                 if "allow_network" in msg:
-                    self.sandbox.allow_network = bool(msg["allow_network"])
+                    self.sandbox.allow_network = msg["allow_network"]
                 if "docker_image" in msg:
                     self.sandbox.docker_image, self.sandbox.image_chosen = str(msg["docker_image"]), True
-                if "mode" in msg:
-                    self.sandbox.set_mode(str(msg["mode"]))
                 self.reply(rid, self.sandbox.describe())
                 return None
             if kind in ("session_list", "session_save", "session_resume", "session_delete"):
@@ -412,10 +417,10 @@ class Headless:
                 if kind == "mcp_status":
                     self.reply(rid, mcp.describe())
                 elif kind == "mcp_add":
-                    from swarm.tools.mcp_client import MCPServerSpec
+                    from swarm.tools.mcp_client import MCPServerSpec, check_url
                     if msg.get("url"):
                         spec = MCPServerSpec(name=msg["name"], kind="http", target=msg["url"],
-                                             url=msg["url"], headers=msg.get("headers"))
+                                             url=check_url(str(msg["url"])), headers=msg.get("headers"))
                     else:
                         cmd = str(msg["command"])
                         args = list(msg.get("args") or [])

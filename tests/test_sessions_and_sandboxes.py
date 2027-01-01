@@ -158,7 +158,7 @@ def test_workspace_local_bubblewrap_and_seatbelt_modes(tmp_path, monkeypatch):
 
     # Seatbelt unavailable on Linux raises clear error
     with pytest.raises(RuntimeError, match="Apple Seatbelt"):
-        sb.refresh = lambda: None          # keep the simulated Linux probe (a real Mac has sandbox-exec)
+        sb.refresh = lambda **kw: None          # keep the simulated Linux probe (a real Mac has sandbox-exec)
         sb.set_mode("seatbelt")
 
     # Seatbelt available on macOS via explicit `seatbelt` mode

@@ -31,8 +31,9 @@ _started: weakref.WeakSet = weakref.WeakSet()
 _over = False                           # swax ends, or its work was broken off with Ctrl+C: what starts now ends at once
 
 
-def start(args: Any, *, env: dict[str, str] | None = None, **kw: Any) -> tuple[subprocess.Popen, Any]:
-    """Popen, so that `end` reaches everything it starts. Returns (process, job); the job is None outside of Windows."""
+def start(args: Any, *, env: dict[str, str] | None = None, at_end: bool = False, **kw: Any) -> tuple[subprocess.Popen, Any]:
+    """Popen, so that `end` reaches everything it starts. Returns (process, job); the job is None outside of Windows.
+    `at_end`: it may still start when the work was broken off (a hook for the end of the session)."""
     if os.name == "nt":
         proc = subprocess.Popen(args, env=env, creationflags=kw.pop("creationflags", 0) | _SUSPENDED, **kw)
         try:
@@ -45,7 +46,7 @@ def start(args: Any, *, env: dict[str, str] | None = None, **kw: Any) -> tuple[s
         proc.swax_mark = mark
     proc.swax_job = job
     _started.add(proc)
-    if _over:                               # looked at after it was added: `end_all` sees it, or it is ended here
+    if _over and not at_end:                # looked at after it was added: `end_all` sees it, or it is ended here
         end(proc)
     return proc, job
 

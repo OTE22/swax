@@ -19,6 +19,8 @@ SECRETS = {
     "AWS_ACCESS_KEY": "ASIA" + "Q7" * 8, "GITHUB_TOKEN": "ghs_" + "a1" * 14, "GITHUB_PAT": "github_pat_" + "a1" * 14,
     "STRIPE_SECRET": "rk_test_" + "a1" * 9, "SLACK_TOKEN": "xoxb-" + "a1" * 9, "GOOGLE_API_KEY": "AIza" + "a1b2c" * 7,
     "JWT_TOKEN": "eyJ" + "a1" * 6 + ".eyJ" + "a1" * 6 + "." + "a1" * 6, "DB_URL_PASSWORD": "mongodb+srv://bob:hunter22@db.example/x",
+    "GITLAB_TOKEN": "glpat-" + "a1" * 11, "HUGGINGFACE_TOKEN": "hf_" + "a1" * 17, "GROQ_KEY": "gsk_" + "a1" * 26, "NPM_TOKEN": "npm_" + "a1" * 18,
+    "SENDGRID_KEY": "SG." + "a1" * 11 + "." + "a1" * 21,
 }
 
 

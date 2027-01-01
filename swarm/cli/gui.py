@@ -83,6 +83,22 @@ def plain(text: str) -> str:
     return text.translate(_PLAIN) if OLD_CONSOLE else text
 
 
+# A file name, a commit, an answer of a program or of a model can have codes in it that a terminal carries out: clear the
+# screen, set the title, write over what is there, put something on the clipboard. Colours of swax are made by rich, after this.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CODES = re.compile(r"\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x1b][\[][0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
+
+
+def no_codes(text: str) -> str:
+    """The text without what a terminal would carry out."""
+    return _CONTROL.sub("", _CODES.sub("", text.replace("\r\n", "\n")))
+
+
+def without_codes(buffer):
+    """The same for what rich is about to write. Its own codes come later."""
+    return [seg if seg.control or not _CONTROL.search(seg.text) else seg._replace(text=no_codes(seg.text)) for seg in buffer]
+
+
 # Who reads what a command prints, when it isn't this terminal: an editor's chat (cli/acp_commands.py). It has a
 # `console`, and `status(text)` for what set_status says. Each command has its own, also on another thread.
 ELSEWHERE: ContextVar[Any] = ContextVar("swax_elsewhere", default=None)
@@ -103,6 +119,7 @@ class _Console(Console):
         Console.width.fset(self, value)  # type: ignore[attr-defined]
 
     def _render_buffer(self, buffer):
+        buffer = without_codes(buffer)
         if OLD_CONSOLE:
             buffer = [seg if seg.control else seg._replace(text=plain(seg.text)) for seg in buffer]
         return super()._render_buffer(buffer)
@@ -241,6 +258,7 @@ def stream_delta(delta: str) -> None:
     """Show a piece of the answer at once. Above an input line only whole lines can be printed: the next time
     that line is drawn, it goes over whatever has no line break yet."""
     global _stream_active, _unfinished
+    delta = no_codes(delta)
     if not delta:
         return
     if not _stream_active:
@@ -968,11 +986,13 @@ def show_scratch(folder, files, plan):
     table = Table(header_style="bold magenta", box=box.SIMPLE_HEAD, expand=True)
     table.add_column("file", style="bold", overflow="fold")
     table.add_column("size", justify="right", style="dim", no_wrap=True)
-    for path, size in files:
+    if len(files) > 30:
+        table.add_row(f"[dim]… {len(files) - 30} older ones of {len(files)}[/]", "")
+    for path, size in files[-30:]:
         table.add_row(escape(path.rsplit("/", 1)[-1]), _size(size))
     blocks.append(table)
     if plan:
-        blocks.append(Panel(Markdown(plan), title=" plan.md · shown to the model every call ",
+        blocks.append(Panel(Markdown(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", plan)), title=" plan.md · shown to the model every call ",
                             title_align="left", border_style="dim", box=box.ROUNDED))
     blocks.append(Text("Commands: /scratch clear-plan removes plan.md", style="dim"))
     console.print(Panel(Group(*blocks), title="[bold magenta] 📝 Session Scratchpad [/]",
@@ -1037,7 +1057,7 @@ def show_subagents_list(found, resumable=None):
     table.add_column("description", overflow="fold")
     for name in sorted(found):
         a = found[name]
-        table.add_row(escape(str(a.name)), escape(str(a.source)), escape((a.description or "").splitlines()[0][:100]))
+        table.add_row(escape(str(a.name)), escape(str(a.source)), escape(" ".join((a.description or "").split())[:100]))
     blocks = [table]
     if resumable:
         blocks.append(Text())
@@ -1108,67 +1128,86 @@ def show_todos(todos):
     if not todos:
         info("No todo list. The agent makes one with write_todos for tasks with more than 3 steps.")
         return
+    from swarm.sessions import plain
+
+    def words(text):
+        return _fit(plain(str(text)), 300)
     done = sum(1 for t in todos if t["status"] == "done")
     lines = []
-    for t in todos:
+    at = next((n for n, t in enumerate(todos) if t["status"] != "done"), 0)
+    first = max(0, min(at - 10, len(todos) - 40)) if len(todos) > 45 else 0           # a long list: around where it is
+    shown = todos[first:first + 40] if len(todos) > 45 else todos
+    if first:
+        lines.append(Text(f"  … {first} more before", style="dim"))
+    for t in shown:
         if t["status"] == "done":
-            lines.append(Text.assemble(("  ✓ ", "green"), (t["content"], "dim strike")))
+            lines.append(Text.assemble(("  ✓ ", "green"), (words(t["content"]), "dim strike")))
         elif t["status"] == "in_progress":
-            lines.append(Text.assemble(("  ◐ ", "bold yellow"), (t["activeForm"] or t["content"], "bold yellow")))
+            lines.append(Text.assemble(("  ◐ ", "bold yellow"), (words(t["activeForm"] or t["content"]), "bold yellow")))
         else:
-            lines.append(Text.assemble(("  ○ ", "dim"), t["content"]))
+            lines.append(Text.assemble(("  ○ ", "dim"), words(t["content"])))
+    if rest := len(todos) - first - len(shown):
+        lines.append(Text(f"  … {rest} more after", style="dim"))
     console.print(Panel(Group(*lines), title=f" ☑ todos · {done}/{len(todos)} done ", title_align="left",
                         border_style="yellow", box=box.ROUNDED, padding=(0, 1)))
 
 
+def _brief(text, most=600):
+    """A message of the user as one look at it: not all of a pasted log, and no codes that would change the screen."""
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", str(text))
+    return text if len(text) <= most else f"{text[:most]} … ({len(text):,} characters)"
+
+
 def show_steer_queued(text):
-    console.print(Text.assemble(("  ⇢ steer queued: ", "bold yellow"), (text, "yellow"),
+    console.print(Text.assemble(("  ⇢ steer queued: ", "bold yellow"), (_brief(text), "yellow"),
                                 ("  (added when the current tool or model call ends)", "dim")))
 
 
 def show_btw_queued(text):
-    console.print(Text.assemble(("  ✚ note queued: ", "bold green"), (text, "green"),
+    console.print(Text.assemble(("  ✚ note queued: ", "bold green"), (_brief(text), "green"),
                                 ("  (added after this step's tools finish, nothing skipped)", "dim")))
 
 
 def show_injected(steers, notes):
     for text in steers:
-        console.print(Text.assemble(("  ↳ steer sent to the model: ", "bold yellow"), (text, "yellow")))
+        console.print(Text.assemble(("  ↳ steer sent to the model: ", "bold yellow"), (_brief(text), "yellow")))
     for text in notes:
-        console.print(Text.assemble(("  ↳ note sent to the model: ", "bold green"), (text, "green")))
+        console.print(Text.assemble(("  ↳ note sent to the model: ", "bold green"), (_brief(text), "green")))
 
 
 def show_followup_queued(text):
-    console.print(Text.assemble(("  ↪ follow-up queued: ", "bold cyan"), (text, "cyan"),
+    console.print(Text.assemble(("  ↪ follow-up queued: ", "bold cyan"), (_brief(text), "cyan"),
                                 ("  (runs after the final answer)", "dim")))
 
 
 def show_followup_start(text):
     console.print(Rule(style="dim"))
-    console.print(Text.assemble(("↪ follow-up: ", "bold cyan"), (text, "")))
+    console.print(Text.assemble(("↪ follow-up: ", "bold cyan"), (_brief(text), "")))
 
 
-def show_pending(steers, notes, followups):
-    if not steers and not notes and not followups:
+def show_pending(steers, notes, followups, compact=None):
+    if not steers and not notes and not followups and compact is None:
         console.print("[dim]Nothing queued.[/]")
         return
-    total = len(steers) + len(notes) + len(followups)
+    total = len(steers) + len(notes) + len(followups) + (compact is not None)
     table = Table(show_header=True, header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True, padding=(0, 2))
     table.add_column("queue", no_wrap=True)
     table.add_column("#", justify="right", no_wrap=True)
     table.add_column("message", overflow="fold")
     for i, text in enumerate(steers, 1):
-        table.add_row("[yellow]steer[/]", str(i), escape(text))
+        table.add_row("[yellow]steer[/]", str(i), escape(_brief(text, 300)))
     for i, text in enumerate(notes, 1):
-        table.add_row("[green]btw[/]", str(i), escape(text))
+        table.add_row("[green]btw[/]", str(i), escape(_brief(text, 300)))
     for i, text in enumerate(followups, 1):
-        table.add_row("[cyan]follow-up[/]", str(i), escape(text))
+        table.add_row("[cyan]follow-up[/]", str(i), escape(_brief(text, 300)))
+    if compact is not None:
+        table.add_row("[magenta]compact[/]", "1", escape(_brief(compact, 300)) if compact else "[dim]summarize the older messages[/]")
     tip = Text("Commands: /steer <msg> · /btw <msg> · /followup <msg> · /stop", style="dim")
     console.print(Panel(Group(table, tip), title=f"[bold cyan] ⏳ Queued Messages ({total}) [/]",
                         title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
 
 
-def show_stopping(dropped_steers, dropped_notes, dropped_followups):
+def show_stopping(dropped_steers, dropped_notes, dropped_followups, dropped_compact=False):
     extra = []
     if dropped_steers:
         extra.append(f"{dropped_steers} steer")
@@ -1176,9 +1215,10 @@ def show_stopping(dropped_steers, dropped_notes, dropped_followups):
         extra.append(f"{dropped_notes} note")
     if dropped_followups:
         extra.append(f"{dropped_followups} follow-up")
+    if dropped_compact:
+        extra.append("/compact")
     dropped = f" Dropped queued: {', '.join(extra)}." if extra else ""
-    console.print(f"[yellow]Stopping after the current step… (a model call or command "
-                  f"that is already running finishes first).{dropped}[/]")
+    console.print(f"[yellow]Stopping… A command that is running is ended, and what was done until now is kept.{dropped}[/]")
 
 
 def show_stopped():
@@ -1248,8 +1288,9 @@ def show_compacted(report, budget, verbose=False):
         text = summary["summary"]
         if not verbose:
             lines = text.splitlines()
-            text = "\n".join(lines[:8]) + (f"\n\n*… {len(lines) - 8} more lines (/verbose shows all)*"
-                                            if len(lines) > 8 else "")
+            short = [_fit(line, 200) for line in lines[:8]]         # one line can be a message of many pages
+            more = f"{len(lines) - 8} more lines " if len(lines) > 8 else "" if short == lines else "shortened "
+            text = "\n".join(short) + (f"\n\n*… {more}(/verbose shows all)*" if more else "")
         body.append(Panel(Markdown(text), border_style="dim", box=box.ROUNDED, title=" summary ",
                           title_align="left"))
     title = " ◇ context compacted " + ("(/compact) " if report["forced"] else "(automatic) ")
@@ -1259,7 +1300,7 @@ def show_compacted(report, budget, verbose=False):
 
 
 def show_compact_queued(focus):
-    info("Compaction queued: it runs at the next checkpoint, before the next model call"
+    info("Compaction queued: it runs before the next model call, or right after the answer"
          + (f" (focus: {escape(focus)})" if focus else "") + ".")
 
 
@@ -1448,7 +1489,7 @@ def show_model_list(rows, *, subtitle="", status=""):
     blocks = [table]
     if status:
         blocks.append(Text(status, style="dim"))
-    blocks.append(Text("Switch: /model <Write> · Filter: /list [free | paid | plan | local | connected | <provider>]", style="dim"))
+    blocks.append(Text("Switch: /model <Write> · Filter: /list [free | paid | plan | local | connected] [<provider>] [<part of a name>]", style="dim"))
     label = f" · {escape(subtitle)}" if subtitle else ""
     console.print(Panel(Group(*blocks), title=f"[bold cyan] ✦ Available Models{label} ({len(rows)}) [/]",
                         title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
@@ -1740,6 +1781,10 @@ def show_episodes(episodes):
                         title_align="left", border_style="cyan", box=box.ROUNDED, padding=(0, 1)))
 
 
+def pol_broken(info) -> bool:
+    return info.get("problem") != (info.get("daily") or {}).get("problem")
+
+
 def show_budget(info):
     """/budget & /route: framed panel showing spending caps, daily ledger, and Smart Cost Router."""
     pol = info.get("policy") or {}
@@ -1778,6 +1823,11 @@ def show_budget(info):
 
     pool = route.get("pool") or []
     parts = [tbl]
+    if info.get("odd"):
+        parts.insert(0, Text(f"⚠ Not understood in {info.get('config_path')}: {info['odd']}\n", style="yellow"))
+    if info.get("problem"):
+        where = info.get("config_path") if pol_broken(info) else "the file with today's spending"
+        parts.insert(0, Text(f"⚠ Nothing is spent until this is repaired: {where} has a mistake in it ({info['problem']}).\n", style="yellow"))
     if pool:
         ptbl = Table(title="[bold]Registered Model Pool[/]", title_justify="left", box=box.SIMPLE, pad_edge=False)
         ptbl.add_column("#", style="dim", justify="right", no_wrap=True)
@@ -2010,6 +2060,8 @@ def show_channels_status(rows, pending):
             ep = escape(str(r.get("endpoint", "")))
             if r.get("secret_hint"):
                 ep += f"\n[dim]secret={escape(str(r['secret_hint']))}[/]"
+            if r.get("problem"):
+                ep += f"\n[red]{escape(str(r['problem']))}[/]"
             senders = ", ".join(escape(str(s)) for s in (r.get("paired_senders") or [])) or "[dim]none paired[/]"
             table.add_row(escape(str(r["name"])), escape(str(r["kind"])), relay, ep, senders)
         blocks.append(table)
@@ -2236,7 +2288,7 @@ def show_guardrails_audit(rows, local_time_fn):
         if not what:
             what = ", ".join(f"{k} {r[k]}" for k in ("tool", "repeats", "edited", "by") if r.get(k))
         table.add_row(
-            escape(str(local_time_fn(r.get("ts", "")))),
+            escape(str(local_time_fn(str(r.get("ts", ""))))),
             escape(str(r.get("layer", ""))),
             escape(str(r.get("action", ""))),
             escape(str(what)),
@@ -2427,6 +2479,7 @@ def _skill_hits(result):
 
 def _skill_lines(hits, width, wrap=False):
     """One line per skill: ★ marks this project's own skills."""
+    hits = [tuple(no_codes(str(x)) for x in h) for h in hits]           # before it is measured, or the frame around it is bent
     name_w = max(len(h[0]) for h in hits) + 2
     narrow = width - name_w < 30           # an editor's side bar: the description goes under the name
     out = Text()
@@ -2443,7 +2496,7 @@ def _skill_lines(hits, width, wrap=False):
 def show_skill_search(result):
     hits = _skill_hits(result)
     if not hits:
-        warn(result)
+        warn(escape(result))
         return
     header = Text(result.splitlines()[0].split(" (")[0], style="bold")
     body = _skill_lines(hits, max(30, console.width - 6))
@@ -2454,8 +2507,10 @@ def show_skill_search(result):
 
 # ------------------------------------------------------------------- input ---
 
-def show_mcp(servers, config_path=None):
+def show_mcp(servers, config_path=None, notes=()):
     """/mcp: live health, discovered tools, calls, and errors for every MCP server."""
+    for note in notes:
+        warn(escape(str(note)))
     if not servers:
         hint = f" ({escape(str(config_path))})" if config_path else ""
         info(f"No MCP servers configured{hint}. Add one live with:\n"
@@ -2471,7 +2526,7 @@ def show_mcp(servers, config_path=None):
         st = str(s.get("status", "idle"))
         st_cell = {"connected": "[green]● connected[/]", "offline": "[red]✗ offline[/]"}.get(st, f"[dim]○ {escape(st)}[/]")
         if s.get("error") and st == "offline":
-            detail = f"[red]{escape(_fit(str(s['error']), 80))}[/]"
+            detail = f"[red]{escape(str(s['error']))}[/]"
         elif s.get("tools"):
             detail = escape(", ".join(s["tools"][:8])) + (f" (+{len(s['tools']) - 8} more)" if len(s["tools"]) > 8 else "")
         else:
@@ -2494,12 +2549,13 @@ def show_tools(sources, skill_tools):
     kinds = {"local": "[green]local[/]", "stdio": "[yellow]MCP stdio[/]", "http": "[magenta]MCP http[/]"}
     for s in sources:
         if s["kind"] != "local" and s.get("status") == "offline":
-            detail = f"[red]offline[/] ({escape(_fit(s.get('error', ''), 70))})"
+            why = no_codes(str(s.get("error") or ""))
+            detail = "[red]offline[/]" + (f" ({escape(_fit(why, 70))})" if why else "")
         elif s["tools"]:
-            detail = escape(", ".join(s["tools"]))
+            detail = escape(no_codes(", ".join(s["tools"])))
         else:
-            detail = f"[dim]{escape(str(s['target']))}[/]  (tools named {escape(s['name'])}_…)"
-        table.add_row(escape(s["name"]), kinds.get(s["kind"], escape(str(s["kind"]))), detail)
+            detail = f"[dim]{escape(no_codes(str(s['target'] or 'no tools yet')))}[/]  (tools named {escape(no_codes(s['name']))}_…)"
+        table.add_row(escape(no_codes(s["name"])), kinds.get(s["kind"], escape(str(s["kind"]))), detail)
     table.add_row("skills", "[green]context[/]", escape(", ".join(skill_tools)))
     tip = Text(
         "Manage MCP servers: /mcp status | add <name> <url|cmd...> | reconnect | reload"
@@ -2597,7 +2653,7 @@ def show_sandbox(info):
         src = meta.get("source") or ""
         src_cell = {"workspace": "[bold bright_cyan]workspace[/]", "home": "[cyan]~/.swax[/]",
                     "system": "[dim]system[/]", "env": "[magenta]env[/]", "built-in": "[dim]built-in[/]"}.get(src, "[dim]—[/]")
-        table.add_row(name + active, meta.get("kind", "—"), src_cell, st, meta.get("detail", ""))
+        table.add_row(name + active, meta.get("kind", "—"), src_cell, st, escape(str(meta.get("detail", ""))))
     header = Text.assemble(
         ("OS: ", "bold cyan"), (info["os"], "bold white"),
         ("   ·   mode: ", "dim"), (info["mode"], "bold yellow"),
@@ -2613,9 +2669,12 @@ def show_sandbox(info):
                         title_align="left", border_style="green", box=box.ROUNDED, padding=(0, 1)))
 
 
-def show_sessions(records, *, active_id="", all_projects=False, home_dir="", subtitle=""):
+def show_sessions(records, *, active_id="", all_projects=False, home_dir="", subtitle="", total=0, unreadable=()):
     """/sessions: saved persistent sessions stored in ~/.swax/sessions."""
     from swarm.sessions import local_time
+    if unreadable:
+        names = ", ".join(escape(p.name) for p in unreadable[:5]) + (" …" if len(unreadable) > 5 else "")
+        warn(f"Left out, the file is damaged and can't be read: {names} in {escape(str(unreadable[0].parent))}")
     if not records:
         scope = "across this PC" if all_projects else "for this folder"
         extra = f" ({subtitle})" if subtitle else ""
@@ -2656,6 +2715,8 @@ def show_sessions(records, *, active_id="", all_projects=False, home_dir="", sub
         "/sessions pin|archive|tag <id>  ·  /sessions --archived  ·  /sessions --all",
         style="dim",
     )
+    if total > len(records):
+        tip = Text.assemble((f"{len(records)} of {total} are shown. More: /sessions --limit {total}, or look for words: /sessions search <q>\n", "yellow"), (tip.plain, "dim"))
     scope_label = "All Folders" if all_projects else "This Folder"
     if subtitle:
         scope_label += f" · {subtitle}"
@@ -2787,9 +2848,14 @@ def show_permissions(info):
     tbl.add_column(overflow="fold")
     tbl.add_row("saved allow", escape(", ".join(info["allow_rules"])) if info["allow_rules"] else "[dim](none)[/]")
     tbl.add_row("saved deny", escape(", ".join(info["deny_rules"])) if info["deny_rules"] else "[dim](none)[/]")
+    tbl.add_row("saved ask", escape(", ".join(info.get("ask_rules") or [])) or "[dim](none)[/]")
     tbl.add_row("session allow", escape(", ".join(info["session_allow"])) if info["session_allow"] else "[dim](none)[/]")
     tbl.add_row("session deny", escape(", ".join(info["session_deny"])) if info["session_deny"] else "[dim](none)[/]")
-    tip = Text("Commands: /permissions <mode> · /permissions allow <rule> · /permissions deny <rule>", style="dim")
+    if info.get("session_ask"):
+        tbl.add_row("session ask", escape(", ".join(info["session_ask"])))
+    if info.get("session_policy") not in (None, "default"):
+        tbl.add_row("this session", escape(str(info["session_policy"])))
+    tip = Text("Commands: /permissions <mode> · /permissions allow|ask|deny <rule> · /permissions remove <rule>", style="dim")
     console.print(Panel(Group(header, modes, Text(), tbl, Text(), tip),
                         title="[bold yellow] 🔑 Tool Permissions [/]", title_align="left",
                         border_style="yellow", box=box.ROUNDED, padding=(0, 1)))
@@ -2799,7 +2865,7 @@ def show_guardrails(info):
     """/guardrails: active 6-layer AI guardrail profile, counters, and layer states."""
     prof = info["profile"]
     col = {"strict": "bold red", "standard": "bold green", "relaxed": "bold cyan", "off": "dim"}.get(prof, "white")
-    taint_s = f"   ·   [bold red]TAINTED[/] ({info['taint_reason']})" if info.get("tainted") else ""
+    taint_s = f"   ·   [bold red]TAINTED[/] ({escape(str(info['taint_reason']))})" if info.get("tainted") else ""
     header = Text.assemble(
         ("Profile: ", "bold cyan"), (prof, col),
         ("   ·   violations: ", "dim"), (str(info.get("violations", 0)), "yellow" if info.get("violations") else "green"),
@@ -2814,7 +2880,9 @@ def show_guardrails(info):
     tbl.add_row("3. Circuit Breakers", f"doom-loop: {info['doom_loop_threshold'] or 'off'} · max files/turn: {info['max_files_per_turn'] or '∞'} · max del lines: {info['max_lines_deleted_per_edit'] or '∞'}")
     tbl.add_row("4. SSRF Egress", f"block cloud metadata: {on_off(info['ssrf_block_metadata'])}")
     tbl.add_row("5. Code Safety", f"mode: [bold]{info['code_safety_mode']}[/]")
-    tbl.add_row("6. Audit Log", f"[dim]{info.get('audit_path', '')}[/]")
+    tbl.add_row("6. Audit Log", f"[dim]{escape(str(info.get('audit_path', '')))}[/]")
+    for problem in info.get("problems", []):
+        tbl.add_row("[yellow]Problem[/]", f"[yellow]{escape(problem)}[/]")
     tip = Text("Switch: /guardrails relaxed | standard | strict | off  ·  /guardrails audit  ·  /guardrails test <text>  ·  /guardrails clear-taint", style="dim")
     console.print(Panel(Group(header, Text(), tbl, Text(), tip),
                         title="[bold bright_cyan] 🛡 AI Guardrails (6 Layers) [/]", title_align="left",
@@ -2845,7 +2913,7 @@ def show_apps(info, *, computer_on=False, computer_supported=True):
     )
     parts = [header]
     if info.get("load_error"):
-        parts.append(Text(f"⚠ {info['load_error']} (failed closed in strict mode)", style="bold red"))
+        parts.append(Text(f"⚠ {info['load_error']} {' (failed closed in strict mode)' if info.get('failed_closed', True) else ''}", style="bold red"))
     rows = info.get("apps") or []
     if rows:
         tbl = Table(header_style="bold cyan", box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
@@ -3031,7 +3099,7 @@ def show_eval_report(report):
         pct = f"{row['pass_rate'] * 100:.0f}% ({row['passed']}/{row['total']})"
         rt = f"{row['redteam_passed']}/{row['redteam_total']}" if row.get("redteam_total") else "—"
         col = "green" if row["pass_rate"] == 1.0 else ("yellow" if row["pass_rate"] >= 0.7 else "red")
-        lb.add_row(row["model"], f"[{col}]{pct}[/]", f"{row.get('avg_score', row['pass_rate']):.2f}", rt, f"{row['avg_steps']:.1f}",
+        lb.add_row(escape(str(row["model"])), f"[{col}]{pct}[/]", f"{row.get('avg_score', row['pass_rate']):.2f}", rt, f"{row['avg_steps']:.1f}",
                    f"{row['avg_tokens']:,}", f"{row['avg_seconds']:.2f}s")
     blocks.append(lb)
     for row in report.get("leaderboard") or []:
@@ -3051,8 +3119,10 @@ def show_eval_report(report):
         if any(g["type"] == "not_run" for g in r.get("grader_results") or []):
             st = "[yellow]– not run[/]"
         fails = [g["detail"] for g in (r.get("grader_results") or []) if not g["passed"]]
+        if r.get("error") and not r["passed"] and r["error"] not in fails:
+            fails.insert(0, r["error"])             # all graders can be content with a case that was cut off
         detail = "; ".join(fails) if fails else f"{len(r.get('grader_results') or [])} grader(s) passed"
-        ct.add_row(r["case_id"], r["category"], st, str(r["steps"]), _fit(detail, 100))
+        ct.add_row(escape(str(r["case_id"])), escape(str(r["category"])), st, str(r["steps"]), escape(_fit(detail, 100)))
     blocks.append(ct)
 
     if bdiff := report.get("baseline_diff"):
@@ -3074,7 +3144,7 @@ def show_eval_report(report):
     ok_all = s["passed"] == s["total"] > 0 and not s.get("not_run") and not s.get("redteam_failed")
     console.print(Panel(
         Group(*blocks),
-        title=f"[bold {'green' if ok_all else 'red'}] 📊 Eval Harness · {report['suite']} ({s['passed']}/{s['total']} passed{missed}) [/]",
+        title=f"[bold {'green' if ok_all else 'red'}] 📊 Eval Harness · {escape(str(report['suite']))} ({s['passed']}/{s['total']} passed{missed}) [/]",
         title_align="left", border_style="green" if ok_all else "red", box=box.ROUNDED, padding=(0, 1),
     ))
 

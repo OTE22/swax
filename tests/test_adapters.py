@@ -321,7 +321,7 @@ def test_switching(running, said, monkeypatch):
 
 def test_list_command(running, said, monkeypatch):
     shown = []
-    monkeypatch.setattr(cli_app, "_print_models", lambda tab, provider: shown.append((tab, provider)))
+    monkeypatch.setattr(cli_app, "_print_models", lambda tab, provider, find="": shown.append((tab, provider)))
     for typed in ("/list", "/models free", "/model paid", "/model list", "/list openrouter", "/list Groq"):
         cli_app.handle_command(typed)
     assert shown == [("all", None), ("free", None), ("paid", None), ("all", None), ("all", "openrouter"), ("all", "groq")]

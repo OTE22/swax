@@ -28,10 +28,12 @@ import html as _html
 import json
 import re
 import shutil
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Iterator, Literal
 from urllib.parse import quote
 
 from pydantic_ai.exceptions import ModelRetry
@@ -64,6 +66,7 @@ KIND_EXT: dict[str, str] = {
 }
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024  # 2 MiB per version
 _ID_RE = re.compile(r"[^a-z0-9_-]+")
+_change_lock = threading.RLock()
 ARTIFACT_TOOL_NAMES = ["publish_artifact", "list_artifacts", "rollback_artifact"]
 
 
@@ -205,16 +208,45 @@ class ArtifactStore:
             except Exception:
                 pass
 
+    @contextmanager
+    def _changing(self) -> Iterator[None]:
+        """One after the other: agents, windows and the web page would overwrite each other's versions."""
+        from swarm.budget import _file_lock
+        with _change_lock, _file_lock(self.store_dir / "index"):
+            yield
+
+    def _load(self, folder: Path) -> ArtifactRecord | None:
+        """The record of this artifact. If its index has a mistake, it is made again from the versions that are there."""
+        from swarm.auth import _read_object
+        raw = _read_object(folder / "meta.json")
+        if raw == {} and not (folder / "meta.json").is_file():
+            return None
+        try:
+            rec = ArtifactRecord.from_dict(raw or {})
+            if rec.versions:
+                return rec
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        kinds, versions = {ext: kind for kind, ext in KIND_EXT.items()}, []
+        for f in folder.iterdir():
+            if (m := re.fullmatch(r"v([0-9]{1,9})(\.[a-z]+)", f.name)) and m[2] in kinds:
+                made = f.stat()
+                versions.append(ArtifactVersion(
+                    int(m[1]), kinds[m[2]], folder.name, f.name, size_bytes=made.st_size,
+                    created_at=datetime.fromtimestamp(made.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        if not versions:
+            return None
+        versions.sort(key=lambda v: v.version)
+        last = versions[-1]
+        return ArtifactRecord(folder.name, folder.name, last.kind, last.version, versions, versions[0].created_at, last.created_at)
+
     def get(self, artifact_id: str) -> ArtifactRecord | None:
         clean = normalize_id(artifact_id)
         if clean != artifact_id:
             return None
-        meta = self.store_dir / clean / "meta.json"
-        if not meta.is_file():
-            return None
         try:
-            return ArtifactRecord.from_dict(json.loads(meta.read_text(encoding="utf-8")))
-        except (OSError, ValueError, KeyError):
+            return self._load(self.store_dir / clean)
+        except OSError:
             return None
 
     def list_all(self) -> list[ArtifactRecord]:
@@ -223,14 +255,10 @@ class ArtifactStore:
             return []
         records: list[ArtifactRecord] = []
         for child in base.iterdir():
-            if not child.is_dir():
-                continue
-            meta = child / "meta.json"
-            if not meta.is_file():
-                continue
             try:
-                records.append(ArtifactRecord.from_dict(json.loads(meta.read_text(encoding="utf-8"))))
-            except (OSError, ValueError, KeyError):
+                if child.is_dir() and (rec := self._load(child)) is not None:
+                    records.append(rec)
+            except OSError:
                 continue
         records.sort(key=lambda r: (r.updated_at, r.artifact_id), reverse=True)
         return records
@@ -247,8 +275,10 @@ class ArtifactStore:
         rollback_from: int | None = None,
     ) -> ArtifactRecord:
         norm_kind = normalize_kind(kind)
-        title_clean = (title or "").strip() or "Untitled Artifact"
-        text = str(content or "")
+        # half a character (from a cut emoji) can't be saved: it becomes the sign for an unknown one
+        title_clean, text, summary, author = (
+            str(t or "").encode("utf-16", "surrogatepass").decode("utf-16", "replace") for t in (title, content, summary, author))
+        title_clean = title_clean.strip() or "Untitled Artifact"
         if not text.strip() and rollback_from is None:
             raise ValueError("The content is empty.")
         raw_bytes = text.encode("utf-8")
@@ -259,62 +289,63 @@ class ArtifactStore:
         if norm_kind == "json":
             try:
                 json.loads(text)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise ValueError(f"Invalid JSON artifact content: {exc}") from exc
 
-        if artifact_id.strip():
-            aid = normalize_id(artifact_id)
-            existing = self.get(aid)
-        else:
-            base_slug = normalize_id(title_clean, fallback="artifact")
-            aid = base_slug
-            n = 2
-            while self.get(aid) is not None:
-                aid = f"{base_slug}-{n}"
-                n += 1
-            existing = None
+        with self._changing():
+            if artifact_id.strip():
+                aid = normalize_id(artifact_id)
+                existing = self.get(aid)
+            else:
+                base_slug = normalize_id(title_clean, fallback="artifact")
+                aid = base_slug
+                n = 2
+                while self.get(aid) is not None:
+                    aid = f"{base_slug}-{n}"
+                    n += 1
+                existing = None
 
-        now = _utc_now()
-        ver_num = (max((v.version for v in existing.versions), default=0) + 1) if existing else 1
-        filename = f"v{ver_num}{KIND_EXT[norm_kind]}"
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+            now = _utc_now()
+            ver_num = max((v.version for v in existing.versions), default=0) + 1 if existing else 1
+            filename = f"v{ver_num}{KIND_EXT[norm_kind]}"
+            digest = hashlib.sha256(raw_bytes).hexdigest()
 
-        ver = ArtifactVersion(
-            version=ver_num,
-            kind=norm_kind,
-            title=title_clean,
-            filename=filename,
-            summary=(summary or "").strip(),
-            author=(author or "main").strip(),
-            created_at=now,
-            size_bytes=len(raw_bytes),
-            content_sha256=digest,
-            rollback_from=rollback_from,
-        )
-
-        adir = self._artifact_dir(aid)
-        _paths.write_private(adir / filename, text)
-
-        if existing is None:
-            record = ArtifactRecord(
-                artifact_id=aid,
-                title=title_clean,
+            ver = ArtifactVersion(
+                version=ver_num,
                 kind=norm_kind,
-                current_version=ver_num,
-                versions=[ver],
+                title=title_clean,
+                filename=filename,
+                summary=(summary or "").strip(),
+                author=(author or "main").strip(),
                 created_at=now,
-                updated_at=now,
-                author=ver.author,
+                size_bytes=len(raw_bytes),
+                content_sha256=digest,
+                rollback_from=rollback_from,
             )
-        else:
-            existing.title = title_clean
-            existing.kind = norm_kind
-            existing.current_version = ver_num
-            existing.updated_at = now
-            existing.versions.append(ver)
-            record = existing
 
-        _paths.write_private(self._meta_path(aid), json.dumps(record.to_dict(), indent=2))
+            adir = self._artifact_dir(aid)
+            _paths.write_private(adir / filename, raw_bytes)
+
+            if existing is None:
+                record = ArtifactRecord(
+                    artifact_id=aid,
+                    title=title_clean,
+                    kind=norm_kind,
+                    current_version=ver_num,
+                    versions=[ver],
+                    created_at=now,
+                    updated_at=now,
+                    author=ver.author,
+                )
+            else:
+                existing.title = title_clean
+                existing.kind = norm_kind
+                existing.current_version = ver_num
+                existing.updated_at = now
+                existing.versions.append(ver)
+                record = existing
+
+            _paths.write_private(self._meta_path(aid), json.dumps(record.to_dict(), indent=2))
         self._emit(
             "artifact_updated",
             {
@@ -334,6 +365,8 @@ class ArtifactStore:
         if record is None:
             raise LookupError(f"Unknown artifact {artifact_id!r}")
         ver = record.version_info(version)
+        if not re.fullmatch(r"v[0-9]+\.[a-z]+", ver.filename):
+            raise LookupError(f"Missing content file for {artifact_id!r} v{ver.version}")
         fpath = self._artifact_dir(record.artifact_id) / ver.filename
         if not fpath.is_file():
             raise LookupError(f"Missing content file for {artifact_id!r} v{ver.version}")
@@ -355,7 +388,8 @@ class ArtifactStore:
         record = self.get(artifact_id)
         if record is None:
             return False
-        shutil.rmtree(self._artifact_dir(record.artifact_id), ignore_errors=True)
+        with self._changing():
+            shutil.rmtree(self._artifact_dir(record.artifact_id))
         self._emit("artifact_deleted", {"artifact_id": record.artifact_id})
         return True
 
@@ -365,7 +399,9 @@ class ArtifactStore:
         dest: str | Path | None = None,
         *,
         version: int | None = None,
+        force: bool = False,
     ) -> Path:
+        """`force`: also over a file that is no earlier export of this artifact."""
         from swarm.security import commands as _commands
 
         record, ver, content = self.read_content(artifact_id, version=version)
@@ -381,12 +417,29 @@ class ArtifactStore:
                 out = out.resolve()
             if _commands.is_secret(out.name) or ".git" in out.parts:
                 raise ValueError(f"Refusing to overwrite sensitive or git path: {out}")
+            if out.is_dir():
+                out = out / f"{record.artifact_id}-v{ver.version}.html"
+            if out.exists() and not force and not self._is_export(out, record):
+                raise FileExistsError(f"{out} is there already and is not an export of this artifact. Take another name, or add --force to replace it")
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(rendered, encoding="utf-8")
         else:
             out = self._artifact_dir(record.artifact_id) / f"{record.artifact_id}-v{ver.version}.export.html"
             _paths.write_private(out, rendered)
         return out
+
+    def _is_export(self, file: Path, record: ArtifactRecord) -> bool:
+        try:
+            there = "\n".join(file.read_text(encoding="utf-8").splitlines())
+        except (OSError, ValueError):
+            return False
+        for v in reversed(record.versions):
+            try:
+                if "\n".join(render_artifact_document(record, *self.read_content(record.artifact_id, v.version)[1:]).splitlines()) == there:
+                    return True
+            except (LookupError, OSError, ValueError):
+                continue
+        return False
 
 
 # ── Safe Self-Contained Renderers ─────────────────────────────────────────────────────────────

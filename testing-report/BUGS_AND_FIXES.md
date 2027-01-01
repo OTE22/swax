@@ -232,6 +232,204 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-214 | P2 | VS Code: "Saved to memory" was shown also when nothing was saved | shown when it is saved; otherwise the reason and the buttons again |
 | B-215 | P2 | VS Code, Undo: all line ends of a mixed file were rewritten | each line keeps its own |
 | B-216 | P3 | Wrong values in `/gates`, `/route`, `/budget`, `/apps` were answered with Python errors; text in [brackets] vanished; gates that are off said "No gate to run" | answered in words |
+| B-217 | P0 | swax did not start at all on Python 3.11 (a text form that only 3.12 reads, in `/init`), and GitHub's tests stopped at the first step since then | written in the old form; a test looks for this in every file |
+| B-218 | P2 | `/changes revert 3` counted in the list of now, not in the one on the screen; `app.py` took the first of two files with that name | the number means the list shown last; several files of one name are all named |
+| B-219 | P1 | `/gates`: entries written wrong were skipped without a word and lost at the next change; after a turn nothing was said when the gates could not run | each is named, the file is left alone, and the turn says it |
+| B-220 | P1 | Settings saved with Notepad (a mark in front of the text) were not read: gates, hooks, MCP, and **deny rules of permissions.json** | read, also by the question whether a folder is trusted |
+| B-221 | P2 | `/gates`: globs like `*.{js,ts}`, `src/` and `src` never matched, `src/*.py` matched sub-folders; names in other alphabets were refused; `"enabled": "no"` meant yes | a glob means what people mean by it |
+| B-222 | P1 | `/budget turn 0.0000001` said "cap $0.00" and was no cap; a cap that could not be read was lost when another one was set; `reset-daily` said done when it was not; `/budget` did not show why all was stopped | refused, or said |
+| B-223 | P1 | `/budget`: helpers that work at the same time each had the whole session or daily cap for themselves | what runs now is counted for all |
+| B-224 | P1 | `/route pool add <paid model> --free`: counted as $0, so no spending cap could stop it, without a word (one click in the editor) | a warning in the terminal and on the model pool page |
+| B-225 | P2 | `/route`: hard work in Arabic, Russian, Chinese, and stack traces of JavaScript, Java, Go and Rust went to the cheapest model; wrong pool entries vanished | goes to the strong model; wrong entries are named |
+| B-226 | P1 | `/apps`: SQL in a list or an object, GraphQL mutations, HTTP DELETE, and names like `book_flight`, `run_command`, `grant_access` counted as harmless | asked every time |
+| B-227 | P1 | `/apps`: what could not be saved counted all the same until the restart; two windows lost each other's apps; the first app after a restart did not turn strict mode on | saved or as before, one window after the other |
+| B-228 | P2 | `/apps add mail mail.google.com` (without https://) became a desktop program, so the page stayed blocked; addresses with ü were refused | a web app; letters that only look alike are refused |
+| B-229 | P1 | `/memory`: with long instruction files (SWAX.md, CLAUDE.md) the saved rules never reached the model, and of many rules the newest were cut | rules always get in, the newest first; the long files share the rest |
+| B-230 | P1 | Learned repairs: the repair for one missing module or program was told for another one; passwords of commands (`--password x`, `-u a:b`) were saved | only for the same thing; removed |
+| B-231 | P2 | `/memory`: a new rule stuck to the last line written by hand; forgetting a rule broke letters of other encodings; "forgotten" was said when it was not; the opposite of a saved rule was not offered; only English was understood | repaired; also French, German, Spanish, Italian, Portuguese, Russian and Arabic |
+| B-232 | P1 | One very long line of output (a bundle, a picture as text) froze swax for minutes: the learned repairs and the gates looked through it with slow patterns. In 0.1.39 | the patterns are bounded, the middle of endless lines is left out |
+| B-233 | P1 | `/review` sent the text of a `.env` that was renamed to another name, and of files that a deny rule keeps from the model | left out, and said |
+| B-234 | P2 | `/review` in a folder of a bigger repository mixed in files from outside, with names the model could not open; one big lock file pushed the code out | only this folder; the small files get in first |
+| B-235 | P2 | `/review`: nothing about merge conflicts, changes of line ends only, UTF-16 files and ignored files; "fatal: ..." without a common commit; "not a git repository" where git is not installed | each is said in plain words |
+| B-236 | P1 | `/plan` could give back full access long after it was turned off: it kept the mode of the last `/plan`, not the one of just before (`/permissions plan`, the switch in the editor). Full access from a file in the project became the choice of the person after `/plan` twice | the mode of just before comes back, and no wider |
+| B-237 | P2 | In plan mode an "always ask" rule for reading was skipped; a rule saved meanwhile made the next start read-only | asked; the mode before plan mode is saved |
+| B-238 | P3 | `/plan exit`, `stop` and `help` went to the model as a goal; a goal that is a list (`- add login`) was refused | understood |
+| B-239 | P2 | `/cost` said "caps: unlimited" when budget.json could not be read, while nothing could be spent | says so |
+| B-240 | P2 | `/cost` counted a helper on a subscription or a free tier at the full price, `/budget` at $0; in the editor the same for the chat itself, and the cost shown there left helpers out | one count for all |
+| B-241 | P3 | `/cost` rounded: a price of $0.0375 was $0.04, a small amount $0.0000; a resumed chat seemed to have cost nothing | the price as it is, "<$0.0001", "since this chat was opened" |
+| B-242 | P1 | `/export README.md` wrote the chat over the person's own file without a word; it also wrote into `.git/hooks` and `.agent` | refused; `--force` for a file, never into `.git` or `.agent` |
+| B-243 | P1 | `/export` put keys and passwords of the chat into a file of the project | hidden, as the guardrails do elsewhere, and said |
+| B-244 | P2 | `/export`: two in one second were one file; half an emoji in the chat left an empty file; `a.json` got Markdown; backticks in a command broke the page | repaired |
+| B-245 | P1 | While the checks of `/gates` ran after an answer, which can take minutes, no message was taken: `/followup` was refused and lost, `/steer` and `/btw` said that the turn was over | taken, shown by `/pending`, read when the checks are through or by the next try |
+| B-246 | P1 | `/stop` did not end a check that was running, and what waited was started all the same | the check ends with all its processes, and what waited is dropped |
+| B-247 | P2 | A `/steer` or `/btw` in the last moment of a turn was "queued" and then lost; in the editor it counted as sent when it was too late | read right after the answer; the editor sends it as usual |
+| B-248 | P3 | A long pasted `/steer` filled the screen, several times; codes for the terminal in it were carried out | shown short, without the codes |
+| B-249 | P1 | A typing mistake in `config.json`: the next `/model` or `/effort` erased all other settings without a word | the file is kept as `config.json.broken-<time>`, and that is said once |
+| B-250 | P1 | Settings saved at the same moment, by two windows or threads, erased each other: of 12 only 1 was left | one after the other, with a lock; all are kept |
+| B-251 | P2 | `config.json` can not be written: the model was changed, but the message was "/model failed: PermissionError" | says that the model is used now and could not be saved for the next start |
+| B-252 | P3 | A model name copied with quotes, backticks, `<>` or a comma was not found; `/effort x-high`, `mid` and `reset` were not understood | understood; an effort that the model does not have is still refused |
+| B-253 | P1 | `/list`: an answer without models ("busy") took the place of the kept list for a day, so almost all models and prices were gone | the old list stays, and that is said; an empty kept list is fetched again |
+| B-254 | P1 | `/list` failed (AttributeError, ValueError) with a damaged kept list, or with one entry in it that is no model | a new list is fetched; only the bad entry is left out |
+| B-255 | P2 | `/list` failed on a full disk; a list "from the future" (wrong clock) was never fetched again | shown all the same; fetched again |
+| B-256 | P2 | Codes for the terminal in a model's name were carried out | taken out; an id with such codes is not listed |
+| B-257 | P2 | `recent_models` or `disabled_providers` of the wrong kind in `config.json` made `/model` and `/list` fail | ignored |
+| B-258 | P3 | `/list qwen` and `/list free qwen` were refused: only a class or a provider could be typed | searches in the names, also in the editor |
+| B-259 | P1 | A typing mistake in `auth.json`: the next key that was saved made swax forget all other providers | the keys are found again in the computer's key store; the file is kept aside, and `/provider` says that there is a mistake |
+| B-260 | P1 | Keys saved at the same moment, by two windows or threads: of 6 providers only 1 was left | one after the other, with a lock; all are kept |
+| B-261 | P1 | `/provider disconnect` with an `auth.json` that can not be written: the key was deleted, the file still said that there is one, and the message was "PermissionError" | the key is put back, and that is said |
+| B-262 | P2 | `/provider test` failed (MarkupError) when a message had brackets like `[/x]` in it | shown as it is |
+| B-263 | P2 | `/provider usage`, `test` and `refresh` failed (AttributeError) with an answer of another shape | says that the answer can not be read |
+| B-264 | P3 | `/provider disable` and `disconnect` did not say that the open chat goes on with a model of that provider; `/provider groq` was refused | says it; shows its status |
+| B-265 | P1 | `/find`: a damaged index (crash, full disk) made every search in this project fail for good | the index is made anew |
+| B-266 | P2 | A full disk while files were read: every search waited 25 seconds for files that nobody read | ends at once and says why |
+| B-267 | P2 | One strange line of the engine made a search wait for 5 minutes | ignored |
+| B-268 | P2 | Codes for the terminal in a file that was found were carried out | taken out |
+| B-269 | P3 | `/find forget` began to delete before the engine had ended, and said "deleted" also when something was left; `/find add <folder>` gave a raw error | waits; says what is left; says that it is a folder |
+| B-270 | P1 | A language server that answers something odd (a fault without a place, a text instead of a list) made the edit of the file fail; its thread printed a traceback | only that answer is left out |
+| B-271 | P2 | "Never start a program that lies in the project" looked at the folder swax was started in, not at the open project, when problems were asked for | looks at the open project |
+| B-272 | P3 | `/lsp install [/x]` failed (MarkupError); "Downloading ..." was shown for a name that is none; `TypeScript` and `/lsp All` were not understood; the same server was fetched twice | shown as it is; the name is checked first; any case; once |
+| B-273 | P1 | Codes for the terminal in anything that is shown (a file name, a commit, a description in a stranger's project, an answer of a model) were carried out: clear the screen, set the title, fill the clipboard | taken out at the one place where everything is printed, in the terminal and in the editor; the colours of swax stay |
+| B-274 | P1 | A typing mistake in `skills.json`, or the mark that Notepad puts at its start: all skills that were turned off came back on, and the next `/skills off` erased the list | the mark is read; the file is kept aside and that is said; two windows at once lose nothing |
+| B-275 | P2 | A skill that could not be read (UTF-16, no `---`) was left out without a word in `/skills` | says which file and why |
+| B-276 | P2 | `/skills add` on a full disk left half a skill behind, which then counted as the whole one | taken away again |
+| B-277 | P3 | `/skills off Tidy-Up` was not understood; `/skills add` of one that is turned off said that there is none; brackets in names were swallowed | any case; says how to turn it on; shown as they are |
+| B-278 | P1 | `/compact` typed while the model gave its last answer said "queued" and was then forgotten; during the checks after an answer it changed the chat below the running turn | done right after the answer; a `/stop` drops it and says so; `/pending` and `/status` show it; the editor hears when it failed |
+| B-279 | P2 | A size in `config.json` that makes no sense (-5, 0, true, 1e999) was used: no room for a conversation, or `/context` failed | not used; "200k" written by hand is understood |
+| B-280 | P2 | `/context 9k` was accepted though the rules and tools alone take more | accepted, and it says so and from which size on there is room |
+| B-281 | P3 | `/context 50k` without a model showed "ValueError: empty model name"; `LIMIT 100K` was not understood; "200k please" was said back as "200kplease" | says to choose a model; any case; what was typed |
+| B-282 | P3 | `/tools` failed when a server had no error text or no target; codes for the terminal in a name bent the frame | both are shown properly |
+| B-284 | P3 | The short view after `/compact` cut by lines, so one long message filled several screens | each line is shortened too; `/verbose` shows all |
+| B-283 | P3 | `/stop` said that a running command "finishes first", though it is ended | says what happens |
+| B-285 | P1 | One command file with a mistake (`description: [a`) broke `/workflows` and every command of one's own; files that could not be read were left out without a word | only that file is left out, and `/workflows` says which and why |
+| B-286 | P2 | `$1` in a command of one's own turned `src\app.py` into `srcapp.py`, and "don't" broke the words | a backslash and an apostrophe are letters |
+| B-287 | P2 | `/workflows fanout ../*` sent files outside the project to helpers; `**/*.js` read `node_modules` and `.git`; files after the 20th were left out without a word; one helper that failed lost the work of all; a stop ended only the helpers that worked, then the next ones began | stays in the project; such folders only when named; says how many are left; keeps the rest; a stop is for all |
+| B-288 | P2 | `/autopilot` made one line out of the goal, so code lost its form; an odd history stopped it before it began | as it was typed; goes on and says that there is no checkpoint |
+| B-289 | P2 | `/workflows new help` made a command that could never be used; `[draft] x` or `{a}` as a description was lost | refused with the reason; kept |
+| B-290 | P2 | `/pr` asked a model when there was nothing to compare or no commit; took `main` for the base when there is none; a branch that only the server has was named in a way that git does not find | says so without a model; takes the main branch of the server or asks which; `origin/<name>` |
+| B-291 | P2 | `/swarm` cut a task at every `|`, also in `code`, in "quotes" and in `a || b`, and made one line out of pasted code | only a `|` between tasks counts; the text stays as it was typed |
+| B-292 | P3 | `/swarm C:\a\b.py: fix it` started a worker called "c" with the rest of the path; `--WORKTREE` was not understood | a drive is no name; any case |
+| B-293 | P2 | After `/board clear` the numbers began again at T1, so an agent that still worked on the old T1 ended the new one | the numbers go on |
+| B-294 | P0 | `/rewind` could delete files that were there before the checkpoint: one that was too large then, one beyond the 1,500 that are saved, one that was in use | a checkpoint notes what it left out; only files that are known to be new are removed |
+| B-295 | P0 | A rewind could not be taken back, so work done since was gone; a wrong word was enough (`/rewind e` took the first label with an e, `/rewind ""` the latest) | it first saves how things are and says how to go back; a word that fits several asks which one |
+| B-296 | P1 | In a folder that is a link (a junction on Windows) a checkpoint and a rewind worked on files outside the project | links are not followed |
+| B-297 | P1 | A full disk left half a checkpoint that looked whole; a chat that could not be read, or one file that could not be written, left a project that was half rewound | none is left; the chat is read first; the other files are done and the rest is named |
+| B-298 | P2 | A checkpoint with a name (`/rewind save before-x`) was pushed out after 25 messages | the named ones are kept apart (25 of them) |
+| B-299 | P3 | `/team task --after` made a task named "--after"; `--DELEGATE` and `/team shutdown API` were not understood; a broadcast to nobody was "delivered"; the role of a teammate lost its lines | says the usage; any case; says that nobody is there; as it was typed |
+| B-300 | P1 | One typing mistake in `hooks.json` turned off all guards in it without a word, also those that were on a moment before | the mistake is told with its line (at the start, in `/hooks`, in the editor, headless); what was read before stays on |
+| B-301 | P2 | A wrong event name, type, matcher or `if` was passed over in silence, and `/hooks add` even saved such a hook | told with the nearest event name; `/hooks add` refuses it |
+| B-302 | P2 | `/hooks add` took the backslashes and quotes out of a command (`C:\tools\x.py` became `C:toolsx.py`) and took options of the command itself, as in `npm install --global` | the command is kept as typed; options count before it or at its end |
+| B-303 | P2 | A hook with a limit of 1 second held swax for 12 seconds, and what it had started went on | the limit ends everything it started |
+| B-304 | P2 | `/hooks remove 1` removed another hook when the file had been changed by hand; `/hooks add` wiped hooks it could not read | nothing is removed, the new list is shown; refuses |
+| B-305 | P2 | `/web stop` failed with a TimeoutError as long as one connection stayed open without saying anything | connections are ended; it takes no time |
+| B-306 | P2 | `/web` in a second swax window only said that the port is taken; `/web start ²` was an error of Python; each failed start went on listening | takes the next free port and says so; a plain message; nothing is left behind |
+| B-307 | P2 | The web page did not say when swax was stopped, and a prompt that could not be sent was gone; a prompt to an unknown session was "ok" | a red line says it, and the text stays |
+| B-308 | P3 | The web page opened empty, because the letters of an answer pushed out what had happened; a link to an older version of an artifact opened the newest | shows what happened before; opens that version |
+| B-309 | P1 | Agents or windows that updated one artifact at the same moment overwrote each other: of 12 updates 1 was left | one after the other; all versions stay |
+| B-310 | P1 | With a broken `meta.json` the artifact was gone from the list, and the next update wrote over version 1 | the index is made again from the versions that are there |
+| B-311 | P2 | `/artifact export plan index.html` replaced a file of the user without a word | refuses, unless it is an earlier export of this artifact or `--force` is given |
+| B-312 | P3 | `/artifact`: ids only in small letters; `std::vector` cut the title; a file in "quotes" was not found; a program was published as text; "Deleted" although it could not be deleted | any case, with the nearest name; fixed; says so |
+| B-313 | P1 | A message from a channel could end its own frame (`</CHANNEL >`) or open one in the name of somebody else | no spelling of the tag gets through |
+| B-314 | P2 | A program started as an `mcp` channel got all API keys of swax; only its parent was ended by `/channels stop` | only tokens of bots are passed on; everything it started is ended |
+| B-315 | P2 | After a mistake in `allowlist.json` the next `/channels allow` wiped all lists; of 20 senders added at once 2 were left | the old file is kept and it is said; one after the other |
+| B-316 | P2 | `/channels allow Demo anna` was for a channel that can't exist (names are small letters); `--port ²` was an error of Python; backslashes and quotes of `--cmd` and of a message were lost | any case; a plain message; as typed |
+| B-317 | P2 | Telegram: a wrong token was "live" and failed in silence; an answer of more than 4,000 letters was cut | the token is tried first, trouble is shown in `/channels`; sent in parts |
+| B-318 | P2 | `swax --channels fakechat` showed a link without its key, which nobody can open; a taken port and a silent caller were as with `/web` | the whole link; the next free port; ends at once |
+| B-319 | P3 | Anybody could fill the list of people who wait to be paired | 20 for each channel |
+| B-320 | P1 | `/bg stop` ended whatever program had the stored process number, also another one after a restart of the computer | the start time of the process is kept and compared; if it is not known, nothing is ended and it says so |
+| B-321 | P1 | A detached agent (`/bg --detach`) started Python inside the project, so a `json.py` or `swarm.py` lying there was run in place of the real one | starts outside and goes to the project afterwards |
+| B-322 | P2 | An agent that was done at once could lose its answer; `/bg stop` made "stopped" of "done"; on Linux and Mac the commands of an ended agent went on | its own words count; stays as it is; they end too |
+| B-323 | P2 | `/bg` made one line out of pasted code; `--agent nope --detach` was "launched" | as typed; says which agents there are |
+| B-324 | P2 | One broken record, or one removed in the same moment, broke `/bg list` and `/view`; an answer could send codes to the terminal from there | goes on with the others; codes are taken out |
+| B-325 | P3 | `/agents list` was silent about files it could not use, and a wrong `permissionMode` gave the agent the rights of the user without a word | both are told |
+| B-326 | P1 | One broken note in `~/.swax/peers` made `/peers` fail for all windows; a note that could not be read for a moment was deleted, so a live window was no longer found | broken ones are left out; only the note of a closed window is removed |
+| B-327 | P1 | `/peers send` in the moment another window ended its turn: "Sent (skipped)", or sent and then refused. The message was lost | handed over again until the window has it, or an error |
+| B-328 | P2 | More than 8,000 characters were cut off without a word; a message with many control characters was refused as "oversized" | not sent, and says so; room for all that is allowed |
+| B-329 | P2 | After a restart of the computer another program with the same number counted as a swax window; two windows opened at once could get one name | start time is compared; the later one takes the next name |
+| B-330 | P2 | The folder and the text of another window could send codes to the terminal, and the folder could end the frame that marks the text as coming from a peer | codes and line ends are taken out |
+| B-331 | P2 | `/rename 日本` renamed the window to "swax"; a name that was taken or too long was changed without a word | refused; says why it is not as typed |
+| B-332 | P2 | Two windows that waited for each other's answer stood still until the time ran out (5 minutes); a window that had just closed ended the turn of the model with an error | the second one is told not to wait; the model is told that it is gone |
+| B-333 | P3 | An MCP channel that did not answer in time raised another kind of error than before, since the change to channels above | TimeoutError again, with the same words |
+| B-334 | P1 | `/subagent --resume` of an agent that had worked in its own copy (`--worktree`) went on in the folder of the user when the copy was gone, with the right to change files | it gets a new copy; never the folder of the user |
+| B-335 | P2 | `/subagent` and `/to` made one line of pasted code, and `/to scout` with the task on the next line looked for an agent called "scout fix …" | as typed |
+| B-336 | P2 | An agent that does not exist was shown as a report of a subagent, and `--keep` put it in the conversation | says what was meant; nothing is kept |
+| B-337 | P2 | `--plan --verify`, `--resume` with `--agent` or `--worktree`: one of them was left out without a word | asks to give one |
+| B-338 | P2 | `/to scout /clear` sent "/clear" to the model of the agent; a task for a busy agent was "sent" and then refused; names had to be typed exactly | says what an agent takes, and what to do while it works; `@Scout` is scout |
+| B-339 | P1 | `/borrow approve []` (also `/net approve []`, `/net accept-friend []`) said yes to whatever was waiting: an empty id fits every request | an id needs at least one letter; words too many are told |
+| B-340 | P1 | Two swax windows wrote over each other's list of loans: what was lent in one of them was forgotten, so a friend could get more than the daily limit | both are put together, and the larger use counts |
+| B-341 | P2 | A mistake in `loans.json`: the next loan wrote over the file. Or a wrong value in it broke `/borrow` | the file is kept aside, and nothing is lent until a limit is set again |
+| B-342 | P2 | `/chat send` lost the draft when it was too long or the connection was down | the draft stays |
+| B-343 | P3 | `/chat @sam` with the message on the next line looked for a friend with that name; "[bold]" in a message that was not sent disappeared from the note about it; `/borrow sam` only showed the usage | as typed; shown as it is; "Did you mean /borrow @sam?" |
+| B-344 | P2 | `/net council` took its options out of the middle of the question ("what does --save do?" saved a skill), made one line of pasted code, and sent an unknown option to other people as part of the question | options come first; the question stays as typed; an unknown one is told |
+| B-345 | P2 | `/net unfriend @a @b`, `/net block …`, `/net discoverable on please`, `/net decline id1 id2`: the first was done, the rest left out without a word | nothing is done; says what it did not understand |
+| B-346 | P3 | `/net verify-receipt` cut a path at the first space; `/net freinds` only showed the long usage; `/net status DND` was refused | whole path, also in quotes; "Did you mean"; any case |
+| B-347 | P0 | `"allow": "bash:git*"` in permissions.json, a text in place of a list, was read letter by letter: its `*` allowed every tool without a question | one text is one rule; anything else is told and allows nothing |
+| B-348 | P1 | One typing mistake in permissions.json (a comma too many, a comment) took all deny rules away without a word, also with full access | read as it is meant; in a broken file the deny and ask rules are still found, and the user is told |
+| B-349 | P1 | Deny rules in the style of Claude Code (`Bash(git push *)`, `Read(./.env)`) were taken and did nothing; a rule for a tool that does not exist too | they work, in every shell; rules that can never apply are told once |
+| B-350 | P1 | Saving a rule wrote the whole file again: notes in it, rules of another window and the allow rules of a folder that is not trusted were lost, and the rules for all projects were copied into it | only the new rule is added; a broken file is kept aside |
+| B-351 | P1 | `git_diff` showed the model files that a deny rule keeps it from reading, and a changed `.env` | left out, and it says which; also when the file was moved |
+| B-352 | P2 | A deny rule written in the file while swax runs counted only after the next start; there was no way to take a rule out; `/permissions` did not show the ask rules; `/permissions allow x --save` saved "x --save" | counts at once; `/permissions remove <rule>`; shown; right rule |
+| B-353 | P3 | `"deny": null` in the file: swax did not start | starts |
+| B-354 | P1 | keys with other names still reached every command: `OPENAI_KEY`, `PGPASSWORD`, `GITHUB_PAT`, `AWS_ACCESS_KEY_ID`, `DB_PASS`, `MYSQL_PWD`, `..._CONNECTION_STRING` | they are kept out; `MAX_TOKENS`, `PWD`, `GIT_ASKPASS` and the like stay |
+| B-355 | P2 | Docker started by hand was not seen for 30 seconds by `/docker`, `/sandbox docker`, `/sandbox refresh` and the wait of `/docker start` | they ask Docker now |
+| B-356 | P2 | in auto mode with an image, Docker that started later was never used, although swax had said so | it is seen before the next command |
+| B-357 | P2 | a program that drives swax could set the image to `--privileged`, and `"allow_network": "false"` opened the network; half of a refused change stayed | refused, all or nothing; an image name that is an option never reaches Docker |
+| B-358 | P3 | `/sandbox image Node:22` and other names that Docker refuses were taken, and every command failed later | refused at once, with the right spelling |
+| B-359 | P3 | `/sandbox net on` said "enabled" where nothing had been blocked; an image chosen for a sandbox on this PC had no effect and swax did not say so; `/sandbox off` did not say that commands then get the keys | said plainly |
+| B-360 | P3 | `/sandbox gvisor` with Docker off: "not installed" | says that Docker is off |
+| B-361 | P3 | a project folder with a colon in its name (Linux) could not be mounted in Docker | mounted |
+| B-362 | P3 | misspelt modes only gave the usage; an unknown mode given by a program was taken for auto | "Did you mean"; refused |
+| B-363 | P1 | `guardrails.json`: a number in quotes or `null` made every tool call fail; a mistake in the file or a misspelt key was silent, so "strict" was not strict | a wrong value does not count, the rest does, and swax says which, at the start and in `/guardrails`; comments are allowed |
+| B-364 | P1 | `/guardrails strict` (or another profile) forgot the blocked sites, protected files and token limit of `guardrails.json` | they hold for every profile except `off` |
+| B-365 | P1 | the file of a project replaced the sites and files that the person forbade everywhere, and its profile wiped out what the person had switched on | it can only add to them |
+| B-366 | P1 | these keys went to the model and out by HTTP: GitLab, Hugging Face, Groq, npm, SendGrid, Slack app, `redis://:password@`, `postgresql+driver://`, encrypted and cut-off private keys | found |
+| B-367 | P1 | a strict session that was locked after a trap could still send data out with `web_fetch`, an MCP server or an app, and move files | locked too; reading and asking go on |
+| B-368 | P2 | `deny_domains: ["evil.com"]` let `www.evil.com` through; written as an address it blocked nothing | blocked |
+| B-369 | P2 | `.env.example` could not be written | may be written, a real key in it is still refused |
+| B-370 | P2 | `a.py`, `./a.py` and the whole path counted as three files for the limit | one file |
+| B-371 | P3 | a damaged line in the audit file ended `/guardrails audit` with an error; a key in a refused address was written into the audit | stands; left out |
+| B-372 | P3 | `/guardrails off` did not say what is gone; `clear-taint` said "cleared" when nothing was locked; `test` lost line breaks and did not see hidden characters; no "Did you mean" | said, seen |
+| B-373 | P1 | `/opik pull-failures <file>` overwrote any file of the person, also source code, and a suite that was improved by hand | only a suite is touched, and new cases are added to it |
+| B-374 | P1 | `/eval --baseline <file>` with a missing file ran and told nothing of it (in a terminal too, with exit 0); a broken one lost the whole report at the end | told before anything runs |
+| B-375 | P1 | `/eval offline`: a case without a script asked the real model | "not run", and it says why |
+| B-376 | P1 | `/opik on <address>`: when that one did not answer, the chat went to another Opik that did | only to the one that was named |
+| B-377 | P2 | `/opik on` with a wrong address ended the tracing that ran; `localhost:5173` was taken for the name of a project | it goes on, and swax says so; understood |
+| B-378 | P2 | "Synced to Opik" although no trace had arrived | says how many are missing |
+| B-379 | P2 | with `--trials` or several models the baseline saw only the last run of a case | a case counts as passed when it passed every time, for each model |
+| B-380 | P2 | brackets in a case or a detail were lost or ended the report with an error; a case that ran out of time was "fail, 5 graders passed" | shown; the reason is there |
+| B-381 | P2 | a mistake in a suite gave "Eval error: id"; a file saved by Notepad was not read; two cases of one name were mixed up | names the file, the case and the line; read; refused |
+| B-382 | P3 | two runs in one second kept one report; a path with spaces, a case named `a/b`, `--limit ²`, `--models ,` failed or were misread; `/eval` showed nothing while it ran | right; shows the case it is at |
+| B-383 | P3 | `/opik pull-failures` broke off at a score without a value, and left out traces of the same moment | takes them |
+| B-384 | P0 | `/replay run` repeated the edits and commands of an old turn in the real project, with full access and without asking: newer work was overwritten | it works on a copy of the project that is deleted again; commands that could reach out of the copy are not run, and swax says so |
+| B-385 | P1 | `/replay export-eval <id> <file>` overwrote any file; an exported case had the full addresses of the project in it, so running it wrote there | only a suite gets the case added; addresses are inside of the case's own folder; a suite of someone else is not trusted by it |
+| B-386 | P2 | one damaged tape ended every `/replay`; a short id took the first tape that fits; `/replay run latest strct` ran with "standard"; a folder that was gone was made anew | left out; asks for more of it; refused; told |
+| B-387 | P1 | `/update` showed the password in the address of a clone when git failed | taken out |
+| B-388 | P2 | `/update --check` said "up to date" when git could not compare; `/update` said "updated cleanly" when nothing was new, and after `/update npm` although the swax that runs came with git | says what is true |
+| B-389 | P3 | brackets in a commit ended `/update` with an error; `--method=git` was not known; no "Did you mean" in `/update` and `/replay` | right |
+| B-390 | P1 | MCP: when a server went away in the middle of a call, swax sent the call again: an action (a mail, a payment) could be done twice. Also after an ordinary answer with words like "closed" or "connection" in it | only a tool that says it just reads is called again; else the model is told that it may have been done; an answer is an answer |
+| B-391 | P1 | an MCP server "read" with a tool "file" became `read_file`: the free pass of swax's own tool counted for it, or every turn ended with a name conflict; `git` + `hub_push` and `git_hub` + `push` called the wrong server | own names for them (`mcp_read_file`, `git_hub_push_2`) |
+| B-392 | P2 | MCP tool names with dots, slashes or over 64 characters were refused by providers, so the whole request failed | made into names all accept |
+| B-393 | P2 | one wrong entry in `mcp.json` (a missing variable, a bad waiting time) took away all the other servers, and a damaged global file was passed over in silence | only that entry is left out, and `/mcp` says why |
+| B-394 | P1 | `/mcp`, `/tools` and headless showed passwords, tokens and keys from the address or the command of a server | hidden |
+| B-395 | P2 | hooks of the type `mcp_tool` never worked with a real server (a method was missing) | work |
+| B-396 | P2 | a picture from an MCP tool came to the model as pages of bytes; links were dropped | short line; shown |
+| B-397 | P2 | `/mcp reload` dropped servers added by hand or by the editor; a server that ended between two requests lost its tools for good; `/mcp` said nothing of switched-off servers and of folders that are not trusted | kept; started once more; told |
+| B-398 | P3 | `/mcp add x ftp://…` started it as a program, `HTTPS://` too; words after an address were dropped in silence; errors were cut at 80 characters; no `/mcp list`, no "Did you mean" | right |
+| B-399 | P1 | the same chat open in two windows: the one that saved last wrote over what was said in the other, without a word | the second one goes on in a chat of its own and says so; nothing is lost |
+| B-400 | P1 | `/sessions delete login` deleted the first chat with "login" in its title, also one of another folder; archive, title, tag, pin, `/resume` and `/fork` took the first that fits | several that fit are listed and none is touched; to delete, a piece of a title is not enough |
+| B-401 | P1 | a damaged chat file was written over by the next save, and was missing in the list in silence; damaged messages ended `/resume` with a page of errors | kept beside as `.damaged`; told; short message and the open chat stays |
+| B-402 | P2 | a chat that could not be saved (full disk) was not told | told once, tried again after every turn |
+| B-403 | P2 | `/sessions --all`: a row could mean the chat with the same ID in this folder, so the wrong one was deleted | a row means that very file |
+| B-404 | P2 | a chat of another folder that is gone on with here lost its title and tags, and nobody said that it now works in this folder | kept; told |
+| B-405 | P2 | the list stopped at 30 chats without saying so | "30 of 57 are shown", `--limit <n>` |
+| B-406 | P2 | control codes in a title (pasted text, text of other windows) reached the terminal | taken out; titles at most 120 characters |
+| B-407 | P3 | `/sessions delete` of the open chat did not say that the next message saves it again, and was possible while the agent works in it; a wrong `--tag` showed everything or nothing; `bug,ui` became one tag; no "Did you mean" | right |
+| B-408 | P1 | after `/resume` the model still got the `plan.md`, the wishes to check and the errors of the chat before, at every request | each chat has its own; the plan is there again when one goes back |
+| B-409 | P2 | a `plan.md` with one endless line (300,000 characters) went whole into every request; one in another encoding was left out in silence | at most 4,000 characters; read |
+| B-410 | P2 | words of the model in the todo list could carry codes that clear or colour the terminal; 200 todos filled the screen | taken out; shown around the one in work |
+| B-411 | P3 | `/scratch clear-plan` said "There is no plan.md" when the file was locked; `/resume "title"` in quotes found nothing; `/resume list` stopped at 30 in silence; `/clear` did not say how to get the old chat back | right |
+| B-412 | P1 | editor: `/permissions yolo --help` and `/mode yolo …` with more words asked for full access; `/computer constructor` counted as "on" (a word every JavaScript object knows), and so did `/mask` and `/cache` | only the very word counts; else the help is shown |
+| B-413 | P2 | editor: `/new fix the login`, `/clear all`, `/restart now` were done and the words after them were lost; `/verbose off` switched it on when it was off | nothing is done and it says so; on and off mean what they say |
+| B-414 | P3 | two swax windows that took the same name in the same moment could both keep it: the start time decided who gives way, and on Windows with Python 3.11 that clock ticks only every 16 ms. Found by the full run on Python 3.11 | looking for a free name and registering it is one step under a lock, so no clock is needed |
 
 ## Known and not fixed
 

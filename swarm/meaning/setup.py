@@ -65,8 +65,10 @@ def _config() -> dict:
 
 def remember(**values: object) -> None:
     from swarm import auth
-    cfg = {**auth.load_config(), **values}
-    auth._write_json_secure(auth.config_path(), {k: v for k, v in cfg.items() if v is not None}, secret=False)
+    with auth.changing_config() as cfg:
+        cfg.update(values)
+        for name in [k for k, v in cfg.items() if v is None]:
+            del cfg[name]
 
 
 def python(place: Path | None = None) -> Path:

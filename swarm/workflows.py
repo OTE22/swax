@@ -7,15 +7,15 @@ Discovery & Precedence (first wins):
 
 Template placeholders (Claude Code compatible):
   - `$ARGUMENTS` -> entire argument string passed after `/<command>`
-  - `$1`, `$2`, ... -> shell-split positional arguments
+  - `$1`, `$2`, ... -> its words, "quoted words" together
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import json
 import re
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -36,6 +36,12 @@ _POS_ARG_RE = re.compile(r"\$([1-9]\d*)")
 _TEMPLATE_VAR_RE = re.compile(r"\$ARGUMENTS|\$([1-9]\d*)")
 
 
+def typed_words(text: str) -> list[str]:
+    """$1, $2, ...: "quoted words" stay together. A backslash is a letter (src\\app.py), and so is the ' in "don't"."""
+    words = re.findall(r"""(?:"[^"]*"|(?<!\S)'[^']*'(?!\S)|[^\s"]|")+""", text)
+    return [w[1:-1] if len(w) > 1 and w[0] == w[-1] == "'" else re.sub(r'"([^"]*)"', r"\1", w) for w in words]
+
+
 @dataclass(frozen=True)
 class WorkflowDef:
     name: str
@@ -47,10 +53,7 @@ class WorkflowDef:
 
     def render(self, args: str = "") -> str:
         raw_args = (args or "").strip()
-        try:
-            pos = shlex.split(raw_args) if raw_args else []
-        except ValueError:
-            pos = raw_args.split() if raw_args else []
+        pos = typed_words(raw_args)
 
         text = self.template
         has_placeholder = bool(_TEMPLATE_VAR_RE.search(text))
@@ -193,6 +196,9 @@ def builtin_workflows() -> dict[str, WorkflowDef]:
     return {w.name: w for w in recipes}
 
 
+skipped: dict[str, str] = {}                # file -> why it is not used: /workflows says it
+
+
 def _scan_dir(folder: Path, source: WorkflowSource) -> dict[str, WorkflowDef]:
     out: dict[str, WorkflowDef] = {}
     if not folder.is_dir():
@@ -204,13 +210,19 @@ def _scan_dir(folder: Path, source: WorkflowSource) -> dict[str, WorkflowDef]:
     for fp in files:
         if not fp.is_file():
             continue
-        try:
-            text = fp.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        wf = parse_command_markdown(text, fallback_name=fp.stem, source=source, path=fp.resolve())
+        try:                                # one file with a mistake must not take the others away
+            wf = parse_command_markdown(fp.read_text(encoding="utf-8"), fallback_name=fp.stem, source=source, path=fp.resolve())
+            why = "" if wf else "it is empty, or its name can not be used"
+        except Exception as exc:
+            mark = getattr(exc, "problem_mark", None)           # of the YAML parser; its own words help nobody
+            wf, why = None, ("it is not UTF-8" if isinstance(exc, UnicodeDecodeError) else
+                             f"there is a mistake between the two --- at its start, near line {mark.line + 2}" if mark else
+                             " ".join(str(exc).split())[:160] or type(exc).__name__)
         if wf is not None:
             out.setdefault(wf.name, wf)
+            skipped.pop(str(fp), None)
+        else:
+            skipped[str(fp)] = why
     return out
 
 
@@ -278,7 +290,13 @@ def create_command_file(
     if target.exists():
         raise FileExistsError(f"Command /{norm} already exists at {target}")
     base.mkdir(parents=True, exist_ok=True)
-    front = ["---", f"description: {description.strip() or f'Custom workflow /{norm}'}"]
+    about = " ".join(description.split()) or f"Custom workflow /{norm}"
+    front = ["---", f"description: {about}", "---"]
+    try:
+        plain = (parse_frontmatter("\n".join(front)) or {}).get("description") == about
+    except Exception:
+        plain = False
+    front = ["---", f"description: {about if plain and not set(about) & set(':#') else json.dumps(about, ensure_ascii=False)}"]
     if argument_hint:
         front.append(f"argument-hint: {argument_hint.strip()}")
     front.append("---")
@@ -286,6 +304,24 @@ def create_command_file(
     body = (template or f"{what}\n\nWhat the user typed after /{norm} (it can be empty): $ARGUMENTS\n\nBe concise and verify all findings.").strip()
     target.write_text("\n".join(front) + "\n\n" + body + "\n", encoding="utf-8")
     return target
+
+
+def fanout_files(root: str | Path, pattern: str) -> tuple[list[str], int]:
+    """(the files of this project that match, how many lie outside of it). Folders of tools and packages only when they are named."""
+    from swarm.checkpoints import SKIP_DIRS
+
+    base = Path(root).resolve()
+    named = set(pattern.replace("\\", "/").split("/"))
+    inside, outside = set(), 0
+    for p in Path(root).glob(pattern):
+        if not p.is_file():
+            continue
+        real = p.resolve()                          # also through ".." and links
+        if not real.is_relative_to(base):
+            outside += 1
+        elif not (set(real.relative_to(base).parts[:-1]) & SKIP_DIRS) - named:
+            inside.add(real.relative_to(base).as_posix())
+    return sorted(inside), outside
 
 
 async def run_fanout(
@@ -310,6 +346,7 @@ async def run_fanout(
         raise ValueError("Provide an instruction for fan-out workflow.")
 
     sem = asyncio.Semaphore(max(1, min(int(concurrency), 8)))
+    stops = parent.stops
 
     async def _one(target: str) -> dict[str, Any]:
         prompt = (
@@ -318,9 +355,14 @@ async def run_fanout(
             "Focus strictly on this target and return concise findings with exact file paths and line numbers."
         )
         async with sem:
-            res = await run_subagent(
-                parent, prompt, mode=mode, agent=agent, model=model, max_turns=max_turns,
-            )
+            try:
+                if parent.stops != stops:           # /stop ends the helpers that work: no new one may start after it
+                    raise RuntimeError("stopped")
+                res = await run_subagent(
+                    parent, prompt, mode=mode, agent=agent, model=model, max_turns=max_turns,
+                )
+            except Exception as exc:                # what the others found is kept
+                return {"target": target, "sub_id": "", "steps": 0, "seconds": 0.0, "partial": True, "error": str(exc) or type(exc).__name__, "report": ""}
         return {
             "target": target,
             "sub_id": res.sub_id,

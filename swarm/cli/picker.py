@@ -16,6 +16,7 @@ from typing import Any
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
@@ -70,15 +71,15 @@ def filter_choices(choices: Sequence[Choice], query: str,
 
 
 def pick(title: str, choices: Sequence[Choice], *, tabs: Sequence[tuple[str, Callable | None]] = (),
-         tab: int = 0, hint: str = "", allow_typed: bool = False, input=None, output=None) -> Any | None:
-    """Show the picker and return the chosen Choice's value, or None if cancelled.
+         tab: int = 0, hint: str = "", allow_typed: bool = False, input=None, output=None, find: str = "") -> Any | None:
+    """Show the picker and return the chosen Choice's value, or None if cancelled. `find` is in the search field at the start.
 
     allow_typed: Enter on a search with no match returns the search text as a Typed string
     (for a custom model id).
     """
     tabs = list(tabs) or [("All", None)]
     state = {"tab": max(0, min(tab, len(tabs) - 1)), "index": 0, "result": None}
-    search = Buffer(multiline=False)
+    search = Buffer(multiline=False, document=Document(find, len(find)))
 
     def visible() -> list[Choice]:
         return filter_choices(choices, search.text, tabs[state["tab"]][1])

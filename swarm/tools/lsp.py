@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import atexit
+import contextvars
 import difflib
 import fnmatch
 import json
@@ -161,6 +162,9 @@ class Gone(RuntimeError):
     """The server does not answer any more."""
 
 
+_NONSENSE = (KeyError, TypeError, AttributeError, ValueError, IndexError)       # an answer that is none: an edit must not fail because of it
+
+
 class Client:
     """Talks to one server over stdin and stdout. Threads, so that it lives longer than one event loop."""
 
@@ -193,7 +197,8 @@ class Client:
         got = self.ask("initialize", {"processId": os.getpid(), "rootUri": folder["uri"], "workspaceFolders": [folder], "initializationOptions": options,
                                       "capabilities": {"textDocument": text, "workspace": {"configuration": True, "workspaceFolders": True}, "window": {"workDoneProgress": True},
                                                        "general": {"positionEncodings": ["utf-16"]}, "experimental": {"serverStatusNotification": True}}}, limit)
-        self.can = (got or {}).get("capabilities") or {}
+        can = got.get("capabilities") if isinstance(got, dict) else None
+        self.can = can if isinstance(can, dict) else {}
         self.tell("initialized", {})
         if self.server.settings is not None:
             self.tell("workspace/didChangeConfiguration", {"settings": self.server.settings})
@@ -213,8 +218,11 @@ class Client:
                     if line.lower().startswith(b"content-length:"):
                         length = int(line.split(b":")[1])
                 message = json.loads(out.read(length))
-                self._heard(message)
-        except (OSError, ValueError):
+                try:
+                    self._heard(message)
+                except (AttributeError, KeyError, TypeError):   # no message: the next one may be
+                    continue
+        except (OSError, ValueError, Gone, RecursionError):     # it has ended, or what it writes can't be read any more
             return
         finally:
             with self.news:
@@ -334,7 +342,8 @@ class Client:
         uri = self.show(file, text)
         self.tell("textDocument/didSave", {"textDocument": {"uri": uri}})
         if self.can.get("diagnosticProvider"):
-            found = (self.ask("textDocument/diagnostic", {"textDocument": {"uri": uri}}, limit) or {}).get("items") or []
+            got = self.ask("textDocument/diagnostic", {"textDocument": {"uri": uri}}, limit)
+            found = got.get("items") if isinstance(got, dict) else []
         else:
             key = _key(uri)
             if not self._until(lambda: key in self.said, limit):
@@ -343,12 +352,16 @@ class Client:
                 time.sleep(0.05)
             found = self.said.get(key, (0, []))[1]
         out = []
-        for d in found:
+        for d in found if isinstance(found, list) else []:
+            try:
+                line = max(0, int(d["range"]["start"]["line"])) + 1
+            except (KeyError, TypeError, ValueError):
+                continue                                        # it does not say where: of no use
             words, code = " ".join(str(d.get("message", "")).split())[:240], d.get("code")
             code = str(code.get("value") if isinstance(code, dict) else code if code is not None else "")
             error = d.get("severity", 1) == 1
             if error or d.get("severity") == 2 and _BROKEN.search(f"{code} {words}"):
-                out.append(Problem(d["range"]["start"]["line"] + 1, words, error, str(d.get("source") or self.server.name)[:40], code))
+                out.append(Problem(line, words, error, str(d.get("source") or self.server.name)[:40], code))
         return sorted(out, key=lambda p: (not p.error, p.line))
 
     def stop(self) -> None:
@@ -388,6 +401,8 @@ def apply(text: str, edits: Iterable[dict]) -> str:
         at += len(row) + 1
 
     def place(p: dict) -> int:
+        if p["line"] < 0 or p["character"] < 0:
+            raise ValueError("no place in this text")
         if p["line"] >= len(rows):
             return len(text)
         row = rows[p["line"]]
@@ -424,7 +439,7 @@ def _client(server: Server, root: Path, limit: float) -> Client | None:
         try:
             c = Client(server, root)
             c.begin(limit)
-        except (Gone, OSError, ValueError):
+        except (Gone, OSError, *_NONSENSE):
             if c is not None:
                 c.stop()
             with _guard:
@@ -631,7 +646,7 @@ class Local:
                     new = c.format(file, text, lines, options, 6.0)
                 if new is not None:
                     return new, c.server.name
-            except Gone:
+            except (Gone, *_NONSENSE):
                 continue
         return None if lines is not None else self._program(file, text)
 
@@ -659,13 +674,14 @@ class Local:
                     return None
                 with c.using:
                     return c.problems(file, text, 5.0)
-            except Gone:
+            except (Gone, *_NONSENSE):
                 return None
         servers = self._servers(suffix)
         answers = []
         if servers:
             with ThreadPoolExecutor(len(servers)) as pool:
-                answers = [a for a in pool.map(ask, servers) if a is not None]
+                jobs = [pool.submit(contextvars.copy_context().run, ask, s) for s in servers]       # each knows which project is open: see find()
+                answers = [a for a in (j.result() for j in jobs) if a is not None]
         found = [p for a in answers for p in a]
         if not answers and (command := _READERS.get(suffix)) and (exe := _reader(command[0])):
             r = _call([exe, *command[1:], str(file)], None)
@@ -740,11 +756,18 @@ def suffixes_in(root: Path, most: int = 4000) -> set[str]:
     return out
 
 
+def meant(name: str) -> Server:
+    """The server with this name, or for this language or file ending, in any case."""
+    word = name.lower().lstrip(".")
+    server = SERVERS.get(word) or next((s for s in SERVERS.values() if s.get and word and (word in s.kinds.values() or "." + word in s.kinds)), None)
+    if server is None:
+        raise ValueError(f"No language server named {name[:60]}. There are: {', '.join(SERVERS)}")
+    return server
+
+
 def install(name: str) -> str:
     """Puts a server into ~/.swax/servers, only when the user asks for it. Says what came of it."""
-    server = SERVERS.get(name) or next((s for s in SERVERS.values() if s.get and (name.lstrip(".") in s.kinds.values() or "." + name.lstrip(".") in s.kinds)), None)
-    if server is None:
-        raise ValueError(f"No language server named {name}. There are: {', '.join(SERVERS)}")
+    server = meant(name)
     how, _, packages = server.get.partition(":")
     if how not in ("npm", "pip"):
         raise ValueError(f"swax can't install {server.name} by itself. This does it: {server.get}")

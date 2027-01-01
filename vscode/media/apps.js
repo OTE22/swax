@@ -183,7 +183,7 @@
             : 'swax prefers your authorized apps for each role and never guesses, while still allowing you to approve other apps per chat.'))),
     ];
     if (data && data.load_error) {
-      out.push(el('div.appsbanner.bad', null, icon('shield'), el('span', null, `${data.load_error} — failed closed in strict mode.`)));
+      out.push(el('div.appsbanner.bad', null, icon('shield'), el('span', null, `${data.load_error}${data.failed_closed === false ? '' : ' — failed closed in strict mode.'}`)));
     }
     if (!apps.length) {
       out.push(

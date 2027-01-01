@@ -370,6 +370,7 @@ class ChangeTracker:
         self._lock = threading.Lock()
         self._files: dict[str, TrackedFile] = {}   # normalized rel -> TrackedFile
         self._turn_files: set[str] = set()         # rels touched in the current turn (for Verification Gates)
+        self.listed: tuple[bool, list[str]] | None = None      # the list the user saw last (with git or not): its numbers count
         self._looked: dict[str, str] = {}          # what a file was when its changes were shown with their numbers
 
     def begin_turn(self) -> None:
@@ -412,6 +413,7 @@ class ChangeTracker:
             self._files.clear()
             self._looked.clear()
             self._turn_files.clear()
+            self.listed = None
 
     def keep_file(self, root: Path, file_ref: str) -> bool:
         """Mark one file as reviewed/accepted (removes it from pending changes without altering disk)."""

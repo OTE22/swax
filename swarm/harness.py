@@ -288,6 +288,7 @@ class Harness:
         self.last_cancelled: bool = False
         self._in_turn = self._stop_asked = False    # see stop()
         self._child_subagents: set[Harness] = set()
+        self.stops = 0                              # how often it was stopped: work that is not a turn looks at it
         self._subagent_sessions: dict[str, dict[str, Any]] = {}
         self.effort_override: str = (effort_override or "").strip().lower()
         self._stand_ins = stand_ins
@@ -479,9 +480,33 @@ class Harness:
         if not self._in_turn:
             self.expect_turn()
         try:
-            return await self._turns(prompt, by_person)
+            output = await self._turns(prompt, by_person)
+            await self._late_compaction()
+            return output
         finally:
+            self.ce.compact_wanted = None
             self._in_turn = self._stop_asked = False
+            self.ce.drop_queued()
+
+    async def _late_compaction(self) -> None:
+        """/compact came after the last request of the turn: it is done now, while the turn still counts as running."""
+        while self.ce.compact_wanted is not None and not self.last_cancelled and not self._stop_asked and self.history:
+            focus, self.ce.compact_wanted = self.ce.compact_wanted, None
+            work = asyncio.ensure_future(self._compact_now(focus))
+            try:
+                while not work.done():
+                    await asyncio.wait({work}, timeout=0.2)
+                    if self._stop_asked:
+                        work.cancel()
+                        await asyncio.wait({work})
+                        self._emit("stopped", {})
+                        return
+                work.result()
+            except Exception as exc:                # the answer is there: this must not take it away
+                size = self.ce.tokens(self.history)
+                self._emit("compacted", {"before": size, "forced": True, "focus": focus, "summarized": 0, "error": f"{type(exc).__name__}: {exc}"})
+            finally:
+                work.cancel()
 
     def expect_turn(self) -> None:
         """A turn is about to start: from now on a stop is for it."""
@@ -494,20 +519,22 @@ class Harness:
         stop_blocks = 0
         gate_retries = 0
         turn_edited: set[str] = set()
-        pending_followups: list[str] = []
         while prompt is not None:
             self._stop_hook_reason = ""
             output, left = await self._run(prompt, by_person, stop_hook_active=(stop_blocks > 0))
             by_person = False                       # a follow-up can be from another agent
             if self.last_cancelled:
-                pending_followups.clear()
-            else:
-                pending_followups.extend(text for kind, text in left if kind == "followup")
+                break                               # nothing queued may start: the user was told it was dropped
+            self.ce.between_runs(left)
             # Verification gates: the checks of the project must pass before the work is called done
             if not self.last_cancelled and not self.last_hit_limit and not self._last_turn_failed:
                 turn_edited.update(self.ce.changes.turn_edited_files())
                 if turn_edited and not self.sandboxed and not self.is_helper:
                     again = await self._verify(sorted(turn_edited), gate_retries)
+                    if self._stop_asked:            # /stop while the checks ran
+                        self.last_cancelled = True
+                        self._emit("stopped", {})
+                        break
                     if again:
                         gate_retries += 1
                         self._last_turn_failed = True
@@ -518,30 +545,57 @@ class Harness:
                 stop_blocks += 1
                 prompt = f"[Stop hook requested continuation: {self._stop_hook_reason}]\nAddress this before finishing."
                 continue
-            # after /stop nothing queued may start: the user was told it was dropped
-            if pending_followups and not self.last_cancelled:
-                prompt = "\n\n".join(pending_followups)
-                pending_followups.clear()
+            if waiting := self.ce.last_words():
+                prompt = "\n\n".join(waiting)
                 stop_blocks = 0
                 self._emit("delivered", {"kind": "followup", "text": prompt})
             else:
                 prompt = None
         return output
 
+    _hooks_told = ""            # the last thing that was said about hooks that are not understood
+    _rules_told = ""            # and about permissions.json
+    _gates_told = ""            # the last thing that was said about gates that can not run
+
+    def tell_hook_problems(self) -> None:
+        """Once for each mistake: a guard that does not run must not look as if it found nothing."""
+        said = "\n".join(self.hooks.problems) if self.hooks is not None else ""
+        if said and said != self._hooks_told:
+            self._emit("hooks_problem", {"text": said})
+        self._hooks_told = said
+        pm = self.ce.permissions
+        if pm is None or self.is_helper:
+            return
+        tools = [t for source in self.toolbox.describe() for t in source["tools"]]
+        said = "\n".join([*pm.problems, *(self.guardrails.problems if self.guardrails is not None else []), *pm.dead_rules(tools, [s["name"] for s in self.toolbox.mcp.describe()])])
+        if said and said != self._rules_told:
+            self._emit("hooks_problem", {"text": said})
+        self._rules_told = said
+
     async def _verify(self, edited: list[str], retries: int) -> str:
         """Run the project's verification gates after edits. Returns the next prompt if a required gate failed and
         there are retries left, else ""."""
         root = self.workspace.root
         try:
+            # a check that can not run is said, once: silence looks as if all was checked
+            seen = _gates_mod.load_gates(root, require_trust=True)
+            skipped = "This folder is not trusted, so the checks in its .agent/gates.json did not run." if seen.untrusted_skipped else ""
+            if seen.load_error + skipped != self._gates_told:
+                if seen.load_error:
+                    self._emit("gates_done", {"ok": False, "error": seen.load_error, "retry": False})
+                if skipped:
+                    self._emit("checks_skipped", {"text": skipped})
+            self._gates_told = seen.load_error + skipped
             cfg, results = await _gates_mod.run_gates(
                 root, edited_files=edited, sandbox=self.workspace.sandbox, require_trust=True,
                 on_result=lambda r: self._emit("gate_result", r.to_dict()),
                 on_start=lambda names: self._emit("gates_start", {"gates": names, "files": edited[:20]}),
+                stopped=lambda: self._stop_asked,
             )
         except Exception as exc:                    # a broken gate must never break the turn
             self._emit("gates_done", {"ok": False, "error": f"{type(exc).__name__}: {exc}", "retry": False})
             return ""
-        if cfg is None or not results:
+        if cfg is None or not results or self._stop_asked:
             return ""
         failed = [r for r in results if not r.ok and r.required]
         retry = bool(failed) and retries < cfg.max_retries
@@ -579,6 +633,7 @@ class Harness:
                 self.ce.episodes.last_suggestion = sug
                 self._emit("memory_suggestion", sug.to_dict())
         if self.hooks is not None and by_person:
+            self.tell_hook_problems()
             up_results = await self.hooks.trigger("UserPromptSubmit", {"prompt": prompt, "model": self.model_name})
             for hr in up_results:
                 if hr.additional_context:
@@ -586,8 +641,7 @@ class Harness:
                 if hr.blocked:
                     why = hr.reason or hr.output or f"exit {hr.exit_code}"
                     self._emit("hook_blocked", {"tool": "UserPromptSubmit", "command": hr.command, "output": why})
-                    self.ce.detach()
-                    return f"[Blocked by UserPromptSubmit hook: {why}]", []
+                    return f"[Blocked by UserPromptSubmit hook: {why}]", self.ce.detach()
         self.ce.review.asked(prompt, new=True)
         run_ref, counted = None, False
         routed_fast = False
@@ -800,7 +854,7 @@ class Harness:
                                     live_in = int(getattr(u, "input_tokens", 0) or 0)
                                     live_out = int(getattr(u, "output_tokens", 0) or 0)
                                     bcheck = self.budget.check_live(
-                                        turn_usd=step_usd_total, turn_tokens=live_in + live_out, bypass=bypass_budget,
+                                        turn_usd=step_usd_total, turn_tokens=live_in + live_out, bypass=bypass_budget, who=id(self),
                                         priced=cur_bucket in ("local", "subscribed", "free") or _costs.pricing_for(cur_name) is not None,
                                     )
                                     if bcheck.exceeded:
@@ -917,7 +971,7 @@ class Harness:
                 out_t = int(getattr(u, "output_tokens", 0) or 0)
                 self.budget.record_turn(
                     usd=step_usd_total, tokens=in_t + out_t, calls=int(getattr(u, "requests", 0) or 0),
-                    router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated,
+                    router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated, who=id(self),
                 )
             self._last_turn_failed = False
             counted = True
@@ -977,7 +1031,7 @@ class Harness:
                     out_t = int(getattr(u, "output_tokens", 0) or 0)
                     self.budget.record_turn(
                         usd=step_usd_total, tokens=in_t + out_t, calls=int(getattr(u, "requests", 0) or 0),
-                        router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated,
+                        router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated, who=id(self),
                     )
                 self._emit("spent", {"usage": run_ref.usage, "seconds": time.perf_counter() - started, "steps": step,
                                      "model": used_m,
@@ -1026,6 +1080,7 @@ class Harness:
         """False: nothing was running. In a turn's first moments, and between two tries, there is no run to cancel yet: it is
         cancelled as soon as there is one, before the model is asked."""
         self._stop_asked = self._in_turn
+        self.stops += 1
         for child in list(self._child_subagents):
             try:
                 child.stop()
@@ -1039,6 +1094,13 @@ class Harness:
         self._sync_summary_model()
         if self.ce.compact(focus):
             return True
+        if self._in_turn:                           # it starts, its checks run, or it ends: the chat is not ours to change now
+            self.ce.want_compact(focus)
+            return True
+        await self._compact_now(focus)
+        return False
+
+    async def _compact_now(self, focus: str) -> None:
         with _workspace.use(self.workspace):
             self.history = await self.ce.compact_idle(self.agent, self.history, focus,
                                                          model=MaskedModel(self.model, self.mask))
@@ -1052,7 +1114,6 @@ class Harness:
                 bucket = "free" if self._own is not None else self._cost_bucket_for(sum_spec)
                 c_usd = self._marginal_usd(sum_model, bucket, input_tokens=in_t, output_tokens=out_t)
                 self.budget.record_turn(usd=c_usd, tokens=in_t + out_t, calls=1)
-        return False
 
     async def context_view(self) -> dict[str, Any]:
         """What fills the context window: see swarm/context/window.py."""
@@ -1060,13 +1121,16 @@ class Harness:
         with _workspace.use(self.workspace):
             return await window.view(self)
 
-    def clear(self) -> None:
+    def clear(self, *, keep_changes: bool = False) -> None:
+        """Forget the conversation and all that belongs to it. `keep_changes`: what /changes still has to show stays, because
+        another chat is opened and the files of this folder are as they were."""
         self.history = []
         self.ce._planned = False
         self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
         self.ce.clear_todos()
         self.ce.proof.finished = True
-        self.ce.changes.clear()
+        if not keep_changes:
+            self.ce.changes.clear()
         self.ce.proof.new_turn()
         self.ce.review.wishes.clear()
         self.ce.review.new_turn()

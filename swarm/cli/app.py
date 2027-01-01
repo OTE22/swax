@@ -13,7 +13,10 @@ open while it works. While it is busy:
 
 from __future__ import annotations
 
+import functools
 import contextvars
+import difflib
+import errno
 import os
 import re
 import sys
@@ -167,6 +170,7 @@ def cmd_followup(arg):
     if busy() and runner.send("followup", arg):
         ui.show_followup_queued(arg)
     else:
+        runner.wait()            # too late for the queue: the turn is just ending
         start_task(arg)          # nothing running: just run it now
 
 
@@ -174,13 +178,21 @@ def cmd_pending(arg):
     if arg.strip():
         ui.warn(f"/pending does not know {ui.escape(arg.strip()[:60])}. Usage: /pending")
         return
-    ui.show_pending(_queued("steer"), _queued("btw"), _queued("followup"))
+    ui.show_pending(_queued("steer"), _queued("btw"), _queued("followup"), runner.ce.compact_wanted)
 
 
-def cmd_stop(_):
+def cmd_stop(arg):
     counts = (len(_queued("steer")), len(_queued("btw")), len(_queued("followup")))
-    ui.show_stopping(*counts)
+    ui.show_stopping(*counts, runner.ce.compact_wanted is not None)
+    if arg.strip():
+        ui.info(f"/stop ends all of the work, not only “{ui.escape(arg.strip()[:60])}”.")
     runner.send("stop")         # cancels the run and kills a running shell command
+
+
+def _say_kept_config():
+    from swarm import auth as _auth
+    if said := _auth.kept_config():
+        ui.warn(ui.escape(said))
 
 
 def _switch_model(spec):
@@ -192,10 +204,17 @@ def _switch_model(spec):
     except (ValueError, UserError) as exc:
         ui.warn(ui.escape(_exc_text(exc)))
         return False
-    _auth.save_default_model(spec)
-    _catalog.add_recent(spec)
+    unsaved = ""
+    try:
+        _auth.save_default_model(spec)
+        _catalog.add_recent(spec)
+    except OSError as exc:
+        unsaved = exc.strerror or str(exc)
     name, provider = _catalog.full_name(spec, fetch=True)
     ui.ok(f"Model changed to {ui.escape(name)} ({ui.escape(provider)}).")
+    if unsaved:
+        ui.warn(f"It is used now, but it could not be saved for the next start: {ui.escape(unsaved)}")
+    _say_kept_config()
     return True
 
 
@@ -284,6 +303,7 @@ def cmd_effort(arg):
         ui.warn(f"Could not save effort: {ui.escape(exc.strerror or str(exc))}")
         return
     ui.ok(f"Effort of {ui.escape(name)}: {effort.LABELS.get(level, own)}, from the next message on.")
+    _say_kept_config()
 
 
 def _provider_matches(word: str) -> list[str]:
@@ -303,42 +323,60 @@ def _provider_id(word: str) -> str | None:
 
 
 def cmd_list(arg):
-    """/list opens the searchable list of models; choosing one switches to it."""
-    from swarm import adapters
+    """/list opens the searchable list of models; choosing one switches to it. Words: a class, a provider, and the rest is
+    searched in the names."""
     from swarm.cli import models_ui
 
-    raw = arg.strip().lower()
-    tab = raw if raw in models_ui.TAB_INDEX else "all"
-    provider = None
-    if raw and raw not in models_ui.TAB_INDEX:
-        hits = _provider_matches(raw)
+    raw = " ".join(arg.lower().split())
+    words = [w.removeprefix("--") for w in raw.split()]
+    tab = next((w for w in words if w in models_ui.TAB_INDEX), "all")
+    words = [w for w in words if w and w != tab]
+    provider, find = None, " ".join(words)
+    if words:
+        hits = _provider_matches(find)
         if len(hits) > 1:
             ui.warn(f"/list {ui.escape(raw[:60])}: matches several providers ({', '.join(hits)}). Type the full id.")
             return
-        if not hits:
-            ui.warn(f"/list {ui.escape(raw[:60])}: use {', '.join(models_ui.TAB_INDEX)} or a provider ({', '.join(adapters.ADAPTERS)}).")
-            return
-        provider = hits[0]
+        if hits:
+            provider, find = hits[0], ""
+        else:
+            at = next((w for w in words if len(_provider_matches(w)) == 1), None)
+            if at:
+                provider, find = _provider_matches(at)[0], " ".join(w for w in words if w != at)
     if not ui.INTERACTIVE or busy():
-        _print_models(tab, provider)
+        if find:
+            _print_found(tab, provider, find, raw, " ".join(words))
+        else:
+            _print_models(tab, provider)
         return
-    spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab, provider=provider, console=ui.console)
+    spec = models_ui.choose_model(active=runner.harness.model_name, tab=tab, provider=provider, console=ui.console, **({"find": find} if find else {}))
     if spec:
         _switch_model(spec)
 
 
-def _print_models(tab, provider):
+def _print_found(tab, provider, find, typed, words):
+    """/list with a part of a name."""
+    from swarm import adapters
+    from swarm.cli import models_ui
+    if _print_models(tab, provider, find) or provider and _print_models(tab, None, words):      # "mistral large" may be a model of somebody else
+        return
+    ui.warn(f"/list {ui.escape(typed[:60])}: use {', '.join(models_ui.TAB_INDEX)} or a provider ({', '.join(adapters.ADAPTERS)}), or a part of a model's name. No model has this.")
+
+
+def _print_models(tab, provider, find=""):
     from swarm import auth as _auth, catalog
     from swarm.cli import models_ui
+    from swarm.cli.picker import filter_choices
 
     entries, status = catalog.all_models()
     pool = [e for e in entries if provider in (None, e.provider)]
     choices = models_ui.model_choices(pool, [], runner.harness.model_name)
     keep = models_ui.TABS[models_ui.TAB_INDEX[tab]][1]
-    shown = {c.value for c in choices if keep is None or keep(c)}
+    shown = {c.value for c in filter_choices(choices, find, keep)}
     if not shown:
-        ui.info("No model to show here. /provider list shows which providers are connected.")
-        return
+        if not find:
+            ui.info("No model to show here. /provider list shows which providers are connected.")
+        return False
     rows = []
     seen_specs = set()
     for e in pool:
@@ -350,7 +388,9 @@ def _print_models(tab, provider):
             rows.append((e.label, prov_name, e.tier, price,
                          catalog.size(m.context if m else None), models_ui.abilities(m), e.spec))
     subtitle = (_auth.PROVIDER_BY_ID[provider].name if provider in _auth.PROVIDER_BY_ID else provider) if provider else (tab.capitalize() if tab != "all" else "All")
+    subtitle += f" · {find[:40]}" if find else ""
     ui.show_model_list(rows, subtitle=subtitle, status=status)
+    return True
 
 
 def _print_providers():
@@ -368,6 +408,17 @@ def _print_providers():
         text = st.state.capitalize() + (f" ({st.detail})" if st.detail else "")
         rows.append((a.entry.name, pid, text, style, when))
     ui.show_providers(rows, ready_count=ready_count)
+    from swarm import auth as _auth
+    if _auth.broken_auth():
+        ui.warn(f"There is a mistake in {ui.escape(str(_auth.auth_path()))}: the addresses in it can't be read. Repair it, or connect a provider again.")
+
+
+def _still_used(provider, name):
+    """The model of this chat is made already: switching its provider off changes what is offered, not the chat."""
+    from swarm.cli import models_ui
+    now = runner.harness.model_name
+    if now and " via @" not in now and getattr(models_ui._provider_of(now), "id", "") == provider:
+        ui.warn(f"This chat still uses a model of {name}. /model or /list chooses another one.")
 
 
 PROVIDER_WORDS = ("connect", "list", "status", "test", "refresh", "disconnect", "usage", "enable", "disable")
@@ -380,6 +431,8 @@ def cmd_provider(arg):
     from swarm.cli.picker import ask_text
 
     words = _split(arg)
+    if words and words[0].lower() not in PROVIDER_WORDS and len(_provider_matches(words[0])) == 1:      # "/provider groq", "/provider groq test"
+        words = [words[1], words[0], *words[2:]] if len(words) > 1 and words[1].lower() in PROVIDER_WORDS else ["status", *words]
     what, rest = (words[0].lower(), words[1:]) if words else ("list", [])
     if what not in PROVIDER_WORDS:
         ui.warn(f"/provider {ui.escape(what[:60])}: use {', '.join(PROVIDER_WORDS)}.")
@@ -453,13 +506,13 @@ def cmd_provider(arg):
             if models_ui.needs_an_answer(p) and (not ui.INTERACTIVE or busy()) and not agreed:
                 ui.warn(f"Testing {name} sends one word to a model, which can cost a very small amount. Add --yes to do it.")
             else:
-                models_ui.test_provider(p, model, active=runner.harness.model_name, agreed=agreed, say=ui.console.print)
+                models_ui.test_provider(p, model, active=runner.harness.model_name, agreed=agreed, say=models_ui._say(ui.console))
         elif what == "refresh":
             models, problem = catalog.provider_models(p, refresh=True) if adapters.ready(p) else ([], f"{name}: {adapters.status(p).state}")
             (ui.warn if problem else ui.ok)(ui.escape(problem) if problem else f"{name}: {len(models)} models")
         elif what == "usage":
             try:
-                lines = adapters.ADAPTERS[p].usage() if adapters.ready(p) else None
+                lines = adapters.ADAPTERS[p].used() if adapters.ready(p) else None
             except adapters.Refusal as exc:
                 ui.warn(f"{name}: {ui.escape(_exc_text(exc))}")
                 continue
@@ -470,8 +523,15 @@ def cmd_provider(arg):
                 ui.info(f"{name} does not tell its usage to programs. /cost shows what this chat used." if adapters.ready(p)
                         else f"{name}: {adapters.status(p).state}")
         elif what in ("enable", "disable"):
-            adapters.set_enabled(p, what == "enable")
+            try:
+                adapters.set_enabled(p, what == "enable")
+            except OSError as exc:
+                ui.warn(f"{name} was not changed. The settings could not be saved: {ui.escape(exc.strerror or str(exc))}")
+                return
+            _say_kept_config()
             ui.ok(f"{name} is {'on' if what == 'enable' else 'off. Its key is kept'}.")
+            if what == "disable":
+                _still_used(p, name)
         elif what == "disconnect":
             if (not ui.INTERACTIVE or busy()) and "--yes" not in extra:
                 ui.warn(f"This deletes the saved key of {name}. Add --yes to do it.")
@@ -484,10 +544,16 @@ def cmd_provider(arg):
             except vault.VaultError as exc:
                 ui.warn(f"{ui.escape(_exc_text(exc))} The key was not removed.")
                 return
+            except OSError as exc:
+                ui.warn(f"{name} was not changed, the key is still there: {ui.escape(exc.strerror or str(exc))}")
+                return
+            _say_kept_config()
             catalog.forget_list(p)
             still = adapters.ADAPTERS[p].entry.env_var and adapters.ADAPTERS[p].key()
             ui.ok((f"{name}: the saved settings are deleted." if gone else f"{name}: nothing was saved.")
                   + (" A key from the environment or .env still applies." if still else ""))
+            if gone and not still:
+                _still_used(p, name)
     if pid is None and (what == "test" and not chosen or what == "usage" and not told):
         ui.info("No provider is connected" + (" that tells its usage" if what == "usage" else " yet") + ". /provider connect adds one.")
 
@@ -528,6 +594,8 @@ def cmd_skills(arg):
     words = arg.split()
     if not words:
         ui.show_skills(skills.catalog())
+        for path, why in [(p, w) for p, w in skills.skipped.items() if Path(p).is_file()][:8]:
+            ui.warn(f"Not used: {ui.escape(path)}: {ui.escape(why)}")
     elif words[0].lower() == "audit":
         if len(words) > 1:
             ui.warn(f"/skills audit does not know {ui.escape(' '.join(words[1:])[:60])}. Usage: /skills audit")
@@ -543,14 +611,14 @@ def cmd_skills(arg):
         try:
             created = skills.create_skill_file(
                 name, desc or f"Custom skill {name}.", root=runner.harness.workspace.root, **how)
-            ui.ok(f"Created skill `{created.parent.name}` at {created}")
+            ui.ok(f"Created skill `{created.parent.name}` at {ui.escape(str(created))}")
             typed = f"/{created.parent.name}"
             if typed in COMMANDS or typed in ALIASES or typed in ARG_ALIASES:
                 ui.warn(f"{typed} is a command of swax, so typing it does not start this skill. Give its folder another name.")
         except FileExistsError as exc:
-            ui.error(f"There is already a skill `{name}`: {_exc_text(exc)}")
+            ui.error(f"There is already a skill `{ui.escape(name)}`: {ui.escape(_exc_text(exc))}")
         except Exception as exc:
-            ui.error(f"Could not create skill: {_exc_text(exc)}")
+            ui.error(f"Could not create skill: {ui.escape(_exc_text(exc))}")
     elif words[0].lower() in ("add", "on", "off") and len(words) > 1:
         sub = words[0].lower()
         allowed_flags = {"--project"} if sub == "add" else set()
@@ -572,13 +640,21 @@ def cmd_lsp(arg):
     """/lsp: what lays out and checks the files swax writes. /lsp install <name> puts a server into ~/.swax/servers."""
     from swarm.tools import lsp
     words = arg.split()
+    if words and words[0].lower() in ("install", "all"):
+        words[0] = words[0].lower()
     if words[:1] == ["install"]:
+        done = set()
         for name in words[1:]:
             try:
-                ui.info(f"Downloading {name} into {lsp.own_folder()} ...")
-                ui.ok(f"{lsp.install(name)} is ready. All your projects use it.")
+                server = lsp.meant(name)
+                if server.name in done:
+                    continue
+                done.add(server.name)
+                if server.get.startswith(("npm:", "pip:")):
+                    ui.info(f"Downloading {server.name} into {ui.escape(str(lsp.own_folder()))} ...")
+                ui.ok(f"{ui.escape(lsp.install(server.name))} is ready. All your projects use it.")
             except (ValueError, OSError) as exc:
-                ui.error(_exc_text(exc))
+                ui.error(ui.escape(_exc_text(exc)))
         if not words[1:]:
             ui.warn("Which one? /lsp all shows them. Example: /lsp install typescript")
         return
@@ -591,23 +667,28 @@ def cmd_lsp(arg):
 
 
 def _change_skill(what, names, project):
-    for name in names:
+    for name in dict.fromkeys(names):
         try:
+            name = skills.called(name)
+            if what == "add" and name in skills.catalog().off:
+                ui.warn(f"{ui.escape(name)} is turned off. /skills on {ui.escape(name)} turns it on, then it can be added.")
+                continue
             if what == "add":
                 target = skills.add(name, project=project)
-                ui.ok(f"{name} is now in {target}. " + ("Everyone who gets this project has it." if project else "All your projects use it."))
+                ui.ok(f"{ui.escape(name)} is now in {ui.escape(str(target))}. " + ("Everyone who gets this project has it." if project else "All your projects use it."))
                 if skills.catalog().paths.get(name) != target / "SKILL.md":
-                    ui.info(f"Your own {name} in {skills.catalog().paths[name].parent} still comes first." if name in skills.catalog().paths
+                    ui.info(f"Your own {name} in {ui.escape(str(skills.catalog().paths[name].parent))} still comes first." if name in skills.catalog().paths
                             else f"{name} is turned off. /skills on {name} turns it on.")
             else:
                 skills.turn(name, what == "on")
                 ui.ok(("All skills that come with swax are" if name == skills.SHIPPED else f"{name} is") + f" {what}, in all projects.")
         except KeyError:
-            ui.error(f"There is no skill {name[:80]}. /skills <words> searches them.")
+            ui.error(f"There is no skill {ui.escape(name[:80])}. /skills <words> searches them.")
         except FileExistsError as exc:
-            ui.warn(f"{name} is already in {_exc_text(exc)}. Nothing was changed.")
+            ui.warn(f"{ui.escape(name)} is already in {ui.escape(_exc_text(exc))}. Nothing was changed.")
         except OSError as exc:
-            ui.error(f"{name}: {_exc_text(exc)}")
+            ui.error(f"{ui.escape(name)} was not changed: {ui.escape(exc.strerror or _exc_text(exc))}")
+    _say_kept_config()
 
 
 def cmd_tools(arg):
@@ -632,11 +713,10 @@ def cmd_spawn(arg):
     if not words:
         ui.warn(usage)
         return
-    if unknown := [w for w in words if w.startswith("-") and w != "--worktree"]:
+    if unknown := [w for w in words if w.startswith("-") and w.lower() != "--worktree"]:
         ui.warn(f"/spawn does not know {ui.escape(unknown[0])}. {usage}")
         return
-    worktree = "--worktree" in words
-    words = [w for w in words if w != "--worktree"]
+    worktree = len(words) != len(words := [w for w in words if w.lower() != "--worktree"])
     if not words:
         ui.warn(usage)
         return
@@ -680,6 +760,8 @@ def cmd_agents(arg):
             if len(words) > 1:
                 ui.warn(f"/agents list does not know {ui.escape(words[1])}. {usage}")
                 return
+            for wrong in _agents_def.mistakes(root):
+                ui.warn(ui.escape(wrong))
             found = _agents_def.discover_agents(root)
             untrusted = []
             if not _trust.trusted(root):
@@ -715,9 +797,9 @@ def cmd_agents(arg):
             scope = "user"
             desc_words: list[str] = []
             for w in rest:
-                if w == "--project" and not desc_words:
+                if w.lower() == "--project" and not desc_words:
                     scope = "project"
-                elif w == "--user" and not desc_words:
+                elif w.lower() == "--user" and not desc_words:
                     scope = "user"
                 elif w.startswith("-") and not desc_words:
                     ui.warn(f"/agents new does not know {ui.escape(w)}. {usage}")
@@ -728,6 +810,8 @@ def cmd_agents(arg):
             try:
                 created = _agents_def.create_agent_file(name, desc, project=(scope == "project"), root=root)
                 ui.ok(f"Created agent `{ui.escape(created.stem)}` at {ui.escape(str(created))}")
+                if created.stem in _agents_def.builtin_agents():
+                    ui.info(f"It is used instead of the built-in `{ui.escape(created.stem)}` from now on.")
             except Exception as exc:
                 ui.error(f"Could not create agent: {ui.escape(_exc_text(exc))}")
             return
@@ -843,7 +927,7 @@ def cmd_bg(arg):
             return
         target = words[1]
         items = agent_view.collect_items(runner)
-        hit = next((it for it in items if it.id == target), None)
+        hit = next((it for it in items if it.id.lower() == target.lower()), None)
         if hit is None:
             ui.warn(f"No active or background agent named {ui.escape(repr(target))}.")
             return
@@ -853,12 +937,23 @@ def cmd_bg(arg):
         if len(words) != 2 or words[1].startswith("-"):
             ui.warn(f"Usage: /bg stop <id>. {usage}")
             return
-        target = words[1]
-        if target in runner.hub.sessions and target != runner.name:
+        target = words[1].lower()
+        if target in ("main", runner.name):
+            ui.info("This is the chat here: /stop ends its work.")
+            return
+        if target in runner.hub.sessions:
             runner.send_to(target, "stop", "")
             ui.ok(f"Sent stop to Hub agent `{ui.escape(target)}`.")
             return
-        rec = bg_agents.stop_record(target)
+        before = bg_agents.load_record(target)
+        try:
+            rec = bg_agents.stop_record(target)
+        except RuntimeError as exc:
+            ui.warn(f"`{ui.escape(target)}` was not ended: {ui.escape(str(exc))}.")
+            return
+        if before is not None and before.status not in ("working", "needs_input"):
+            ui.info(f"`{ui.escape(target)}` is not working any more ({before.status}).")
+            return
         if rec is not None:
             ui.ok(f"Stopped detached background agent `{ui.escape(target)}`.")
             return
@@ -870,9 +965,10 @@ def cmd_bg(arg):
     agent_name = ""
     model_spec: str | None = None
     prompt_words: list[str] = []
+    places = [m.start() for m in re.finditer(r"\S+", raw)]
     i = 0
     while i < len(words):
-        w = words[i]
+        w = words[i] if prompt_words or not words[i].startswith("-") else words[i].lower()
         if w == "--detach" and not prompt_words:
             detach = True
         elif w == "--no-worktree" and not prompt_words:
@@ -886,10 +982,11 @@ def cmd_bg(arg):
             model_spec = words[i + 1]
             i += 1
         elif w.startswith("-") and not prompt_words:
-            ui.warn(f"There is no option {ui.escape(w[:40])}, or its value is missing. Usage: /bg [--detach] [--worktree|--no-worktree] [--agent <name>] [--model <spec>] <task>")
+            ui.warn(f"There is no option {ui.escape(words[i][:40])}, or its value is missing. Usage: /bg [--detach] [--worktree|--no-worktree] [--agent <name>] [--model <spec>] <task>")
             return
         else:
-            prompt_words.append(w)
+            prompt_words.append(raw[places[i]:])        # the rest is the task, with its lines and spaces
+            break
         i += 1
     task = " ".join(prompt_words).strip()
     if not task:
@@ -917,7 +1014,7 @@ def cmd_bg(arg):
             msg = _dispatch_bg_in_hub(task, worktree=worktree, agent=agent_name, model=model_spec)
             ui.ok(msg + "  (open `/view` or press ← on an empty prompt to monitor)")
     except Exception as exc:
-        ui.error(f"Could not launch background agent: {_exc_text(exc)}")
+        ui.error(f"Could not launch background agent: {ui.escape(_exc_text(exc))}")
 
 
 def cmd_team(arg):
@@ -943,7 +1040,7 @@ def cmd_team(arg):
             ui.warn("Usage: /team create <name> [--delegate] [--auto-claim]")
             return
         tname = words[1]
-        extra = words[2:]
+        extra = [w.lower() for w in words[2:]]
         if bad := [w for w in extra if w not in ("--delegate", "--auto-claim")]:
             ui.warn(f"/team create does not know {ui.escape(bad[0][:60])}. Usage: /team create <name> [--delegate] [--auto-claim]")
             return
@@ -964,8 +1061,10 @@ def cmd_team(arg):
         req_plan, wt, agent_p, mspec = False, True, "", ""
         role_words: list[str] = []
         i = 2
+        cut = 2                                     # where the role begins, when nothing but options stands before it
         while i < len(words):
-            w = words[i]
+            w = words[i].lower() if words[i].startswith("--") else words[i]
+            cut = i if not role_words else cut
             if w == "--plan":
                 req_plan = True
             elif w == "--no-worktree":
@@ -996,6 +1095,8 @@ def cmd_team(arg):
                 return
             mspec = _parse_choice(mspec)
         role = " ".join(role_words).strip()
+        if role_words == words[cut:]:               # as it was typed: it can hold code
+            role = re.sub(rf"^(?:\s*\S+){{{cut}}}", "", raw).strip()
         try:
             m = runner.call(tm.spawn_teammate(
                 mname, role=role, agent=agent_p, model=mspec, worktree=wt, require_plan=req_plan,
@@ -1016,7 +1117,11 @@ def cmd_team(arg):
         i = 0
         while i < len(rest_words):
             w = rest_words[i]
-            if w in ("--after", "--depends") and i + 1 < len(rest_words):
+            if not title_words and w.startswith("--") and (
+                    w.lower() not in ("--after", "--depends") or i + 1 >= len(rest_words) or rest_words[i + 1].startswith("-")):
+                title_words.clear()
+                break
+            if w.lower() in ("--after", "--depends") and i + 1 < len(rest_words):
                 deps.extend(d.strip() for d in rest_words[i + 1].split(",") if d.strip())
                 i += 2
                 continue
@@ -1038,6 +1143,9 @@ def cmd_team(arg):
         msg = raw[len("broadcast"):].strip()
         if not msg:
             ui.warn("Usage: /team broadcast <message>")
+            return
+        if not tm.members:
+            ui.warn("There is nobody to tell it to. Add a teammate first: /team spawn <name> <role>")
             return
         targets = tm.broadcast(runner.name, msg, wake=True)
         ui.ok(f"Broadcast delivered to: {ui.escape(', '.join(targets)) or 'no active teammates'}.")
@@ -1085,7 +1193,7 @@ def cmd_team(arg):
         if len(words) < 2:
             ui.warn("Usage: /team shutdown <member> [reason]")
             return
-        target = words[1]
+        target = next((n for n in runner.hub.sessions if n.lower() == words[1].lower()), words[1])
         reason = " ".join(words[2:]).strip()
         try:
             req = tm.request_shutdown(target, reason=reason, sender=runner.name)
@@ -1095,7 +1203,7 @@ def cmd_team(arg):
         return
 
     if sub == "cleanup":
-        extra = words[1:]
+        extra = [w.lower() for w in words[1:]]
         if bad := [w for w in extra if w != "--force"]:
             ui.warn(f"/team cleanup does not know {ui.escape(bad[0][:60])}. Usage: /team cleanup [--force]")
             return
@@ -1130,8 +1238,13 @@ def cmd_rename(arg):
         return
     name = words[0]
     try:
-        renamed = runner.rename_session(name)
+        renamed = str(runner.rename_session(name))
         ui.ok(f"Session renamed to [bold cyan]{ui.escape(str(renamed))}[/]. Other local terminals can now reach it with `@{ui.escape(str(renamed))}` or `send_message(to='{ui.escape(str(renamed))}', ...)`.")
+        from swarm.cross_session import MAX_NAME_CHARS, normalize_session_name
+        if (could := normalize_session_name(name)) != renamed:
+            ui.info(f"Another window already has the name {ui.escape(could)}.")
+        elif renamed != name.lower():
+            ui.info(f"A name has up to {MAX_NAME_CHARS} letters (a to z), digits, - and _.")
     except Exception as exc:
         ui.error(f"Could not rename session: {ui.escape(_exc_text(exc))}")
 
@@ -1156,7 +1269,19 @@ def cmd_peers(arg):
         msg = parts[2].strip() if len(parts) >= 3 else ""
         peer = find_local_session(target, exclude_instance=my_inst)
         if peer is None:
-            ui.warn(f"No live local swax session named {ui.escape(repr(target))}. Run `/peers` to list reachable sessions.")
+            bare = target.removeprefix("session:").removeprefix("@").lower()
+            if bare == my_name.lower() and bridge is not None:
+                ui.warn(f"{ui.escape(my_name)} is this window. Type to it directly.")
+                return
+            if "#" in target:
+                ui.warn(f"{ui.escape(target)} is somebody on the Swax Network: /chat {ui.escape(target)}")
+                return
+            if any(s.name.lower() == bare for s in runner.team() if not s.sandboxed):
+                ui.warn(f"{ui.escape(bare)} is an agent in this window: /to {ui.escape(bare)} <task>")
+                return
+            near = difflib.get_close_matches(bare, [p.name for p in discover_local_sessions(exclude_instance=my_inst)], n=1)
+            ui.warn(f"No live local swax session named {ui.escape(repr(target))}. "
+                    + (f"Did you mean `{ui.escape(near[0])}`?" if near else "Run `/peers` to list reachable sessions."))
             return
         try:
             res = runner.call(
@@ -1167,9 +1292,12 @@ def cmd_peers(arg):
                 timeout=15,
             )
             if res.get("ok"):
-                ui.ok(f"Sent cross-session message to `{ui.escape(str(peer.name))}` ({ui.escape(str(res.get('delivered', 'delivered')))}).")
+                how = "it is working and reads it at its next step" if res.get("delivered") == "btw" else "it starts on it now"
+                ui.ok(f"Sent cross-session message to `{ui.escape(str(peer.name))}`: {how}.")
             else:
                 ui.error(f"Delivery failed: {ui.escape(str(res.get('error')))}")
+        except (ConnectionError, TimeoutError):
+            ui.error(f"Could not message `{ui.escape(str(peer.name))}`: it does not answer. Its window may just have been closed.")
         except Exception as exc:
             ui.error(f"Could not message `{ui.escape(str(peer.name))}`: {ui.escape(_exc_text(exc))}")
         return
@@ -1195,15 +1323,35 @@ def cmd_peers(arg):
     ui.show_peers(my_name, runner.harness.workspace.root, helpers, others, net_addr=net_addr, net_peers=net_peers)
 
 
+def _first_word(text: str) -> tuple[str, str]:
+    """The first word, and the rest as it was typed: lines and spaces in it can be code."""
+    parts = text.strip().split(None, 1)
+    return parts[0] if parts else "", parts[1] if len(parts) > 1 else ""
+
+
+def _agent_called(typed: str) -> str:
+    """The agent of this window that is meant: @Scout is scout."""
+    bare = typed.removeprefix("@")
+    names = list(runner.hub.sessions)
+    return next((n for n in names if n == bare), None) or next((n for n in names if n.lower() == bare.lower()), typed)
+
+
+def _no_agent(name: str) -> str:
+    there = [s.name for s in runner.team() if not s.sandboxed and s.name != "main"]
+    near = difflib.get_close_matches(name.lower().removeprefix("@"), there, n=1)
+    return (f"No agent is called {ui.escape(repr(name))}. "
+            + (f"Did you mean {ui.escape(near[0])}?" if near else f"There are: {ui.escape(', '.join(there))}." if there else "/spawn <name> starts one."))
+
+
 TO_KINDS = {"/steer": "steer", "/btw": "btw", "/followup": "followup", "/stop": "stop"}
 
 
 def cmd_to(arg):
     usage = "Usage: /to <agent> <task>   or   /to <agent> /steer|/btw|/followup <msg>   or   /to <agent> /stop"
-    name, _, text = arg.strip().partition(" ")
-    word, _, rest = text.strip().partition(" ")
-    kind = TO_KINDS.get(word)
-    text = rest.strip() if kind else text.strip()
+    name, text = _first_word(arg)
+    word, rest = _first_word(text)
+    kind = TO_KINDS.get(word.lower())
+    text = rest if kind else text
     kind = kind or "prompt"
     if not name or (not text and kind != "stop"):
         ui.warn(usage)
@@ -1214,8 +1362,19 @@ def cmd_to(arg):
     if kind == "stop" and text:
         ui.warn(f"/to {ui.escape(name)} /stop does not know {ui.escape(text[:40])}. {usage}")
         return
+    name = _agent_called(name)
     if name == "main":
         ui.warn("Type to main directly.")
+        return
+    if name not in runner.hub.sessions:
+        ui.warn(_no_agent(name))
+        return
+    if kind == "prompt" and re.fullmatch(r"/[A-Za-z-]+", word) and (
+            not rest or word.lower() in COMMAND_NAMES or difflib.get_close_matches(word.lower(), TO_KINDS, n=1, cutoff=0.8)):
+        ui.warn(f"{ui.escape(word)} is not for an agent: only /steer, /btw, /followup and /stop are. {usage}")
+        return
+    if kind == "prompt" and runner.hub.sessions[name].busy:
+        ui.warn(f"{ui.escape(name)} is still working. /to {ui.escape(name)} /followup <task> does it afterwards, /steer <msg> changes what it does now.")
         return
     try:
         result = runner.send_to(name, kind, text)
@@ -1233,14 +1392,16 @@ def cmd_to(arg):
         ui.info(f"[dim]→ sent to {ui.escape(name)}[/]")
     elif kind == "stop":
         ui.ok(f"Sent stop to {ui.escape(name)}.") if result else ui.info(f"{ui.escape(name)} is idle.")
-    elif not result:
+    elif result:
+        ui.ok(f"Queued for {ui.escape(name)}: " + ("its next task." if kind == "followup" else "it reads it at its next step."))
+    else:
         ui.warn(f"{ui.escape(name)} is idle, so nothing was queued. Send it a task: /to {ui.escape(name)} <task>")
 
 
 def cmd_close(arg):
     usage = "Usage: /close <agent>  (not main)"
     words = (arg or "").strip().split()
-    if not words or words[0] == "main":
+    if not words or words[0].lower().removeprefix("@") == "main":
         ui.warn(usage)
         return
     if words[0].startswith("-"):
@@ -1249,10 +1410,24 @@ def cmd_close(arg):
     if len(words) > 1:
         ui.warn(f"/close takes one agent name, not {ui.escape(repr(' '.join(words)))}. {usage}")
         return
+    name = _agent_called(words[0])
+    if name not in runner.hub.sessions:
+        ui.warn(_no_agent(name))
+        return
     try:
-        runner.send_to(words[0], "close")
+        runner.send_to(name, "close")
     except Exception as exc:
         ui.error(ui.escape(_exc_text(exc)))
+
+
+def _tasks_of(text: str) -> list[str]:
+    """The tasks between the | signs. One in `code`, in "quotes" or in || belongs to its task."""
+    parts, start = [], 0
+    for m in re.finditer(r'```.*?```|`[^`\n]*`|"[^"\n]*"|\|{2,}|\|', text, re.S):
+        if m[0] == "|":
+            parts.append(text[start:m.start()])
+            start = m.end()
+    return [p.strip() for p in (*parts, text[start:]) if p.strip()]
 
 
 def cmd_swarm(arg):
@@ -1272,7 +1447,7 @@ def cmd_swarm(arg):
     idx = 0
     how = "/swarm [--worktree] [--keep-open] [--model <spec>] <task 1> | <task 2>"
     while idx < len(tokens):
-        tok = tokens[idx]
+        tok = tokens[idx].lower()
         if tok == "--worktree":
             worktree = True
             idx += 1
@@ -1295,8 +1470,8 @@ def cmd_swarm(arg):
             ui.warn(ui.escape(problem))
             return
         model = _parse_choice(model)
-    body = " ".join(tokens[idx:]).strip()
-    chunks = [c.strip() for c in body.split("|") if c.strip()]
+    body = re.sub(rf"^(?:\s*\S+){{{idx}}}", "", raw).strip()                     # as it was typed: it can hold code
+    chunks = _tasks_of(body)
     if not chunks:
         ui.warn(f"Provide at least one task. Usage: {how}")
         return
@@ -1308,7 +1483,8 @@ def cmd_swarm(arg):
         if ":" in chunk:
             maybe_name, _, rest_text = chunk.partition(":")
             cand = maybe_name.strip()
-            if cand and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", cand) and rest_text.strip() and not rest_text.startswith("//"):
+            if cand and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", cand) and rest_text.strip() and not rest_text.startswith("//") \
+                    and not (len(cand) == 1 and rest_text[0] in "\\/"):                 # C:\x is a file, not a worker
                 name, task_text = cand, rest_text.strip()
         tasks.append({"name": name, "task": task_text})
 
@@ -1402,7 +1578,7 @@ def cmd_rewind(arg):
     usage = "Usage: /rewind [id | list | diff [id] | save [label]]"
     cp = runner.checkpoints
     words = _split(arg)
-    if not words or words[0].lower() == "list":
+    if not words or words[0].strip().lower() in ("", "list"):
         if len(words) > 1:
             ui.warn(f"/rewind list does not know {ui.escape(words[1])}. {usage}")
             return
@@ -1419,9 +1595,9 @@ def cmd_rewind(arg):
     rest = " ".join(words[1:]).strip()
     if sub == "save":
         try:
-            rec = cp.create(runner.harness, label=rest or "manual")
+            rec = cp.create(runner.harness, label=rest or "manual", keep=True)
         except OSError as exc:
-            ui.warn(f"Could not save checkpoint: {ui.escape(_exc_text(exc))}")
+            ui.warn(f"Could not save checkpoint: {ui.escape(exc.strerror or str(exc))}")
             return
         ui.ok(f"Saved checkpoint {ui.escape(rec.cp_id)} ({rec.file_count} files, {rec.message_count} msgs).")
         return
@@ -1448,6 +1624,10 @@ def cmd_rewind(arg):
         ui.ok(f"Rewound to {ui.escape(res['cp_id'])} ({ui.escape(str(res['label']))}): "
               f"restored {res['files_restored']} file(s), removed {res['files_removed']} new file(s), "
               f"history={res['message_count']} msgs.")
+        for names, what in ((res["kept"], "new, but too large or a link, so it was left where it is"), (res["failed"], "could not be changed")):
+            if names:
+                ui.warn(f"{len(names)} file(s) {what}: {ui.escape(', '.join(names[:8]))}{', …' if len(names) > 8 else ''}")
+        ui.info(f"To take this back: /rewind {res['undo']}")
     except (FileNotFoundError, OSError, ValueError) as exc:
         ui.warn(ui.escape(_exc_text(exc)))
 
@@ -1505,6 +1685,8 @@ def cmd_memory(arg):
             ui.info(f"No saved memories yet. Use `/memory add <rule>` or create `SWAX.md` in your repo root.{ep_hint}")
             return
         ui.show_memories(mem, episodes_count=len(eps), pending_suggestion=pending)
+        for scope in _memory.too_long(root):
+            ui.warn(f"The {scope} memory is too long: the model gets only its newest rules. Remove old ones with /memory forget{' --global' if scope == 'global' else ''} <#>.")
         return
     sub = words[0].lower()
     rest = " ".join(words[1:]).strip()
@@ -1594,13 +1776,56 @@ def cmd_memory(arg):
     ui.warn(usage)
 
 
+_HOOK_WORD = re.compile(r'''(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"']|["'])+''')
+_HOOK_QUOTED = re.compile(r'''"((?:\\.|[^"\\])*)"|'([^']*)[']''')
+
+
+def _hook_plain(word):
+    """A typed word without its quotes. Backslashes stay: they are folders on Windows."""
+    return _HOOK_QUOTED.sub(lambda m: m[1].replace('\\"', '"') if m[1] is not None else m[2], word)
+
+
+def _hook_target(raw, words):
+    """The command as it was typed: its quotes, backslashes and spaces are for the shell. Quotes around all of it are not."""
+    text = raw[words[0].start():words[-1].end()]
+    inside = _hook_plain(text)
+    if len(words) == 1 and _HOOK_QUOTED.fullmatch(text) and not (" " in inside and os.path.isfile(inside)):     # "C:\\Program Files\\x.exe" needs them
+        return inside.strip()
+    return text
+
+
+def _hook_options(raw, words):
+    """The options of /hooks add that start at words[0]: (what they say, how many words they took). "error" says what is missing."""
+    found, i = {}, 0
+    while i < len(words):
+        w = words[i][0].lower()
+        if w in ("--once", "--async", "--global"):
+            found[w], i = True, i + 1
+        elif w in ("--type", "--if", "--status"):
+            if i + 1 >= len(words):
+                return {**found, "error": w}, len(words)
+            end = i + 1
+            if w == "--if" and words[end][0][0] not in "\"'":           # --if Bash(git *) without quotes
+                while end + 1 < len(words) and raw[words[i + 1].start():words[end].end()].count("(") > raw[words[i + 1].start():words[end].end()].count(")"):
+                    end += 1
+            found[w], i = _hook_plain(raw[words[i + 1].start():words[end].end()]), end + 1
+        else:
+            break
+    return found, i
+
+
+def _say_hook_problems(hm):
+    for one in hm.problems:
+        ui.warn(ui.escape(one))
+
+
 def cmd_hooks(arg):
     """Inspect, add, remove, toggle, reload, scaffold, or test lifecycle hooks (.agent/hooks.json, .claude/settings.json, ~/.swax/hooks.json)."""
-    import shlex as _shlex
     from swarm.hooks import (
         BLOCKING_EVENTS,
         VALID_EVENTS,
         add_hook_entry,
+        event_name,
         init_hooks_file,
         remove_hook_by_index,
     )
@@ -1611,10 +1836,8 @@ def cmd_hooks(arg):
         return
     usage = "Usage: /hooks [list | add ... | remove <idx> | on | off | events | reload | init [--global] | test <event> [tool] [path]]"
     raw = (arg or "").strip()
-    try:
-        words = _shlex.split(raw) if raw else []
-    except ValueError:
-        words = raw.split()
+    typed = list(_HOOK_WORD.finditer(raw))
+    words = [_hook_plain(w[0]) for w in typed]
     sub = words[0].lower() if words else "list"
 
     if sub == "off":
@@ -1657,14 +1880,15 @@ def cmd_hooks(arg):
             pass
         n = hm.reload()
         ui.ok(f"Reloaded {n} lifecycle hook(s).")
+        _say_hook_problems(hm)
         return
 
     if sub == "init":
-        bad = [w for w in words[1:] if w != "--global"]
+        bad = [w for w in words[1:] if w.lower() != "--global"]
         if bad:
             ui.warn(f"/hooks init does not know {ui.escape(bad[0])}. {usage}")
             return
-        global_scope = "--global" in words[1:]
+        global_scope = len(words) > 1
         try:
             created = init_hooks_file(runner.harness.workspace.root, global_scope=global_scope)
             ui.ok(f"Created starter hooks config at {ui.escape(str(created))} (edit it, then run `/hooks reload`).")
@@ -1680,38 +1904,30 @@ def cmd_hooks(arg):
         if len(words) < 4 or words[1].startswith("-"):
             ui.warn(add_usage)
             return
-        ev = words[1]
+        ev = event_name(words[1])
         matcher = words[2]
-        hook_type, if_expr, status_msg = "command", "", ""
-        once = run_async = global_scope = False
-        target_parts: list[str] = []
-        i = 3
-        while i < len(words):
-            w = words[i]
-            if w in ("--type", "--if", "--status"):
-                if i + 1 >= len(words):
-                    ui.warn(f"/hooks add {w} needs a value. {add_usage}")
-                    return
-                if w == "--type":
-                    hook_type = words[i + 1].lower()
-                elif w == "--if":
-                    if_expr = words[i + 1]
-                else:
-                    status_msg = words[i + 1]
-                i += 2
-            elif w == "--once":
-                once = True
-                i += 1
-            elif w == "--async":
-                run_async = True
-                i += 1
-            elif w == "--global":
-                global_scope = True
-                i += 1
-            else:
-                target_parts.append(w)
-                i += 1
-        target = " ".join(target_parts).strip()
+        first, n = _hook_options(raw, typed[3:])
+        rest, last = typed[3 + n:], {}
+        for i in range(1, len(rest)):                       # options stand before the command or at its end; in between they are its own
+            last, n = _hook_options(raw, rest[i:])
+            if i + n == len(rest):
+                rest = rest[:i]
+                break
+            last = {}
+        said = {**first, **last}
+        if "error" in said:
+            ui.warn(f"/hooks add {said['error']} needs a value. {add_usage}")
+            return
+        if not rest:
+            ui.warn("Provide a command, URL, or prompt for the hook.")
+            return
+        if rest[0][0].startswith("--"):
+            ui.warn(f"/hooks add does not know {ui.escape(rest[0][0])}. {add_usage}")
+            return
+        hook_type = str(said.get("--type", "command")).lower()
+        if_expr, status_msg = said.get("--if", "").strip(), said.get("--status", "")
+        once, run_async, global_scope = (o in said for o in ("--once", "--async", "--global"))
+        target = _hook_target(raw, rest)
         if not target:
             ui.warn("Provide a command, URL, or prompt for the hook.")
             return
@@ -1752,7 +1968,7 @@ def cmd_hooks(arg):
         if len(words) < 2 or len(words) > 4 or words[1].startswith("-"):
             ui.warn(f"Usage: /hooks test <event> [tool] [path_or_cmd]\nEvents: {', '.join(VALID_EVENTS)}")
             return
-        ev = words[1]
+        ev = event_name(words[1])
         tool = words[2] if len(words) >= 3 else ""
         arg3 = words[3] if len(words) >= 4 else ""
         is_shell = tool.lower() in ("bash", "powershell", "bash_background")
@@ -1783,6 +1999,7 @@ def cmd_hooks(arg):
         else ("[yellow]PAUSED (/hooks on to resume)[/]" if hm.disabled else "[green]ACTIVE[/]")
     )
     rows = hm.describe()
+    _say_hook_problems(hm)
     if not rows:
         ui.info(
             f"Hooks: {status_tag} · No lifecycle hooks configured. "
@@ -1792,10 +2009,32 @@ def cmd_hooks(arg):
     ui.show_hooks(rows, status_tag)
 
 
+def _start_web(port=None):
+    """The address of the page. Without a port: the usual one, or the next that is free (another swax may have it)."""
+    from swarm.cli.web import DEFAULT_WEB_PORT
+    if port is not None:
+        try:
+            return runner.start_web(port=port)
+        except OSError as exc:
+            if exc.errno in (errno.EADDRINUSE, 10048):
+                raise RuntimeError(f"port {port} is already in use. Take another one, or type /web without a port") from exc
+            if exc.errno in (errno.EACCES, 10013):
+                raise RuntimeError(f"the system does not allow port {port}. Take another one, or type /web without a port") from exc
+            raise
+    for one in (*range(DEFAULT_WEB_PORT, min(DEFAULT_WEB_PORT + 10, 65536)), 0):
+        try:
+            return runner.start_web(port=one)
+        except OSError:
+            if not one:
+                raise
+
+
 def cmd_web(arg):
     """Start or stop the Live Web Mission Control Cockpit (on this computer only, port 8787)."""
     usage = "Usage: /web [start [port] | status | stop]"
     words = arg.split()
+    if words and re.fullmatch(r"[0-9]+", words[0]):         # /web 8790
+        words.insert(0, "start")
     sub = words[0].lower() if words else "start"
     if sub == "stop":
         if len(words) > 1:
@@ -1815,9 +2054,9 @@ def cmd_web(arg):
     if len(words) > 2:
         ui.warn(f"/web start does not know {ui.escape(words[2])}. {usage}")
         return
-    port = 8787
+    port = None
     if len(words) == 2:
-        if not words[1].isdigit() or not 1 <= int(words[1]) <= 65535:
+        if not re.fullmatch(r"[0-9]{1,9}", words[1]) or not 1 <= int(words[1]) <= 65535:
             ui.warn(f"Port must be a number from 1 to 65535, not {ui.escape(repr(words[1]))}.")
             return
         port = int(words[1])
@@ -1826,8 +2065,10 @@ def cmd_web(arg):
                 "(use `/web stop` first to change the port).")
         return
     try:
-        url = runner.start_web(port=port)
-        ui.ok(f"Web Mission Control live at {ui.escape(str(url))}")
+        from swarm.cli import web as _web
+        url = _start_web(port)
+        other = port is None and runner.web_cockpit is not None and runner.web_cockpit.port != _web.DEFAULT_WEB_PORT
+        ui.ok(f"Web Mission Control live at {ui.escape(str(url))}" + (f" (port {_web.DEFAULT_WEB_PORT} is used by another program)" if other else ""))
     except Exception as exc:
         ui.error(f"Could not start Web Mission Control: {ui.escape(_exc_text(exc))}")
 
@@ -1841,13 +2082,31 @@ def cmd_artifact(arg):
     usage = "Usage: /artifact [list | open [id] | create <kind> <title> :: <content> | update <id> :: <content> | history <id> | rollback <id> <v> | export <id> [file] | delete <id> | pr | diagram | report]"
 
     def _file_content(name: str) -> str | None:
+        name = name.strip()
+        if len(name) > 1 and name[0] == name[-1] and name[0] in "\"'":
+            name = name[1:-1]
         path = Path(name).expanduser()
         if not path.is_absolute():
             path = (runner.harness.workspace.root / path).resolve()
         if not path.is_file():
             ui.warn(f"Provide inline content with `::` or an existing file path (not found: {ui.escape(name)}).")
             return None
-        return path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
+        try:
+            return data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        except ValueError:
+            if b"\0" in data:
+                ui.warn(f"{ui.escape(name)} is no text file.")
+                return None
+            return data.decode("cp1252", "replace")             # an older Windows text
+
+    def _find(name):
+        """The artifact with this id, in any case. Says so if there is none."""
+        rec = store.get(name.lower())
+        if rec is None:
+            near = difflib.get_close_matches(name.lower(), [r.artifact_id for r in store.list_all()], n=1)
+            ui.warn(f"Unknown artifact {ui.escape(repr(name))}." + (f" Did you mean `{ui.escape(near[0])}`?" if near else "") + " `/artifact list` shows them, `/artifact create` makes a new one.")
+        return rec
 
     store = runner.hub.artifacts
     raw = (arg or "").strip()
@@ -1880,15 +2139,10 @@ def cmd_artifact(arg):
                 ui.warn("No artifacts exist yet. Publish one first.")
                 return
             target_id = records[0].artifact_id
-        rec = store.get(target_id)
-        if rec is None:
-            ui.warn(f"Unknown artifact {ui.escape(repr(target_id))}. Run `/artifact list` to see available IDs.")
+        if (rec := _find(target_id)) is None:
             return
         if runner.web_cockpit is None:
-            try:
-                runner.start_web(port=8787)
-            except Exception:
-                runner.start_web(port=0)
+            _start_web()
         link = runner.web_cockpit.artifact_link(rec.artifact_id)
         ui.ok(f"Live Artifact `{ui.escape(rec.artifact_id)}` (v{rec.current_version}, {ui.escape(rec.kind)}): {ui.escape(str(link))}")
         return
@@ -1897,18 +2151,18 @@ def cmd_artifact(arg):
         if len(words) != 2 or words[1].startswith("-"):
             ui.warn(f"Usage: /artifact history <artifact_id>. {usage}")
             return
-        rec = store.get(words[1])
-        if rec is None:
-            ui.warn(f"Unknown artifact {ui.escape(repr(words[1]))}.")
+        if (rec := _find(words[1])) is None:
             return
         ui.show_artifact_history(rec, local_time)
         return
 
     if sub == "rollback":
-        if len(words) != 3 or words[1].startswith("-") or not words[2].lstrip("vV").isdigit():
+        if len(words) != 3 or words[1].startswith("-") or not re.fullmatch(r"[vV]?[0-9]{1,9}", words[2]):
             ui.warn(f"Usage: /artifact rollback <artifact_id> <version>. {usage}")
             return
-        aid = words[1]
+        if (rec := _find(words[1])) is None:
+            return
+        aid = rec.artifact_id
         ver_num = int(words[2].lstrip("vV"))
         try:
             rec = store.rollback(aid, ver_num, author="user")
@@ -1919,12 +2173,18 @@ def cmd_artifact(arg):
 
     if sub == "export":
         if len(words) < 2 or words[1].startswith("-"):
-            ui.warn(f"Usage: /artifact export <artifact_id> [output.html]. {usage}")
+            ui.warn(f"Usage: /artifact export <artifact_id> [output.html] [--force]. {usage}")
             return
-        aid = words[1]
-        dest = raw.split(None, 2)[2].strip() if len(words) >= 3 else None
+        if (rec := _find(words[1])) is None:
+            return
+        aid = rec.artifact_id
+        dest = raw.split(None, 2)[2].strip() if len(words) >= 3 else ""
+        bare = re.sub(r"(?:^|\s+)--force$", "", dest, flags=re.I)
+        force, dest = bare != dest, bare.strip()
+        if len(dest) > 1 and dest[0] == dest[-1] and dest[0] in "\"'":
+            dest = dest[1:-1]
         try:
-            out = store.export_html(aid, dest)
+            out = store.export_html(aid, dest or None, force=force)
             ui.ok(f"Exported standalone HTML -> {ui.escape(str(out))}")
         except Exception as exc:
             ui.error(f"Export failed: {ui.escape(_exc_text(exc))}")
@@ -1934,10 +2194,13 @@ def cmd_artifact(arg):
         if len(words) != 2 or words[1].startswith("-"):
             ui.warn(f"Usage: /artifact delete <artifact_id>. {usage}")
             return
-        if store.delete(words[1]):
-            ui.ok(f"Deleted artifact `{ui.escape(words[1])}`.")
-        else:
-            ui.warn(f"Unknown artifact {ui.escape(repr(words[1]))}.")
+        if (rec := _find(words[1])) is None:
+            return
+        try:
+            store.delete(rec.artifact_id)
+            ui.ok(f"Deleted artifact `{ui.escape(rec.artifact_id)}`.")
+        except OSError as exc:
+            ui.error(f"Could not remove all of `{ui.escape(rec.artifact_id)}`: {ui.escape(_exc_text(exc))}")
         return
 
     if sub in ("create", "publish", "new"):
@@ -1949,12 +2212,12 @@ def cmd_artifact(arg):
             return
         kind = words[1]
         rest_str = raw.split(None, 2)[2].strip()
-        if "::" in rest_str:
-            title_part, content_part = rest_str.split("::", 1)
+        if "::" in rest_str:                        # with spaces around it if there is one like that: std::vector is no border
+            title_part, content_part = re.split(r"\s::(?:\s|$)" if re.search(r"\s::(?:\s|$)", rest_str) else "::", rest_str, maxsplit=1)
             title = title_part.strip()
             content = content_part.strip()
         else:
-            title = Path(rest_str).stem.replace("_", " ").replace("-", " ").title()
+            title = Path(rest_str.strip("\"'")).stem.replace("_", " ").replace("-", " ").title()
             content = _file_content(rest_str)
             if content is None:
                 return
@@ -1971,9 +2234,7 @@ def cmd_artifact(arg):
         if len(words) < 3 or words[1].startswith("-"):
             ui.warn("Usage: /artifact update <artifact_id> :: <new content>  OR  /artifact update <artifact_id> <path/to/file>")
             return
-        rec = store.get(words[1])
-        if rec is None:
-            ui.warn(f"Unknown artifact {ui.escape(repr(words[1]))}. `/artifact list` shows them, `/artifact create` makes a new one.")
+        if (rec := _find(words[1])) is None:
             return
         rest_str = raw.split(None, 2)[2].strip()
         if rest_str.startswith("::"):
@@ -2017,15 +2278,11 @@ def cmd_artifact(arg):
 
 def cmd_channels(arg):
     """Manage Live Two-Way Channels (fakechat, webhook, telegram, MCP channels), pairing codes, allowlists & permission relay."""
-    import shlex as _shlex
-
     usage = "Usage: /channels [status | start <kind> ... | stop <name> | pair <ch> <code> | allow <ch> <id> | revoke <ch> <id> | allowlist [ch] | relay <ch> on|off | send <ch> <chat> <msg>]"
     mgr = runner.hub.channels
     raw = (arg or "").strip()
-    try:
-        words = _shlex.split(raw) if raw else []
-    except ValueError:
-        words = raw.split()
+    typed = list(_HOOK_WORD.finditer(raw))
+    words = [_hook_plain(w[0]) for w in typed]
     sub = words[0].lower() if words else "status"
 
     if sub in ("", "status", "list", "ls"):
@@ -2034,6 +2291,8 @@ def cmd_channels(arg):
             return
         rows = mgr.describe()
         pending = mgr.list_pending_pairings()
+        if mgr.allowlist.problem:
+            ui.warn(ui.escape(mgr.allowlist.problem))
         if not rows and not pending:
             ui.info(
                 "No active channels. Start one with `/channels start fakechat`, `/channels start webhook`, "
@@ -2054,7 +2313,11 @@ def cmd_channels(arg):
         relay = kind in ("fakechat", "telegram")
         i = 2
         while i < len(words):
-            w = words[i]
+            w = words[i].lower()
+            if only := {"--cmd": "mcp", "--token": "telegram", "--port": "fakechat webhook", "--secret": "fakechat webhook"}.get(w):
+                if kind not in only.split():
+                    ui.warn(f"{w} is not for {ui.escape(kind)}, only for {' and '.join(only.split())}. {start_usage}")
+                    return
             if w in ("--name", "--port", "--secret", "--token", "--cmd"):
                 if i + 1 >= len(words):
                     ui.warn(f"/channels start {w} needs a value. {start_usage}")
@@ -2063,7 +2326,7 @@ def cmd_channels(arg):
                 if w == "--name":
                     name = val
                 elif w == "--port":
-                    if not val.isdigit() or not 0 <= int(val) <= 65535:
+                    if not re.fullmatch(r"[0-9]{1,9}", val) or not 0 <= int(val) <= 65535:
                         ui.warn(f"--port must be a number from 0 to 65535, not {ui.escape(repr(val))}.")
                         return
                     port = int(val)
@@ -2081,9 +2344,9 @@ def cmd_channels(arg):
                 relay = False
                 i += 1
             else:
-                ui.warn(f"/channels start does not know {ui.escape(w)}. {usage}")
+                ui.warn(f"/channels start does not know {ui.escape(words[i])}. {usage}")
                 return
-        cmd_list = _shlex.split(cmd_str) if cmd_str else []
+        cmd_list = [_hook_plain(w[0]) for w in _HOOK_WORD.finditer(cmd_str)]
         try:
             ch = runner.call(
                 mgr.start_channel(
@@ -2130,6 +2393,7 @@ def cmd_channels(arg):
             ui.warn(f"Usage: /channels allow <channel> <sender_id>. {usage}")
             return
         added = mgr.allowlist.add(words[1], words[2])
+        _say_kept_config()
         ui.ok(f"Allowlisted sender `{ui.escape(words[2])}` on `{ui.escape(words[1])}`." if added else f"`{ui.escape(words[2])}` is already allowlisted on `{ui.escape(words[1])}`.")
         return
 
@@ -2148,6 +2412,9 @@ def cmd_channels(arg):
             return
         ch_filter = words[1] if len(words) == 2 else None
         data = mgr.allowlist.list_senders(ch_filter)
+        if mgr.allowlist.problem:
+            ui.warn(ui.escape(mgr.allowlist.problem))
+            return
         if not any(data.values()):
             ui.info("Channel allowlist is empty.")
             return
@@ -2158,7 +2425,7 @@ def cmd_channels(arg):
         if len(words) != 3 or words[1].startswith("-") or words[2].lower() not in ("on", "off"):
             ui.warn(f"Usage: /channels relay <channel> on|off. {usage}")
             return
-        ch = mgr.channels.get(words[1])
+        ch = mgr.channels.get(words[1].lower())
         if ch is None:
             ui.warn(f"Channel {ui.escape(repr(words[1]))} is not running.")
             return
@@ -2171,9 +2438,9 @@ def cmd_channels(arg):
             ui.warn(f"Usage: /channels send <channel> <chat_id> <message>. {usage}")
             return
         ch_name, chat_id = words[1], words[2]
-        msg = " ".join(words[3:])
+        msg = _hook_plain(typed[3][0]) if len(typed) == 4 else raw[typed[3].start():]
         try:
-            ok = runner.call(mgr.send_reply(ch_name, chat_id, msg), timeout=15)
+            ok = runner.call(mgr.send_reply(ch_name, chat_id, msg), timeout=60)
             ui.ok(f"Sent message to `{ui.escape(ch_name)}` ({ui.escape(chat_id)}).") if ok else ui.warn(f"Failed to send to `{ui.escape(ch_name)}`.")
         except Exception as exc:
             ui.error(f"Could not send reply: {ui.escape(_exc_text(exc))}")
@@ -2200,6 +2467,8 @@ def cmd_workflows(arg):
         custom = [w for w in found.values() if w.source != "builtin"]
         builtins = [w for w in found.values() if w.source == "builtin"]
         ui.show_workflows(builtins, custom)
+        for path, why in [(p, w) for p, w in _wf.skipped.items() if Path(p).is_file()][:8]:
+            ui.warn(f"Not used: {ui.escape(path)}: {ui.escape(why)}")
         return
 
     if sub == "run" and len(words) >= 2:
@@ -2218,13 +2487,16 @@ def cmd_workflows(arg):
         if name.startswith("-"):
             ui.warn(f"/workflows new does not know {ui.escape(name[:60])}. Usage: /workflows new <name> [--project] <desc>")
             return
-        rest = words[2:]
-        if bad_flag := [w for w in rest if w.startswith("--") and w not in ("--project", "--user")]:
+        rest = [w.lower() if w.lower() in ("--project", "--user") else w for w in words[2:]]
+        if bad_flag := [w for w in rest if re.match(r"--\w", w) and w not in ("--project", "--user")]:
             ui.warn(f"/workflows new does not know {ui.escape(bad_flag[0][:60])}. Usage: /workflows new <name> [--project] <desc>")
             return
         is_proj = "--project" in rest
         desc = " ".join(w for w in rest if w not in ("--project", "--user")).strip() or f"Custom workflow /{name}"
         try:
+            if (own := f"/{_wf.normalize_command_name(name)}") in COMMANDS or own in ALIASES or own in ARG_ALIASES:
+                ui.warn(f"{own} is a command of swax, so one of yours with this name could never be used. Choose another name.")
+                return
             created = _wf.create_command_file(name, desc, project=is_proj, root=root)
             ui.ok(f"Created custom slash command `/{ui.escape(created.stem)}` at {ui.escape(str(created))}")
             if is_proj:
@@ -2246,17 +2518,18 @@ def cmd_workflows(arg):
             ui.warn("Usage: /workflows fanout <glob-pattern> :: <instruction>")
             return
         try:
-            matches = sorted(
-                p.relative_to(root).as_posix()
-                for p in Path(root).glob(glob_pat)
-                if p.is_file()
-            )
+            matches, outside = _wf.fanout_files(root, glob_pat)
         except (ValueError, NotImplementedError, OSError) as exc:
             ui.warn(f"Invalid glob pattern {ui.escape(repr(glob_pat[:60]))}: {ui.escape(_exc_text(exc))}")
             return
+        if outside:
+            ui.warn(f"{outside} file(s) lie outside this project and are left out.")
         if not matches:
             ui.warn(f"No files matched `{ui.escape(glob_pat)}` inside {ui.escape(str(root))}.")
             return
+        more = len(matches) - _wf.MAX_FANOUT_ITEMS
+        if more > 0:
+            ui.warn(f"Only the first {_wf.MAX_FANOUT_ITEMS} of {len(matches)} files are looked at. A narrower pattern reaches the {more} more.")
         ui.set_status(f"Running fan-out workflow across {min(len(matches), _wf.MAX_FANOUT_ITEMS)} file(s)…")
         try:
             report = runner.call(_wf.run_fanout(runner.harness, matches, instr), timeout=900)
@@ -2290,19 +2563,30 @@ def cmd_pr(arg):
     if wf is None:
         ui.error("PR workflow unavailable.")
         return
+    def there(name):                                    # a branch that only the server has is called origin/<name>
+        return next((b for b in (name, f"origin/{name}") if _pc._git(root, "rev-parse", "--verify", "-q", f"{b}^{{commit}}", timeout=5)[0] == 0), "")
+
+    if not there("HEAD"):
+        ui.warn("There is no commit yet, so there is nothing to compare. Commit something first.")
+        return
     base = words[0] if words else ""
     if base:
-        there = any(_pc._git(root, "rev-parse", "--verify", "-q", f"{b}^{{commit}}", timeout=5)[0] == 0
-                    for b in (base, f"origin/{base}"))
-        if not there:
+        base, typed = there(base), base
+        if not base:
+            base = typed
             ui.warn(f"There is no branch {ui.escape(repr(base[:80]))} to compare with. Usage: /pr [base branch]")
             return
     else:
-        for cand in ("main", "master"):
-            if any(_pc._git(root, "rev-parse", "--verify", "-q", f"{b}^{{commit}}", timeout=5)[0] == 0 for b in (cand, f"origin/{cand}")):
-                base = cand
-                break
-        base = base or "main"
+        rc, default = _pc._git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=5)
+        base = next(filter(None, map(there, ([default.strip().removeprefix("origin/")] if rc == 0 else []) + ["main", "master"])), "")
+        if not base:
+            rc, names = _pc._git(root, "for-each-ref", "--format=%(refname:short)", "--count=8", "--sort=-committerdate", "refs/heads", timeout=5)
+            others = [n for n in names.splitlines() if n and n != _pc._git(root, "symbolic-ref", "--short", "HEAD", timeout=5)[1].strip()] if rc == 0 else []
+            ui.warn("Which branch should it be compared with? Usage: " + (" or ".join(f"/pr {ui.escape(n)}" for n in others[:4]) or "/pr <base branch>"))
+            return
+        if _pc._git(root, "rev-list", "--count", f"{base}..HEAD")[1].strip() == "0" and _pc._git(root, "status", "--porcelain") == (0, ""):
+            ui.info(f"There is nothing to describe: no commit that {ui.escape(base)} does not have, and no change in the files.")
+            return
     rc_br, branch = _pc._git(root, "symbolic-ref", "--short", "HEAD", timeout=5)
     cur_branch = branch.strip() if rc_br == 0 and branch.strip() else "HEAD (detached)"
     ui.show_pr_start(cur_branch, base)
@@ -2316,22 +2600,24 @@ def cmd_autopilot(arg):
     Usage: /autopilot [--worktree] [--verify-peers] <goal>
     """
     words = arg.split()
-    opts = _options(words)
+    opts = [w.lower() for w in _options(words)]
     if _strange(opts, "--worktree", "--verify-peers", usage="/autopilot [--worktree] [--verify-peers] <goal>"):
         return
     worktree = "--worktree" in opts
     verify_peers = "--verify-peers" in opts
-    goal = " ".join(words[len(opts):]).strip()
+    goal = re.sub(r"^(?:\s*--\S*(?!\S))*", "", arg).strip()           # as it was typed: it can hold code
     if not goal:
         ui.warn("Usage: /autopilot [--worktree] [--verify-peers] <goal>")
         return
-    ckpt_ok = True
+    title, no_ckpt = goal.splitlines()[0], ""
     try:
-        runner.checkpoints.create(runner.harness, label=f"autopilot: {goal[:48]}")
-    except OSError:
-        ckpt_ok = False
-    t = runner.hub.board.add_task(f"Autopilot goal: {goal[:72]}", goal, created_by="user")
-    ui.show_autopilot_start(goal, t.task_id, worktree=worktree, verify_peers=verify_peers, checkpoint_ok=ckpt_ok)
+        runner.checkpoints.create(runner.harness, label=f"autopilot: {title[:48]}")
+    except Exception as exc:
+        no_ckpt = _exc_text(exc) or type(exc).__name__
+    t = runner.hub.board.add_task(f"Autopilot goal: {title[:72]}", goal, created_by="user")
+    ui.show_autopilot_start(goal, t.task_id, worktree=worktree, verify_peers=verify_peers, checkpoint_ok=not no_ckpt)
+    if no_ckpt:
+        ui.warn(f"No checkpoint could be saved, so /rewind can not undo this work: {ui.escape(no_ckpt)}")
     guidance = (
         f"AUTOPILOT GOAL: {goal}\n\n"
         "Follow this structured pipeline:\n"
@@ -2372,10 +2658,14 @@ def _net_decide(verb: str, rest: list[str], text: str) -> None:
     if not rest:
         ui.warn("Usage: /net reply <id> <answer text>")
         return
-    hits = [rid for rid in waiting if rid.startswith(rest[0].strip("[]"))]
+    typed = rest[0].strip("[]").lower()
+    hits = [rid for rid in waiting if typed and rid.lower().startswith(typed)]
     if len(hits) != 1:
         ui.warn(f"No pending Swax Net request {rest[0]!r}. See /net inbox." if not hits
                 else f"{rest[0]!r} matches {len(hits)} requests. Type more of the id.")
+        return
+    if verb in ("decline", "accept-friend") and len(rest) > 1:      # the other verbs may have a text after the id
+        ui.warn(f"/net {verb} does not know {ui.escape(rest[1])}: one request at a time. Usage: /net {verb} <id>")
         return
     req_id, stage = hits[0], waiting[hits[0]]
     decision = _NET_DECISIONS[stage].get(verb)
@@ -2448,12 +2738,16 @@ def cmd_borrow(arg):
         if sub in ("approve", "decline"):
             handler = getattr(node.confirm, "fallback", node.confirm)
             loans = [it["req_id"] for it in handler.list_pending() if it["stage"] == "loan"]
-            hits = [r for r in loans if rest and r.startswith(rest[0].strip("[]"))]
+            typed = rest[0].strip("[]").lower() if rest else ""
+            hits = [r for r in loans if typed and r.lower().startswith(typed)]
             if len(hits) != 1:
                 ui.warn(f"Usage: /borrow {sub} <id>" + (" [tokens] [--calls N]" if sub == "approve" else "")
                         + f". Waiting: {', '.join(loans) or 'nothing'}")
                 return
             tokens = calls = None
+            if sub == "decline" and len(rest) > 1:
+                ui.warn(f"/borrow decline does not know {ui.escape(rest[1])}. {usage}")
+                return
             if sub == "approve":
                 more = rest[1:]
                 if "--calls" in more:
@@ -2484,6 +2778,7 @@ def cmd_borrow(arg):
                 return
             if rest:
                 node.loans.set_limit(0 if rest[0].lower() in ("off", "0", "none") else parse_tokens(rest[0]))
+                _say_kept_config()
             n = node.loans.daily_limit
             ui.ok(f"Each friend can borrow up to {n:,} tokens a day, if you approve." if n else "Lending is off.")
             return
@@ -2496,6 +2791,9 @@ def cmd_borrow(arg):
             ui.ok(f"Stopped {n} loan(s) to {ui.escape(rest[0])}.") if n else ui.info(f"{ui.escape(rest[0])} has no open loan from you.")
             return
 
+        if not sub.startswith("@") and node.friends.is_friend(node.friends.resolve(sub)):
+            ui.warn(f"Did you mean /borrow @{ui.escape(' '.join(words))}?")
+            return
         if not sub.startswith("@") or len(rest) > 1:
             names = ", ".join(a.partition("#")[0] for a in node.friends.friend_addresses()[:5])
             ui.warn(f"{usage}. Your friends: {ui.escape(names) or 'none yet, see /net greet'}")
@@ -2519,7 +2817,7 @@ def cmd_borrow(arg):
 def cmd_chat(arg):
     usage = "Usage: /chat [@friend [message] | off | send | drop]"
     chat = runner.chat
-    name, _, text = arg.strip().partition(" ")
+    name, text = _first_word(arg)
     if not name:
         chat.show_friends()
     elif name.startswith("-"):
@@ -2534,25 +2832,29 @@ def cmd_chat(arg):
         if text.strip():
             ui.warn(f"/chat {name.lower()} does not know {ui.escape(text.strip()[:40])}. {usage}")
             return
-        draft = chat.take_draft()
         chat.forget_offer()
-        if not draft:
-            ui.info("There is no draft for this chat. @me <request> asks your agent for one.")
-        elif name.lower() == "send":
-            _say(draft)
-        else:
+        none = "There is no draft for this chat. @me <request> asks your agent for one."
+        if name.lower() == "send":
+            if not chat.send_draft(_say):
+                ui.info(none)
+        elif chat.take_draft():
+            chat.forget_offer()
             ui.ok("Draft dropped.")
+        else:
+            ui.info(none)
     elif chat.open(name) and text.strip():
         _say(text.strip())
 
 
 def _say(text):
+    """The future of the message, None if it was not sent."""
     future = runner.chat.say(text)
     if future is not None and not ui.INTERACTIVE:       # piped input: one after another
         try:
             future.result(20)
         except Exception:
             pass                                        # the chat reports it
+    return future
 
 
 def _net_join(handle, *, relay_url=None, tags=(), role="dev", visibility="private") -> bool:
@@ -2748,6 +3050,11 @@ def cmd_net(arg):
         "peers | discover | discoverable on|off|fof | greet | friends | unfriend | block | unblock | ask | note | "
         "inbox | send | draft | reply | approve | decline | accept-friend | council | verify-receipt | skills"
     )
+    one_word = {"unfriend": "<@handle>", "block": "<@handle#fingerprint>", "unblock": "<@handle>", "discover": "[tag]",
+                "discoverable": "on | off | fof", "visibility": "on | off | fof"}
+    if sub in one_word and len(rest) > 1:
+        ui.warn(f"/net {sub} does not know {ui.escape(rest[1])}. Usage: /net {sub} {one_word[sub]}")
+        return
     if sub == "host":
         _net_host(rest)
         return
@@ -2845,8 +3152,8 @@ def cmd_net(arg):
             return
         if rest:
             try:
-                runner.net_status(rest[0])
-                ui.ok(f"Swax Network status set to {ui.escape(rest[0])}.")
+                runner.net_status(rest[0].lower())
+                ui.ok(f"Swax Network status set to {ui.escape(rest[0].lower())}.")
             except Exception as exc:
                 ui.error(ui.escape(_exc_text(exc)))
             return
@@ -2986,11 +3293,15 @@ def cmd_net(arg):
         if not rest:
             ui.warn("Usage: /net council [--no-verify] [--friends] [--save] <question>")
             return
-        verify = "--no-verify" not in rest
-        friends_only = "--friends" in rest
-        save_skill = "--save" in rest
-        q_words = [w for w in rest if w not in ("--no-verify", "--friends", "--save", "--diverse")]
-        question = " ".join(q_words).strip()
+        given, question = set(), arg.strip().split(None, 1)[1]          # options come first; after that it is the question, as typed
+        while question.startswith("--"):
+            option, more = _first_word(question)
+            if option.lower() not in ("--no-verify", "--friends", "--save", "--diverse"):
+                ui.warn(f"/net council does not know {ui.escape(option)}. Usage: /net council [--no-verify] [--friends] [--save] <question>")
+                return
+            given.add(option.lower())
+            question = more
+        verify, friends_only, save_skill = "--no-verify" not in given, "--friends" in given, "--save" in given
         if not question:
             ui.warn("Provide a question for /net council.")
             return
@@ -3020,12 +3331,15 @@ def cmd_net(arg):
         _when_done(fut, _done_council)
         return
 
-    if sub == "verify-receipt" and rest:
+    if sub == "verify-receipt":
+        if not rest:
+            ui.warn("Usage: /net verify-receipt <file>")
+            return
         import json as _json
         from swarm.net.social import verify_receipt_offline
         try:
-            raw = _json.loads(Path(rest[0]).read_text(encoding="utf-8"))
-            ok, info = verify_receipt_offline(raw)
+            raw = _json.loads(Path(arg.strip().split(None, 1)[1].strip("\"'")).expanduser().read_text(encoding="utf-8-sig"))
+            ok, info = verify_receipt_offline(raw) if isinstance(raw, dict) else (False, {"error": "it is not a receipt"})
             if ok:
                 ui.ok(f"VALID PoPV Receipt {info['receipt_id']} [{info['quorum_status']}] · "
                       f"author={info['author']} · {info['approvals']}✓ {info['corrections']}✎ {info['disputes']}✕")
@@ -3062,6 +3376,12 @@ def cmd_net(arg):
             ui.show_remote(f"{it.get('from') or it.get('to')}:", it.get("question", ""), verbs)
         return
 
+    near = difflib.get_close_matches(sub, [
+        "host", "invite", "join", "on", "off", "status", "peers", "discover", "discoverable", "greet", "friends", "unfriend", "block",
+        "unblock", "ask", "note", "inbox", "send", "draft", "reply", "approve", "decline", "accept-friend", "council", "verify-receipt", "skills"], n=1)
+    if near:
+        ui.warn(f"/net does not know {ui.escape(words[0])}. Did you mean /net {near[0]}? /net --describe explains all of them.")
+        return
     ui.warn("Usage: /net host | invite | join | on <handle> [--senior] [--discoverable] [--relay URL] | off | status [online|idle-only|dnd] | "
             "peers | discover | discoverable on|off|fof | greet | friends | unfriend | block | unblock | ask | note | "
             "inbox | send | draft | reply | approve | decline | accept-friend | council | verify-receipt | skills")
@@ -3083,7 +3403,7 @@ def _start_docker_and_wait() -> bool:
         ui.warn(problem)
         return False
     runner.sandbox.docker_refused = False
-    runner.sandbox.refresh()
+    runner.sandbox.refresh(force=True)
     ui.ok("Docker is ready.")
     return True
 
@@ -3095,7 +3415,8 @@ def cmd_docker(arg):
     raw = (arg or "").strip()
     sub = raw.lower()
     if sub not in ("", "status", "start"):
-        ui.warn(f"/docker does not know {ui.escape(raw[:60])}. Usage: /docker [status | start]")
+        near = difflib.get_close_matches(sub, ("status", "start"), n=1)
+        ui.warn(f"/docker does not know {ui.escape(raw[:60])}. " + (f"Did you mean /docker {near[0]}? " if near else "") + "Usage: /docker [status | start]")
         return
     running, detail = machine.docker_state(timeout=20)
     if sub == "start":
@@ -3111,7 +3432,7 @@ def cmd_docker(arg):
 def _tip_image(sb) -> None:
     from swarm import machine
 
-    image, why = machine.suggest_image(os.getcwd())
+    image, why = machine.suggest_image(getattr(sb, "workspace_root", None) or os.getcwd())
     if image and image != sb.docker_image:
         ui.info(f"For this project {image} fits better ({why}): /sandbox image {image}. The first use downloads it, often over 1 GB.")
 
@@ -3135,9 +3456,12 @@ def cmd_sandbox(arg):
             ui.info(f"Sandbox network access: {ui.escape(str(sb.network))}. Change it with /sandbox net on|off")
             return
         val = words[1].lower()
+        sb._ensure_docker_probed()
         if val in ("on", "true", "allow"):
+            open_already = sb.network == "not blocked"
             sb.allow_network = True
-            ui.ok("Sandbox network access: enabled.")
+            ui.ok(f"On. Commands could already reach the network: the {ui.escape(str(sb.active_backend))} sandbox can't block it."
+                  if open_already else "Sandbox network access: enabled.")
         elif val in ("off", "false", "deny", "block"):
             sb.allow_network = False
             if sb.network == "blocked":
@@ -3157,19 +3481,29 @@ def cmd_sandbox(arg):
             return
         from swarm.machine import valid_image
         if not valid_image(words[1]):
-            ui.warn(f"{ui.escape(repr(words[1]))} is not an image name. Example: /sandbox image node:22")
+            name, colon, tag = words[1].rpartition(":") if ":" in words[1].rpartition("/")[2] else (words[1], "", "")
+            small = name.lower() + colon + tag
+            ui.warn(f"{ui.escape(repr(words[1]))} is not an image name. "
+                    + (f"Docker wants it in small letters: /sandbox image {small}" if valid_image(small) else "Example: /sandbox image node:22"))
             return
         sb.docker_image, sb.image_chosen = words[1].strip(), True
         ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {ui.escape(str(sb.docker_image))}")
         if sb.mode == "auto":
             ui.info("In auto mode, commands now run in this image whenever Docker is running. /sandbox os runs them on this PC.")
+        elif sb.mode in ("os", "workspace", "off", "bubblewrap", "seatbelt"):
+            ui.info(f"Commands still run on this PC, as the sandbox is {ui.escape(str(sb.mode))}. /sandbox docker runs them in the image.")
         return
     if sub == "refresh":
         if len(words) > 1:
             ui.warn(f"/sandbox refresh does not know {ui.escape(words[1])}. {usage}")
             return
-        sb.refresh()
+        sb.refresh(force=True)
         ui.show_sandbox(sb.describe())
+        return
+    from swarm.security.sandbox import _MODE_ALIASES, VALID_SANDBOX_MODES
+    if sub not in _MODE_ALIASES and sub not in VALID_SANDBOX_MODES:
+        near = difflib.get_close_matches(sub, [*VALID_SANDBOX_MODES, *_MODE_ALIASES, "net", "image", "refresh"], n=1)
+        ui.warn(f"/sandbox does not know {ui.escape(words[0][:60])}. " + (f"Did you mean /sandbox {near[0]}? " if near else "") + usage)
         return
     if len(words) > 1:
         ui.warn(f"/sandbox {ui.escape(words[0])} does not know {ui.escape(words[1])}. {usage}")
@@ -3188,6 +3522,8 @@ def cmd_sandbox(arg):
         ui.ok(f"Sandbox mode set to {ui.escape(str(sb.mode))} (active backend: {ui.escape(str(active))}).")
         if sb.in_container:
             _tip_image(sb)
+        if sb.mode == "off":
+            ui.warn("Commands now also get the API keys and passwords in swax's environment. /sandbox auto keeps them out.")
     except Exception as exc:
         ui.error(ui.escape(_exc_text(exc)))
 
@@ -3206,6 +3542,14 @@ def _row(query: str) -> str:
     """A number means that line of the list that was shown last, whatever was filtered out or has changed since."""
     shown = getattr(runner, "shown_sessions", None) or []
     return shown[int(query) - 1] if query.isdigit() and 1 <= int(query) <= len(shown) else query
+
+
+def _remember_rows(records) -> None:
+    """What the numbers of the list just shown mean. An ID, or the very file when the same ID is in several folders."""
+    ids = [r.session_id for r in records]
+    here = runner.sessions.project_dir(runner.harness.workspace.root)
+    runner.shown_sessions = [r.path if r.path and (ids.count(r.session_id) > 1 or Path(r.path).parent != here and (here / f"{r.session_id}.json").exists())
+                             else r.session_id for r in records]
 
 
 def _names_a_session(word: str) -> bool:
@@ -3291,8 +3635,10 @@ def cmd_sessions(arg):
 
     tokens = _tokens(arg)
     words = [t for t, _ in tokens]
-    list_flags = {"list", "--all", "-a", "--archived", "--include-archived", "--pinned", "--tag"}
-    if not words or words[0].lower() in list_flags or words[0].lower().startswith("--tag="):
+    list_flags = {"list", "--all", "-a", "--archived", "--include-archived", "--pinned", "--tag", "--limit"}
+    if not words or words[0].lower() in list_flags or words[0].lower().startswith(("--tag=", "--limit=")):
+        from swarm.sessions import EVERY, normalize_tag
+        limit = 30
         all_flag = False
         archived_only = False
         include_archived = False
@@ -3323,17 +3669,36 @@ def cmd_sessions(arg):
                 i += 2
             elif wl.startswith("--tag="):
                 tag_filter = words[i].split("=", 1)[1]
+                if not tag_filter:
+                    ui.warn("Usage: /sessions --tag <tag>")
+                    return
                 i += 1
+            elif wl == "--limit" or wl.startswith("--limit="):
+                number = wl.split("=", 1)[1] if "=" in wl else words[i + 1] if i + 1 < len(words) else ""
+                if not (number.isascii() and number.isdigit() and int(number)):
+                    ui.warn("Usage: /sessions --limit <how many chats to show, 1 or more>")
+                    return
+                limit = int(number)
+                i += 1 if "=" in wl else 2
             else:
                 ui.warn(f"Unknown /sessions option {ui.escape(repr(words[i]))}.")
                 return
-        records = runner.list_sessions(
+        try:
+            tag_filter = tag_filter and normalize_tag(tag_filter)
+        except ValueError as exc:
+            ui.warn(ui.escape(_exc_text(exc)))
+            return
+        unreadable: list = []
+        found = runner.list_sessions(
+            limit=EVERY,
+            unreadable=unreadable,
             all_projects=all_flag,
             include_archived=include_archived,
             archived_only=archived_only,
             tag=tag_filter,
             pinned_only=pinned_only,
         )
+        records = found[:limit]
         parts = []
         if archived_only:
             parts.append("archived")
@@ -3349,8 +3714,10 @@ def cmd_sessions(arg):
             all_projects=all_flag,
             home_dir=str(_paths.sessions_root()),
             subtitle=", ".join(parts),
+            total=len(found),
+            unreadable=unreadable,
         )
-        runner.shown_sessions = [r.session_id for r in records]
+        _remember_rows(records)
         return
 
     sub = words[0].lower()
@@ -3398,15 +3765,18 @@ def cmd_sessions(arg):
             return
         skipped: list = []
         try:
+            if tag_filter:
+                from swarm.sessions import normalize_tag
+                normalize_tag(tag_filter)
             matches = runner.search_sessions(
                 query, all_projects=all_flag, include_archived=include_archived, tag=tag_filter, skipped=skipped
             )
         except ValueError as exc:
-            ui.warn(_exc_text(exc))
+            ui.warn(ui.escape(_exc_text(exc)))
             return
         ui.show_session_search(query, matches, all_projects=all_flag)
         if matches:
-            runner.shown_sessions = [m.session.session_id for m in matches]
+            _remember_rows([m.session for m in matches])
         if skipped:
             ui.warn(f"Not searched, too big: {', '.join(r.session_id for r in skipped[:5])}{' …' if len(skipped) > 5 else ''}")
         return
@@ -3453,7 +3823,7 @@ def cmd_sessions(arg):
         if len(tail) < 2 or tail[0].startswith("-"):
             ui.warn(f"Usage: /sessions {sub} <session-id> <tag1> [tag2 ...]")
             return
-        target_id, tags_in = _row(tail[0]), tail[1:]
+        target_id, tags_in = _row(tail[0]), [t for w in tail[1:] for t in w.split(",") if t.strip()]
         try:
             rec = runner.tag_session(target_id, tags_in, remove=(sub == "untag"))
             tag_str = " ".join(f"#{t}" for t in rec.tags) if rec.tags else "(none)"
@@ -3478,7 +3848,11 @@ def cmd_sessions(arg):
         if not runner.harness.history:
             ui.warn("Nothing in conversation history to save yet.")
             return
-        rec = runner.save_session(title=_title(tokens[1:]))
+        try:
+            rec = runner.save_session(title=_title(tokens[1:]))
+        except OSError as exc:
+            ui.warn(f"This chat could not be saved: {ui.escape(exc.strerror or str(exc))}")
+            return
         ui.ok(f"Saved session {ui.escape(str(rec.session_id))} ({rec.turns} turn(s)) -> {ui.escape(str(rec.path))}")
         return
     if sub in ("load", "resume"):
@@ -3489,8 +3863,12 @@ def cmd_sessions(arg):
             ui.warn("Usage: /sessions delete <session-id>")
             return
         try:
+            was = runner.session_id
             rec = runner.delete_session(_row(tail[0]))
-            ui.ok(f"Deleted session {ui.escape(str(rec.session_id))} ({ui.escape(str(rec.title))}).")
+            elsewhere = f" It was of the folder {ui.escape(rec.root)}." if rec.root and Path(rec.root) != runner.harness.workspace.root.resolve() else ""
+            ui.ok(f"Deleted session {ui.escape(str(rec.session_id))} ({ui.escape(str(rec.title))}).{elsewhere}")
+            if was and rec.session_id == was and runner.session_id != was:
+                ui.info("It is still open in this window: what you write next saves it again, with all that was said. /clear starts an empty one.")
         except (OSError, ValueError) as exc:
             ui.warn(ui.escape(_exc_text(exc)))
         return
@@ -3501,8 +3879,10 @@ def cmd_sessions(arg):
         info = _paths.describe_paths(runner.harness.workspace.root)
         ui.show_session_paths(info)
         return
+    near = difflib.get_close_matches(sub, ["list", "search", "fork", "pin", "unpin", "archive", "unarchive", "tag", "untag", "title", "save", "resume", "delete", "paths"], 1, 0.6)
     ui.warn(
-        "Usage: /sessions [--all] [--archived] [--pinned] [--tag <t>] | search <q> | "
+        f"/sessions does not know {ui.escape(words[0][:60])}. " + (f"Did you mean /sessions {near[0]}? " if near else "") +
+        "Usage: /sessions [--all] [--archived] [--pinned] [--tag <t>] [--limit <n>] | search <q> | "
         "fork [<id>] [--at N] [title] | pin|unpin|archive|unarchive <id> | tag|untag <id> <t...> | "
         "title <id> <name> | save [title] | resume <id> | delete <id> | paths"
     )
@@ -3535,19 +3915,24 @@ def cmd_resume(arg):
         if len(words) > 1:
             ui.warn(f"/resume list does not know {ui.escape(words[1])}. {usage}")
             return
-        records = runner.list_sessions(all_projects=False)
-        if not records:
+        from swarm.sessions import EVERY
+        unreadable: list = []
+        found = runner.list_sessions(all_projects=False, limit=EVERY, unreadable=unreadable)
+        records = found[:30]
+        if not records and not unreadable:
             ui.info("No saved sessions for this folder yet. Use `/sessions --all` to check other folders.")
             return
         ui.show_sessions(records, active_id=runner.session_id or "", all_projects=False,
-                         home_dir=str(_paths.sessions_root()))
-        runner.shown_sessions = [r.session_id for r in records]
+                         home_dir=str(_paths.sessions_root()), total=len(found), unreadable=unreadable)
+        _remember_rows(records)
         ui.info("[dim]Tip: run `/resume 1` (the first one here), `/resume <number>`, or `/resume <id-prefix>`.[/]")
         return
     if words and words[0].startswith("-"):
         ui.warn(f"/resume does not know {ui.escape(words[0])}. {usage}")
         return
 
+    if len(raw) > 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1].strip()
     target = raw or "latest"
     if not raw and ui.INTERACTIVE:
         target = _pick_session()
@@ -3555,12 +3940,15 @@ def cmd_resume(arg):
             return
     try:
         rec = runner.resume_session(_row(target))
-    except FileNotFoundError as exc:
+    except (OSError, ValueError) as exc:
         ui.warn(ui.escape(_exc_text(exc)))
         return
     if rec is None:                         # an editor opens it as a chat of its own
         return
     ui.ok(f"Resumed session {ui.escape(str(rec.session_id))} · {ui.escape(str(rec.title))} ({rec.turns} turn(s), {rec.message_count} messages)")
+    if rec.root and Path(rec.root) != runner.harness.workspace.root.resolve():
+        ui.warn(f"This chat was made in another folder, {ui.escape(rec.root)}. From now on it works in this folder and is saved with its chats. "
+                "The one over there stays as it is.")
     u_txt, a_txt = last_exchange(runner.harness.history)
     if u_txt:
         ui.info(f"  [dim]Last prompt:[/] {ui.escape(u_txt)}")
@@ -3581,7 +3969,7 @@ def _delegating() -> bool:
 def cmd_permissions(arg):
     from swarm.security.permissions import rule_gap, rule_problem
 
-    usage = "Usage: /permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny <rule>]"
+    usage = "Usage: /permissions [default|auto-edit|plan|yolo | session approved|always-ask|deny|reset | allow|ask|deny|remove <rule>]"
     words = arg.split()
     pm = runner.permissions
     if not words:
@@ -3590,7 +3978,9 @@ def cmd_permissions(arg):
             ui.info(f"{DELEGATING} The mode above is that of its teammates; the rules hold for all.")
         return
     sub = words[0].lower()
-    rest = " ".join(words[1:]).strip()
+    rest = _first_word(arg)[1]
+    if sub in ("allow", "deny"):                # both are always saved
+        rest = re.sub(r"\s+--save$|^--save\s+", "", rest)
     if sub in ("default", "auto-edit", "plan", "yolo"):
         if len(words) > 1:
             ui.warn(f"/permissions {sub} does not know {ui.escape(words[1])}. {usage}")
@@ -3624,13 +4014,29 @@ def cmd_permissions(arg):
             return
         if sub != "allow" and (note := rule_gap(rest)):
             ui.info(ui.escape(str(note)))
+    if sub == "remove" and rest:
+        every = [*pm.allow_rules, *pm.deny_rules, *pm.ask_rules, *pm.session_allow, *pm.session_deny, *pm.session_ask]
+        was = pm.remove(rest)
+        if not was:
+            near = difflib.get_close_matches(rest, every, n=1)
+            ui.warn(f"There is no rule {ui.escape(rest)}. " + (f"Did you mean: {ui.escape(near[0])}" if near else "/permissions shows them all."))
+            return
+        ui.ok(f"Removed {ui.escape(rest)} from {' and '.join(was)}.")
+        _say_kept_config()
+        return
     if sub == "allow" and rest:
         pm.add_allow(rest, persist=True)
         ui.ok(f"Saved allow rule: {ui.escape(rest)}")
+        _say_kept_config()
+        if re.fullmatch(r"[*?]+(:[*?]*)?", rest):
+            ui.warn("This allows every tool without a question, except what is dangerous or touches secrets. /permissions remove takes it back.")
+        if rest in (*pm.deny_rules, *pm.session_deny):
+            ui.warn(f"There is a deny rule for the same, and deny wins. /permissions remove {ui.escape(rest)} takes out both.")
         return
     if sub == "deny" and rest:
         pm.add_deny(rest, persist=True)
         ui.ok(f"Saved deny rule: {ui.escape(rest)}")
+        _say_kept_config()
         return
     if sub == "ask" and rest:
         persist = "--save" in words[1:]
@@ -3671,20 +4077,23 @@ def cmd_guardrails(arg):
         ui.show_guardrails(gr.describe())
         return
     sub = words[0].lower()
-    rest = " ".join(words[1:]).strip()
+    rest = _first_word(arg)[1].strip()
     if sub in VALID_PROFILES:
         if len(words) > 1:
             ui.warn(f"/guardrails {sub} does not know {ui.escape(words[1])}. {usage}")
             return
         gr.set_profile(sub)
         ui.ok(f"Guardrail profile set to {sub}.")
+        if sub == "off":
+            ui.warn("Nothing is checked now: API keys in files and output go to the model, and swax may edit .env and .git. /guardrails standard turns it on again.")
         return
     if sub == "clear-taint":
         if len(words) > 1:
             ui.warn(f"/guardrails clear-taint does not know {ui.escape(words[1])}. {usage}")
             return
+        was = gr._tainted_reason
         gr.clear_taint()
-        ui.ok("Cleared prompt-injection taint state.")
+        ui.ok(f"Unlocked. It was locked because {ui.escape(was)}." if was else "Nothing was locked.")
         return
     if sub == "audit":
         if len(words) > 1:
@@ -3698,11 +4107,12 @@ def cmd_guardrails(arg):
         return
     if sub == "test" and rest:
         sec = DLPScanner.find_secrets(rest)
-        inj = InjectionScanner.scan(rest)
+        inj = InjectionScanner.scan(rest) + (["hidden_characters"] if InjectionScanner.strip_bidi(rest)[1] else [])
         risk = StaticCodeSafetyScanner.scan("sample.py", rest)
         ui.show_guardrails_scan(sec, inj, risk)
         return
-    ui.warn(usage)
+    near = difflib.get_close_matches(sub, [*VALID_PROFILES, "status", "audit", "test", "clear-taint"], n=1)
+    ui.warn((f"/guardrails does not know {ui.escape(words[0][:60])}. " + (f"Did you mean /guardrails {near[0]}? " if near else "") if sub != "test" else "") + usage)
 
 
 def cmd_apps(arg):
@@ -3865,6 +4275,13 @@ def cmd_apps(arg):
                 except Exception:
                     pass
                 kind = "mcp" if raw_target.lower() in mcp_names else "desktop"
+                if kind == "desktop" and _apps.looks_like_web(raw_target):
+                    try:                                            # paint.net is a program when it is installed
+                        found = _apps.resolve_desktop_target(raw_target)[0]
+                    except _apps.AppAuthError:
+                        found = ""
+                    if found in ("", raw_target.lower()):
+                        kind = "web"
         try:
             _apps.normalize_role(role)
             if kind == "desktop":
@@ -3989,7 +4406,7 @@ def cmd_eval(arg):
     from swarm.evals.runner import EvalRunner
 
     usage = "Usage: /eval [offline|run] [suite] [--suite <name>] [--category <cat>] [--models <a,b>] [--only <ids>] [--limit N] [--trials N] [--baseline <file>] [--save-baseline <file>] [--opik] [--trust]"
-    words = arg.split()
+    words = _split(arg)
     yes = "--trust" in words
     words = [w for w in words if w != "--trust"]
     offline = not words or words[0].lower() == "offline" or "--offline" in words
@@ -4013,6 +4430,9 @@ def cmd_eval(arg):
                 ui.warn(f"/eval {w} needs a value. {usage}")
                 return
             val = words[i + 1]
+            if w in ("--models", "--model", "--only") and not val.strip(" ,"):
+                ui.warn(f"/eval {w} needs a name. {usage}")
+                return
             if w == "--suite":
                 suite, suite_set = val, True
             elif w == "--category":
@@ -4022,12 +4442,12 @@ def cmd_eval(arg):
             elif w == "--only":
                 only = [c.strip() for c in val.split(",") if c.strip()]
             elif w == "--limit":
-                if not val.isdigit() or int(val) < 1:
+                if not (val.isascii() and val.isdigit()) or int(val) < 1:
                     ui.warn(f"/eval --limit must be a positive integer, not {ui.escape(repr(val))}. {usage}")
                     return
                 limit = int(val)
             elif w == "--trials":
-                if not val.isdigit() or int(val) < 1:
+                if not (val.isascii() and val.isdigit()) or int(val) < 1:
                     ui.warn(f"/eval --trials must be a positive integer, not {ui.escape(repr(val))}. {usage}")
                     return
                 trials = int(val)
@@ -4037,7 +4457,8 @@ def cmd_eval(arg):
                 save_baseline = val
             i += 2
         elif w.startswith("-"):
-            ui.warn(f"/eval does not know {ui.escape(w[:40])}. {usage}")
+            near = difflib.get_close_matches(w, re.findall(r"--[a-z-]+", usage), n=1)
+            ui.warn(f"/eval does not know {ui.escape(w[:40])}. " + (f"Did you mean {near[0]}? " if near else "") + usage)
             return
         elif not suite_set:
             suite, suite_set = w, True
@@ -4056,14 +4477,20 @@ def cmd_eval(arg):
         if not _may_run(suite, yes, f"/eval {arg.strip() or 'offline'}"):
             return
         ev = EvalRunner()
+        started = lambda case, number, total: ui.set_status(f"Eval {number} of {total}: {ui.escape(str(case.id))}…")
         report = runner.call(ev.run_suite(
             suite, models=models, offline=offline, category=category,
             only=only, limit=limit, trials=trials, push_opik=push_opik,
-            baseline_path=baseline, save_baseline_path=save_baseline,
+            baseline_path=baseline, save_baseline_path=save_baseline, on_start=started,
         ), timeout=600)
         ui.show_eval_report(report)
+    except TimeoutError:
+        ui.error("The cases did not end within 10 minutes, so there is no report. Take fewer with --limit or --only, or run them in a terminal of their own: "
+                 f"swax --eval --suite {ui.escape(suite)}{' --offline' if offline else ''}")
     except Exception as exc:
         ui.error(f"Eval error: {ui.escape(_exc_text(exc))}")
+    finally:
+        ui.set_status(None)
 
 
 def cmd_replay(arg):
@@ -4072,7 +4499,9 @@ def cmd_replay(arg):
 
     usage = "Usage: /replay [list [--failed] | inspect <id> | run <id> [profile] | export-eval <id> [out.json]]"
     store = ReplayStore()
-    words = arg.split()
+    words = _split(arg)
+    if words[:1] == ["--failed"]:
+        words.insert(0, "list")
     if not words or words[0].lower() == "list":
         extra = [w for w in words[1:] if w != "--failed"]
         if extra:
@@ -4104,10 +4533,17 @@ def cmd_replay(arg):
                 ui.warn(f"/replay run does not know {ui.escape(bad)}. {usage}")
                 return
             target = rest[0] if rest else "latest"
-            profile = rest[1] if len(rest) == 2 else "standard"
+            from swarm.security.guardrails import VALID_PROFILES
+            profile = rest[1].lower() if len(rest) == 2 else "standard"
+            if profile not in VALID_PROFILES:
+                ui.warn(f"There is no guardrail profile {ui.escape(repr(rest[1]))}. It is one of: {', '.join(VALID_PROFILES)}")
+                return
             res = runner.call(store.replay_frozen(target, guardrail_profile=profile), timeout=120)
             ui.ok(f"Replay {ui.escape(str(res['tape_id']))} -> status={ui.escape(str(res['status']))} "
                   f"(guardrail_blocks={len(res['guardrail_blocks'])}, tool_errors={len(res['tool_errors'])})")
+            ui.info("It ran on a copy of the project, which is deleted again. Your files were not touched.")
+            if res.get("not_run"):
+                ui.warn(f"{len(res['not_run'])} step(s) were not run, as they could reach out of the copy ({ui.escape(', '.join(sorted(set(res['not_run']))))}), so the result may differ.")
             return
         if sub == "export-eval":
             if len(rest) > 2 or any(w.startswith("-") for w in rest):
@@ -4122,42 +4558,63 @@ def cmd_replay(arg):
     except Exception as exc:
         ui.error(f"Replay error: {ui.escape(_exc_text(exc))}")
         return
-    ui.warn(f"/replay does not know {ui.escape(words[0])}. {usage}")
+    near = difflib.get_close_matches(sub, ("list", "inspect", "run", "export-eval"), n=1)
+    ui.warn(f"/replay does not know {ui.escape(words[0])}. " + (f"Did you mean /replay {near[0]}? " if near else "") + usage)
 
 
 def cmd_mcp(arg):
-    usage = "Usage: /mcp [status | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]"
+    usage = "Usage: /mcp [status | list | add <name> <url|cmd...> | reconnect <name> | remove <name> | reload]"
     words = _split(arg)
     mcp = runner.harness.toolbox.mcp
-    if not words or words[0].lower() == "status":
-        if len(words) > 1:
-            ui.warn(f"/mcp status does not know {ui.escape(words[1])}. {usage}")
-            return
-        ui.show_mcp(mcp.describe(), mcp.config_path)
-        return
-    sub = words[0].lower()
+    sub = words[0].lower() if words else "status"
     rest = words[1:]
+    if sub in ("status", "list"):
+        if rest:
+            ui.warn(f"/mcp {sub} does not know {ui.escape(rest[0])}. {usage}")
+            return
+        ui.show_mcp(mcp.describe(), mcp.config_path, mcp.notes())
+        return
+
+    def key(name):
+        return name.strip().lower().replace("-", "_")
+
+    def unknown(name):
+        near = difflib.get_close_matches(key(name), list(mcp.clients), 1, 0.5)
+        ui.warn(f"No MCP server named {ui.escape(repr(name))}. " + (f"Did you mean {near[0]}?" if near else "/mcp lists them."))
+
+    own_file = ui.escape(str(mcp.config_path or ".agent/mcp.json"))
     try:
         if sub == "add":
             if len(rest) < 2 or rest[0].startswith("-"):
                 ui.warn(f"Usage: /mcp add <name> <https://url/mcp | command [args...]>. {usage}")
+                return
+            if key(rest[0]) in mcp.clients:
+                ui.warn(f"There is already an MCP server named {key(rest[0])}. To replace it, first /mcp remove {key(rest[0])}")
                 return
             info = runner.mcp_add(rest[0], rest[1:])
             if info["status"] == "connected":
                 ui.ok(f"Connected MCP server {ui.escape(str(info['name']))} ({len(info['tools'])} tool(s)).")
             else:
                 ui.warn(f"Added MCP server {ui.escape(str(info['name']))}, currently offline: {ui.escape(str(info['error']))}")
+            ui.info(f"It is there until swax ends. To have it every time, write it into {own_file}")
             return
         if sub == "remove":
             if len(rest) != 1 or rest[0].startswith("-"):
                 ui.warn(f"Usage: /mcp remove <name>. {usage}")
                 return
-            ok = runner.mcp_remove(rest[0])
-            ui.ok(f"Removed MCP server {ui.escape(rest[0])}.") if ok else ui.warn(f"No MCP server named {ui.escape(repr(rest[0]))}.")
+            client = mcp.clients.get(key(rest[0]))
+            if client is None or not runner.mcp_remove(rest[0]):
+                unknown(rest[0])
+                return
+            ui.ok(f"Removed MCP server {client.spec.name}." + (" It stands in an mcp.json, so it is back at the next start: "
+                  f'delete it there, or give it "disabled": true' if client.from_file else ""))
             return
         if sub == "reconnect":
             if len(rest) != 1 or rest[0].startswith("-"):
                 ui.warn(f"Usage: /mcp reconnect <name>. {usage}")
+                return
+            if key(rest[0]) not in mcp.clients:
+                unknown(rest[0])
                 return
             info = runner.mcp_reconnect(rest[0])
             if info["status"] == "connected":
@@ -4171,18 +4628,20 @@ def cmd_mcp(arg):
                 return
             servers = runner.mcp_reload()
             ui.ok(f"Reloaded MCP config ({len(servers)} server(s)).")
-            ui.show_mcp(servers, mcp.config_path)
+            ui.show_mcp(servers, mcp.config_path, mcp.notes())
             return
     except Exception as exc:
         ui.error(f"MCP error: {ui.escape(_exc_text(exc)) or 'no answer in time. It goes on trying; /mcp shows how it is'}")
         return
-    ui.warn(f"/mcp does not know {ui.escape(words[0])}. {usage}")
+    near = difflib.get_close_matches(sub, ["status", "list", "add", "reconnect", "remove", "reload"], 1, 0.5)
+    ui.warn(f"/mcp does not know {ui.escape(words[0])}. " + (f"Did you mean /mcp {near[0]}? " if near else "") + usage)
 
 
 def cmd_subagent(arg):
     usage = "Usage: /subagent [--agent <name>] [--resume <sub-id>] [--worktree] [--plan|--verify] [--keep] [--model <spec>] <question>  |  /subagent --list"
-    words = arg.split()
-    if words and words[0] == "--list":
+    typed = list(re.finditer(r"\S+", arg))
+    words = [w[0] for w in typed]
+    if words and words[0].lower() == "--list":
         if len(words) > 1:
             ui.warn(f"/subagent --list does not know {ui.escape(words[1])}. {usage}")
             return
@@ -4191,40 +4650,47 @@ def cmd_subagent(arg):
         resumable = getattr(runner.harness, "_subagent_sessions", {})
         ui.show_subagents_list(found, resumable)
         return
-    keep, mode, model_spec = False, "explore", None
-    agent_name, resume_id, isolation = None, None, None
+    given: dict[str, str] = {}
     i = 0
-    while i < len(words):
-        w = words[i]
-        if w == "--keep":
-            keep = True
-            i += 1
-        elif w == "--verify":
-            mode = "verify"
-            i += 1
-        elif w == "--plan":
-            mode = "plan"
-            i += 1
-        elif w == "--worktree":
-            isolation = "worktree"
+    while i < len(words) and words[i].startswith("-"):
+        w = words[i].lower()
+        if w in ("--keep", "--verify", "--plan", "--worktree"):
+            given[w] = ""
             i += 1
         elif w in ("--agent", "--resume", "--model"):
             if i + 1 >= len(words) or words[i + 1].startswith("-"):
                 ui.warn(f"/subagent {w} needs a value. {usage}")
                 return
-            if w == "--agent":
-                agent_name = words[i + 1]
-            elif w == "--resume":
-                resume_id = words[i + 1]
-            else:
-                model_spec = words[i + 1]
+            given[w] = words[i + 1]
             i += 2
-        elif w.startswith("-"):
-            ui.warn(f"/subagent does not know {ui.escape(w[:40])}. {usage}")
-            return
         else:
-            break
-    question = " ".join(words[i:]).strip()
+            ui.warn(f"/subagent does not know {ui.escape(words[i][:40])}. {usage}")
+            return
+    question = arg[typed[i].start():].strip() if i < len(words) else ""        # as typed: it can be code
+    # Each of these says who it is, or where it works. One that goes on is who and where it was.
+    for group in (("--resume", "--agent", "--plan", "--verify"), ("--resume", "--worktree")):
+        if len(both := [f for f in group if f in given]) > 1:
+            ui.warn(f"{' and '.join(both)} do not go together: give one of them, not together. {usage}")
+            return
+    keep, model_spec = "--keep" in given, given.get("--model")
+    mode = "verify" if "--verify" in given else "plan" if "--plan" in given else "explore"
+    isolation = "worktree" if "--worktree" in given else None
+    agent_name, resume_id = given.get("--agent"), given.get("--resume")
+    if agent_name:
+        from swarm.context import agents_def as _agents_def
+        there = _agents_def.discover_agents(runner.harness.workspace.root)
+        hit = agent_name if agent_name in there else next((n for n in there if n.lower() == agent_name.lower()), None)
+        if hit is None:
+            near = difflib.get_close_matches(agent_name.lower(), list(there), n=1)
+            ui.warn(f"No agent is called {ui.escape(repr(agent_name))}. "
+                    + (f"Did you mean {ui.escape(near[0])}?" if near else f"There are: {ui.escape(', '.join(sorted(there)))}."))
+            return
+        agent_name = hit
+    if resume_id:
+        resume_id = resume_id.lower()
+        if resume_id not in (getattr(runner.harness, "_subagent_sessions", None) or {}):
+            ui.warn(f"No subagent {ui.escape(resume_id)} to go on with. /subagent --list shows those that can.")
+            return
     if not question:
         ui.warn(usage)
         return
@@ -4239,6 +4705,9 @@ def cmd_subagent(arg):
             question, mode=mode, agent=agent_name, resume=resume_id,
             isolation=isolation, model=model_spec, keep=keep,
         )
+        if getattr(res, "error", "") and not res.steps:                 # it did not even start
+            ui.error(f"Subagent failed: {ui.escape(str(res.report).strip('()'))}")
+            return
         ui.show_subagent_report(res.sub_id, res.agent_name or res.mode, res.model_name, res.steps, res.seconds,
                                 res.report, partial=res.partial, kept=keep)
         if res.worktree_branch:
@@ -4269,12 +4738,13 @@ def cmd_clear(arg):
     if arg.strip():
         ui.warn(f"/clear does not know {ui.escape(arg.strip()[:60])}. Usage: /clear")
         return
+    was = runner.session_id if runner.harness.history else None
     runner.send("clear")
+    scratch.change_plan(runner.session_id)         # the plan belonged to the conversation; saved outputs stay
     runner.session_id = None
-    scratch.clear_plan()         # the plan belonged to the conversation; saved outputs stay
     ui.clear_screen()
     show_banner()
-    ui.ok("Conversation cleared (new session started).")
+    ui.ok("Conversation cleared (new session started)." + (f" The one before is saved: /resume {ui.escape(was)}" if was else ""))
 
 
 def cmd_compact(arg):
@@ -4304,20 +4774,33 @@ def cmd_context(arg):
     h = runner.harness
     if word := arg.strip():
         try:
-            limit = size.understood(word.removeprefix("limit").strip() or word)
+            limit = size.understood(re.sub(r"(?i)^limit\s*", "", word) or word)
         except ValueError as exc:
-            ui.warn(_exc_text(exc))
+            ui.warn(ui.escape(_exc_text(exc)))
             return
-        size.choose(h.model_name, limit)
+        if not h.model_name:
+            ui.warn("No model is chosen yet, and the size belongs to a model. Choose one first: /model")
+            return
+        try:
+            size.choose(h.model_name, limit)
+        except OSError as exc:
+            ui.warn(f"Nothing was changed. The settings could not be saved: {ui.escape(exc.strerror or str(exc))}")
+            return
+        _say_kept_config()
     h._refit()
     window, limit, rates = catalog.window(h.model_name), size.chosen(h.model_name), costs.pricing_for(h.model_name)
     ce, history = runner.ce, h.so_far()
     mname = ui.escape(h.model_name)
     if word:
         ui.ok(f"{mname} now remembers up to {ce.budget:,} tokens" + (", all that it can take." if not limit else "."))
+        fixed = ce.tokens([])
+        if fixed > ce.trim_at * ce.budget:
+            ui.warn(f"The rules and tools alone take about {fixed:,} of that, so older messages would be shortened at every step. "
+                    f"From about {-(-2 * fixed // 1000)}k on there is room for a conversation.")
         return
     tokens = ce.tokens(history)
-    summary = [(f"{h.model_name} takes {window:,} tokens at once. " if window else f"Nobody says how much {h.model_name} takes. ")
+    summary = ["No model is chosen yet: /model" if not h.model_name else
+               (f"{h.model_name} takes {window:,} tokens at once. " if window else f"Nobody says how much {h.model_name} takes. ")
                + f"The chat may use {ce.budget:,}" + (", the rest is room for the answer." if window and not limit and ce.budget < window else ".")]
     if rates and rates[0] and ce.budget > 64_000:
         summary.append(f"A full chat costs about ${ce.budget * rates[0] / 1e6:.2f} at every step, less with the prompt cache. /context 200k keeps it smaller.")
@@ -4327,8 +4810,11 @@ def cmd_context(arg):
 
 
 def cmd_scratch(arg):
-    if arg.strip() == "clear-plan":
-        ui.ok("plan.md removed") if scratch.clear_plan() else ui.info("There is no plan.md")
+    if arg.strip().lower() == "clear-plan":
+        try:
+            ui.ok("plan.md removed") if scratch.clear_plan() else ui.info("There is no plan.md")
+        except OSError as exc:
+            ui.warn(f"plan.md could not be removed: {ui.escape(exc.strerror or str(exc))}")
         return
     if arg.strip():
         ui.warn("Usage: /scratch [clear-plan]")
@@ -4350,7 +4836,11 @@ def cmd_update(arg):
     from swarm import updater as _updater
 
     usage = "Usage: /update [--check] [--method git|uv|pipx|npm|pip]"
-    words = arg.split()
+    words = [part for w in arg.split() for part in (w.split("=", 1) if w.startswith("--method=") else [w])]
+    named = [w for w in words if w.lower() in ("git", "uv", "pipx", "npm", "pip", "auto")]
+    if len(named) > 1:
+        ui.warn(f"/update takes one method, not {ui.escape(' and '.join(named))}. {usage}")
+        return
     check_only = False
     method = "auto"
     i = 0
@@ -4359,7 +4849,7 @@ def cmd_update(arg):
         if w in ("--check", "check", "-c"):
             check_only = True
         elif w == "--method":
-            if i + 1 >= len(words):
+            if i + 1 >= len(words) or not words[i + 1] or words[i + 1].startswith("-"):
                 ui.warn(f"/update --method needs a value. {usage}")
                 return
             method = words[i + 1].lower()
@@ -4367,7 +4857,8 @@ def cmd_update(arg):
         elif w in ("git", "uv", "pipx", "npm", "pip"):
             method = w
         else:
-            ui.warn(f"Unknown /update option {ui.escape(repr(words[i]))}. {usage}")
+            near = difflib.get_close_matches(w, ("--check", "--method", "git", "uv", "pipx", "npm"), n=1)
+            ui.warn(f"Unknown /update option {ui.escape(repr(words[i]))}. " + (f"Did you mean {near[0]}? " if near else "") + usage)
             return
         i += 1
     if method not in _updater.VALID_METHODS:
@@ -4490,8 +4981,10 @@ def cmd_review(arg):
         ui.warn(f"/review does not know {ui.escape(unknown[0])}. Usage: /review [--staged | <branch or commit>] [<file> ...]")
         return
     staged = "--staged" in words[:end] or "--cached" in words[:end]
-    res = _pc.review_of(runner.harness.workspace.root, [w for w in words[:end] if not w.startswith("-")] + words[end:],
-                        staged=staged, redact=runner.guardrails.config.dlp_redact_outputs)
+    root, pm = runner.harness.workspace.root, runner.permissions
+    denied = (lambda name: pm.evaluate("read_file", {"file_path": name}, root)[0] == "deny") if pm.deny_rules or pm.session_deny else None
+    res = _pc.review_of(root, [w for w in words[:end] if not w.startswith("-")] + words[end:],
+                        staged=staged, redact=runner.guardrails.config.dlp_redact_outputs, denied=denied)
     if not res["prompt"]:
         ui.warn(ui.escape(res["error"]))
         return
@@ -4504,7 +4997,11 @@ def cmd_review(arg):
 def cmd_plan(arg):
     goal = arg.strip()
     pm = runner.permissions
-    before = getattr(runner, "mode_before_plan", "default")
+    usage = "Usage: /plan [on | off | <goal>]"
+    if goal.lower() in ("help", "?"):
+        ui.info(ui.escape(usage))
+        return
+    goal = {"start": "on", "enable": "on", "stop": "off", "exit": "off", "quit": "off", "end": "off", "disable": "off"}.get(goal.lower(), goal)
     if _delegating() and goal.lower() in ("", "on", "off"):         # the mode is the one of the teammates now
         ui.info(DELEGATING)
         return
@@ -4515,11 +5012,10 @@ def cmd_plan(arg):
         goal = ""
     if goal:
         first = goal.split(None, 1)[0]
-        if first.startswith("-"):
-            ui.warn(f"/plan does not know {ui.escape(first[:60])}. Usage: /plan [on | off | <goal>]")
+        if re.match(r"--?[A-Za-z]", first):             # "- add a login" is the first line of a list
+            ui.warn(f"/plan does not know {ui.escape(first[:60])}. {ui.escape(usage)}")
             return
         if pm.mode != "plan" and not _delegating():
-            runner.mode_before_plan = pm.mode
             pm.set_mode("plan")
         ui.ok("Plan Mode ON (read-only) — designing plan without modifying files.")
         start_task(
@@ -4528,20 +5024,19 @@ def cmd_plan(arg):
         )
         return
     if pm.mode == "plan":
-        restore = before if before != "plan" else "default"
-        pm.set_mode(restore)
-        ui.ok(f"Plan Mode OFF -> permissions restored to `{restore}`.")
+        ui.ok(f"Plan Mode OFF -> permissions restored to `{pm.leave_plan()}`.")
     else:
-        runner.mode_before_plan = pm.mode
         pm.set_mode("plan")
-        ui.ok(f"Plan Mode ON (read-only). Run `/plan` again to restore `{runner.mode_before_plan}`.")
+        ui.ok(f"Plan Mode ON (read-only). Run `/plan` again to restore `{pm.before_plan}`.")
 
 
 def cmd_cost(arg):
     from rich.markup import escape
     from rich.panel import Panel
     from rich.table import Table
+    from swarm.budget import usd
     from swarm.cli import power_cmds as _pc
+    from swarm.costs import money
 
     if arg.strip():
         ui.warn(f"/cost does not know {ui.escape(arg.strip()[:60])}. Usage: /cost")
@@ -4550,14 +5045,13 @@ def cmd_cost(arg):
     tbl = Table(show_header=False, box=None, pad_edge=False)
     tbl.add_column("Metric", style="bold cyan")
     tbl.add_column("Value", overflow="fold")
-    rates = "price unknown" if c["input_rate_per_m"] is None else f"${c['input_rate_per_m']:.2f} in / ${c['output_rate_per_m']:.2f} out per 1M"
+    rates = "price unknown" if c["input_rate_per_m"] is None else f"{usd(c['input_rate_per_m'])} in / {usd(c['output_rate_per_m'])} out per 1M"
     tbl.add_row("Model", f"{escape(c['model'])}  ({rates})")
-    tbl.add_row("Model calls / history", f"{c['calls']} calls · {len(runner.harness.so_far())} messages in history")
+    tbl.add_row("Model calls / history", f"{c['calls']} call{'s' if c['calls'] != 1 else ''} since this chat was opened · {len(runner.harness.so_far())} messages in history")
     tbl.add_row("Tokens", f"in={c['prompt_tokens']:,} · out={c['completion_tokens']:,} · cached={c['cached_tokens']:,} · reasoning={c['reasoning_tokens']:,}")
     tbl.add_row("Estimated spend", f"[bold green]{escape(c['spend'])}[/]")
-    tbl.add_row("Prompt-cache savings", f"[green]${c['cache_saved_usd']:.4f}[/]")
+    tbl.add_row("Prompt-cache savings", f"[green]{money(c['cache_saved_usd'])}[/]")
     if getattr(runner.harness, "budget", None) is not None:
-        from swarm.budget import usd
         binfo = runner.harness.budget.describe(primary_model=runner.harness.model_spec or runner.harness.model_name)
         daily = binfo["daily"]
         pol = binfo["policy"]
@@ -4568,21 +5062,26 @@ def cmd_cost(arg):
             f"turn={pol['turn_tokens']:,}tok" if pol.get("turn_tokens") is not None else "",
             f"session={pol['session_tokens']:,}tok" if pol.get("session_tokens") is not None else "",
         ])) or "unlimited (/budget to set)"
-        tbl.add_row("Daily spend / caps", f"${float(daily.get('usd') or 0):.4f} today · caps: {escape(caps)}")
+        tbl.add_row("Daily spend / caps", "[yellow]not known: a file cannot be read, and nothing is spent until it is repaired (see /budget)[/]" if binfo["problem"]
+                    else f"{money(float(daily.get('usd') or 0))} today · caps: {escape(caps)}")
         if binfo["route"]["mode"] != "off" or binfo["session"]["router_saved_usd"] > 0:
-            tbl.add_row("Smart Router", f"mode={escape(binfo['route']['mode'])} · saved=${binfo['session']['router_saved_usd']:.4f} (today ${float(daily.get('router_saved_usd') or 0):.4f})")
+            tbl.add_row("Smart Router", f"mode={escape(binfo['route']['mode'])} · saved={money(binfo['session']['router_saved_usd'])} (today {money(float(daily.get('router_saved_usd') or 0))})")
     pct = (100.0 * c["context_tokens"] / max(1, c["context_budget"]))
     tbl.add_row("Context window", f"{c['context_tokens']:,} / {c['context_budget']:,} ({pct:.1f}%)")
     ui.console.print(Panel(tbl, title="💰 Session Cost & Token Economics", border_style="green"))
 
 
-def _pick_change(files, ref):
-    """A changed file by its number in the list, or by its name (also the end of it)."""
+def _pick_change(files, ref, root, listed=None):
+    """The changed files that are meant: by the number in the list that was shown last (`listed`), or by name (also the end of it)."""
     ref = ref.strip().replace("\\", "/")
-    if ref.isdigit():
-        return files[int(ref) - 1] if 1 <= int(ref) <= len(files) else None
-    hits = [f for f in files if f["name"] == ref] or [f for f in files if f["name"].endswith("/" + ref)]
-    return hits[0] if len(hits) == 1 else None
+    if exact := [f for f in files if f["name"] == ref]:
+        return exact
+    if ref.isdecimal():
+        names = [f["name"] for f in files] if listed is None else listed
+        name = names[int(ref) - 1] if 1 <= int(ref) <= len(names) else None
+        return [f for f in files if f["name"] == name]
+    same = os.path.normcase(os.path.normpath(os.path.join(root, ref)))
+    return [f for f in files if os.path.normcase(os.path.join(root, f["name"])) == same] or [f for f in files if f["name"].endswith("/" + ref)]
 
 
 def cmd_changes(arg):
@@ -4607,6 +5106,7 @@ def cmd_changes(arg):
             ui.info("swax has changed no file in this chat yet. /changes --git looks at everything git sees as changed.")
             return
         ui.show_changes(files)
+        tracker.listed = (git, [f["name"] for f in files])
         return
     if verb in ("keep", "accept") and len(words) == 2 and words[1].lower() == "all":
         ui.ok(f"Accepted {tracker.keep_all()} file(s): they are no longer listed.")
@@ -4614,7 +5114,15 @@ def cmd_changes(arg):
     if len(words) < 2 or (verb == "show" and len(words) != 2) or (verb in ("keep", "accept") and len(words) != 2) or len(words) > 3:
         ui.warn(usage)
         return
-    entry = _pick_change(files, words[1])
+    shown = tracker.listed[1] if tracker.listed and tracker.listed[0] == git else None
+    found = _pick_change(files, words[1], root, shown)
+    if len(found) > 1:
+        ui.warn(f"`{ui.escape(words[1][:80])}` fits more than one: {ui.escape(', '.join(f['name'] for f in found[:8]))}. Write more of the name.")
+        return
+    entry = found[0] if found else None
+    if entry is None and shown and words[1].isdecimal() and 1 <= int(words[1]) <= len(shown):
+        ui.warn(f"Number {words[1]} was {ui.escape(shown[int(words[1]) - 1])}, and that file is not changed any more. /changes shows the list as it is now.")
+        return
     if entry is None:
         ui.warn(f"No changed file `{ui.escape(words[1][:80])}`. Use a number or the name from /changes{' --git' if git else ''}.")
         return
@@ -4637,7 +5145,9 @@ def cmd_changes(arg):
         else:
             res = tracker.revert_file(root, entry["name"], force=force)
             ui.ok(f"{ui.escape(res['name'])}: {res['action']}.")
-    except (_changes.ChangeError, OSError) as exc:
+    except OSError as exc:
+        ui.warn(f"{ui.escape(entry['name'])} can't be written: {ui.escape(exc.strerror or str(exc))}.")
+    except _changes.ChangeError as exc:
         ui.warn(ui.escape(_exc_text(exc)))
 
 
@@ -4726,6 +5236,20 @@ def cmd_gates(arg):
     except (ValueError, OSError) as exc:
         ui.warn(ui.escape(_exc_text(exc)))
 
+
+def _says_what_was_lost(command):
+    """A change writes budget.json anew: what was written wrong in the old one is named once, whatever was changed."""
+    @functools.wraps(command)
+    def run(arg):
+        command(arg)
+        bc = getattr(runner.harness, "budget", None)
+        if bc is not None and bc.lost:
+            ui.warn(ui.escape(bc.lost))
+            bc.lost = ""
+    return run
+
+
+@_says_what_was_lost
 def cmd_budget(arg):
     """Hard spending guardrails: /budget [status | turn|session|daily <$amt|off> | tokens <turn|session> <N|off> | warn <pct> | allow-once | reset-daily | off]"""
     from swarm import budget as _budget
@@ -4746,6 +5270,8 @@ def cmd_budget(arg):
     sub = words[0].lower()
     try:
         if sub in ("turn", "session", "daily"):
+            if len(words) == 3 and "$" in words[1:]:            # "5 $", "$ 5"
+                words = [sub, "".join(words[1:])]
             if len(words) != 2:
                 ui.warn(f"Usage: /budget {sub} <$amount | off>")
                 return
@@ -4770,11 +5296,11 @@ def cmd_budget(arg):
                 num = float(words[1].rstrip("%"))
             except ValueError:
                 raise ValueError(f"{words[1][:40]!r} is not a percentage. Usage: /budget warn <percent>  (10 to 100)") from None
-            pct = num / 100.0 if num > 1.0 else num
+            pct = num / 100.0 if num >= 1.0 or "%" in words[1] else num          # 0.8 is 80 %, and 1 is 1 %
             if not (0.10 <= pct <= 1.0):
                 raise ValueError("Warning threshold must be between 10% and 100%.")
             bc.update(warn_pct=round(pct, 3))
-            ui.ok(f"Soft warning threshold set to {int(round(pct * 100))}%.")
+            ui.ok(f"Soft warning threshold set to {pct * 100:g}%.")
             return
         if sub in ("off", "clear", "unlimited"):
             if len(words) > 1:
@@ -4782,6 +5308,9 @@ def cmd_budget(arg):
                 return
             bc.update(turn_usd=None, session_usd=None, daily_usd=None, turn_tokens=None, session_tokens=None)
             ui.ok("All spending caps cleared (unlimited).")
+            return
+        if sub in ("allow-once", "once", "bypass", "reset-daily") and len(words) > 1:
+            ui.warn(usage)
             return
         if sub in ("allow-once", "once", "bypass"):
             bc.allow_next_turn_overrun()
@@ -4800,6 +5329,7 @@ def cmd_budget(arg):
     ui.warn(usage)
 
 
+@_says_what_was_lost
 def cmd_route(arg):
     """Strategy & User-Registered Model Pool: /route [status | single|smart|eco | pin [on|off] | pool ... | subagents on|off | cache-sticky <N|off> | fast <model|auto> | escalate <failures> [steps] | test <prompt>]"""
     from swarm import budget as _budget
@@ -4878,12 +5408,17 @@ def cmd_route(arg):
                 return
             raw = words[1].lower()
             val = 0 if raw in ("off", "none", "0") else (_budget.parse_tokens_arg(raw) or 0)
+            if val > 5_000_000:
+                raise ValueError("The cache-sticky threshold must be between 0 and 5,000,000 tokens.")
             bc.update(cache_sticky_tokens=val)
             ui.ok("Cache-sticky protection disabled." if val == 0 else f"Cache-sticky threshold set to {val:,} tokens.")
             return
         if sub == "pool":
             pwords = words[1:]
             pverb = pwords[0].lower() if pwords else "list"
+            if len(pwords) > 1 and pverb in ("list", "show", "status", "detect", "scan", "discover"):
+                ui.warn(f"Usage: /route pool {pverb}")
+                return
             if pverb in ("list", "show", "status"):
                 ui.show_budget(bc.describe(primary_model=primary))
                 return
@@ -4940,6 +5475,8 @@ def cmd_route(arg):
                 entry = bc.pool_add(spec, cost=cost_v, tier=tier_v, label=label_v, vision=vision_v, max_context=ctx_v)
                 _sync_sum()
                 ui.ok(f"Added `{ui.escape(entry.spec)}` to your Model Pool (cost={entry.cost}, tier={entry.tier}, vision={'yes' if entry.effective_vision() else 'no'}).")
+                if note := _budget.pool_warning(entry):
+                    ui.warn(ui.escape(note))
                 if not _budget.is_model_available(entry.spec):
                     ui.warn("This model is not connected right now, so swax passes over it until it is: check the name, connect its provider with /provider connect, or start its local server.")
                 return
@@ -4987,6 +5524,8 @@ def cmd_route(arg):
             bc.update(fast_model=spec)
             _sync_sum()
             ui.ok(f"Fast-tier model set to `{ui.escape(spec)}`.")
+            if bc.policy.pool:
+                ui.info("It is used only while your model pool is empty: now the models of the pool are chosen from. /route pool add puts it there.")
             return
         if sub == "escalate":
             if len(words) not in (2, 3):
@@ -5027,20 +5566,23 @@ def cmd_export(arg):
     from swarm.cli import power_cmds as _pc
 
     words = _split(arg)
-    if _strange(words, "--json", usage="/export [--json] [filename]"):
+    if _strange(words, "--json", "--force", usage="/export [--json] [--force] [filename]"):
         return
     as_json = "--json" in words
     paths = [w for w in words if not w.startswith("-")]
     if len(paths) > 1:
-        ui.warn(f"/export takes at most one filename, not {ui.escape(' '.join(paths[1:])[:60])}. Usage: /export [--json] [filename]")
+        ui.warn(f"/export takes at most one filename, not {ui.escape(' '.join(paths[1:])[:60])}. A name with spaces needs \"quotes\". Usage: /export [--json] [--force] [filename]")
         return
     msgs = runner.harness.so_far() if hasattr(runner.harness, "so_far") else runner.harness.history
     if not msgs:
         ui.warn("Nothing in conversation history to export yet.")
         return
     out_arg = paths[0] if paths else None
+    found = []
+    rails = getattr(runner, "guardrails", None)
     try:
-        out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json)
+        out_path = _pc.export_conversation(runner.harness, out_arg, as_json=as_json, force="--force" in words,
+                                           redact=rails is None or rails.config.dlp_redact_outputs, found=found)
     except ValueError as exc:
         ui.warn(ui.escape(_exc_text(exc)))
         return
@@ -5048,6 +5590,8 @@ def cmd_export(arg):
         ui.warn(f"Could not export conversation: {ui.escape(exc.strerror or str(exc))}")
         return
     ui.ok(f"Exported conversation ({len(msgs)} messages) -> {ui.escape(str(out_path))}")
+    if found:
+        ui.info(f"Keys and passwords in it are hidden ({', '.join(found)}).")
 
 
 def cmd_status(arg):
@@ -5062,7 +5606,7 @@ def cmd_status(arg):
     tbl = Table(show_header=False, box=None, pad_edge=False)
     tbl.add_column("Field", style="bold cyan")
     tbl.add_column("Value", overflow="fold")
-    for name, value in _pc.status_rows(runner, {k: len(_queued(k)) for k in ("steer", "btw", "followup")}, delegating=_delegating()):
+    for name, value in _pc.status_rows(runner, {k: len(_queued(k)) for k in ("steer", "btw", "followup")} | {"compact": int(runner.ce.compact_wanted is not None)}, delegating=_delegating()):
         tbl.add_row(name, escape(value))
     ui.console.print(Panel(tbl, title="🧭 swax Session Status", border_style="bright_magenta"))
 
@@ -5072,7 +5616,7 @@ def cmd_opik(arg):
     from swarm.evals.runner import EvalRunner
 
     usage = "Usage: /opik [status | on [url] [project] | off | sync-evals [suite] | pull-failures [out.json]]"
-    words = arg.split()
+    words = _split(arg)
     sub = words[0].lower() if words else "status"
     rest = words[1:]
 
@@ -5090,12 +5634,19 @@ def cmd_opik(arg):
         if rest and rest[0].startswith("-"):
             ui.warn(f"/opik on does not know {ui.escape(rest[0])}. {usage}")
             return
-        url = rest.pop(0) if rest and "://" in rest[0] else None
+        url = rest.pop(0) if rest and ("://" in rest[0] or re.fullmatch(r"[\w.-]+:\d{2,5}(?:/\S*)?", rest[0])) else None
+        if url and "://" not in url:
+            url = f"http://{url}"
+        if url and not url.lower().startswith(("http://", "https://")):
+            ui.warn(f"{ui.escape(url)} is not an address of Opik. Example: /opik on http://localhost:5173")
+            return
         res = runner.opik_start(url, " ".join(rest) or None)
         if res.get("ok"):
             ui.ok(f"Live Opik tracing ON -> {ui.escape(str(res['url']))} (project={ui.escape(str(res['project']))}). View at {ui.escape(str(res['ui_url']))}")
         else:
             ui.warn(f"Could not connect to Opik at {ui.escape(str(res.get('url')))}: {ui.escape(str(res.get('error')))}")
+            if runner.opik_tracer is not None:
+                ui.info(f"Live tracing still goes to {ui.escape(runner.opik_tracer.client.base_url)}.")
         return
 
     if sub == "off":
@@ -5148,15 +5699,18 @@ def cmd_opik(arg):
             ui.warn(f"Opik not reachable: {ui.escape(str(ping.get('error')))}")
             return
         res = client.pull_failures_to_evals(out_file)
-        if res.get("ok"):
+        if res.get("ok") and not res["count"]:
+            ui.info("There are no failing traces in Opik that are not pulled yet. No file was written.")
+        elif res.get("ok"):
             ui.ok(f"Pulled {res['count']} failing trace(s) from Opik -> {ui.escape(str(res['path']))}")
-            if res["count"] > 0:
+            if res["count"]:
                 ui.info(f"  Run `/eval run {ui.escape(str(res['path']))}` or `swax --eval --suite {ui.escape(str(res['path']))} --opik` to reproduce & fix.")
         else:
             ui.error(f"Failed to pull Opik traces: {ui.escape(str(res.get('error')))}")
         return
 
-    ui.warn(f"/opik does not know {ui.escape(words[0])}. {usage}")
+    near = difflib.get_close_matches(sub, ("status", "on", "off", "sync-evals", "pull-failures"), n=1)
+    ui.warn(f"/opik does not know {ui.escape(words[0])}. " + (f"Did you mean /opik {near[0]}? " if near else "") + usage)
 
 
 def cmd_exit(arg):
@@ -5296,7 +5850,7 @@ COMMANDS = {
     "/gates":    (cmd_gates,    "Checks that must pass before the work is done: /gates [list | init | run | add | remove | on | off]", ANY),
     "/budget":   (cmd_budget,   "Hard USD/token spending caps & daily spend ledger: /budget [turn|session|daily <$amt|off>]", ANY),
     "/route":    (cmd_route,    "Smart Cost Router (fast/strong auto-escalation): /route [auto | eco | off | fast <model> | test <prompt>]", ANY),
-    "/export":   (cmd_export,   "Export chat transcript: /export [--json] [filename]",       ANY),
+    "/export":   (cmd_export,   "Export chat transcript: /export [--json] [--force] [filename]", ANY),
     "/steer":    (cmd_steer,    "Change course now; skips tools not yet run: /steer <msg>", BUSY),
     "/btw":      (cmd_btw,      "Add info without interrupting: /btw <msg>",               BUSY),
     "/followup": (cmd_followup, "Run after the final answer: /followup <msg>",             ANY),
@@ -5304,7 +5858,7 @@ COMMANDS = {
     "/stop":     (cmd_stop,     "Stop the running task (or Ctrl+C)",                       BUSY),
     "/model":    (cmd_model,    "The model in use, or switch: /model [<provider>/<id> | default]", ANY),
     "/effort":   (cmd_effort,   "How hard the model thinks: /effort [off | low | medium | high | ... | default]", ANY),
-    "/list":     (cmd_list,     "Choose a model: /list [free | paid | plan | local | connected | <provider>]", ANY),
+    "/list":     (cmd_list,     "Choose a model: /list [free | paid | plan | local | connected] [<provider>] [<part of a name>]", ANY),
     "/provider": (cmd_provider, "Providers and keys: /provider [connect | list | test | refresh | usage | disconnect ...]", ANY),
     "/find":     (cmd_find,     "Search by meaning: /find <words | @file> | setup [folder] | add <file> | on | off | forget", ANY),
     "/lsp":      (cmd_lsp,      "Language servers that lay out and check what swax writes: /lsp [all | install <name>]", IDLE),
@@ -5465,6 +6019,7 @@ def show_banner():
     except Exception:                               # a broken file there must not stop the start
         recent = []
     ui.banner(runner.harness.model_name, os.getcwd(), budget=runner.ce.budget, recent=recent)
+    runner.harness.tell_hook_problems()
 
 
 def pending_counts():
@@ -5594,8 +6149,8 @@ def parse_args(argv):
                         help="Agent Client Protocol (v1) JSON-RPC 2.0 server over stdin/stdout (Zed, IDEs, harnesses)")
     parser.add_argument("--web", action="store_true",
                         help="launch the Live Web Mission Control Cockpit alongside the terminal CLI")
-    parser.add_argument("--web-port", type=int, default=8787,
-                        help="port for --web Mission Control Cockpit (default: 8787)")
+    parser.add_argument("--web-port", type=int, default=None,
+                        help="port for --web Mission Control Cockpit (default: 8787, or the next free one)")
     parser.add_argument("--channels", action="append", default=[], metavar="SPEC",
                         help="enable live push channels at startup (e.g. --channels fakechat,webhook:8792,telegram)")
     parser.add_argument("--channel-relay", action="store_true",
@@ -6005,7 +6560,7 @@ def main(argv=None):
         web_note = None
         if args.web:
             try:
-                web_url = runner.start_web(port=args.web_port)
+                web_url = _start_web(args.web_port)
                 web_note = f"Web Mission Control live at {web_url}"
             except Exception as exc:
                 net_warn = f"Could not start Web Mission Control: {exc}"
@@ -6016,18 +6571,22 @@ def main(argv=None):
                 if not item:
                     continue
                 kind_s, _, port_s = item.partition(":")
-                port_v = int(port_s) if port_s.isdigit() else None
                 try:
+                    if port_s and not (re.fullmatch(r"[0-9]{1,9}", port_s) and int(port_s) <= 65535):
+                        raise ValueError(f"the port must be a number from 0 to 65535, not {port_s!r}")
+                    port_v = int(port_s) if port_s else None
                     ch = runner.call(
                         runner.hub.channels.start_channel(
                             kind_s.strip(),
                             port=port_v,
-                            permission_relay=bool(args.channel_relay or kind_s.strip() in ("fakechat", "telegram")),
+                            permission_relay=bool(args.channel_relay or kind_s.strip().lower() in ("fakechat", "telegram")),
+                            main=runner.name,
                             cwd=runner.harness.workspace.root,
                         ),
                         timeout=15,
                     )
-                    channel_notes.append(f"Channel `{ch.name}` ({ch.kind}) live at {ch.endpoint}")
+                    channel_notes.append(f"Channel `{ch.name}` ({ch.kind}) live at {getattr(ch, 'link', ch.endpoint)}"
+                                         + (f" · secret=`{ch.secret}`" if ch.kind == "webhook" else ""))
                 except Exception as exc:
                     net_warn = (net_warn + " | " if net_warn else "") + f"Channel {item}: {exc}"
         opik_note = None

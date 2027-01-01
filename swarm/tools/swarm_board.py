@@ -250,9 +250,7 @@ class SwarmBoard:
     def clear(self) -> None:
         with self._lock:
             self._tasks.clear()
-            self._findings.clear()
-            self._task_seq = 0
-            self._finding_seq = 0
+            self._findings.clear()              # the numbers go on: an agent that still works on T1 must not end a new T1
         self._emit("cleared", "user", {})
 
     def has_items(self) -> bool:

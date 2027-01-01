@@ -32,7 +32,7 @@ from swarm.artifacts import (
     render_viewer_shell,
 )
 from swarm.bus import _plain
-from swarm.within import within
+from swarm.within import end_server, within
 
 if TYPE_CHECKING:
     from swarm.hub import Hub
@@ -91,6 +91,7 @@ _DASHBOARD_HTML = """<!doctype html>
   button { background:#0ea5e9; color:#fff; font-weight:600; cursor:pointer; border:none; }
   button.sec { background:#334155; } button.okbtn { background:var(--green); } button.nobtn { background:var(--red); }
   a { color:var(--cyan); text-decoration:none; } a:hover { text-decoration:underline; } .more { float:right; font-size:11px; }
+  #trouble { background:#450a0a; color:#fca5a5; padding:10px 20px; font-size:13px; } #trouble:empty { display:none; }
   .btnrow { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
 </style>
 </head>
@@ -99,6 +100,7 @@ _DASHBOARD_HTML = """<!doctype html>
   <h1>✦ SWAX MISSION CONTROL</h1>
   <div class="pills" id="pills"></div>
 </header>
+<div id="trouble" role="status"></div>
 <main>
   <section class="card">
     <h2>⬡ Nodes &amp; Swax Network</h2>
@@ -130,9 +132,14 @@ _DASHBOARD_HTML = """<!doctype html>
 const $ = id => document.getElementById(id);
 function esc(s){ return String(s||'').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
 async function post(url, body){
-  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  return r.json();
+  try {
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const said = await r.json();
+    if (!r.ok || said.ok === false) throw new Error(said.error || 'swax did not take it');
+    trouble(''); return true;
+  } catch (e) { trouble('Not done: ' + (e instanceof TypeError ? 'swax cannot be reached.' : e.message)); return false; }
 }
+function trouble(text){ $('trouble').textContent = text; }
 function renderState(s){
   $('pills').innerHTML = [
     `<span class="pill">sandbox <strong>${esc(s.sandbox?.active||'off')}</strong></span>`,
@@ -183,10 +190,16 @@ function appendEvent(e){
 }
 let _refreshTimer = null;
 let _refreshPending = false;
+let _first = true;
 async function refresh(){
   _refreshPending = false;
-  const r = await fetch('/api/state');
-  if (r.ok) renderState(await r.json());
+  try {
+    const r = await fetch('/api/state');
+    if (!r.ok) return;
+    const s = await r.json();
+    renderState(s);
+    if (_first) { _first = false; if (!$('events').children.length) (s.recent_events||[]).forEach(appendEvent); }
+  } catch (_) {}                                        // es.onerror says it
 }
 function scheduleRefresh(){
   if (_refreshTimer) { _refreshPending = true; return; }
@@ -207,14 +220,23 @@ $('approvals').addEventListener('click', ev => {        // ids come from other p
 });
 $('promptForm').addEventListener('submit', async ev => {
   ev.preventDefault(); const v = $('promptInput').value.trim(); if(!v) return;
-  $('promptInput').value = ''; await post('/api/prompt', {to:'main', kind:'prompt', text:v}); refresh();
+  if (await post('/api/prompt', {to:'main', kind:'prompt', text:v}) && $('promptInput').value.trim() === v) $('promptInput').value = '';
+  refresh();
 });
 $('boardForm').addEventListener('submit', async ev => {
   ev.preventDefault(); const v = $('boardInput').value.trim(); if(!v) return;
-  $('boardInput').value = ''; await post('/api/board', {action:'add_task', title:v}); refresh();
+  if (await post('/api/board', {action:'add_task', title:v}) && $('boardInput').value.trim() === v) $('boardInput').value = '';
+  refresh();
 });
 refresh();
 const es = new EventSource('/api/events');
+let _lost = false;
+es.onopen = () => { if (_lost) { _lost = false; trouble(''); refresh(); } };
+es.onerror = () => {
+  _lost = true;
+  trouble(es.readyState === 2 ? 'This page is no longer connected. Type /web status in swax and open the link it shows.'
+                              : 'swax cannot be reached. What you see here may be old. Trying again…');
+};
 es.onmessage = ev => {
   try {
     const parsed = JSON.parse(ev.data);
@@ -259,6 +281,7 @@ class WebCockpit:
         self._sse_queues: set[asyncio.Queue[str]] = set()
         self._key = secrets.token_urlsafe(24)
         self._clients = 0
+        self._writers: set[asyncio.StreamWriter] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._unsub = self.hub.events.subscribe(self._on_event)
 
@@ -285,7 +308,8 @@ class WebCockpit:
         payload = _plain(event.to_dict())
         if payload.get("session") == self.main:
             payload["session"] = "main"
-        self._recent.append(payload)
+        if payload.get("kind") not in ("text_delta", "thinking_delta"):       # the letters of one answer would push out all that happened
+            self._recent.append(payload)
         data = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         loop = self._loop
         if loop is None or loop.is_closed():
@@ -346,7 +370,11 @@ class WebCockpit:
 
     async def start(self) -> WebCockpit:
         self._loop = asyncio.get_running_loop()
-        self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        try:
+            self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
+        except BaseException:
+            await self.close()                              # or it goes on listening to the hub
+            raise
         sock = self._server.sockets[0]
         self.port = int(sock.getsockname()[1])
         self.hub.web_cockpit = self
@@ -365,8 +393,7 @@ class WebCockpit:
                 pass
         self._sse_queues.clear()
         if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+            await end_server(self._server, self._writers)
             self._server = None
 
     async def _send_http(
@@ -462,6 +489,7 @@ class WebCockpit:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self._clients += 1
+        self._writers.add(writer)
         try:
             if self._clients > MAX_CLIENTS:
                 return
@@ -479,8 +507,10 @@ class WebCockpit:
                 or bool(re.fullmatch(r"/artifacts/[a-z0-9_-]+", path))
             )
             if method == "GET" and _login_ok and self._is_key(given):      # out of the address, into a cookie
+                version = qs.get("v", [""])[0]
+                there = f"{path}?v={version}" if re.fullmatch(r"[0-9]{1,9}", version) else path
                 await self._send_http(writer, 303, "text/plain", b"", extra=(
-                    f"Location: {path}\r\nSet-Cookie: {self._cookie}={self._key}; HttpOnly; SameSite=Strict; Path=/\r\n"))
+                    f"Location: {there}\r\nSet-Cookie: {self._cookie}={self._key}; HttpOnly; SameSite=Strict; Path=/\r\n"))
                 return
             try:
                 self._check(method, headers)
@@ -661,6 +691,7 @@ class WebCockpit:
                 pass
         finally:
             self._clients -= 1
+            self._writers.discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -676,7 +707,9 @@ class WebCockpit:
             text = str(body.get("text") or "")
             if kind != "stop" and not text.strip():
                 raise _Refused(400, "text is required")
-            self.hub.send(self.main if to == "main" else to, kind, text, sender="web")
+            sent = self.hub.send(self.main if to == "main" else to, kind, text, sender="web")
+            if sent is not None and sent.done() and not sent.cancelled() and isinstance(sent.exception(), KeyError):
+                return {"ok": False, "error": f"there is no session {to!r}"}
             return {"ok": True}
         if path == "/api/perm":
             req_id = str(body.get("req_id") or "").strip()

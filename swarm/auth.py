@@ -16,10 +16,12 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from swarm import paths as _paths
 from swarm import vault
@@ -179,13 +181,80 @@ _read: dict[str, tuple[Any, dict[str, dict[str, str]]]] = {}     # file -> its s
 _new_here: set[str] = set()                                     # saved by this program: wins over an older one in the environment
 
 
+def _read_object(p: Path) -> dict[str, Any] | None:
+    """What is in this file, {} if there is none; None: there is a mistake in it. Raises OSError if it can't be read."""
+    for wait in (0.02, 0.05, 0.1, 0.2, 0):
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig").strip() or "{}")
+            return raw if isinstance(raw, dict) else None
+        except FileNotFoundError:
+            return {}
+        except PermissionError:                                 # Windows: it is being saved just now. {} here, and the next save would lose everything
+            if not wait:
+                raise
+            time.sleep(wait)
+        except (ValueError, RecursionError):
+            return None
+    return {}
+
+
+_change_lock = threading.Lock()
+_kept: list[tuple[str, str]] = []
+
+
+@contextmanager
+def _changing(p: Path, otherwise: Callable[[], dict[str, Any]] = dict) -> Iterator[dict[str, Any]]:
+    """What is in this file, to change: what is in the dict at the end is saved. One window and one thread after the other, or they
+    lose each other's work. A file with a mistake in it is put aside first (see kept_config), and `otherwise` is the start."""
+    from swarm.budget import _file_lock, _keep_broken
+
+    with _change_lock, _file_lock(p):
+        data = _read_object(p)
+        if data is None:
+            copy = _keep_broken(p)
+            if not copy:                                        # a link, a full disk: what is in it would be lost
+                raise OSError(f"there is a mistake in {p}, and it could not be put aside. Please repair it")
+            _kept.append((p.name, copy))
+            data = otherwise()
+        yield data
+        _write_json_secure(p, data)
+
+
+def kept_config() -> str:
+    """Once: what to tell the user about a file that could not be read and so was replaced, "" if that did not happen."""
+    if not _kept:
+        return ""
+    name, copy = _kept.pop()
+    return (f"The settings in {name} could not be read: there is a mistake in the file. It was kept as {copy}, and a new one was started."
+            + (" The saved keys are still there; an address of your own has to be set again." if name == "auth.json" else ""))
+
+
+def _entries(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    from swarm.providers import RENAMED
+    return {RENAMED.get(str(k), str(k)): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def _in_the_store() -> dict[str, dict[str, Any]]:
+    """The providers with a key in the computer's store, for when the file that lists them can't be read."""
+    try:
+        return {p.id: {"key": "saved"} for p in PROVIDERS if p.env_var and vault.get(p.id)}
+    except vault.VaultError:
+        return {}
+
+
+def broken_auth() -> bool:
+    try:
+        return _read_object(auth_path()) is None
+    except OSError:
+        return False
+
+
 def _raw_auth() -> dict[str, dict[str, Any]]:
     try:
-        raw = json.loads(auth_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = _read_object(auth_path())
+    except OSError:
         return {}
-    from swarm.providers import RENAMED
-    return {RENAMED.get(str(k), str(k)): dict(v) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+    return _in_the_store() if raw is None else _entries(raw)
 
 
 def _state() -> Any:
@@ -237,21 +306,40 @@ def save_provider_credentials(
     """Keep a provider's API key in the computer's key store, and its address in `~/.swax/auth.json`.
     Raises vault.VaultError if there is no such store: a key is never written into a file."""
     load_auth()                                                 # moves the keys of an older swax first
-    data = _raw_auth()
-    entry = dict(data.get(provider_id) or {})
-    if api_key is not None and api_key.strip():
-        vault.put(provider_id, api_key.strip())
-        entry.pop("api_key", None)
-        entry["key"] = "saved"
-        entry["changed"] = str(time.time())                     # so that other swax windows notice
+    key = (api_key or "").strip()
+    before = vault.get(provider_id) if key else ""
+    try:
+        with _changing(auth_path(), _in_the_store) as raw:
+            data = _entries(raw)
+            entry = dict(data.get(provider_id) or {})
+            if key:
+                vault.put(provider_id, key)
+                entry.pop("api_key", None)
+                entry["key"] = "saved"
+                entry["changed"] = str(time.time())             # so that other swax windows notice
+            if base_url is not None and base_url.strip():
+                entry["base_url"] = base_url.strip()
+            data[provider_id] = entry
+            raw.clear()
+            raw.update(data)
+    except OSError:
+        _put_back(provider_id, key, before)
+        raise
+    if key:
         _new_here.add(provider_id)
-    if base_url is not None and base_url.strip():
-        entry["base_url"] = base_url.strip()
-    data[provider_id] = entry
-    p = auth_path()
-    _write_json_secure(p, data, secret=True)
     apply_saved_auth_to_env(overwrite=True, only_provider=provider_id)
-    return p
+    return auth_path()
+
+
+def _put_back(provider_id: str, now: str, before: str) -> None:
+    """The file could not be saved: the store has the key again that it had."""
+    try:
+        if before and now != before:
+            vault.put(provider_id, before)
+        elif now and not before:
+            vault.drop(provider_id)
+    except vault.VaultError:
+        pass
 
 
 def remove_provider_credentials(provider_id: str) -> bool:
@@ -259,13 +347,21 @@ def remove_provider_credentials(provider_id: str) -> bool:
 
     Environment variables and `.env` are not touched: a key set there still applies.
     """
-    data = _raw_auth()
-    if provider_id not in data:
+    if provider_id not in _raw_auth():
         return False
-    if data[provider_id].get("key"):
-        vault.drop(provider_id)                                 # first: if it fails, nothing says that the key is gone
-    data.pop(provider_id)
-    _write_json_secure(auth_path(), data, secret=True)
+    before = ""
+    try:
+        with _changing(auth_path(), _in_the_store) as raw:
+            data = _entries(raw)
+            if data.get(provider_id, {}).get("key"):
+                before = vault.get(provider_id)
+                vault.drop(provider_id)                         # first: if it fails, nothing says that the key is gone
+            data.pop(provider_id, None)
+            raw.clear()
+            raw.update(data)
+    except OSError:
+        _put_back(provider_id, "", before)
+        raise
     _new_here.discard(provider_id)
     return True
 
@@ -321,22 +417,14 @@ def two_keys(provider_id: str) -> str:
 
 def load_config() -> dict[str, Any]:
     try:
-        p = config_path()
-        if p.is_file():
-            for wait in (0.02, 0.05, 0.1, 0.2, 0):
-                try:
-                    text = p.read_text(encoding="utf-8")
-                    break
-                except PermissionError:          # Windows: it is being saved just now. {} here, and the next save would lose every setting
-                    if not wait:
-                        raise
-                    time.sleep(wait)
-            raw = json.loads(text)
-            if isinstance(raw, dict):
-                return raw
-    except Exception:
-        pass
-    return {}
+        return _read_object(config_path()) or {}
+    except OSError:
+        return {}
+
+
+def changing_config():
+    """The settings, to change, in a `with`: see _changing."""
+    return _changing(config_path())
 
 
 def load_default_model() -> str | None:
@@ -346,11 +434,9 @@ def load_default_model() -> str | None:
 
 
 def save_default_model(spec: str) -> Path:
-    cfg = load_config()
-    cfg["default_model"] = spec.strip()
-    p = config_path()
-    _write_json_secure(p, cfg, secret=False)
-    return p
+    with changing_config() as cfg:
+        cfg["default_model"] = spec.strip()
+    return config_path()
 
 
 def apply_saved_auth_to_env(*, overwrite: bool = False, only_provider: str | None = None) -> None:

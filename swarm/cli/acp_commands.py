@@ -67,6 +67,9 @@ class _Page(Console):
     def print(self, *objects: Any, **options: Any) -> None:
         super().print(*map(self._bare, objects), **options)
 
+    def _render_buffer(self, buffer: Any) -> str:
+        return super()._render_buffer(ui.without_codes(buffer))
+
     def _bare(self, thing: Any) -> Any:
         if isinstance(thing, Panel):
             title, foot = (Text.from_markup(t.strip()) if isinstance(t, str) else t for t in (thing.title, thing.subtitle))
@@ -308,10 +311,10 @@ class Desk(Runner):
         return self._titled(super().retitle_session(query, title))
 
     def delete_session(self, query: str):
-        rec = self.sessions.find(query, root=self.harness.workspace.root)
+        rec = self.sessions.find(query, root=self.harness.workspace.root, guess=False)
         if rec.session_id in self.server.chats:
             raise FileNotFoundError(f"“{rec.title}” is open here. Delete it from the list of chats: /history")
-        return self.sessions.delete(rec.session_id, root=self.harness.workspace.root)
+        return self.sessions.delete(rec.path, root=self.harness.workspace.root)
 
     # The network of an editor is its Network page (cli/acp_net.py): one connection, wherever it was made.
 
@@ -337,7 +340,7 @@ class Desk(Runner):
 
     def full_access(self) -> None:
         """Enable yolo mode safely in ACP without accessing terminal-only prompter internals."""
-        self.permissions.mode = "yolo"
+        self.permissions.set_mode("yolo")
         self.server.settings_changed(self.chat_of)
 
     def net_host(self, port: int = 8765, anywhere: bool = False) -> int:

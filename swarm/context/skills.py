@@ -365,6 +365,9 @@ def _save_disk_cache(cache: dict[str, dict]) -> None:
         pass
 
 
+skipped: dict[str, str] = {}                                # SKILL.md -> why it is not used: /skills says it
+
+
 def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool] | None = None, known=()):
     """{name: (frontmatter, SKILL.md path)} for one folder of skills (mtime-cached), without the names in `known`."""
     found = {}
@@ -403,11 +406,14 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
                 head = fh.read(_FRONTMATTER_READ_BYTES)
             data = parse_frontmatter(head)
         except Exception as exc:
+            skipped[key] = "it is not UTF-8" if isinstance(exc, UnicodeDecodeError) else " ".join(str(exc).split())[:160]
             warnings.warn(f"Skipping {skill_file}: {exc}", RuntimeWarning, stacklevel=2)
             continue
         if data is None:
+            skipped[key] = "it does not start with --- and its name and description"
             warnings.warn(f"Skipping {skill_file}: missing or invalid frontmatter", RuntimeWarning, stacklevel=2)
             continue
+        skipped.pop(key, None)
         found[entry.name] = (data, skill_file)
         if disk_cache is not None:
             disk_cache[key] = {"v": _CACHE_FORMAT, "mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
@@ -529,19 +535,34 @@ def _settings_path() -> Path:
 
 def turned_off() -> set[str]:
     try:
-        return {str(n) for n in json.loads(_settings_path().read_text(encoding="utf-8"))["off"]}
-    except (OSError, ValueError, KeyError, TypeError):
+        return _names_off(json.loads(_settings_path().read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError, RecursionError):
         return set()
+
+
+def _names_off(saved: Any) -> set[str]:
+    names = saved.get("off") if isinstance(saved, dict) else None
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+
+
+def called(name: str) -> str:
+    """The name as its folder has it: it may be typed in any case. KeyError if there is none."""
+    cat = catalog()
+    known = [SHIPPED, *cat.skills, *cat.off, *turned_off()]
+    found = name if name in known else next((n for n in known if n.lower() == name.lower()), None)
+    if found is None:
+        raise KeyError(name)
+    return found
 
 
 def turn(name: str, on: bool) -> None:
     """Turn a skill on or off, in all projects. `shipped`: all that come with swax."""
-    cat = catalog()
-    if name != SHIPPED and name not in cat.skills and name not in cat.off and name not in turned_off():
-        raise KeyError(name)
-    off = turned_off()
-    (off.discard if on else off.add)(name)
-    _paths.write_private(_settings_path(), json.dumps({"off": sorted(off)}, indent=2) + "\n")
+    from swarm import auth
+    name = called(name)
+    with auth._changing(_settings_path()) as saved:             # another window may turn one off at the same moment
+        off = _names_off(saved)
+        (off.discard if on else off.add)(name)
+        saved["off"] = sorted(off)
     with _lock:
         _catalogs.clear()
 
@@ -549,13 +570,17 @@ def turn(name: str, on: bool) -> None:
 def add(name: str, *, project: bool = False) -> Path:
     """Copy a skill to the person's own ones, or into the project, where it can be changed. Never over another one."""
     cat = catalog()
-    source = cat.paths[name].parent
+    source = cat.paths[name].parent                             # KeyError: it is turned off, or there is none
     base = Path(workspace.current().root) / ".agent" / "skills" if project else _paths.own_skills_dir()
     target = base / name
     if target.exists():
         raise FileExistsError(str(target))
     base.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    try:
+        shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    except OSError:                                             # a full disk: half a skill would count as the whole one from now on
+        shutil.rmtree(target, ignore_errors=True)
+        raise
     shipped = _paths.bundled_skills_dir()
     if source.parent == shipped and not (target / "LICENSE.txt").exists():        # its authors ask that the license goes along
         ours = "claude-plugins-official-Apache-2.0.txt" if name in ("build-mcp-server", "frontend-design") else "ecc-MIT.txt"

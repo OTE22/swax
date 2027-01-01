@@ -22,10 +22,12 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Callable, Any
 
 from swarm import paths as _paths
 from swarm.security import trust as _trust
@@ -47,11 +49,15 @@ _SECRET_OUT_RE = re.compile(
 
 _GATES_LOCK = threading.RLock()
 
+# colours, cursor moves and window titles of a terminal, and the other characters nobody can see
+_TERMINAL_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
 
 def _clean(text: str) -> str:
     """The output of a gate goes to the model: no keys and no passwords in it."""
+    from swarm.context.learned_memory import _redact_text
     from swarm.security.guardrails import DLPScanner
-    return DLPScanner.redact(_SECRET_OUT_RE.sub("<redacted>", text))[0]
+    return DLPScanner.redact(_redact_text(_SECRET_OUT_RE.sub("<redacted>", _TERMINAL_RE.sub("", text))))[0]
 
 
 def _yes(value: Any) -> bool:
@@ -71,6 +77,59 @@ def global_gates_path() -> Path:
     return _paths.swax_home() / "gates.json"
 
 
+def _split_globs(text: str) -> list[str]:
+    """"*.py, *.{js,ts}" -> both of them: a comma inside { } belongs to the glob."""
+    return [p.strip() for p in re.split(r",(?![^{}]*\})", text) if p.strip()]
+
+
+def _without_braces(glob: str) -> list[str]:
+    """`*.{js,ts}` -> `*.js` and `*.ts`, at most 100 of them."""
+    todo, done = [glob], []
+    while todo and len(todo) + len(done) < 100:
+        one = todo.pop()
+        m = re.search(r"\{([^{}]*,[^{}]*)\}", one)
+        if m is None:
+            done.append(one)
+        else:
+            todo += [one[:m.start()] + part + one[m.end():] for part in m.group(1).split(",")]
+    return done + todo
+
+
+@lru_cache(maxsize=256)
+def _glob_parts(glob: str) -> tuple[tuple[str, ...], ...]:
+    """What people mean by a glob, folder by folder: `*` stays in its folder, `**` is any number of folders, a folder means all
+    in it. Without a `/` it is the name of a file (or of a folder) anywhere."""
+    found = []
+    for one in _without_braces(glob.strip().replace("\\", "/")):
+        while one.startswith("./"):
+            one = one[2:]
+        folder, one = one.endswith("/"), one.strip("/")
+        if not one:
+            continue
+        parts = ["**"] if "/" not in one else []
+        for part in one.split("/"):
+            parts += ["**", "*" + part.lstrip("*")] if part.startswith("**") and part.strip("*") else ["**"] if part == "**" else [part]
+        plain = not any(c in one for c in "*?[")
+        if not folder:
+            found.append(tuple(parts))
+        if folder or plain or parts[-1] == "**":
+            found.append((*parts, "**", "*"))
+    return tuple(found)
+
+
+def _fits(parts: tuple[str, ...], names: list[str]) -> bool:
+    """Every part of the glob on every folder of the path, each pair looked at once: no glob can make it slow."""
+    here = {0}                                  # how many parts are used up so far
+    for name in [*names, None]:
+        for i in range(len(parts)):             # "**" may also be no folder at all
+            if i in here and parts[i] == "**":
+                here.add(i + 1)
+        if name is None:
+            break
+        here = {i if parts[i] == "**" else i + 1 for i in here if i < len(parts) and (parts[i] == "**" or fnmatch(name, parts[i]))}
+    return len(parts) in here
+
+
 @dataclass(frozen=True)
 class GateSpec:
     name: str
@@ -86,18 +145,8 @@ class GateSpec:
             return False
         if not self.globs:
             return True
-        for raw in edited_files:
-            norm = raw.replace("\\", "/").removeprefix("./")
-            base = norm.rsplit("/", 1)[-1]
-            for pat in self.globs:
-                p = pat.replace("\\", "/").removeprefix("./")
-                if fnmatch(norm, p) or ("/" not in p and fnmatch(base, p)):
-                    return True
-                if "**/" in p:
-                    collapsed = re.sub(r"(?:^|/)\*\*/", "/", p).lstrip("/")
-                    if fnmatch(norm, collapsed) or ("/" not in collapsed and fnmatch(base, collapsed)):
-                        return True
-        return False
+        files = [[n for n in raw.replace("\\", "/").split("/") if n not in ("", ".")] for raw in edited_files]
+        return any(_fits(parts, names) for pat in self.globs for parts in _glob_parts(pat) for names in files)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -150,21 +199,34 @@ class GateResult:
         }
 
 
-def _parse_gate_list(raw: Any, *, source: str) -> list[GateSpec]:
+def _parse_gate_list(raw: Any, *, source: str) -> tuple[list[GateSpec], list[str]]:
+    """The gates that can run, and what is wrong with the others."""
     if not isinstance(raw, list):
-        return []
+        return [], ['"gates" must be a list']
+    wrong: list[str] = []
     out: list[GateSpec] = []
     seen: set[str] = set()
     for idx, item in enumerate(raw):
+        nr = f"gate {idx + 1}"
         if not isinstance(item, dict):
+            wrong.append(f'{nr} is not written as {{"name": …, "command": …}}')
             continue
-        name = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(item.get("name") or f"gate-{idx + 1}").strip()).strip("-")[:48]
-        cmd = str(item.get("command") or "").strip()
-        if not name or not cmd or name.lower() in seen:
+        name = _gate_name(str(item.get("name") or f"gate-{idx + 1}"))
+        cmd = item.get("command")
+        cmd = cmd.strip() if isinstance(cmd, str) else ""
+        problem = ("has a name without letters or digits" if not name else "has no command" if not cmd
+                   else f"has the same name as another one ({name})" if name.lower() in seen else "")
+        if problem:
+            wrong.append(f"{nr} {problem}")
             continue
         seen.add(name.lower())
-        raw_globs = item.get("globs") or ()
-        globs = tuple(str(g).strip() for g in raw_globs if str(g).strip()) if isinstance(raw_globs, list) else ()
+        raw_globs = item.get("globs") or []
+        if isinstance(raw_globs, str) and any(c in raw_globs for c in "*?[./"):
+            raw_globs = _split_globs(raw_globs)
+        if not isinstance(raw_globs, list):         # better once too often than never
+            wrong.append(f'{nr} has "globs" that are no list, so it runs after every edit')
+            raw_globs = []
+        globs = tuple(str(g).strip() for g in raw_globs if str(g).strip())
         try:
             timeout = max(5, min(600, int(item.get("timeout", DEFAULT_GATE_TIMEOUT))))
         except (TypeError, ValueError):
@@ -178,27 +240,28 @@ def _parse_gate_list(raw: Any, *, source: str) -> list[GateSpec]:
             enabled=_yes(item.get("enabled", True)),
             source=source,
         ))
-    return out
+    return out, wrong
 
 
 def _read_config_file(path: Path, *, source: str) -> tuple[bool | None, int | None, list[GateSpec], str]:
     if not path.is_file():
         return None, None, [], ""
+    label = "~/.swax/gates.json" if source == "global" else ".agent/gates.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
-            return None, None, [], f"{path.name}: expected a JSON object"
-        enabled = data.get("enabled") if isinstance(data.get("enabled"), bool) else None
+            return None, None, [], f"{label}: expected a JSON object"
+        enabled = None if data.get("enabled") is None else _yes(data["enabled"])
         max_r = None
         if "max_retries" in data:
             try:
                 max_r = max(0, min(MAX_RETRIES_HARD_CAP, int(data["max_retries"])))
             except (TypeError, ValueError):
                 max_r = None
-        gates = _parse_gate_list(data.get("gates"), source=source)
-        return enabled, max_r, gates, ""
+        gates, wrong = _parse_gate_list(data["gates"], source=source) if "gates" in data else ([], [])
+        return enabled, max_r, gates, f"{label}: {', '.join(wrong)}" if wrong else ""
     except Exception as exc:
-        return None, None, [], f"{path.name}: {exc}"
+        return None, None, [], f"{label}: {exc}"
 
 
 def _to_change(path: Path, *, source: str) -> tuple[bool | None, int | None, list[GateSpec]]:
@@ -281,7 +344,11 @@ def save_gates(root: str | Path, config: GateConfig, *, global_scope: bool = Fal
 
 
 def _gate_name(name: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9._-]+", "-", (name or "").strip()).strip("-")[:48]
+    """Letters and digits of every language, with their accents; the rest becomes `-`."""
+    plain = unicodedata.normalize("NFC", name or "")
+    kept = "".join(c if c.isalnum() or c in "._-" or unicodedata.category(c)[0] == "M" else " " for c in plain)
+    short = "-".join(kept.split())[:48].strip("-")
+    return short if any(c.isalnum() for c in short) else ""
 
 
 def _time_limit(seconds: int) -> int:
@@ -301,7 +368,7 @@ def add_gate(
     clean_name = _gate_name(name)
     clean_cmd = (command or "").strip()
     if not clean_name:
-        raise ValueError("Gate name cannot be empty.")
+        raise ValueError("A gate needs a name with letters or digits.")
     if not clean_cmd:
         raise ValueError("Gate command cannot be empty.")
     target = global_gates_path() if global_scope else project_gates_path(root)
@@ -336,7 +403,7 @@ def remove_gate(root: str | Path, name_or_idx: str, *, global_scope: bool = Fals
                 idx = pos
         else:
             for i, g in enumerate(existing):
-                if g.name.lower() == q.lower():
+                if g.name.lower() == (_gate_name(q) or q).lower():
                     idx = i
                     break
         if idx is None:
@@ -372,7 +439,7 @@ def detect_suggested_gates(root: str | Path) -> list[GateSpec]:
     pkg = r / "package.json"
     if pkg.is_file():
         try:
-            data = json.loads(pkg.read_text(encoding="utf-8"))
+            data = json.loads(pkg.read_text(encoding="utf-8-sig"))
             scripts = data.get("scripts") if isinstance(data, dict) else {}
             scripts = scripts if isinstance(scripts, dict) else {}
         except Exception:
@@ -406,7 +473,19 @@ def init_gates_file(root: str | Path, *, overwrite: bool = False) -> tuple[Path,
     return target, found
 
 
-def _run_one_gate_sync(gate: GateSpec, root: Path, sandbox: Any = None) -> GateResult:
+def _output_of(proc: Any, timeout: float, stopped: Callable[[], bool] | None) -> tuple[str, str]:
+    """What it printed, when it is done. TimeoutExpired after `timeout`, and as soon as the user has stopped the work."""
+    end = time.monotonic() + timeout
+    while True:
+        left = end - time.monotonic()
+        try:
+            return proc.communicate(timeout=max(0.01, min(left, 0.3) if stopped is not None else left))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end or stopped is not None and stopped():
+                raise
+
+
+def _run_one_gate_sync(gate: GateSpec, root: Path, sandbox: Any = None, stopped: Callable[[], bool] | None = None) -> GateResult:
     from swarm.security.sandbox import scrub_env
 
     t0 = time.perf_counter()
@@ -433,7 +512,7 @@ def _run_one_gate_sync(gate: GateSpec, root: Path, sandbox: Any = None) -> GateR
             text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=gate.timeout)
+            stdout, stderr = _output_of(proc, gate.timeout, stopped)
         except subprocess.TimeoutExpired:
             _processes.end(proc, job)           # the whole tree: a shell that ends leaves its children with the pipes
             job = None                          # end has closed it
@@ -493,6 +572,7 @@ async def run_gates(
     require_trust: bool = True,
     on_result: Any = None,
     on_start: Any = None,
+    stopped: Callable[[], bool] | None = None,
 ) -> tuple[GateConfig, list[GateResult]]:
     """Run every matching enabled verification gate asynchronously in worker threads."""
     r = Path(root).resolve()
@@ -509,7 +589,9 @@ async def run_gates(
     if on_start is not None:
         on_start([g.name for g in selected])
     for gate in selected:
-        res = await asyncio.to_thread(_run_one_gate_sync, gate, r, sandbox)
+        res = await asyncio.to_thread(_run_one_gate_sync, gate, r, sandbox, stopped)
+        if stopped is not None and stopped():
+            break                       # the user stopped the work: no result to speak of
         results.append(res)
         if on_result is not None:
             on_result(res)
@@ -543,7 +625,7 @@ def describe(root: str | Path) -> dict[str, Any]:
     else:
         data["active"] = bool(cfg.enabled and cfg.gates)
     if cfg.load_error:
-        notes.append(f"Could not read a gates file: {cfg.load_error}")
+        notes.append(f"Could not read everything in a gates file: {cfg.load_error}.")
     data["note"] = " ".join(notes)
     data["path"] = str(project_gates_path(r))
     return data

@@ -458,9 +458,12 @@ async def run_subagent(
         if saved.get("mode") in ("explore", "verify", "review", "plan"):
             mode = saved["mode"]
         saved_root = saved.get("root")
-        if saved_root and Path(saved_root).is_dir():
-            resumed_root = Path(saved_root)
         existing_branch = str(saved.get("worktree_branch") or "")
+        if saved_root and Path(saved_root).is_dir() and (existing_branch or not saved.get("isolated")):
+            resumed_root = Path(saved_root)
+        elif saved.get("isolated"):
+            isolation = "worktree"              # its copy is gone (nothing was changed in it, or it was merged): a new one, never the user's folder
+            existing_branch = ""
     else:
         sub_id = f"sub-{uuid.uuid4().hex[:6]}"
 
@@ -545,9 +548,13 @@ async def run_subagent(
     limit: asyncio.Timeout | None = None
     loop, end = asyncio.get_running_loop(), 0.0
     broke = ""
+    spent: dict[str, Any] = {}
 
     def _on_child_event(kind: str, data: dict) -> None:
         nonlocal broke
+        if kind in ("done", "spent") and data.get("turn_usd") is not None:     # its own count: a subscription or a free tier costs nothing
+            spent["turn_usd"] = spent.get("turn_usd", 0.0) + float(data["turn_usd"])
+            spent["priced"] = spent.get("priced", True) and data.get("priced") is not False
         if kind == "error":
             broke = f"{type(data.get('exc')).__name__}: {data.get('exc')}"[:300]
         if limit is not None and not limit.expired():
@@ -657,6 +664,7 @@ async def run_subagent(
             "mode": mode,
             "root": str(work_root),
             "worktree_branch": worktree_branch,
+            "isolated": want_worktree or bool(existing_branch),
             "model_name": child.model_name,
         })
 
@@ -700,7 +708,7 @@ async def run_subagent(
         "id": sub_id, "mode": mode, "agent": effective_agent_name, "model": child.model_name,
         "steps": result.steps, "seconds": seconds, "usage": result.usage,
         "partial": partial, "cancelled": cancelled, "timed_out": timed_out,
-        "worktree_branch": worktree_branch,
+        "worktree_branch": worktree_branch, **spent,
     })
     if parent.hooks is not None:
         await parent.hooks.trigger("SubagentStop", {

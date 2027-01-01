@@ -516,8 +516,8 @@
     if (e.status === 'completed' || e.status === 'failed') finish(s, e, t);
   }
 
-  function setVerbose() {
-    verbose = !verbose;
+  function setVerbose(on) {
+    verbose = typeof on === 'boolean' ? on : !verbose;
     for (const s of steps.values()) if (!s.row.disabled && !s.box.classList.contains('live')) { s.touched = false; s.toggle(verbose); }
     put(el('div.note', null, `Full tool output: ${verbose ? 'on. Every step stays open.' : 'off. Click a step to open it.'}`));
   }
@@ -976,8 +976,10 @@
     if (!chat()) return;
     if (pop && pop.kind === 'models' && !find) { closePop(true); return; }
     const p = openPop({ kind: 'models', head: strategyHead(), find: 'Search models', tabs: MODEL_TABS, empty: 'No model like that here. Try the "All" tab.' });
-    const tab = MODEL_TABS.findIndex(([name]) => name.toLowerCase() === find.toLowerCase());
-    if (tab >= 0) p.box.querySelectorAll('.tabs button')[tab].click(); else if (find) p.box.querySelector('input').value = find;
+    const [word, ...more] = find.split(' '), tab = MODEL_TABS.findIndex(([name]) => name.toLowerCase() === word.toLowerCase());      // "Free qwen"
+    if (tab >= 0) p.box.querySelectorAll('.tabs button')[tab].click();
+    const search = tab >= 0 ? more.join(' ') : find;
+    if (search) p.box.querySelector('input').value = search;
     p.items.wait = 'Loading models…'; p.draw(); send('models');
   }
   function poolMenu() {
@@ -1002,7 +1004,7 @@
           onclick: () => send('budget', { params: { do: 'route', route_subagents: !st.routeSubagents } }),
         }, `Subagents: ${st.routeSubagents ? 'Pool' : 'Inherit'}`)),
       poolNotice && el('div.stratrow.sub', null, el('span.dim', null, poolNotice)),
-      pool.length > 0 && el('div.poollist', null, pool.map((e) =>
+      pool.length > 0 && el('div.poollist', null, pool.flatMap((e) => [
         el('div.poolrow' + (e.enabled ? '' : '.paused'), null,
           el('span.poolspec', { title: `${e.spec} (vision: ${e.effective_vision ? 'yes' : 'no'})` }, e.label || e.spec),
           el('button.pooltag', {
@@ -1018,7 +1020,8 @@
           }, e.enabled ? 'Pause' : 'On'),
           el('button.linkish', {
             onclick: () => send('budget', { params: { do: 'pool_remove', spec: e.spec } }),
-          }, '×')))));
+          }, '×')),
+        ...(e.note ? [el('div.poolnote', { role: 'note' }, icon('warn'), el('span', null, e.note))] : [])])));
     const normSpec = (s) => {
       const low = String(s || '').trim().toLowerCase();
       return low.startsWith('ollama:') && low.endsWith(':latest') ? low.slice(0, -7) : low;
@@ -1337,7 +1340,7 @@
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }
     else if (m.t === 'insert') { input.value = [m.text, input.value].filter(Boolean).join('\n\n'); images = [...(m.images || []), ...images].slice(0, 8); files = [...(m.files || []), ...files]; changed(); if (m.focus) { input.focus(); input.setSelectionRange(m.text.length, m.text.length); } }
-    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'sandbox') sandboxMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'apps') { if (window.SwaxUI.apps) window.SwaxUI.apps(m.tab, { onboarding: Boolean(m.onboarding) }); } else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
+    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'sandbox') sandboxMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'apps') { if (window.SwaxUI.apps) window.SwaxUI.apps(m.tab, { onboarding: Boolean(m.onboarding) }); } else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(m.on); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
   });
 
   // ------------------------------------------------------------ tooltips ---

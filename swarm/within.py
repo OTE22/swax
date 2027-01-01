@@ -18,6 +18,17 @@ async def within(awaitable: Awaitable[T], timeout: float) -> T:
         return await awaitable
 
 
+async def end_server(server: asyncio.Server, writers: set[asyncio.StreamWriter]) -> None:
+    """Close it now. Python waits for every connection that is open, also for one that says nothing."""
+    server.close()
+    for w in list(writers):
+        w.transport.abort()
+    try:
+        await within(server.wait_closed(), 2)
+    except TimeoutError:
+        pass
+
+
 def aside(fn: Callable[..., T], *args: Any) -> asyncio.Future[T]:
     """`asyncio.to_thread` for work nobody has to wait for, such as a download: closing swax does not wait for it either."""
     loop = asyncio.get_running_loop()

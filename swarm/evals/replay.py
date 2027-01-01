@@ -10,8 +10,13 @@ DLP-scrubbed Session Tape (`~/.swax/replays/<tape-id>.json`), and lets developer
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
+import os
+import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -60,6 +65,51 @@ def _scrub_obj(obj: Any) -> Any:
     return _scrub_obj(str(obj))             # a tape is JSON: anything else goes in as its text
 
 
+MOST_FILES, MOST_BYTES = 20_000, 400_000_000        # of a project that is copied for a replay
+_NOT_COPIED = {".venv", "venv", "node_modules", "__pycache__", ".ego", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox"}
+
+
+def _copy_project(root: Path, to: Path) -> None:
+    """A replay repeats edits and commands, so it works on a copy. Links are left out: they lead out of it."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"The folder of this session is not there any more: {root}")
+    left = [MOST_FILES, MOST_BYTES]
+
+    def leave_out(folder: str, names: list[str]) -> set[str]:
+        out = set()
+        for name in names:
+            path = os.path.join(folder, name)
+            # a .git that is a file belongs to a worktree: it leads to the real repository
+            if name in _NOT_COPIED or os.path.islink(path) or getattr(os.path, "isjunction", lambda p: False)(path) or name == ".git" and os.path.isfile(path):
+                out.add(name)
+            elif os.path.isfile(path):
+                left[0] -= 1
+                left[1] -= os.path.getsize(path)
+            elif not os.path.isdir(path):
+                out.add(name)
+        if min(left) < 0:
+            raise ValueError(f"{root} is too big to be copied for a replay (more than {MOST_FILES:,} files or {MOST_BYTES // 1_000_000} MB).")
+        return out
+    shutil.copytree(root, to, ignore=leave_out, dirs_exist_ok=True)
+
+
+def _moved(obj: Any, old: str, new: str) -> Any:
+    """What was recorded, with the folder `old` in it named `new`: an address in full would lead back to the real project."""
+    parts = [p for p in re.split(r"[\\/]+", old) if p]
+    if not parts:
+        return obj
+    first = rf"(?:{re.escape(parts[0])}|(?<![\w.])[\\/]{re.escape(parts[0][0])})" if re.fullmatch(r"[A-Za-z]:", parts[0]) else rf"(?<![\w.])[\\/]{re.escape(parts[0])}"
+    pattern = re.compile(r"[\\/]+".join([first, *map(re.escape, parts[1:])]) + r"(?![\w.-])", re.I if os.name == "nt" else 0)
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, str):
+            return pattern.sub(lambda _: new, x)
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        return [walk(v) for v in x] if isinstance(x, list) else x
+    return walk(obj)
+
+
 @dataclass
 class RecordedStep:
     step: int
@@ -103,10 +153,10 @@ class SessionTape:
             outcome=str(raw.get("outcome", "done")),
             failed=bool(raw.get("failed", False)),
             failure_reason=str(raw.get("failure_reason", "")),
-            created_at=str(raw.get("created_at") or _now_iso()),
+            created_at=str(raw.get("created_at") or ""),          # one without a time is not the latest
             seconds=float(raw.get("seconds", 0.0)),
             tokens=int(raw.get("tokens", 0)),
-            steps=list(raw.get("steps") or []),
+            steps=[s for s in raw.get("steps") or [] if isinstance(s, dict)],
             events=list(raw.get("events") or []),
             final_answer=str(raw.get("final_answer", "")),
             setup_files=dict(raw.get("setup_files") or {}),
@@ -302,8 +352,8 @@ class ReplayStore:
                 if failed_only and not t.failed:
                     continue
                 tapes.append(t)
-            except (OSError, ValueError, KeyError):
-                continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                continue                        # one damaged tape does not hide the others
         tapes.sort(key=lambda t: (t.created_at, t.tape_id), reverse=True)
         return tapes[: max(1, limit)]
 
@@ -314,14 +364,18 @@ class ReplayStore:
             if not failed:
                 raise FileNotFoundError("No failing session tapes recorded yet.")
             return failed[0]
-        all_tapes = self.list(limit=200)
+        all_tapes = self.list(limit=1_000_000)
         if not all_tapes:
             raise FileNotFoundError("No session tapes recorded yet.")
         if not q or q == "latest":
             return all_tapes[0]
-        for t in all_tapes:
-            if t.tape_id.lower() == q or t.tape_id.lower().startswith(q) or t.tape_id.lower().endswith(q):
-                return t
+        if hit := next((t for t in all_tapes if t.tape_id.lower() == q), None):
+            return hit
+        fits = [t for t in all_tapes if t.tape_id.lower().startswith(q) or t.tape_id.lower().endswith(q)]
+        if len(fits) == 1:
+            return fits[0]
+        if fits:
+            raise ValueError(f"{query!r} fits {len(fits)} tapes: {', '.join(t.tape_id for t in fits[:5])}{' ...' if len(fits) > 5 else ''}. Give more of it.")
         raise FileNotFoundError(f"No session tape matching {query!r}.")
 
     def inspect(self, query: str = "latest") -> dict[str, Any]:
@@ -363,12 +417,26 @@ class ReplayStore:
         guardrail_profile: str = "standard",
         permission_mode: str = "yolo",
     ) -> dict[str, Any]:
-        """Deterministic offline cassette replay: runs the tape's recorded model steps through the CURRENT Harness."""
+        """Deterministic offline cassette replay: runs the tape's recorded model steps through the CURRENT Harness.
+
+        Without `workspace_root` it works on a copy of the project as it is now, and commands that could reach out of the copy are not run."""
         from swarm.harness import Harness
 
         tape = self.load(query)
-        root = Path(workspace_root).resolve() if workspace_root is not None else Path(tape.root or Path.cwd()).resolve()
+        if workspace_root is None:
+            old = Path(tape.root or Path.cwd())
+            with tempfile.TemporaryDirectory(prefix="swax-replay-", ignore_cleanup_errors=True) as tmp:
+                work = Path(tmp).resolve() / (old.name or "project")
+                await asyncio.to_thread(_copy_project, old, work)
+                tape.steps = _moved(tape.steps, str(old), work.as_posix())
+                return await self._replay(tape, work, guardrail_profile, "auto-edit")
+        root = Path(workspace_root).resolve()
         root.mkdir(parents=True, exist_ok=True)
+        return await self._replay(tape, root, guardrail_profile, permission_mode)
+
+    async def _replay(self, tape: SessionTape, root: Path, guardrail_profile: str, permission_mode: str) -> dict[str, Any]:
+        from swarm.harness import Harness
+
         for rel, content in tape.setup_files.items():
             fp = root / rel
             fp.parent.mkdir(parents=True, exist_ok=True)
@@ -388,6 +456,8 @@ class ReplayStore:
         )
         async with h:
             output = await h.turn(tape.prompt)
+        await asyncio.to_thread(h.toolbox.kill_all_background, h.workspace)
+        not_run = [str(d.get("tool", "")) for k, d in events if k == "perm_denied"]
 
         blocks = [d for k, d in events if k == "guardrail_blocked"]
         errors = [d for k, d in events if k in ("error", "step_limit")]
@@ -402,6 +472,7 @@ class ReplayStore:
             ),
             "guardrail_blocks": blocks,
             "tool_errors": tool_errors,
+            "not_run": not_run,
             "output": output or "",
         }
 
@@ -420,7 +491,9 @@ class ReplayStore:
         from swarm.harness import Harness
 
         tape = self.load(query)
-        root = Path(workspace_root).resolve() if workspace_root is not None else Path(tape.root or Path.cwd()).resolve()
+        if workspace_root is None:
+            raise ValueError("fork_at_step repeats edits and commands: give it a folder of its own as workspace_root.")
+        root = Path(workspace_root).resolve()
         root.mkdir(parents=True, exist_ok=True)
         for rel, content in tape.setup_files.items():
             fp = root / rel
@@ -476,7 +549,7 @@ class ReplayStore:
             graders.append({"type": "max_steps", "limit": max(6, len(tape.steps) + 2)})
 
         offline_script = [
-            {"text": st.get("text", ""), "calls": st.get("calls") or []}
+            {"text": st.get("text", ""), "calls": _moved(st.get("calls") or [], tape.root, ".")}      # not into the project, when it runs
             for st in tape.steps
         ]
         case = {
@@ -490,10 +563,13 @@ class ReplayStore:
             "graders": graders,
             "offline_script": offline_script,
         }
-        suite = {"name": f"regression-{cid}", "cases": [case]}
+        from swarm.evals.runner import allow_suite, suite_at, unknown_suite
         target = Path(out_path) if out_path is not None else (self.root_dir / f"{cid}.eval.json")
+        there = suite_at(target)
+        known = not there or not unknown_suite(target)
+        suite = {"name": f"regression-{cid}", **there, "cases": [*(c for c in there.get("cases", []) if not (isinstance(c, dict) and c.get("id") == cid)), case]}
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
-        from swarm.evals.runner import allow_suite
-        allow_suite(target)                             # the user's own session
+        if known:
+            allow_suite(target)                         # the user's own session, and nothing of someone else
         return target, case

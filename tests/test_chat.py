@@ -452,6 +452,9 @@ def test_the_id_can_be_left_out_when_one_request_waits(me, walid, screen):
     assert "Nothing is waiting" in screen.getvalue()
     one = greet("sara")
     assert until(lambda: "id-sara" in handler.pending)
+    cli_app.route("/net accept-friend []")
+    assert "id-sara" in handler.pending and not one.done()
+    assert until(lambda: "id-sara" in handler.pending)
     cli_app.route("/net accept-friend")
     assert one.result(5).accepted and "You and @sara#ab12 are now friends" in screen.getvalue()
     two, three = greet("ali"), greet("mona")
@@ -496,3 +499,139 @@ def test_the_friend_agent_reads_the_project_only_when_allowed(me, walid, screen,
         assert asked["answer"] == answer
     assert not offered[0] & {"read_project_file", "read_file", "bash"} and not offered[-1] & {"read_file", "bash", "write_file"}
     assert screen.getvalue().count("Read for this: README.md") == 1
+
+
+# ------------------------------------------------------------- hard cases, round 2 ---
+
+@pytest.mark.parametrize("line", ["/chat @walid\nhi\n  there", "/chat\t@Walid  hi\n  there", "/chat walid hi\n  there"])
+def test_chat_takes_the_friend_and_the_text_as_typed(me, walid, screen, line):
+    cli_app.route(line)
+    assert until(lambda: walid.notes == ["hi\n  there"])
+
+
+def test_a_draft_that_could_not_be_sent_is_still_there(me, walid, screen):
+    cli_app.route("/chat @walid")
+    me.chat.draft = (me.chat.peer, "x" * 10_001)
+    cli_app.route("/chat send")
+    assert "Not sent" in screen.getvalue() and me.chat.draft and len(me.chat.draft[1]) == 10_001
+    cli_app.route("/chat drop")
+    assert me.chat.draft is None
+    me.chat.draft = (me.chat.peer, "the plan")
+    me.net_disconnect() if hasattr(me, "net_disconnect") else me.call(me.network.disconnect(), 10)
+    cli_app.route("/chat send")
+    assert me.chat.draft == (me.chat.peer, "the plan") and walid.notes == []
+
+
+def test_what_was_not_sent_is_told_as_it_was_typed(me, walid, screen, monkeypatch):
+    cli_app.route("/chat @walid")
+
+    def no(peer, text):
+        raise RuntimeError("no [red]way[/red]")
+    monkeypatch.setattr(me, "net_say", no)
+    cli_app.route("see [bold]docs[/bold]")
+    assert "no [red]way[/red]" in screen.getvalue()
+    from concurrent.futures import Future
+    f = Future()
+    f.set_result({"delivered": False, "queued": False, "reason": "inbox [x] full"})
+    monkeypatch.setattr(me, "net_say", lambda peer, text: f)
+    cli_app.route("arr[bold]=1 [/] end")
+    assert "arr[bold]=1 [/] end" in screen.getvalue() and "inbox [x] full" in screen.getvalue()
+
+
+def test_a_chat_with_somebody_who_is_no_friend_any_more(me, walid, screen):
+    cli_app.route("/chat @walid")
+    me.network.friends.remove_friend(walid.identity.address) if hasattr(me.network.friends, "remove_friend") else cli_app.route(f"/net unfriend {walid.identity.address}")
+    cli_app.route("are you there?")
+    assert walid.notes == [] and "Not sent" in screen.getvalue()
+
+
+def test_borrow_words_that_are_nearly_right(me, walid, screen):
+    def say(line):
+        screen.seek(0), screen.truncate()
+        cli_app.route(line)
+        return screen.getvalue()
+    assert "/borrow @walid" in say("/borrow walid 10k")
+    assert "/borrow @walid" in say("/borrow walid")
+    assert "number of tokens" in say("/borrow @walid " + "9" * 400 + "k") or "between" in say("/borrow @walid " + "9" * 400 + "k")
+    assert "don't understand" in say("/borrow @walid 10k 20k") or "Usage" in say("/borrow @walid 10k 20k")
+    assert "does not know" in say("/borrow decline abc 500") or "Waiting" in say("/borrow decline abc 500")
+
+
+class _Waiting:
+    """One loan waits for the person's answer."""
+
+    def __init__(self, me, walid):
+        from swarm.net.borrow import LoanOffer
+        self.h = getattr(me.network.confirm, "fallback", me.network.confirm)
+        self.offer = LoanOffer("abc123def456", walid.identity.address, None, 200_000, 500_000, "test")
+        self.task = me.call(self._start(), 10)
+
+    async def _start(self):
+        return asyncio.create_task(self.h.confirm_loan(self.offer))
+
+
+@pytest.mark.parametrize("line", ["/borrow approve []", "/borrow approve [", "/borrow decline []", "/borrow decline abc123 500",
+                                  "/borrow approve abc123 10k 20k", "/borrow approve abc123 10k --calls 0", "/borrow approve abc123 900k"])
+def test_a_loan_is_never_given_or_refused_by_a_slip(me, walid, screen, line):
+    w = _Waiting(me, walid)
+    assert until(lambda: any(i["stage"] == "loan" for i in w.h.list_pending()))
+    cli_app.route(line)
+    time.sleep(0.1)
+    assert any(i["req_id"] == "abc123def456" for i in w.h.list_pending()), screen.getvalue()
+    cli_app.route("/borrow DECLINE [ABC123]")
+    assert until(lambda: w.task.done()) and not w.task.result().approved
+
+
+@pytest.fixture
+def say(screen):
+    def typed(line):
+        screen.seek(0), screen.truncate()
+        cli_app.route(line)
+        return screen.getvalue()
+    return typed
+
+
+@pytest.mark.parametrize("line", ["/net unfriend @walid @sara", "/net block @walid by mistake", "/net unblock @walid @sara", "/net discover python go",
+                                  "/net discoverable on please", "/net verify-receipt"])
+def test_net_says_what_it_does_not_understand_and_does_nothing(me, walid, say, line):
+    before = me.network.visibility
+    assert "Usage" in say(line)
+    assert me.network.friends.is_friend(walid.identity.address) and not me.network.friends.blocked and me.network.visibility == before
+
+
+def test_net_decides_on_one_request_at_a_time(me, walid, say):
+    w = _Waiting(me, walid)
+    assert until(lambda: w.h.list_pending())
+    assert "does not know" in say("/net decline abc123 def456") and w.h.list_pending()
+    say("/net decline abc123")
+    assert until(lambda: w.task.done())
+
+
+@pytest.mark.parametrize("typed, question, flags", [
+    ("--friends What does\n  --save do?", "What does\n  --save do?", {"verify": True, "friends_only": True, "save_skill": False}),
+    ("--SAVE --no-verify def f():\n    pass", "def f():\n    pass", {"verify": False, "friends_only": False, "save_skill": True}),
+])
+def test_council_gets_the_question_as_typed(me, walid, say, monkeypatch, typed, question, flags):
+    from concurrent.futures import Future
+    got = []
+    monkeypatch.setattr(me, "net_council", lambda q, **k: got.append((q, k)) or Future())
+    say("/net council " + typed)
+    assert got == [(question, flags)]
+    got.clear()
+    assert "--bogus" in say("/net council --bogus is this right?") and not got
+
+
+def test_net_words_in_any_case_and_nearly_right(me, walid, say):
+    assert "dnd" in say("/net STATUS DND").lower() and me.network.status == "dnd"
+    assert "/net friends" in say("/net freinds")
+    assert "/net status" in say("/net statsu dnd")
+
+
+@pytest.mark.parametrize("content", ["[]", "{}", "null", '{"claim": 1}', '{"claim": {"author": "[red]x"}, "votes": 5}', "\x00\x01", "{"])
+def test_a_receipt_that_is_none(me, tmp_path, say, content):
+    f = tmp_path / "my receipt.json"
+    f.write_text(content, encoding="utf-8")
+    for typed in (f, f'"{f}"', f.name):
+        said = say(f"/net verify-receipt {typed}")
+        assert "INVALID" in said or "Could not verify" in said
+        assert "No such file" not in said and "VALID PoPV Receipt [" not in said and "failed: " not in said

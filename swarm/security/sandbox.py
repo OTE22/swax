@@ -43,11 +43,12 @@ VALID_SANDBOX_MODES = ("auto", "gvisor", "microvm", "docker", "bubblewrap", "sea
 BY_NAME = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm", "bubblewrap": "bwrap", "seatbelt": "sandbox-exec"}   # mode -> its backend
 _MODE_ALIASES = {"bwrap": "bubblewrap", "sandbox-exec": "seatbelt", "runsc": "gvisor", "vm": "microvm"}
 
-DEFAULT_DOCKER_IMAGE = os.environ.get("SWAX_DOCKER_IMAGE", "python:3.12-slim")
+DEFAULT_DOCKER_IMAGE = os.environ.get("SWAX_DOCKER_IMAGE", "").strip() or "python:3.12-slim"
 
 # Environment variables scrubbed from sandboxed child processes so shells can't exfiltrate keys
 _SECRET_ENV_RE = re.compile(
-    r"(?i)(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH)(?:$|_)"
+    r"(?i)(?:^|_)(?:API_KEY|ACCESS_KEY|SECRETS?|TOKEN|PASSWD|PASSPHRASE|PASSCODE|PRIVATE_KEY|CREDENTIAL|AUTH|CONNECTION_STRING)(?:$|_)"
+    r"|APIKEY|PASSWORD|_(?:KEY|PAT|PASS|PWD)$"                  # OPENAI_KEY, PGPASSWORD, GITHUB_PAT, MYSQL_PWD; not PWD or MAX_TOKENS
 )
 
 
@@ -353,7 +354,8 @@ def detect_backends(
         backends["gvisor"] = {
             "available": False, "executable": False, "runtime": "",
             "kind": "user-kernel", "source": "", "path": "",
-            "detail": "not installed (install gVisor `runsc` + Docker runtime)",
+            "detail": "not installed (install gVisor `runsc` + Docker runtime)" if d_ok or not d_exe or not check_docker
+            else "it may be in Docker, which is off: /docker start",
         }
 
     # microVM (Kata / Firecracker / Cloud Hypervisor / Lima / Multipass / WSL2 / SWAX_MICROVM_CMD)
@@ -481,6 +483,14 @@ class SandboxUnavailable(RuntimeError):
     """The isolation the user chose by name can't be used, so nothing may run."""
 
 
+def _mount(root: Any) -> list[str]:
+    """The project at /workspace. `-v` cuts at every colon, and a folder on Linux may have one in its name."""
+    if ":" not in str(root)[2:]:
+        return ["-v", f"{root}:/workspace:rw"]
+    fields = ("type=bind", f"source={root}", "target=/workspace")
+    return ["--mount", ",".join('"' + f.replace('"', '""') + '"' for f in fields)]
+
+
 @dataclass
 class PreparedCommand:
     """How subprocess.Popen should launch a sandboxed command."""
@@ -509,8 +519,9 @@ class Sandbox:
 
     def __post_init__(self) -> None:
         m = _MODE_ALIASES.get(str(self.mode).strip().lower(), str(self.mode).strip().lower())
-        if m in VALID_SANDBOX_MODES:
-            self.mode = m  # type: ignore[assignment]
+        if m not in VALID_SANDBOX_MODES:
+            raise ValueError(f"there is no sandbox {self.mode!r}. It is one of: {', '.join(VALID_SANDBOX_MODES)}")
+        self.mode = m  # type: ignore[assignment]
         if not self._probe:
             if self.lazy and self.mode in ("auto", "os", "workspace", "off", "bubblewrap", "seatbelt"):
                 kind = os_kind(self.platform_name)
@@ -544,6 +555,8 @@ class Sandbox:
     def _ensure_docker_probed(self) -> None:
         if not self._docker_checked and self.mode in ("auto", "os", "docker", "gvisor", "microvm"):
             self.refresh(check_docker=self.mode != "os")
+        elif self.mode == "auto" and self.image_chosen and not self.docker_ready and self.docker_installed:
+            self.refresh()                      # the commands run in the image whenever Docker runs: it may by now
 
     def _look_everywhere(self) -> None:
         """A person asks what there is: look at every backend, Docker too, whatever the mode."""
@@ -633,30 +646,30 @@ class Sandbox:
             raise ValueError(f"Sandbox mode must be one of: {', '.join(VALID_SANDBOX_MODES)}")
         b = self._probe.get("backends", {})
         if m == "gvisor" and not b.get("gvisor", {}).get("executable"):
-            self.refresh()
+            self.refresh(force=True)            # what was seen up to 30 seconds ago says nothing about now
             b = self._probe["backends"]
             if not b.get("gvisor", {}).get("executable"):
                 detail = b.get("gvisor", {}).get("detail", "unavailable")
                 raise RuntimeError(f"gVisor sandbox unavailable ({detail}).")
         elif m == "microvm" and not b.get("microvm", {}).get("executable"):
-            self.refresh()
+            self.refresh(force=True)
             b = self._probe["backends"]
             if not b.get("microvm", {}).get("executable"):
                 detail = b.get("microvm", {}).get("detail", "unavailable")
                 raise RuntimeError(f"microVM sandbox unavailable ({detail}).")
         elif m == "docker" and not self._probe.get("docker_ready"):
-            self.refresh()
+            self.refresh(force=True)
             if not self._probe.get("docker_ready"):
                 detail = self._probe["backends"]["docker"]["detail"]
                 raise RuntimeError(f"Docker sandbox unavailable ({detail}). Start it with /docker start, or use /sandbox os.")
         elif m == "bubblewrap" and not b.get("bwrap", {}).get("available"):
-            self.refresh()
+            self.refresh(force=True)
             b = self._probe["backends"]
             if not b.get("bwrap", {}).get("available"):
                 detail = b.get("bwrap", {}).get("detail", "unavailable")
                 raise RuntimeError(f"Bubblewrap (bwrap) unavailable ({detail}).")
         elif m == "seatbelt" and not b.get("sandbox-exec", {}).get("available"):
-            self.refresh()
+            self.refresh(force=True)
             b = self._probe["backends"]
             if not b.get("sandbox-exec", {}).get("available"):
                 detail = b.get("sandbox-exec", {}).get("detail", "unavailable")
@@ -713,6 +726,10 @@ class Sandbox:
         self, command: str, resolved_root: Path, *, kind: Literal["bash", "powershell"],
         runtime: str | None = None, ports: tuple[int, ...] = (),
     ) -> list[str]:
+        from swarm.machine import valid_image
+        if not valid_image(self.docker_image):                  # it stands where Docker reads options too
+            raise SandboxUnavailable(f"{self.docker_image!r} is not the name of a container image, so the command was not run. "
+                                     "Ask the user to choose one, e.g. /sandbox image node:22.")
         # the name lets us stop the container itself: killing `docker run` leaves it going
         docker_info = self._probe.get("backends", {}).get("docker", {})
         docker_exe = docker_info.get("path") if docker_info.get("source") in ("workspace", "home") else "docker"
@@ -726,7 +743,7 @@ class Sandbox:
             "--security-opt", "no-new-privileges",
             "--pids-limit", "128",
             "--memory", "1g",
-            "-v", f"{resolved_root}:/workspace:rw",
+            *_mount(resolved_root),
             "-w", "/workspace",
         ])
         if not self.allow_network:

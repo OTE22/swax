@@ -656,7 +656,7 @@ class ACPServer:
             return
         kind, d = event.kind, event.data
         if kind in ("done", "spent", "subagent_done") and chat.desk is not None and d.get("usage") is not None:
-            chat.desk.count(d["usage"], str(d.get("model") or ""))
+            chat.desk.count(d["usage"], str(d.get("model") or ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
 
         if kind == "thinking":
             chat.streamed_text_this_step = False
@@ -774,7 +774,9 @@ class ACPServer:
             self._notify_swax(chat.id, "compacting", on=bool(d.get("on")), part=int(d.get("part") or 0), parts=int(d.get("parts") or 0))
         elif kind == "compacted" and not d.get("error"):
             self._notify_swax(chat.id, "compacted", before=d.get("before"), after=d.get("after"))
-        elif kind in ("prompt_saved", "went_on"):
+        elif kind == "compacted" and d.get("forced") and chat.session.harness._in_turn:      # asked for during a turn: no answer carries it
+            self._notify_swax(chat.id, "compact_failed", text=str(d.get("error") or "")[:300])
+        elif kind in ("prompt_saved", "went_on", "checks_skipped", "hooks_problem"):
             self._notify_swax(chat.id, "note", text=str(d.get("text") or ""))
         elif kind == "outside_changes":
             self._notify_swax(chat.id, "outside_changes", text=str(d.get("text") or "")[:2000])
@@ -821,7 +823,7 @@ class ACPServer:
             })
         elif kind == "subagent_done":
             if d.get("usage") is not None:
-                chat.record_usage(d["usage"])
+                self._cost(chat, d.get("model"), chat.record_usage(d["usage"]), turn_usd=d.get("turn_usd"))
         elif kind in ("done", "spent"):
             u = d.get("usage")
             delta = chat.record_usage(u) if u is not None else {}
@@ -1111,13 +1113,18 @@ class ACPServer:
             raise ProtocolError(AUTH_REQUIRED, f"No API key for {spec}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
         name = await asyncio.wrap_future(self.hub.send(chat.hub_name, "model", spec))
         self.model = spec
-        _auth.save_default_model(spec)
-        _catalog.add_recent(spec)
+        note = ""
+        try:
+            _auth.save_default_model(spec)
+            _catalog.add_recent(spec)
+        except OSError as exc:                                  # the chat has the new model all the same
+            note = f"The model is used now, but it could not be saved for the next start: {exc.strerror or exc}"
+        note = note or _auth.kept_config()
         full, provider = await asyncio.to_thread(_catalog.full_name, spec, fetch=True)
         h = chat.session.harness
         await asyncio.to_thread(h._refit)                       # the list may only be here now, and the size is in it
         self._notify_update(chat.id, {"sessionUpdate": "usage_update", "used": h.ce.tokens(h.history), "size": h.ce.budget})
-        return {"_meta": {"swax": {"name": name, "id": spec, "fullName": full, "provider": provider}}}
+        return {"_meta": {"swax": {"name": name, "id": spec, "fullName": full, "provider": provider, **({"note": note} if note else {})}}}
 
     async def used_model(self, params: dict[str, Any]) -> dict[str, Any]:
         """What /model says: the full name and the provider, nothing else."""
@@ -1148,7 +1155,7 @@ class ACPServer:
                 models, problem = _catalog.provider_models(pid, refresh=True)
                 answer.update(count=len(models), problem=problem)
             elif what == "usage":
-                answer["usage"] = adapters.ADAPTERS[pid].usage()
+                answer["usage"] = adapters.ADAPTERS[pid].used()
             elif what in ("enable", "disable"):
                 adapters.set_enabled(pid, what == "enable")
             elif what == "disconnect":
@@ -1161,6 +1168,10 @@ class ACPServer:
             await asyncio.to_thread(run)
         except (vault.VaultError, adapters.Refusal) as exc:
             raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+        except OSError as exc:
+            if what not in ("enable", "disable", "connect", "disconnect"):
+                raise
+            raise ProtocolError(INTERNAL_ERROR, f"The settings could not be saved: {exc.strerror or exc}") from None
         answer["providers"] = []
         for p, a in adapters.ADAPTERS.items():
             st, e = adapters.status(p), a.entry
@@ -1192,7 +1203,8 @@ class ACPServer:
             await asyncio.sleep(0.01)
         if not chat.session.busy:
             raise ProtocolError(INTERNAL_ERROR, "nothing is running")
-        await asyncio.wrap_future(self.hub.send(chat.hub_name, "steer", str(params.get("text") or "")))
+        if not await asyncio.wrap_future(self.hub.send(chat.hub_name, "steer", str(params.get("text") or ""))):
+            raise ProtocolError(INTERNAL_ERROR, "nothing is running")         # it just ended: the editor sends it as usual
         return {}
 
     async def mask(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1269,6 +1281,8 @@ class ACPServer:
             return await asyncio.to_thread(run)
         except ValueError as exc:
             raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+        except OSError as exc:
+            raise ProtocolError(INTERNAL_ERROR, f"The effort could not be saved: {exc.strerror or exc}") from None
 
     async def computer(self, params: dict[str, Any]) -> dict[str, Any]:
         """The Computer button: whether the chats may see and use the user's apps, from their next step on."""
@@ -1874,7 +1888,7 @@ class ACPServer:
         cwd = Path(params.get("cwd") or ".").resolve()
         try:
             rec, messages, todos = self.store.load(session_id, root=cwd, search_all=True)
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError) as exc:
             raise ProtocolError(INVALID_PARAMS, str(exc)) from exc
 
         if rec.session_id in self.chats:

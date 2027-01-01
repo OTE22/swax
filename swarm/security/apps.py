@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import functools
 import ipaddress
 import json
 import os
@@ -38,10 +39,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from swarm import paths as _paths
 from swarm.tools import computer_apps as _capps
@@ -488,7 +490,7 @@ def _normalize_web_target(raw: str) -> str:
     if "\\" in text:
         raise AppAuthError(f"Invalid web app address {raw!r}: backslashes are not allowed in URLs.")
     # Reject explicit non-http(s) schemes (javascript:, file:, data:, mailto:, ms-msdt:, etc.)
-    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", text) and not re.match(r"^https?://", text, re.IGNORECASE):
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d{1,5}(?:/|$))", text) and not re.match(r"^https?://", text, re.IGNORECASE):
         raise AppAuthError(f"Unsafe URL scheme in {raw!r}. Only http:// and https:// web apps can be authorized.")
     # Support wildcard subdomain pattern like *.google.com or https://*.office.com
     wildcard = False
@@ -517,6 +519,15 @@ def _normalize_web_target(raw: str) -> str:
     if parsed_port == 0:
         raise AppAuthError(f"Invalid port 0 in {raw!r}.")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host.isascii():                      # münchen.de: the name the browser really asks for. Letters that only look like others: no.
+        for label in host.split("."):
+            scripts = {unicodedata.name(c, "?").split()[0] for c in label if c.isalpha()}
+            if unicodedata.normalize("NFKC", label) != label or ("LATIN" in scripts and len(scripts) > 1):
+                raise AppAuthError(f"Refused {raw!r}: {label!r} mixes letters that look alike, so it may be another site than it seems.")
+        try:
+            host = host.encode("idna").decode("ascii").rstrip(".")
+        except UnicodeError:
+            raise AppAuthError(f"Invalid hostname in {raw!r}.") from None
     if not host or "*" in host or ".." in host or host.startswith("."):
         raise AppAuthError(f"Invalid hostname in {raw!r}.")
     _reject_obfuscated_or_blocked_ip(host, raw)
@@ -549,6 +560,17 @@ def _normalize_mcp_target(raw: str) -> str:
     if not _MCP_RE.fullmatch(text):
         raise AppAuthError(f"Invalid MCP server name {raw!r}. Use letters, digits, '.', '_' or '-'.")
     return text
+
+
+def looks_like_web(raw: str) -> bool:
+    """Whether what was typed is the address of a page, also without https:// in front: mail.google.com, münchen.de, localhost:3000."""
+    low = (raw or "").strip().lower()
+    if re.match(r"https?://", low) or low.startswith(("*.", "localhost:")):
+        return True
+    host = low.split("/")[0].split(":")[0]
+    if "." not in host or " " in host or low.endswith(".exe") or ("/" not in low and low.startswith(("com.", "org.", "net.", "io.", "md.", "ru."))):
+        return False                            # com.apple.mail is a program
+    return "/" in low or not host.isascii() or host.rsplit(".", 1)[-1] in _WEB_TLDS
 
 
 def normalize_target(kind: AppKind, raw: str) -> str:
@@ -627,12 +649,27 @@ def _words(tool: str) -> list[str]:
 _RISKY_VERBS = frozenset("""send reply forward delete remove trash purge drop destroy erase wipe empty truncate pay charge transfer purchase buy
     checkout submit publish revoke refund cancel unsubscribe withdraw invite share merge deploy release admin sudo exec execute shell eval
     terminate kill uninstall reset tweet""".split())
-_RISKY_THINGS = frozenset("payment payments order refund withdrawal transaction invoice".split())         # make_payment; but get_payment reads
+# the same, for words that are also names of things: make_payment, book_flight, run_command; but get_payment, list_trades only read
+_RISKY_THINGS = frozenset("""payment payments order refund withdrawal transaction invoice book booking reserve sell trade bid vote approve reject
+    sign grant ban kick clear flush prune rollback broadcast notify dial sms subscribe command code script bash shell terminal python
+    powershell""".split())
 _SAID = frozenset("message comment reply tweet status mail email".split())                                # post_message, create_comment: others read it
 _CHANGING = frozenset("write create update edit modify set put post patch add insert append move rename copy run make place upload import sync enable disable".split())
 _READING = frozenset("list get read search find fetch query view show count describe check status lookup inspect browse download export".split())
-_SQL_CHANGES = re.compile(r"(?i)(?:^|[;(]|\))\s*(?:insert\s+into|update\s+\S+\s+set|delete\s+from|drop\s+\w+|truncate\b|alter\s+\w+|create\s+(?:or\s+replace\s+)?(?:table|index|view|user|role|database|"
-                          r"schema|function|procedure|trigger)|replace\s+into|merge\s+into|grant\s+|revoke\s+|vacuum\b|call\s+\w+|exec(?:ute)?\s+)")
+_SQL_CHANGES = re.compile(r"(?i)(?:^|[;(]|\)|\bexplain\s+analy[sz]e\b|\bexplain\s*\([^)]*\))\s*(?:insert\s+into|update\s+[^;]{1,300}?\sset\s[^;]*=|delete\s+from|drop\s+\w+|truncate\b|alter\s+\w+|create\s+(?:or\s+replace\s+)?(?:table|index|view|user|role|database|"
+                          r"schema|function|procedure|trigger)|replace\s+into|merge\s+into|grant\s+|revoke\s+|vacuum\b|call\s+\w+|exec(?:ute)?\s+|"
+                          r"copy\s+\S+.*?\sfrom\s|load\s+data\b|attach\s+|do\s+\$|rename\s+table|flushall\b|flushdb\b|mutation\b\s*\w*\s*[({@])"
+                          r"|\.(?:delete|drop|remove|update|insert|replace|rename|bulkwrite|findoneand)\w*\s*\(")
+
+
+def _texts(args: Any, depth: int = 0) -> Iterator[tuple[str, str]]:
+    """Every text in the arguments with the names on the way to it, also inside lists and objects."""
+    if isinstance(args, str):
+        yield "", args
+    elif depth < 8 and isinstance(args, (dict, list, tuple)):
+        for key, value in (args.items() if isinstance(args, dict) else (("", v) for v in args)):
+            for name, text in _texts(value, depth + 1):
+                yield f"{key} {name}", text
 
 
 def _kind_of_mcp(tool: str, args: dict[str, Any] | None) -> Literal["read", "write", "risky"]:
@@ -642,10 +679,15 @@ def _kind_of_mcp(tool: str, args: dict[str, Any] | None) -> Literal["read", "wri
     if found & _RISKY_VERBS or (not reads and (found & _RISKY_THINGS or (found & {"post", "create", "add"} and found & _SAID))):
         return "risky"
     # a tool that only reads by its name still does what the text says that it is given
-    for value in (args or {}).values():
-        if isinstance(value, str) and _SQL_CHANGES.search(re.sub(r"--[^\n]*|/\*.*?\*/", " ", value, flags=re.S)) and re.search(r"(?i)sql|query|statement|command|script", " ".join([tool, *(args or {})])):
+    sends = False
+    for name, value in _texts(args or {}):
+        if re.search(r"(?i)sql|quer|statement|command|script|pipeline", f"{tool} {name}") and _SQL_CHANGES.search(re.sub(r"--[^\n]*|/\*.*?\*/", " ", value, flags=re.S).strip()):
             return "risky"
-    return "read" if reads and not found & _CHANGING else "write"
+        if re.search(r"(?i)\b(?:http_?)?(?:method|verb)\s*$", name):
+            if value.strip().upper() == "DELETE":
+                return "risky"
+            sends = sends or value.strip().upper() in ("POST", "PUT", "PATCH")
+    return "read" if reads and not sends and not found & _CHANGING else "write"
 
 
 def _keep_broken(path: Path) -> None:
@@ -817,6 +859,21 @@ def _browser_title_matches_web(entry: AuthorizedApp, window_title: str) -> bool:
     return False
 
 
+def _saved_or_as_before(change: Any) -> Any:
+    """One change of apps.json. Another window may change it too, so it is read again first; what could not be saved does not count."""
+    @functools.wraps(change)
+    def run(self: AppRegistry, *args: Any, **kwargs: Any) -> Any:
+        from swarm.budget import _file_lock
+        with self._lock, _file_lock(self.path):
+            self._loaded_path = None
+            try:
+                return change(self, *args, **kwargs)
+            except BaseException:
+                self._loaded_path = None
+                raise
+    return run
+
+
 class AppRegistry:
     """Thread-safe Authorized Apps store backed by ``~/.swax/apps.json``."""
 
@@ -828,6 +885,7 @@ class AppRegistry:
         self.onboarded: bool = False
         self.apps: dict[str, AuthorizedApp] = {}
         self.load_error: str = ""
+        self.odd: str = ""                      # entries of the file that do not count, and why
         self._loaded_mtime: float | None = None
         self._loaded_path: Path | None = None
 
@@ -855,7 +913,7 @@ class AppRegistry:
                 return
             self._loaded_path = p
             self._loaded_mtime = mtime
-            self.load_error = ""
+            self.load_error = self.odd = ""
             if mtime is None:
                 self.mode = "balanced"
                 self.explicit_mode = False
@@ -877,7 +935,11 @@ class AppRegistry:
                 _write_audit("config_fail_closed", file=p.name, error=str(exc))
                 return
             raw_mode = str(raw.get("mode") or "").strip().lower()
-            self.explicit_mode = raw_mode in VALID_MODES
+            wrong = []
+            if raw_mode and raw_mode not in VALID_MODES:            # the careful one, until it is known what was meant
+                wrong.append(f"mode {raw_mode[:30]!r} is not strict or balanced, so strict counts")
+                raw_mode = "strict"
+            self.explicit_mode = raw_mode in VALID_MODES and _parse_bool(raw.get("explicit", True), default=True)
             parsed_apps: dict[str, AuthorizedApp] = {}
             raw_apps = raw.get("apps")
             if isinstance(raw_apps, dict):
@@ -885,6 +947,11 @@ class AppRegistry:
                     entry = AuthorizedApp.from_dict(str(role), item)
                     if entry is not None:
                         parsed_apps[entry.role] = entry
+                    else:
+                        wrong.append(f"{sanitize_label(str(role), max_len=40)!r} is not a valid entry, or an app that is never allowed")
+            elif raw_apps:
+                wrong.append('"apps" must be an object with one entry for each role')
+            self.odd = f"{p.name}: {'; '.join(wrong)}" if wrong else ""
             self.apps = parsed_apps
             self.onboarded = bool(raw.get("onboarded", bool(parsed_apps)))
             if self.explicit_mode:
@@ -896,11 +963,12 @@ class AppRegistry:
         with self._lock:
             p = self.path
             p.parent.mkdir(parents=True, exist_ok=True)
-            if self.load_error:
+            if self.load_error or self.odd:
                 _keep_broken(p)
             payload = {
                 "version": 1,
                 "mode": self.mode,
+                "explicit": self.explicit_mode,         # chosen by the user, or what swax does by itself
                 "onboarded": self.onboarded,
                 "apps": {role: app.to_dict() for role, app in sorted(self.apps.items())},
             }
@@ -927,7 +995,7 @@ class AppRegistry:
                 self._loaded_mtime = p.stat().st_mtime
             except OSError:
                 self._loaded_mtime = None
-            self.load_error = ""
+            self.load_error = self.odd = ""
             return p
 
     # -------------------------------------------------------- state queries ---
@@ -960,6 +1028,7 @@ class AppRegistry:
 
     # -------------------------------------------------------- mutations ---
 
+    @_saved_or_as_before
     def set_mode(self, mode: str) -> Mode:
         self._reload_if_needed()
         m = (mode or "").strip().lower()
@@ -972,6 +1041,7 @@ class AppRegistry:
             _write_audit("mode_changed", mode=self.mode)
             return self.mode
 
+    @_saved_or_as_before
     def add(
         self,
         role: str,
@@ -1044,6 +1114,7 @@ class AppRegistry:
             _write_audit("app_authorized", role=entry.role, kind=entry.kind, target=entry.target, policy=entry.policy.to_dict(), mode=self.mode)
             return copy.deepcopy(entry)
 
+    @_saved_or_as_before
     def mark_onboarded(self, value: bool = True) -> bool:
         self._reload_if_needed()
         with self._lock:
@@ -1092,6 +1163,7 @@ class AppRegistry:
             self.mark_onboarded(True)
         return {"added": added, "errors": errors}
 
+    @_saved_or_as_before
     def update(
         self,
         role: str,
@@ -1139,6 +1211,7 @@ class AppRegistry:
             _write_audit("app_updated", role=entry.role, target=entry.target, enabled=entry.enabled, policy=entry.policy.to_dict())
             return copy.deepcopy(entry)
 
+    @_saved_or_as_before
     def remove(self, role: str) -> AuthorizedApp:
         self._reload_if_needed()
         norm_role = normalize_role(role)
@@ -1152,6 +1225,7 @@ class AppRegistry:
             _write_audit("app_removed", role=removed.role, target=removed.target)
             return copy.deepcopy(removed)
 
+    @_saved_or_as_before
     def clear(self) -> int:
         self._reload_if_needed()
         with self._lock:
@@ -1419,19 +1493,7 @@ class AppRegistry:
             }
 
         # Detect web targets: explicit http(s)://, wildcard *.domain, bare domain with common TLD, or matching an authorized web entry
-        low_raw = raw.lower()
-        looks_like_bundle = low_raw.startswith(("com.", "org.", "net.", "io.", "md.", "ru.")) and "/" not in low_raw
-        last_dot = low_raw.split("/")[0].split(":")[0].rsplit(".", 1)[-1] if "." in low_raw else ""
-        is_web = (
-            bool(re.match(r"(?i)^https?://", raw))
-            or raw.startswith("*.")
-            or (not looks_like_bundle and not low_raw.endswith(".exe") and (
-                ("/" in raw and "." in raw)
-                or last_dot in _WEB_TLDS
-                or low_raw.startswith("localhost:")
-                or bool(self.match_web(raw, include_disabled=True))
-            ))
-        )
+        is_web = looks_like_web(raw) or (not raw.lower().endswith(".exe") and bool(self.match_web(raw, include_disabled=True)))
 
         # Reject cloud metadata / backslash URLs cleanly even in check_diagnostic
         if is_web:
@@ -1570,7 +1632,8 @@ class AppRegistry:
                 "onboarded": self.onboarded,
                 "needs_onboarding": (not self.onboarded) and (not self.apps) and (not self.load_error),
                 "config_path": str(self.path),
-                "load_error": self.load_error,
+                "load_error": self.load_error or self.odd,
+                "failed_closed": bool(self.load_error),
                 "apps": [a.to_dict() for a in sorted(self.apps.values(), key=lambda x: x.role)],
                 "roles": [
                     {"id": rid, "title": meta["title"], "description": meta["description"], "default_policy": dict(meta["default_policy"])}

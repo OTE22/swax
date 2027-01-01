@@ -658,6 +658,9 @@ class SessionStore:
 
         _paths.write_private(target, json.dumps(payload, indent=2, ensure_ascii=False))
         seen[str(target)] = payload["save_id"]
+        if getattr(harness, "journal", None) is not None:
+            from swarm.actions import answered
+            harness.journal.saved(answered(history), helpers_work=bool(getattr(harness, "_child_subagents", None)))
 
         return SessionRecord(
             session_id=sid,

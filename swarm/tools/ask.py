@@ -74,6 +74,8 @@ class Circles:
     def new_turn(self) -> None:
         self.bad: set[int] = set()              # the steps of the model that failed, since the last one that worked
         self.good_step, self.quiet, self.stopped = -1, False, False
+        self.nobody = False                     # nobody can be asked here
+        self.answer = ""                        # the last one
 
     def failed(self, step: int) -> bool:
         """Several calls can belong to one step; it failed if none of them worked. True when it is time to ask."""
@@ -85,21 +87,22 @@ class Circles:
         self.good_step = step
         self.bad.clear()
 
-    async def help(self, why: str) -> str:
+    async def help(self, why: str, more: tuple[str, ...] = ()) -> str:
         """What the model is told; "" when nobody has answered. After "Skip" it does not ask again in this turn."""
         self.bad.clear()
         if self.quiet or self.stopped:
             return ""
         self.asked += 1
-        q = Question(f"I seem to be stuck. {why} What should I do?", (ANOTHER_WAY, STOP_HERE), f"stuck-{self.asked}")
+        q = Question(f"I seem to be stuck. {why} What should I do?", (ANOTHER_WAY, *more, STOP_HERE), f"stuck-{self.asked}")
         self.tell("tool_start", {"tool": TOOL, "args": {"question": q.text, "options": list(q.options)}, "id": q.call_id})
         answer = None
         try:
             answer = (await self.ask(q) or "").strip()
         except NotPossible:
-            pass
+            self.nobody = True
         finally:
             self.tell("tool_result", {"tool": TOOL, "args": {}, "id": q.call_id, "result": SAID + answer if answer else "The user skipped the question."})
+        self.answer = answer or ""
         self.quiet, self.stopped = not answer, answer == STOP_HERE
         if self.stopped:
             return f"[{self.over()}]"

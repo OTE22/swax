@@ -286,6 +286,12 @@ docs/                          getting-started.md (walk-through), commands.md (e
 - Before swax says that it is finished, it is asked once to try what it changed: pages with `open_page`, other code with its tests or by running it. It can say that this was not possible, and then has to tell you.
 - It is also asked when its last tests still fail, when points of its plan are open, and when it changed the code behind an app with pages without opening one.
 - Then the change gets a **second look**: a fresh helper that has only your words and the change reads it, tries it, and looks for a wish that was left out, the same mistake in the function next to it, and cases nobody thought of. What it finds, swax checks and repairs before it answers. This costs some tokens and time in each turn that changes code; `SWAX_REVIEW=off` turns it off. Outside of full access the helper only reads, so it never adds questions about commands.
+- **You see what the tests really said.** The line under the answer (`Tests: 1 failed, 11 passed`) comes from swax, not from the model. `Tests: not run` means just that. In `swax -p --json` it is `tests`.
+- **It notices when it goes in circles.** After 3 changes with the same tests still failing it has to make a new plan, after 6 it asks you, and after 9 it pauses when nobody is there to ask.
+- **A plan says how each step is checked**, and an open step can't leave it without a reason that you see.
+- **Nothing is sent twice after a crash.** Before a push, a deploy, a mail or another step that reaches out of the folder, swax writes down what it is about to do. If it is cut off there, the next swax in this folder tells you, and looks whether it happened before it does it again.
+- **One spending cap for the whole message.** What helpers spend counts towards the cap of the message they work for.
+- How good the second look is can be measured: `/eval run reviewer` shows a model 20 changes with a known answer.
 - **Your own files are safe from "clean this up".** Before the first command of a turn swax notes what lies in the folder, and copies papers, lists, notes and data that git does not have to `.agent/scratch`. If one of them is gone afterwards, swax is told at once and has to bring it back or tell you.
 - **Older tests are not bent.** If a line that an older test expected is gone, swax has to show that you asked for that. If not, it puts everything back and asks you which of the two holds.
 

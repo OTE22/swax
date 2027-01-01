@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from swarm.context.tries import FAILS as _FAILS, PASSES as _PASSES, REWRITES, Tries
 from swarm.security import commands
 from swarm.tools import browser
 
@@ -20,8 +21,6 @@ _LOOKS = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|echo|pwd|grep|rg|fin
                     r"|get-\w+|select-\w+|set-location|write-\w+)\b", re.I)
 # Narrow read-only shell commands that cannot mutate workspace files (used to clear `last_tests`).
 _READ_ONLY_SHELL = re.compile(r"\s*(?:cd|ls|dir|cat|type|head|tail|wc|pwd|grep|rg|find|findstr|diff|which|where|sleep|get-\w+|select-\w+|set-location)\b", re.I)
-_FAILS = re.compile(r"\b[1-9]\d* (?:failed|failing|failures?)\b|^(?:FAILED|--- FAIL|not ok)\b|\bfail(?:ures|ed)?[:=] ?[1-9]|^\W+ fail [1-9]", re.M | re.I)
-_PASSES = re.compile(r"\b[1-9]\d* (?:passed|passing)\b|^OK\b|^ok\s|\btest result: ok\b|^\W+ pass [1-9]|\bTests:\s+[1-9]\d* passed", re.M)
 _TESTS = re.compile(r"\b(?:pytest|unittest|jest|vitest|mocha|(?:npm|pnpm|yarn|bun|cargo|go|dotnet|mvn|gradlew?|deno|node) (?:run )?(?:--)?test|phpunit|rspec|ctest|tox|nox)\b", re.I)
 _LOADS = re.compile(r"<script\b[^>]*\bsrc\s*=\s*[\"']?[^\"'\s>]*?([\w.-]+\.m?js)\b", re.I)
 
@@ -71,6 +70,7 @@ class Proof:
 
     def __init__(self) -> None:
         self.finished = True
+        self.tries = Tries()
         self.new_turn()
 
     def new_turn(self) -> None:
@@ -82,6 +82,8 @@ class Proof:
             self.behind = ""                    # code behind the pages of an app was changed, and no page was opened since: its first page
             self.served: list[str] = []
             self.broke = False                  # tests failed after a change, and the user was not asked
+            self.ran_it = False                 # the project itself was run since the last change
+        self.tries.new_turn()
         self.finished = False
         self.asked = False
         self.asked_wrong = False
@@ -99,6 +101,13 @@ class Proof:
     def invalidate_tests(self) -> None:
         """Clear previous test comparison state when workspace files change."""
         self.last_tests = None
+
+    def standing(self) -> dict | None:
+        """The line under the answer: what the last tests said, and whether the code was changed since."""
+        said = self.tries.standing(self.edited)
+        if said is not None and self.tries.last is None and self.ran_it:
+            said["text"] += ", but the project was run"
+        return said
 
     def subsumed_read(self) -> str:
         """Nudge once when a file was read in 3+ tiny slices without editing it."""
@@ -143,12 +152,13 @@ class Proof:
         self.asked_open = bool(say)
         return "\n\n".join(say) + ("\n\nThen give your whole answer again." if say else "")
 
-    def _tests(self, what: str, result: str) -> None:
+    def _tests(self, what: str, result: str, shown: str) -> None:
         explicit_pass = "[run_tests · PASS" in result
         failed = (not explicit_pass) and (bool(_FAILS.search(result)) or "[run_tests · FAIL" in result or "[run_tests · TIMEOUT" in result)
         if not failed and not explicit_pass and not _PASSES.search(result):
             return
         self.broke = self.broke or self.edited and failed
+        self.tries.ran(shown, result, failed)
         lines = [x.strip()[:200] for x in result.splitlines() if _FAILS.search(x) or x.startswith(("E  ", "FAIL", "ERROR"))]
         self.failing_now = "\n".join(lines[:6]) or "(they failed)" if failed else ""
         now = (what, re.sub(r"\d+(?:\.\d+)? ?m?s\b|\d+\.\d+", "", self.failing_now))
@@ -191,9 +201,11 @@ class Proof:
             self._read_slices.pop(str(file), None)
             self._read_nudged.discard(str(file))
             kind, name = file.suffix.lower(), file.name
+            if kind not in (".md", ".txt", ".rst") and ".agent" not in file.parts:
+                self.tries.changed(name)
             if kind not in CODE or ".agent" in file.parts:
                 return
-            self.edited = True
+            self.edited, self.ran_it = True, False
             if name not in self.unrun:
                 self.unrun.append(name)
             if not self.behind and kind not in PAGES and not name.lower().startswith("test") and "tests" not in file.parts:
@@ -203,6 +215,8 @@ class Proof:
                 self.served.append(name)
             if name not in self.unseen and (kind in PAGES or kind in (".js", ".mjs") and _in_a_page(file, Path(root).resolve())):
                 self.unseen.append(name)
+        elif tool in ("move_path", "delete_path"):
+            self.tries.changed(Path(str(args.get("src") or args.get("path") or "a file")).name)
         elif tool == "open_page":
             tried = {*self.unseen, *(self.served if self.behind else [])}
             self.behind, self.unseen, self.unrun = "", [], [n for n in self.unrun if n not in tried]
@@ -211,18 +225,23 @@ class Proof:
             self.broke = False                  # the user decides
         elif tool == "run_tests":
             self.unrun = []
-            self._tests(repr(sorted(args.items(), key=str)), result)
+            ran = re.search(r"\bcmd: (.+)", result)
+            self._tests(repr(sorted(args.items(), key=str)), result, _short(ran[1]) if ran else "run_tests")
         elif tool == "write_todos":
             self.planned = True
         elif tool in ("bash_status", "bash_kill"):                      # long tests end in the background
             self.broke = self.broke or self.edited and bool(_FAILS.search(result))
+            if _FAILS.search(result) or _PASSES.search(result):
+                self.tries.ran("in the background", result, bool(_FAILS.search(result)))
         elif tool in ("bash", "powershell", "bash_background"):
             command = str(args.get("command") or args.get("script") or "")
             if any(p.strip() and not _LOOKS.match(p) for p in commands.parts(command)):
-                self.unrun = []
+                self.unrun, self.ran_it = [], True
+                if REWRITES.search(command):
+                    self.tries.changed(" ".join(command.split())[:60])
                 if tool != "bash_background":
                     if _TESTS.search(command):
-                        self._tests(command, result)
+                        self._tests(command, result, command)
                     else:
                         self.broke = self.broke or self.edited and bool(_FAILS.search(result))
 
@@ -258,6 +277,11 @@ class Proof:
         self.asked = True
         return (wish + "\n\n" if wish else "") + say[0] + (" If the user asked you not to, or it is not possible here, don't: say in one sentence what was not tried. "
                          "Then give your answer again, with what you tried and what came out.")
+
+
+def _short(command: str) -> str:
+    """Without the folder of the program: "pytest tests/a.py", not "C:\\...\\python.exe -m pytest tests/a.py"."""
+    return re.sub(r"""^(?:"[^"]*"|'[^']*'|\S*python[\w.]*(?:\.exe)?)\s+-m\s+""", "", command.strip())
 
 
 def _names(names: list[str]) -> str:

@@ -432,6 +432,7 @@ class Swax {
       else if (p.kind === 'gates_start') s.add({ k: 'gates', phase: 'start', gates: p.gates || [], files: p.files || [] });
       else if (p.kind === 'gate_result') s.add({ k: 'gate', name: p.name || '', command: p.command || '', ok: Boolean(p.ok), exitCode: p.exit_code ?? 0, seconds: Number(p.seconds || 0), output: p.output || '', required: p.required !== false, timedOut: Boolean(p.timed_out) });
       else if (p.kind === 'gates_done') s.add({ k: 'gates', phase: 'done', ok: Boolean(p.ok), total: Number(p.total || 0), failed: p.failed || [], retry: Boolean(p.retry), attempt: Number(p.attempt || 1), maxRetries: Number(p.max_retries || 0), error: p.error || '' });
+      else if (p.kind === 'tests' && p.text) s.add({ k: 'tests', state: String(p.state || 'not_run'), text: String(p.text) });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
       else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; s.summary = p.on && p.parts > 1 ? `part ${p.part} of ${p.parts}` : ''; this.refresh(); }

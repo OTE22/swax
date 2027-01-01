@@ -285,6 +285,7 @@ async def run_oneshot(
         status, problem = "cut", CUT + " Ask for a shorter answer, or go on with `swax -c -p \"continue\"`."
     # The one that answered: a free model that is down is replaced by another free one.
     answered = next((d["model"] for kind, d in reversed(events) if kind == "done" and d.get("model")), h.model_name)
+    tests = next((d["tests"] for kind, d in reversed(events) if kind == "done" and d.get("tests")), None)
     return {
         "status": status,
         "problem": problem,
@@ -299,6 +300,7 @@ async def run_oneshot(
         "guardrail_blocks": guardrail_blocks,
         "refused": refused,
         "streamed": streamed[0],
+        **({"tests": tests} if tests else {}),              # what swax saw: a script need not believe the answer
     }
 
 
@@ -419,6 +421,8 @@ def main(
         print(res["answer"])
     if res["refused"]:
         print(f"swax -p: not allowed in this run: {', '.join(res['refused'])}. --permissions auto-edit allows edits of files, --permissions yolo commands too.", file=sys.stderr)
+    if (res.get("tests") or {}).get("state") == "failed":
+        print(f"swax -p: {res['tests']['text']}", file=sys.stderr)
     if res["status"] != "done":
         print(f"swax -p: {res['problem']}", file=sys.stderr)
         return 1

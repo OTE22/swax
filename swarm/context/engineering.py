@@ -72,6 +72,7 @@ from swarm.changes import ChangeTracker
 from swarm.context.proof import Proof
 from swarm.context.review import Review
 from swarm.context.todos import Todo, TodoList
+from swarm.context.tries import LEAVE
 from swarm.security.permissions import WRITE_TOOLS
 from swarm.tools import browser, computer as _computer
 from swarm.tools.web_tools import REFUSED_START
@@ -142,6 +143,26 @@ class LiveContextPart(InstructionCapabilityPart, namespace="swarm", name="live_c
 @dataclass(kw_only=True)
 class OutsideChangesPart(InstructionCapabilityPart, namespace="swarm", name="outside_changes"):
     """Files someone else changed since the last step, with diffs. Stays in the history, sent once."""
+
+
+try:
+    from pydantic_ai._framing import resembles_frame as _looks_like_a_frame        # the very check that refuses the request
+except ImportError:
+    def _looks_like_a_frame(text: str) -> bool:
+        return re.search(r"(?i)[<\uff1c]\s*/?\s*(?:system|pyai\s*:|assistant_thinking)", _TAG_START.sub("<", text)) is not None
+
+
+_TAG_START = re.compile(r"[<\uff1c\ufe64]|[&\uff06\ufe60](?:lt|#0*60(?![0-9])|#x0*3c(?![0-9a-f]));?", re.IGNORECASE)
+
+
+def plain_tags(text: str) -> str:
+    """For text in swax's own voice that quotes a plan, a file or a command. A `<system>` in it, also one written as
+    `&lt;system>`, is refused by pydantic-ai, and then no request is sent at all. Only the lines that have one are changed."""
+    text = neutralize_tags(text)
+    if not _looks_like_a_frame(text):
+        return text
+    text = "\n".join(_TAG_START.sub("\u2039", line) if _looks_like_a_frame(line) else line for line in text.split("\n"))
+    return _TAG_START.sub("\u2039", text) if _looks_like_a_frame(text) else text
 
 
 # ---------------------------------------------------------------- summary ---
@@ -671,6 +692,9 @@ class ContextEngineering(AbstractCapability[Any]):
     _left_out: dict[str, str] = field(default_factory=dict)         # arguments a reading tool does not have
     _planned: bool = False                                         # Plan Mode was on earlier in this chat
     _hook_context: list[str] = field(default_factory=list)         # additionalContext injected by lifecycle hooks
+    journal: Any = None                       # swarm.actions.Journal: what reaches out of this folder is written down before it is done
+    for_helper: bool = False
+    unfinished: str = ""                      # what an earlier run had begun when it was interrupted
     circles: Circles | None = None            # only where a person can be asked
     search_elsewhere: _computer.Elsewhere | None = None     # asks the user to let a refused search go on in their browser
     edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
@@ -766,7 +790,7 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.sandboxed:
             if context_line:
                 lines.append(f"context: {context_line}")
-            return neutralize_tags("\n".join(lines))
+            return plain_tags("\n".join(lines))
         if not self.omit_git and (branch := self.freshness.git_branch()):
             lines.append(f"git branch: {branch}")
         ws = workspace.current()
@@ -824,6 +848,8 @@ class ContextEngineering(AbstractCapability[Any]):
             path_skills = [s for s in skills.for_paths(list(self.freshness.seen.keys())) if s not in self._fitting]
             if path_skills:
                 lines.append("path-scoped skills matching active files (read_skill first if relevant): " + ", ".join(path_skills[:6]))
+        if self.unfinished:
+            lines.append(self.unfinished)
         if self._hook_context:
             lines.append("hook context:\n" + "\n".join(self._hook_context))
         if self.todos:
@@ -832,7 +858,7 @@ class ContextEngineering(AbstractCapability[Any]):
             lines.append(f"todos ({done}/{total} done · update with write_todos):\n" + self.todos.prompt())
         if plan := scratch.plan_top():
             lines.append(f"notes ({scratch.rel(scratch.plan_file())}, top lines):\n{plan}")
-        return neutralize_tags("\n".join(lines))
+        return plain_tags("\n".join(lines))
 
     def usage_line(self, tokens: int) -> str:
         pct = 100 * tokens / self.budget
@@ -873,7 +899,7 @@ class ContextEngineering(AbstractCapability[Any]):
             # git status and file reads block: run them off the loop that other sessions share.
             if notice := await asyncio.to_thread(self.freshness.check):
                 self.proof.invalidate_tests()
-                ctx.enqueue(OutsideChangesPart(content=neutralize_tags(notice), source=OperatorSource()))
+                ctx.enqueue(OutsideChangesPart(content=plain_tags(notice), source=OperatorSource()))
                 self._emit("outside_changes", {"text": notice})
         tokens = self.meter.tokens(request_context.messages)
         self._last_tokens = tokens
@@ -921,21 +947,23 @@ class ContextEngineering(AbstractCapability[Any]):
         if self.include_todos:
             ce = self
 
-            def write_todos(todos: list[Todo]) -> str:
+            def write_todos(todos: list[Todo], removed_because: str = "") -> str:
                 """Record the plan for a multi-step task. Send the whole list every time.
                 Keep exactly one task in_progress and update it as you go.
 
                 Args:
                     todos: Every task, in order, with its current status.
+                    removed_because: Only when an open task is no longer in the list: why it need not be done. The user sees it.
                 """
-                return ce.set_todos(todos)
+                return ce.set_todos(todos, removed_because)
 
             tools.append(write_todos)
         return FunctionToolset(tools, id="context") if tools else None
 
-    def set_todos(self, todos: list[Todo]) -> str:
-        text = self.todos.replace(todos)          # raises ModelRetry on two in_progress tasks
+    def set_todos(self, todos: list[Todo], why: str = "") -> str:
+        text = self.todos.replace(todos, why)     # raises ModelRetry on two in_progress tasks, and when open ones are gone without a word
         self._emit("todos", self.todos.event())
+        self.todos.dropped = []                   # said once
         return text
 
     def clear_todos(self) -> None:
@@ -1023,6 +1051,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 self._emit("episode_learned", ep_learned)
         if isinstance(out, str):
             out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again() + self.proof.subsumed_read()
+            out += await self._same_failures()
             if self.can_use and call.tool_name in own_files.LOOKS:
                 out += await asyncio.to_thread(self.own_files.changed, workspace.current().root, "\n".join(self.review.wishes))
             if self.can_use and call.tool_name in own_data.LOOKS:
@@ -1078,6 +1107,39 @@ class ContextEngineering(AbstractCapability[Any]):
             finally:
                 for name in touched:
                     self.changes.record_after_edit(root, name)
+
+    @staticmethod
+    def _reaches_out(tool: str, args: Any, tool_def: Any, assessment: Any) -> str:
+        """Why this is written down before it is done, or "". A fault in here keeps nothing from being done."""
+        from swarm import actions
+        from swarm.security.permissions import assess_tool
+        try:
+            args = _plain_args(args)
+            says = (getattr(tool_def, "metadata", None) or {}).get("annotations") or {}
+            a = assessment or assess_tool(tool, args, workspace.current().root)
+            return actions.reaches_out(tool, args, mcp=a.category == "mcp" and not says.get("readOnlyHint"), risk=a.dangerous_reason if a.category == "computer" else "")
+        except Exception:
+            return ""
+
+    async def _same_failures(self) -> str:
+        """The same tests fail whatever is changed: first a new plan, then the user, then the turn pauses (context/tries.py)."""
+        tries = self.proof.tries
+        if note := tries.new_plan():
+            self._emit("went_on", {"text": f"The same tests still fail after {tries.tries} changes. swax stops patching and looks for another cause."})
+            return note
+        circles = self.circles
+        if circles is not None and not circles.quiet and not circles.stopped and (why := tries.question()):
+            told = await circles.help(why, (LEAVE,))
+            if circles.answer == LEAVE:
+                tries.leave()
+                return f"\n[The user says: leave these failing tests as they are ({tries.failures()}), go on with the rest, and name them in your answer.]"
+            if circles.answer:
+                tries.again()
+            if told:
+                return f"\n{told}"
+        if circles is None or circles.nobody:
+            tries.nobody_there()
+        return ""
 
     async def _out_of_circles(self, ctx, *, call, **how):
         """The step, and the question to the user when the model seems to be stuck (tools/ask.py)."""
@@ -1185,12 +1247,22 @@ class ContextEngineering(AbstractCapability[Any]):
                                    "args": _plain_args(args) if isinstance(args, dict) else {"raw": str(args)[:2000]}})
 
     async def _execute_tool_guarded(self, ctx, *, call, tool_def, args, handler):
+        assessment = None
+
         async def run_tool(args):
+            entry = None
+            if self.journal is not None and (why := await asyncio.to_thread(self._reaches_out, call.tool_name, args, tool_def, assessment)):
+                entry = await asyncio.to_thread(self.journal.start, call.tool_name, args, why, call.tool_call_id or "", helper=self.for_helper)
             try:
-                return await handler(args)
+                result = await handler(args)
             except Exception as exc:        # ModelRetry included: the model gets the message and tries again
+                if entry is not None and type(exc).__name__ != "RunCancelled":
+                    self.journal.end(entry, "failed")
                 self._tool_failed(call, args, exc)
                 raise
+            if entry is not None:
+                await asyncio.to_thread(self.journal.end, entry, "failed" if isinstance(result, str) and result.startswith(FAILED) else "done")
+            return result
 
         who = {"id": call.tool_call_id, "args": _plain_args(args)}
         with self.inbox.lock:
@@ -1319,6 +1391,7 @@ class ContextEngineering(AbstractCapability[Any]):
         self.own_data.new_turn()
         self.own_files.new_turn()
         self.episodes.new_turn()
+        self.todos.new_turn()
         if self.circles is not None:
             self.circles.new_turn()
         with self.inbox.lock:

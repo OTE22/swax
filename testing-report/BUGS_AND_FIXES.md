@@ -430,6 +430,13 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-412 | P1 | editor: `/permissions yolo --help` and `/mode yolo …` with more words asked for full access; `/computer constructor` counted as "on" (a word every JavaScript object knows), and so did `/mask` and `/cache` | only the very word counts; else the help is shown |
 | B-413 | P2 | editor: `/new fix the login`, `/clear all`, `/restart now` were done and the words after them were lost; `/verbose off` switched it on when it was off | nothing is done and it says so; on and off mean what they say |
 | B-414 | P3 | two swax windows that took the same name in the same moment could both keep it: the start time decided who gives way, and on Windows with Python 3.11 that clock ticks only every 16 ms. Found by the full run on Python 3.11 | looking for a free name and registering it is one step under a lock, so no clock is needed |
+| B-415 | P1 | a `<system>` tag in a point of the plan, in the notes or in a file that somebody else changed stopped every turn before the model was asked ("looks like a framework frame"); `&lt;system>` did the same | in swax's own block such a tag is written with another sign, in all spellings; other text stays as it is |
+| B-416 | P2 | after Stop, a step of the next message was refused with "the user pressed Stop" as long as a slow app had not ended the stopped one. Found by GitHub on Linux | a new step waits for the stopped one to end, at most 10 seconds, and then says what is the matter |
+| B-417 | P2 | `run_tests` did not say how many tests failed and passed: with `-q` pytest writes its last line without `====` | the line is found with and without it |
+| B-418 | P2 | a reader of the change that wrote "PROBLEMS" and under it "none" sent the agent back to work for the word "none". Found with a free model | "none", "nothing", "no problems" are no point |
+| B-419 | P2 | records of turns held the words and answers of the model with keys in them: only prompts, tools and events were cleaned | all text is cleaned |
+| B-420 | P3 | the record of a turn was written at its end only, so the turns that crashed were the ones without a record | it is written while the turn runs, and says "cut off" afterwards |
+| B-421 | P3 | the Computer button failed when Windows gave one "Unspecified error" at the first look. Seen once on GitHub | the first look is tried a second time |
 
 ## Known and not fixed
 

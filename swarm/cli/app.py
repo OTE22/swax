@@ -4512,7 +4512,7 @@ def cmd_replay(arg):
         if problem := getattr(getattr(runner, "recorder", None), "save_error", ""):
             ui.warn(f"The last turn could not be saved: {ui.escape(str(problem))}")
         if not tapes:
-            ui.info("No matching session tapes recorded yet (tapes auto-save in ~/.swax/replays/ after each turn).")
+            ui.info("No matching session tapes recorded yet (tapes auto-save in ~/.swax/replays/ during each turn).")
             return
         ui.show_replay_list(tapes)
         return
@@ -6197,7 +6197,7 @@ def parse_args(argv):
     parser.add_argument("--bench", dest="run_bench", action="store_true",
                         help="run local speed microbenchmarks (skills cache, rg, glob, repo_map, parallel reads) and exit")
     parser.add_argument("--suite", default="evals",
-                        help="eval suite JSON file or folder (default: evals), or Harbor tasks, run in Docker: "
+                        help="eval suite JSON file or folder (default: evals), `reviewer` (how well a model finds faults in a change), or Harbor tasks, run in Docker: "
                              "skill2env-lite, harbor:org/dataset, harbor:org/dataset/task, harbor:<folder>")
     parser.add_argument("--limit", type=int, default=None, metavar="N",
                         help="run only N cases of the suite (default: all; 10 for a Harbor dataset)")

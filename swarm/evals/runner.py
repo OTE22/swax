@@ -38,13 +38,16 @@ from pydantic_ai.exceptions import ModelConnectionError, ModelHTTPError
 
 from swarm import costs as _costs
 from swarm import paths as _paths
+from swarm.evals import reviewer
 from swarm.evals.replay import _model_from_steps
+from swarm.evals.reviewer import is_reviewer
 from swarm.harness import Harness
 from swarm.security import trust
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.permissions import PermissionPolicy
 from swarm.security.sandbox import Sandbox, scrub_env
 from swarm.tools.toolbox import Toolbox
+from swarm.updater import build_version
 from swarm.within import within
 from swarm.workspace import Workspace
 
@@ -326,6 +329,8 @@ def resolve_suite(path: str | Path) -> Path:
 
 def unknown_suite(suite: str | Path) -> str:
     """What a suite that didn't come with swax would do, if the user hasn't said yes to exactly these cases. Else ""."""
+    if is_reviewer(suite):
+        return ""
     p = resolve_suite(suite)
     if p.resolve().is_relative_to(BUNDLED_SUITES):
         return ""
@@ -694,6 +699,8 @@ class EvalRunner:
         if in_containers:
             await asyncio.to_thread(harbor.check_room)
             suite_name, cases = await asyncio.to_thread(harbor.load_tasks, str(suite_path), limit)
+        elif is_reviewer(suite_path):
+            suite_name, cases = reviewer.cases()
         else:
             suite_name, cases = load_suite(suite_path)
         if category:
@@ -724,7 +731,7 @@ class EvalRunner:
                 if on_start is not None:
                     on_start(case, len(all_results) + 1, len(cases) * len(model_list))
                 run = harbor.run_task if in_containers else self.run_case
-                res = await run(case, model=m, offline=offline)
+                res = await (reviewer.run_change(case, model=m, offline=offline, sandbox_mode=self.sandbox_mode) if is_reviewer(suite_path) else run(case, model=m, offline=offline))
                 m_results.append(res)
                 all_results.append(res.to_dict())
                 if on_result is not None:
@@ -768,6 +775,7 @@ class EvalRunner:
         report: dict[str, Any] = {
             "run_id": f"eval-{time.strftime('%Y%m%d-%H%M%S')}",
             "suite": suite_name,
+            "version": build_version(),
             "offline": offline,
             "created_at": _now_iso(),
             "summary": {
@@ -786,6 +794,8 @@ class EvalRunner:
             "results": all_results,
         }
 
+        if is_reviewer(suite_path):
+            report["reviewer"] = reviewer.score(all_results)
         if base is not None:
             report["baseline_diff"] = compare_with_baseline(report, base)
 

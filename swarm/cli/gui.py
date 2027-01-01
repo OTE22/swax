@@ -1140,12 +1140,13 @@ def show_todos(todos):
     if first:
         lines.append(Text(f"  … {first} more before", style="dim"))
     for t in shown:
+        check = f"  ({words(t['check'])})" if t.get("check") and t["status"] != "done" else ""
         if t["status"] == "done":
             lines.append(Text.assemble(("  ✓ ", "green"), (words(t["content"]), "dim strike")))
         elif t["status"] == "in_progress":
-            lines.append(Text.assemble(("  ◐ ", "bold yellow"), (words(t["activeForm"] or t["content"]), "bold yellow")))
+            lines.append(Text.assemble(("  ◐ ", "bold yellow"), (words(t["activeForm"] or t["content"]), "bold yellow"), (check, "dim")))
         else:
-            lines.append(Text.assemble(("  ○ ", "dim"), words(t["content"])))
+            lines.append(Text.assemble(("  ○ ", "dim"), words(t["content"]), (check, "dim")))
     if rest := len(todos) - first - len(shown):
         lines.append(Text(f"  … {rest} more after", style="dim"))
     console.print(Panel(Group(*lines), title=f" ☑ todos · {done}/{len(todos)} done ", title_align="left",
@@ -1243,7 +1244,14 @@ def _ctx_colour(used, budget):
     return "red" if share >= 0.8 else "yellow" if share >= 0.6 else "green"
 
 
-def show_turn_stats(turn, seconds, steps, model, context=None):
+TESTS_LOOK = {"passed": ("✓", "green"), "failed": ("✗", "bold red"), "not_run": ("○", "yellow")}
+
+
+def show_turn_stats(turn, seconds, steps, model, context=None, tests=None):
+    if tests and tests.get("text"):             # what swax saw, not what the model says
+        from swarm.sessions import plain
+        mark, colour = TESTS_LOOK.get(tests.get("state"), TESTS_LOOK["not_run"])
+        console.print(Text.assemble(("  ", ""), (f"{mark} {_fit(plain(str(tests['text'])), 300)}", colour)))
     ctx = ()
     if context:
         used, budget = context
@@ -2338,10 +2346,12 @@ def show_replay_list(tapes):
     table.add_column("prompt", overflow="fold")
     for t in tapes[:15]:
         badge = (
-            "[green]✓ ok[/]" if not t.failed
+            "[cyan]… running[/]" if t.outcome == "running"
+            else "[green]✓ ok[/]" if not t.failed
             else "[yellow]! finished, with a problem[/]" if t.outcome == "done"
             else "[yellow]‖ paused[/]" if t.outcome == "step_limit"
             else "[yellow]■ stopped by you[/]" if t.outcome == "stopped"
+            else "[red]✗ cut off[/]" if t.outcome == "cut_off"
             else "[red]✗ fail[/]"
         )
         prompt = escape(" ".join(str(t.prompt).split())[:55])
@@ -3125,6 +3135,9 @@ def show_eval_report(report):
         ct.add_row(escape(str(r["case_id"])), escape(str(r["category"])), st, str(r["steps"]), escape(_fit(detail, 100)))
     blocks.append(ct)
 
+    for row in report.get("reviewer") or []:
+        blocks.append(Text(f"{row['model']}: found {row['found']} of {row['faults']} faults, missed {row['faults'] - row['found']}"
+                           f"  ·  found fault with {row['invented']} of {row['right']} right changes" + (f"  ·  {row['not_asked']} without an answer" if row["not_asked"] else ""), style="bold"))
     if bdiff := report.get("baseline_diff"):
         reg = bdiff.get("regressions") or []
         fix = bdiff.get("fixes") or []
@@ -3154,7 +3167,8 @@ def show_replay_timeline(info):
     st_col = "red" if info.get("failed") else "green"
     header = Text.assemble(
         ("Tape: ", "bold cyan"), (info["tape_id"], "bold white"),
-        ("  ·  outcome: ", "dim"), (info["outcome"], st_col),
+        ("  ·  outcome: ", "dim"), (info["outcome"].replace("_", " "), st_col),
+        (f"  ·  swax {info['version']}" if info.get("version") else "", "dim"),
         ("  ·  model: ", "dim"), (short_model(info.get("model", "")), "white"),
         ("  ·  time: ", "dim"), (f"{info.get('seconds', 0):.1f}s", "white"),
     )

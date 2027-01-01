@@ -1034,6 +1034,14 @@ class Runner:
         if d["step"] > 1 and time.monotonic() - self.saved_at > 20:      # a long job must survive a crash or a closed window
             self._autosave()
 
+    def _on_acting(self, d):
+        """Something is about to be done that reaches out of this folder: what was done before must not be lost with it."""
+        self._autosave()
+
+    def _on_unfinished(self, d):
+        ui.stream_end()
+        ui.warn(ui.escape(d["text"]))
+
     def _on_text_delta(self, d):
         delta = d.get("delta", "")
         if delta:
@@ -1041,6 +1049,8 @@ class Runner:
 
     def _on_todos(self, d):
         self.active = d["active"]
+        if d.get("dropped"):
+            ui.info(f"Taken out of the plan: {ui.escape('; '.join(d['dropped'])[:400])}. Why: {ui.escape(d.get('why') or 'not said')}")
         if d["todos"]:
             ui.show_todos(d["todos"])
 
@@ -1145,7 +1155,7 @@ class Runner:
         self.count(u, d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
         if self.harness.history:
             self._autosave()
-        ui.show_turn_stats(turn, d["seconds"], d["steps"], d["model"], context=(d["tokens"], d["budget"]))
+        ui.show_turn_stats(turn, d["seconds"], d["steps"], d["model"], context=(d["tokens"], d["budget"]), tests=d.get("tests"))
 
     def _on_spent(self, d):
         """A turn that was stopped, paused or failed: its tokens count like any other's."""

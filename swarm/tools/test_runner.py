@@ -23,7 +23,8 @@ from swarm.tools import local as _local, processes
 
 _PYTEST_HEADER_RE = re.compile(r"^_{3,}\s+(.+?)\s+_{3,}$")
 _PYTEST_LOC_RE = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\n:]+\.py):(\d+):(?:\s+in\s+(\S+))?")
-_PYTEST_SUMMARY_RE = re.compile(r"={3,}\s+(.+?in\s+[\d.]+s.*?)\s+={3,}")
+_PYTEST_SUMMARY_RE = re.compile(r"={3,}\s+(.+?in\s+[\d.]+s.*?)\s+={3,}"
+                                r"|^(\d+ (?:failed|passed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b[^=\n]{0,200} in [\d.]+s\b.{0,20})$")      # with -q there is no frame around it
 
 
 def detect_test_runner(root: Path, *, which_fn=shutil.which, use_venv: bool = True) -> tuple[str, list[str]]:
@@ -121,7 +122,7 @@ def parse_pytest_failures(output: str, *, max_failures: int = 10) -> dict[str, A
             continue
         m_sum = _PYTEST_SUMMARY_RE.search(line)
         if m_sum:
-            summary = m_sum.group(1).strip()
+            summary = (m_sum.group(1) or m_sum.group(2)).strip()
             if current is not None:
                 failures.append(current)
                 current = None

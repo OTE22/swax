@@ -10,6 +10,7 @@ Supports all installation methods cleanly:
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import platform
@@ -49,6 +50,25 @@ def package_version() -> str:
         except Exception:
             continue
     return "0.1.0"
+
+
+@functools.cache
+def build_version() -> str:
+    """The version, and the commit when swax runs from its own git folder: between two versions there are many. "0.3.0+10e5041"."""
+    version = package_version()
+    git = _package_root() / ".git"
+    try:
+        if not (Path(__file__).is_relative_to(_package_root()) and git.is_dir()):
+            return version
+        head = (git / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            name = head[5:]
+            own = git / name
+            head = own.read_text(encoding="utf-8").strip() if own.is_file() else next(
+                (line.split()[0] for line in (git / "packed-refs").read_text(encoding="utf-8").splitlines() if line.endswith(f" {name}")), "")
+    except (OSError, ValueError):
+        return version
+    return f"{version}+{head[:7]}" if len(head) >= 40 else version
 
 
 def missing_packages() -> list[str]:

@@ -1016,6 +1016,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "options": [
             ("offline [suite_path]", "Run deterministic offline regression suites (default: `evals/`) with zero API cost. A case without an `offline_script` is not run."),
             ("run <suite_path>", "Run live evals against the active model or `--models m1,m2`."),
+            ("run reviewer", "Measure the second look at a change: 20 changes with a known answer, 12 with a fault and 8 that are right. Says how many faults a model found, missed and invented."),
             ("--models m1,m2", "Benchmark multiple models side-by-side in one leaderboard."),
             ("--baseline FILE", "Compare against a saved baseline JSON and flag any regressions or token drift. With `--trials`, a case counts as passed when it passed every time."),
             ("--trust", "Allow a suite that swax didn't bring. Its cases run commands; asked again when they change."),
@@ -1025,6 +1026,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/eval offline", "Run all built-in offline regression + guardrail red-team suites in `evals/`."),
             ("/eval offline evals/guardrail_redteam.json", "Verify 100% pass rate on the guardrail red-team suite."),
             ("/eval run evals/core_regression.json --models super-vl,ultra", "Compare two live models on the coding suite."),
+            ("/eval run reviewer --models super-vl --limit 5", "How good is this model at finding faults in a change?"),
             ("/eval offline evals/ --baseline evals/baseline.json", "Check for regressions against a saved baseline."),
         ],
         "tips": "You can also run headless in CI via `swax --eval --offline` (exits 1 if any red-team case or regression fails). "
@@ -1035,7 +1037,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "summary": "Flight Recorder & Session Replay: inspect failing sessions step-by-step, reproduce them deterministically offline (`run`), or export any failure into a DLP-scrubbed regression eval (`export-eval`).",
         "usage": "/replay [list [--failed] | inspect <tape_id|latest-failed> | run <tape_id> [profile] | export-eval <tape_id> [out.json]]",
         "options": [
-            ("(no args) / list [--failed]", "List recorded session tapes in `~/.swax/replays/` (optionally only failing ones)."),
+            ("(no args) / list [--failed]", "List recorded session tapes in `~/.swax/replays/` (optionally only failing ones). A turn is recorded while it runs: one that was cut off by a crash is there too."),
             ("inspect [tape_id|latest|latest-failed]", "Show step-by-step post-mortem timeline highlighting tool errors & guardrail blocks."),
             ("run [tape_id|latest] [profile]", "Replay recorded model steps offline through your current Harness & guardrails, on a copy of the project: your files are not touched, and commands that could reach out of the copy are not run."),
             ("export-eval <tape_id> [out.json]", "Convert a recorded failure into a secret-scrubbed regression Eval Case JSON."),
@@ -1137,7 +1139,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
         "examples": [
             ("/todos", "Print the active task checklist."),
         ],
-        "tips": "Todos live outside the transcript and are re-injected into `<live_context>` on every request, so compaction never loses them.",
+        "tips": "Todos live outside the transcript and are re-injected into `<live_context>` on every request, so compaction never loses them. A step can say how it is checked, and an open step only leaves the list with a reason that you see.",
     },
     "/scratch": {
         "summary": "Inspect offloaded large tool outputs saved in this session's scratch folder and durable notes in `plan.md`.",

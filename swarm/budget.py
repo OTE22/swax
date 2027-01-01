@@ -1499,6 +1499,20 @@ def estimate_router_savings(
 
 # ------------------------------------------------------ session budget controller ---
 
+class MessageSpend:
+    """What one message of the user costs: the main agent and every helper it started for it, together."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._of: dict[Any, tuple[float, int]] = {}
+
+    def put(self, who: Any, usd: float, tokens: int) -> tuple[float, int]:
+        """`who` has spent this much up to now. Returns what all have."""
+        with self._lock:
+            self._of[who] = (max(0.0, usd), max(0, tokens))
+            return round(sum(u for u, _ in self._of.values()), 6), sum(t for _, t in self._of.values())
+
+
 @dataclass
 class BudgetController:
     """Live per-session spending enforcer, strategy toggle & model pool manager."""
@@ -1771,9 +1785,11 @@ class BudgetController:
             return val
 
     def check_live(self, *, turn_usd: float, turn_tokens: int, bypass: bool = False, priced: bool = True,
-                   who: Any = None) -> BudgetCheck:
-        """Check live turn/session/daily spend before a model call. Returns exceeded/warning info."""
+                   who: Any = None, message: tuple[float, int] | None = None) -> BudgetCheck:
+        """Check live turn/session/daily spend before a model call. Returns exceeded/warning info.
+        `message`: what the message has cost with all helpers, for the caps of one turn."""
         self.reload_if_changed()
+        all_usd, all_tok = max(turn_usd, message[0] if message else 0.0), max(turn_tokens, message[1] if message else 0)
         with self._lock:
             pol = self.policy
             other_usd = sum(u for k, (u, _) in self._live.items() if k != who)
@@ -1799,13 +1815,13 @@ class BudgetController:
 
             checks: list[tuple[str, float, float, str]] = []
             if pol.turn_usd is not None:
-                checks.append(("turn_usd", turn_usd, pol.turn_usd, f"Turn cap (${turn_usd:.4f} / {usd(pol.turn_usd)})"))
+                checks.append(("turn_usd", all_usd, pol.turn_usd, f"Turn cap (${all_usd:.4f} / {usd(pol.turn_usd)})"))
             if pol.session_usd is not None:
                 checks.append(("session_usd", sess_usd, pol.session_usd, f"Session cap (${sess_usd:.4f} / {usd(pol.session_usd)})"))
             if pol.daily_usd is not None:
                 checks.append(("daily_usd", daily_usd, pol.daily_usd, f"Daily cap (${daily_usd:.4f} / {usd(pol.daily_usd)})"))
             if pol.turn_tokens is not None:
-                checks.append(("turn_tokens", float(turn_tokens), float(pol.turn_tokens), f"Turn token cap ({turn_tokens:,} / {pol.turn_tokens:,})"))
+                checks.append(("turn_tokens", float(all_tok), float(pol.turn_tokens), f"Turn token cap ({all_tok:,} / {pol.turn_tokens:,})"))
             if pol.session_tokens is not None:
                 checks.append(("session_tokens", float(sess_tok), float(pol.session_tokens), f"Session token cap ({sess_tok:,} / {pol.session_tokens:,})"))
 

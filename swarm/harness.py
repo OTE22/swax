@@ -58,6 +58,8 @@ from pydantic_ai.usage import UsageLimits
 from swarm import budget as _budget_mod
 from swarm import gates as _gates_mod
 from swarm import catalog, costs as _costs, effort, late_model, prompt_cache
+from swarm import actions as _actions
+from swarm.actions import Journal
 from swarm import workspace as _workspace
 from swarm.context import learned_memory as _learned_memory
 from swarm.context import size
@@ -302,6 +304,10 @@ class Harness:
         self._last_response_spec: str = ""
         self._active_model_name: str = self.model_name
         self.live_turn_usd: float = 0.0
+        self.journal = None if sandboxed else Journal(self.workspace.root, self._emit)      # actions that must not be done twice
+        self.ce.journal, self.ce.for_helper = self.journal, self.is_helper
+        self.leader: Harness | None = None              # who started this helper: they share the limits of one message
+        self.message_spend = _budget_mod.MessageSpend()
         self._sync_summary_model()
 
     def _cost_bucket_for(self, spec: str | None) -> str:
@@ -479,12 +485,16 @@ class Harness:
         `by_person=False`: another agent wrote the prompt."""
         if not self._in_turn:
             self.expect_turn()
+        lead = self.leader
+        self.message_spend = lead.message_spend if lead is not None and lead._in_turn else _budget_mod.MessageSpend()
         try:
             output = await self._turns(prompt, by_person)
             await self._late_compaction()
             return output
         finally:
-            self.ce.compact_wanted = None
+            self.ce.compact_wanted, self.ce.unfinished = None, ""
+            if self.journal is not None and not self.is_helper:
+                self.journal.turn_over(_actions.answered(self.history), whole=not self._last_turn_failed and not self.last_cancelled)
             self._in_turn = self._stop_asked = False
             self.ce.drop_queued()
 
@@ -548,6 +558,8 @@ class Harness:
             if waiting := self.ce.last_words():
                 prompt = "\n\n".join(waiting)
                 stop_blocks = 0
+                if self.leader is None:
+                    self.message_spend = _budget_mod.MessageSpend()         # the next message of the user
                 self._emit("delivered", {"kind": "followup", "text": prompt})
             else:
                 prompt = None
@@ -617,6 +629,7 @@ class Harness:
         self.why_paused = ""
         self._turn_tool_failures = 0
         self.live_turn_usd = 0.0
+        spend, spender = self.message_spend, object()
         self.pace, limits = Pace(self.model_name, self.max_steps), UsageLimits(request_limit=None)
         if self.guardrails is not None:
             self.guardrails.reset_turn(by_person=by_person)
@@ -625,6 +638,9 @@ class Harness:
         self._sync_summary_model()
         bypass_budget = self.budget.consume_bypass() if self.budget is not None else False
         self.ce.begin_turn()
+        if self.journal is not None and not self.is_helper and (left := await asyncio.to_thread(self.journal.unknown, _actions.answered(self.history))):
+            self.ce.unfinished = _actions.for_model(left)
+            self._emit("unfinished", {"text": _actions.for_person(left)})
         if by_person and not self.sandboxed and not self.ce.omit_memory and not self.is_helper:
             sug = _learned_memory.detect_correction_candidate(
                 prompt, self.workspace.root, dismissed=self.ce.episodes.dismissed_rules,
@@ -848,13 +864,14 @@ class Harness:
                                 cur_spec = active_spec if model.wrapped is active_model else model.model_name
                                 cur_bucket = active_bucket if model.wrapped is active_model else self._cost_bucket_for(cur_spec)
                                 _account_delta(run.usage, cur_spec, cur_name, cur_bucket, is_routed=routed_fast)
+                                with_helpers = spend.put(spender, step_usd_total, int(getattr(run.usage, "input_tokens", 0) or 0) + int(getattr(run.usage, "output_tokens", 0) or 0))
                                 # 1. Hard Spending Caps (checked before every model call using exact split-turn USD)
                                 if self.budget is not None:
                                     u = run.usage
                                     live_in = int(getattr(u, "input_tokens", 0) or 0)
                                     live_out = int(getattr(u, "output_tokens", 0) or 0)
                                     bcheck = self.budget.check_live(
-                                        turn_usd=step_usd_total, turn_tokens=live_in + live_out, bypass=bypass_budget, who=id(self),
+                                        turn_usd=step_usd_total, turn_tokens=live_in + live_out, bypass=bypass_budget, who=id(self), message=with_helpers,
                                         priced=cur_bucket in ("local", "subscribed", "free") or _costs.pricing_for(cur_name) is not None,
                                     )
                                     if bcheck.exceeded:
@@ -881,7 +898,7 @@ class Harness:
                                         escalate_restart = True
                                         break
                                 if not self.why_paused:
-                                    self.why_paused = self.pace.pause(step, run.usage, cost_usd=step_usd_total)
+                                    self.why_paused = self.pace.pause(step, run.usage, cost_usd=with_helpers[0]) or self.ce.proof.tries.over
                                     if self.why_paused:
                                         limits.request_limit = 0        # the library stops there, with every result in the history
                                 step += 1
@@ -979,6 +996,7 @@ class Harness:
                                 "steps": step,          # the one that answered, when another stood in
                                 "model": used_model_name,
                                 "turn_usd": round(step_usd_total, 6),
+                                "tests": self.ce.proof.standing(),      # said by swax, whatever the model says
                                 "priced": (used_bucket in ("local", "subscribed", "free") or _costs.pricing_for(used_model_name) is not None),
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
             if self.hooks is not None and not self.is_helper:
@@ -1020,6 +1038,8 @@ class Harness:
             self._emit("error", {"exc": safe_exc})
         finally:
             self.run_now = None
+            if run_ref is not None:
+                spend.put(spender, step_usd_total, int(run_ref.usage.input_tokens or 0) + int(run_ref.usage.output_tokens or 0))
             if run_ref is not None and not counted and run_ref.usage.requests:       # stopped, paused or failed: paid for all the same
                 used_m = active_name if model.wrapped is active_model else model.model_name
                 used_s = active_spec if model.wrapped is active_model else model.model_name

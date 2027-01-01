@@ -272,7 +272,13 @@ def configure(now_on: bool) -> bool:
         if not supported():
             raise ComputerError("The Computer button needs a desktop: Windows, macOS, or Linux with a screen.")
         try:
-            screen().do("windows")          # say now that it can't work, not in the middle of a turn
+            try:
+                screen().do("windows")      # say now that it can't work, not in the middle of a turn
+            except ComputerError as exc:
+                if not str(exc).startswith("COMError"):
+                    raise
+                time.sleep(0.5)             # Windows now and then fails at the first question, while a window is just closing
+                screen().do("windows")
         except ImportError as exc:
             raise ComputerError(f"a package is missing ({exc}). Install swax again") from None
     else:
@@ -1024,10 +1030,20 @@ def _opened(step: Step, name: str, before: dict[int, str], current: list[Window]
     return next(iter(mine), None), next((w for w in new if not off_limits(w.exe, w.pid, w.app)), None)
 
 
+WIND_DOWN = 10.0                            # seconds a new step waits for stopped ones to end
+
+
 def _said(work: Callable[[], str]) -> str:
     global _running
-    with _steps_lock:
-        _running += 1
+    until = time.monotonic() + WIND_DOWN
+    while True:
+        with _steps_lock:
+            if not (_running and _stop.is_set()):       # else Stop was meant for the steps before this one
+                _running += 1
+                break
+        if time.monotonic() > until:
+            return "Error: Nothing was done: the step that the user stopped has not ended yet, its program does not answer. Try again in a moment."
+        time.sleep(0.05)
     try:
         return work()
     except ComputerError as exc:

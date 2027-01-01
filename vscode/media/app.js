@@ -336,6 +336,7 @@
       }
       case 'cmd': case 'cmdout': case 'cmdstat': case 'cmdend': command(e); break;
       case 'note': put(el('div.note', null, e.text)); break;
+      case 'tests': put(el('div.note.tests.' + (['passed', 'failed'].includes(e.state) ? e.state : 'not_run'), { title: 'What swax saw in the last test run' }, icon(e.state === 'passed' ? 'check' : e.state === 'failed' ? 'warn' : 'circle'), el('span', null, e.text))); break;
       case 'memsug': {
         const card = el('div.note.memsug');
         const msg = el('span.memtext', null, 'Remember this rule? ', el('strong', null, e.rule));

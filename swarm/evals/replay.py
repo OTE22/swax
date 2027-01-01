@@ -1,7 +1,8 @@
 """Flight Recorder, Deterministic Session Replay, Fork-at-Step & Trace-to-Eval (`swarm/evals/replay.py`).
 
 Observes live sessions via `Hub.events`, records every turn/step/tool/guardrail event into a
-DLP-scrubbed Session Tape (`~/.swax/replays/<tape-id>.json`), and lets developers:
+DLP-scrubbed Session Tape (`~/.swax/replays/<tape-id>.json`), and lets developers look into it. A tape is written while
+the turn runs, so a crash doesn't take it away:
   1. Inspect failing sessions step-by-step (`ReplayStore.inspect`)
   2. Re-run a session offline deterministically via frozen model steps (`ReplayStore.replay_frozen`)
   3. Fork right before a diverging step with a new model or guardrail profile (`ReplayStore.fork_at_step`)
@@ -29,10 +30,12 @@ from typing import TYPE_CHECKING, Any
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
+from swarm import bg_agents as _bg
 from swarm import paths as _paths
 from swarm.security.guardrails import DLPScanner, GuardrailEngine
 from swarm.security.permissions import PermissionPolicy
 from swarm.tools.toolbox import Toolbox
+from swarm.updater import build_version
 from swarm.workspace import Workspace
 
 if TYPE_CHECKING:
@@ -120,6 +123,9 @@ class RecordedStep:
     perm_denials: list[dict[str, Any]] = field(default_factory=list)
 
 
+RUNNING, CUT_OFF = "running", "cut_off"
+
+
 @dataclass
 class SessionTape:
     tape_id: str
@@ -138,6 +144,9 @@ class SessionTape:
     final_answer: str = ""
     setup_files: dict[str, str] = field(default_factory=dict)
     path: str = ""
+    version: str = ""                   # of swax, "" in tapes from before it was written down
+    pid: int = 0                        # while it runs: whose turn it is
+    pid_started: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -161,7 +170,17 @@ class SessionTape:
             final_answer=str(raw.get("final_answer", "")),
             setup_files=dict(raw.get("setup_files") or {}),
             path=path or str(raw.get("path", "")),
-        )
+            version=str(raw.get("version") or ""),
+            pid=int(raw.get("pid") or 0),
+            pid_started=str(raw.get("pid_started") or ""),
+        ).settled()
+
+    def settled(self) -> SessionTape:
+        """A turn that says it runs, and whose swax is gone, was cut off."""
+        if self.outcome == RUNNING and not (_bg._pid_alive(self.pid) and (not self.pid_started or _bg.pid_started(self.pid) == self.pid_started)):
+            self.outcome, self.failed = CUT_OFF, True
+            self.failure_reason = "swax was closed or ended in the middle of this turn" + (f". Before that: {self.failure_reason}" if self.failure_reason else "")
+        return self
 
 
 def _model_from_steps(steps: list[dict[str, Any]], final_answer: str = "") -> FunctionModel:
@@ -216,6 +235,7 @@ class ReplayRecorder:
         self._active: dict[str, Any] | None = None
         self.last_tape: SessionTape | None = None
         self.save_error = ""                # why the last tape is not on disk
+        self._next_save = 0.0
         self._unsub = hub.events.subscribe(self._on_event)
 
     def close(self) -> None:
@@ -246,6 +266,7 @@ class ReplayRecorder:
                     "outcome": "done",
                     "tokens": 0,
                 }
+                self._write_down(now=True)
                 return
             if self._active is None:
                 return
@@ -255,7 +276,7 @@ class ReplayRecorder:
             if kind == "step":
                 st = {
                     "step": int(d.get("step") or len(act["steps"]) + 1),
-                    "text": str(d.get("text") or ""),
+                    "text": _scrub_obj(str(d.get("text") or "")),
                     "calls": _scrub_obj(list(d.get("calls") or [])),
                     "tool_results": [],
                     "guardrail_blocks": [],
@@ -263,8 +284,9 @@ class ReplayRecorder:
                 }
                 act["steps"].append(st)
                 act["cur_step"] = st
+                self._write_down(now=True)              # its tools run now: what they do may end swax
             elif kind == "answer":
-                act["final_answer"] = str(d.get("text") or "")
+                act["final_answer"] = _scrub_obj(str(d.get("text") or ""))
                 act["steps"].append({
                     "step": len(act["steps"]) + 1,
                     "text": act["final_answer"],
@@ -281,6 +303,7 @@ class ReplayRecorder:
                 if res_s.startswith(("Error:", "[Guardrail blocked", "[Permission denied")):
                     act["failed"] = True
                     act["failure_reason"] = act["failure_reason"] or res_s[:160]
+                self._write_down()
             elif kind == "guardrail_blocked":
                 act["failed"] = True
                 act["failure_reason"] = f"guardrail({d.get('layer')}): {d.get('reason')}"
@@ -299,29 +322,46 @@ class ReplayRecorder:
                 act["outcome"] = "done"
                 act["tokens"] = int(d.get("tokens") or 0)
             elif kind == "idle":
-                tape = SessionTape(
-                    tape_id=act["tape_id"],
-                    session=act["session"],
-                    root=act["root"],
-                    model=act["model"],
-                    prompt=_scrub_obj(act["prompt"]),
-                    outcome=act["outcome"],
-                    failed=act["failed"],
-                    failure_reason=_scrub_obj(act["failure_reason"]),
-                    created_at=_now_iso(),
-                    seconds=round(time.perf_counter() - act["started"], 2),
-                    tokens=act["tokens"],
-                    steps=act["steps"],
-                    events=act["events"][-100:],
-                    final_answer=_scrub_obj(act["final_answer"]),
-                )
+                tape = self._tape(act["outcome"])
                 self._active = None
-                try:
-                    self.last_tape = self.store.save(tape)
-                    self.save_error = ""
-                except Exception as exc:
-                    self.last_tape = tape
-                    self.save_error = f"{type(exc).__name__}: {exc}"
+                self._keep(tape)
+                self.last_tape = tape
+
+    def _tape(self, outcome: str) -> SessionTape:
+        act = self._active
+        running = outcome == RUNNING
+        return SessionTape(
+            tape_id=act["tape_id"],
+            session=act["session"],
+            root=act["root"],
+            model=act["model"],
+            prompt=_scrub_obj(act["prompt"]),
+            outcome=outcome,
+            failed=act["failed"] and not running,
+            failure_reason=_scrub_obj(act["failure_reason"]),
+            created_at=_now_iso(),
+            seconds=round(time.perf_counter() - act["started"], 2),
+            tokens=act["tokens"],
+            steps=act["steps"],
+            events=act["events"][-100:],
+            final_answer=act["final_answer"],
+            version=build_version(),
+            **({"pid": os.getpid(), "pid_started": _bg.pid_started(os.getpid())} if running else {}),
+        )
+
+    def _keep(self, tape: SessionTape) -> None:
+        try:
+            self.store.save(tape)
+            self.save_error = ""
+        except Exception as exc:                # a full disk ends no turn
+            self.save_error = f"{type(exc).__name__}: {exc}"
+
+    def _write_down(self, *, now: bool = False) -> None:
+        """The turn so far. A long tape is not written again for each small thing: at most a twentieth of the time goes into it."""
+        began = time.perf_counter()
+        if now or began >= self._next_save:
+            self._keep(self._tape(RUNNING))
+            self._next_save = time.perf_counter() + 20 * (time.perf_counter() - began)
 
 
 class ReplayStore:
@@ -399,6 +439,7 @@ class ReplayStore:
             })
         return {
             "tape_id": tape.tape_id,
+            "version": tape.version,
             "model": tape.model,
             "prompt": tape.prompt,
             "outcome": tape.outcome,

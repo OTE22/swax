@@ -382,6 +382,8 @@ class Hub:
                           max_steps=(agent_spec.max_turns if agent_spec is not None and agent_spec.max_turns and name != "main" else None),
                           is_helper=(parent is not None),
                           budget_controller=budget_controller)
+        if parent in self.sessions:
+            harness.leader = self.sessions[parent].harness
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent

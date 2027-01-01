@@ -662,6 +662,10 @@ class ACPServer:
             chat.streamed_text_this_step = False
             if time.monotonic() - chat.saved_at > SAVE_EVERY:      # a long job must survive a crash of the editor
                 self._save(chat, now=True)
+        elif kind == "acting":
+            self._save(chat, now=True)
+        elif kind == "unfinished":
+            self._notify_swax(chat.id, "note", text=d["text"])
         elif kind == "thinking_delta":
             if d.get("delta"):
                 self._notify_update(chat.id, {
@@ -809,6 +813,8 @@ class ACPServer:
                 for t in (d.get("todos") or [])
             ]
             self._notify_update(chat.id, {"sessionUpdate": "plan", "entries": entries})
+            if d.get("dropped"):
+                self._notify_swax(chat.id, "note", text=f"Taken out of the plan: {'; '.join(d['dropped'])[:400]}. Why: {d.get('why') or 'not said'}")
         elif kind == "subagent_tool":
             name = str(d.get("tool") or "tool")
             args = d.get("args") or {}
@@ -828,6 +834,8 @@ class ACPServer:
             u = d.get("usage")
             delta = chat.record_usage(u) if u is not None else {}
             turn_usd = d.get("turn_usd")
+            if kind == "done" and d.get("tests"):
+                self._notify_swax(chat.id, "tests", **d["tests"])
             self._notify_update(chat.id, {
                 "sessionUpdate": "usage_update",
                 "used": int(d.get("tokens") or 0),

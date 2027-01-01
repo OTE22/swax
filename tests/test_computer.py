@@ -571,6 +571,59 @@ def test_stop_ends_a_step_and_what_was_allowed_before_it(pretend, chat):
     assert chat.use("click", target=bold).startswith("Done")                                                  # the next one works again
 
 
+@pytest.mark.parametrize("says, works", [(["COMError: (-2147467259, 'Unspecified error')"], True), (["COMError: 1", "COMError: 2"], False), (["There is no desktop"], False)])
+def test_a_hiccup_of_windows_at_the_first_look_is_tried_once_more(pretend, monkeypatch, says, works):
+    computer.configure(False)
+    left = list(says)
+
+    def do(what, *a, **k):
+        if left:
+            raise ComputerError(left.pop(0))
+        return []
+    monkeypatch.setattr(computer, "screen", lambda: SimpleNamespace(do=do))
+    if works:
+        assert computer.configure(True)
+    else:
+        with pytest.raises(ComputerError):
+            computer.configure(True)
+        assert not computer.on() and not left
+
+
+def test_a_new_step_right_after_stop_waits_for_the_old_one_to_end(pretend, chat):
+    """A slow app still ends the stopped step when the user has already sent the next message: that one was not stopped."""
+    chat.use("look", window="mail")
+    bold = chat.ref("Bold")
+    begun, go_on = threading.Event(), threading.Event()
+    old = threading.Thread(target=computer._said, args=(lambda: (begun.set(), go_on.wait(20)) and "",))
+    old.start()
+    try:
+        assert begun.wait(5)
+        computer.stop()
+        threading.Timer(0.4, go_on.set).start()
+        assert chat.use("click", target=bold).startswith("Done")
+        assert not computer._stop.is_set()
+    finally:
+        go_on.set()
+        old.join(10)
+
+
+def test_a_step_that_never_ends_does_not_hold_up_the_next_one_for_ever(pretend, chat, monkeypatch):
+    monkeypatch.setattr(computer, "WIND_DOWN", 0.3)
+    chat.use("look", window="mail")
+    begun, go_on = threading.Event(), threading.Event()
+    old = threading.Thread(target=computer._said, args=(lambda: (begun.set(), go_on.wait(20)) and "",))
+    old.start()
+    try:
+        assert begun.wait(5)
+        computer.stop()
+        before = time.monotonic()
+        said = chat.use("click", target=chat.ref("Bold"))
+        assert "has not ended yet" in said and time.monotonic() - before < 5 and not pretend.done
+    finally:
+        go_on.set()
+        old.join(10)
+
+
 def test_a_stopped_step_does_not_click_a_real_window(real, window):
     before = real.use("look", window="Swax test", find="Remember me")
     computer._stop.set()

@@ -63,6 +63,7 @@ _ONLY_NEW = re.compile(r"(?i)\bcreate\s+table\s+if\s+not\s+exists\b|\bcreate_all
 _MOVES = re.compile(r"(?i)\balter\s+table\b|\bcreate\s+unique\s+index\b|\brename\s+to\b|\bpragma\s+user_version\b|\bop\.\w+\(|\baddcolumn\(|\badd_column\b")
 _USES = re.compile(r"(?i)^\s*(?:import|from|use|using|mod|require|include|#\s*include|(?:const|let|var)\b.*\brequire\()|\bfrom\s+['\"]")
 _VERDICT = re.compile(r"(?m)^[\W_]*PROBLEMS\b")
+_NONE = re.compile(r"(?im)^[\W_]*(?:none|nothing|no (?:problems?|issues?|faults?)|n/?a|keine?)(?: (?:at all|found|here|to report|were found))*[\W_]*$")      # "PROBLEMS", and under it "none"
 _LEFT_OUT = re.compile(r"(?m)^.*(?:->|→)[\W_]*(?:MISSING|SAME FAULT)\b.*$")
 WHOLE, NEAR = 160, 9_000        # a file of so many lines is shown whole; characters of unchanged files that are shown
 
@@ -247,7 +248,8 @@ class Review:
         lists = report[:verdict.start()] if verdict else report
         left_out = [x.strip() for x in _LEFT_OUT.findall(lists)]        # it may say so and still end with OK
         after = re.sub(r"(?m)^[\W_]*(?:PROBLEMS|OK)?[\W_]*$", "", report[verdict.end():]).strip(" \n:*#") if verdict else ""
-        whole = bool(re.search(r"\bASKED\b|->|→", lists)) and not (verdict and not after)       # "PROBLEMS" and none named, or "OK" right after it
+        said, after = bool(after), _NONE.sub("", after).strip()
+        whole = bool(re.search(r"\bASKED\b|->|→", lists)) and not (verdict and not said)       # "PROBLEMS" and none named, or "OK" right after it
         return "\n".join(filter(None, [*left_out, after])), whole or report.lstrip().startswith("(")      # "(it took too long)"
 
     async def look(self, diff: str) -> str:

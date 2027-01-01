@@ -424,6 +424,8 @@ textarea::placeholder, input::placeholder { color: var(--vscode-input-placeholde
 .hunk-undo svg.i { width: 12px; height: 12px; }
 .hunk-diff { border: 0; border-radius: 0; margin: 0; }
 .hunk-diff .lines { max-height: 150px; }
+.note.tests.passed > svg { color: var(--good); }
+.note.tests.failed { color: var(--bad); }
 .gates-card.good > .row > svg:first-child { color: var(--good); }
 .gate-list { display: flex; flex-direction: column; gap: 4px; padding: 2px 0; }
 .gate-row { display: flex; align-items: center; gap: 7px; padding: 3px 6px; border-radius: 5px; background: var(--soft); font-size: .92em; }

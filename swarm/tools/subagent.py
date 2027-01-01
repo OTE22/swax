@@ -612,7 +612,8 @@ async def run_subagent(
     if prior_history:
         child.history = prior_history
 
-    child.is_helper = True
+    child.is_helper, child.leader = True, parent
+    child.journal = child.ce.journal = parent.journal
     if resolved_model is parent.model:
         child.model_name = parent.model_name            # with its provider, so it gets the same effort
     parent._emit("subagent_start", {

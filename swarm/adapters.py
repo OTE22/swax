@@ -11,8 +11,12 @@ Names, prices and limits are what the provider says. What it does not say stays 
 from __future__ import annotations
 
 import json
+import select
+import socket
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -79,13 +83,143 @@ def _count(value: Any) -> int | None:
     return int(n) if n and n > 0 else None
 
 
-def fetch(url: str, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 12.0) -> Any:
+_ORIG_URLOPEN = urllib.request.urlopen
+_ORIG_BUILD_OPENER = urllib.request.build_opener
+_LOCAL_PROBE_LOCK = threading.Lock()
+_LOCAL_PROBE_CACHE: dict[tuple[str, int], tuple[float, str]] = {}  # (host, port) -> (monotonic_ts, winning_ip_or_empty)
+_LOCAL_DOWN_TTL = 20.0
+_LOCAL_UP_TTL = 5.0
+
+
+def reset_local_probe_cache() -> None:
+    """Clear cached loopback port-reachability probes (useful in tests and after /provider connect)."""
+    with _LOCAL_PROBE_LOCK:
+        _LOCAL_PROBE_CACHE.clear()
+
+
+def _probe_loopback_sockets(targets: list[tuple[int, str, int]], timeout: float) -> str:
+    """Probe IPv4/IPv6 loopback sockets concurrently; returns '127.0.0.1' or '[::1]' on connect, else ''."""
+    socks: list[tuple[socket.socket, str]] = []
+    for fam, ip, port in targets:
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.setblocking(False)
+            err = s.connect_ex((ip, port))
+            if err == 0:
+                s.close()
+                for prev, _ in socks:
+                    try:
+                        prev.close()
+                    except OSError:
+                        pass
+                return f"[{ip}]" if fam == socket.AF_INET6 else ip
+            socks.append((s, f"[{ip}]" if fam == socket.AF_INET6 else ip))
+        except OSError:
+            pass
+    if not socks:
+        return ""
+    deadline = time.monotonic() + max(0.02, timeout)
+    try:
+        pending = list(socks)
+        while pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return ""
+            raw = [s for s, _ in pending]
+            try:
+                _, writable, errored = select.select([], raw, raw, rem)
+            except (OSError, ValueError):
+                return ""
+            if not writable and not errored:
+                return ""
+            done_set = set(writable) | set(errored)
+            next_pending: list[tuple[socket.socket, str]] = []
+            for s, label in pending:
+                if s in done_set:
+                    try:
+                        so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    except OSError:
+                        so_err = 1
+                    if so_err == 0:
+                        return label
+                else:
+                    next_pending.append((s, label))
+            pending = next_pending
+        return ""
+    finally:
+        for s, _ in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def resolve_fast_loopback(url: str, *, timeout: float = 0.18, refresh: bool = False) -> tuple[str | None, str]:
+    """For loopback HTTP URLs (localhost / 127.0.0.1 / ::1), fast-probe the local port without Windows' 2-4s
+    dual-stack ConnectionRefused stall.
+
+    Returns ``(rewritten_url_or_None, state)`` where:
+    - ``state == "skip"``: not loopback or urllib was monkeypatched -> caller proceeds untouched.
+    - ``state == "down"``: local port is not listening -> caller can fail immediately.
+    - ``state == "up"``: local port is open -> ``rewritten_url`` points directly to the responsive IP family.
+    """
+    if urllib.request.urlopen is not _ORIG_URLOPEN or urllib.request.build_opener is not _ORIG_BUILD_OPENER:
+        return None, "skip"
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None, "skip"
+    if parts.scheme.lower() != "http":
+        return None, "skip"
+    host = (parts.hostname or "").lower()
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        return None, "skip"
+    port = parts.port or 80
+    key = (host, port)
+    now = time.monotonic()
+    if not refresh:
+        with _LOCAL_PROBE_LOCK:
+            cached = _LOCAL_PROBE_CACHE.get(key)
+        if cached is not None:
+            ts, winner = cached
+            ttl = _LOCAL_UP_TTL if winner else _LOCAL_DOWN_TTL
+            if now - ts < ttl:
+                if not winner:
+                    return None, "down"
+                if host == "localhost":
+                    netloc = f"{winner}:{parts.port}" if parts.port else winner
+                    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment)), "up"
+                return url, "up"
+    if host == "127.0.0.1":
+        targets = [(socket.AF_INET, "127.0.0.1", port)]
+    elif host == "::1":
+        targets = [(socket.AF_INET6, "::1", port)]
+    else:
+        targets = [(socket.AF_INET, "127.0.0.1", port), (socket.AF_INET6, "::1", port)]
+    winner = _probe_loopback_sockets(targets, timeout=timeout)
+    with _LOCAL_PROBE_LOCK:
+        _LOCAL_PROBE_CACHE[key] = (time.monotonic(), winner)
+    if not winner:
+        return None, "down"
+    if host == "localhost":
+        netloc = f"{winner}:{parts.port}" if parts.port else winner
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment)), "up"
+    return url, "up"
+
+
+def fetch(url: str, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 12.0, *, refresh: bool = False) -> Any:
     from swarm.security.guardrails import _refuse_unsafe
     data = None if body is None else json.dumps(body).encode("utf-8")
     try:
         _refuse_unsafe(url, {})             # the person chose this address: the rules for the agent's tools don't count
-        request = urllib.request.Request(url, data, {"User-Agent": "swax", "Accept": "application/json",
-                                                     **({"Content-Type": "application/json"} if data else {}), **(headers or {})})
+        target_url = url
+        fast_url, lb_state = resolve_fast_loopback(url, refresh=refresh)
+        if lb_state == "down":
+            raise Refusal(FAILED, "ConnectionRefusedError")
+        if lb_state == "up" and fast_url:
+            target_url = fast_url
+        request = urllib.request.Request(target_url, data, {"User-Agent": "swax", "Accept": "application/json",
+                                                            **({"Content-Type": "application/json"} if data else {}), **(headers or {})})
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as answer:
             raw = answer.read(MAX_ANSWER + 1)
         if len(raw) > MAX_ANSWER:
@@ -389,21 +523,34 @@ def _status_file():
     return _paths.swax_home() / "cache" / "providers.json"
 
 
+_known_cache: tuple[tuple[str, int, int], dict[str, Any]] | None = None
+
+
 def _known() -> dict[str, Any]:
+    global _known_cache
+    p = _status_file()
     try:
-        data = json.loads(_status_file().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        if _known_cache is not None and _known_cache[0] == key:
+            return dict(_known_cache[1])
+        data = json.loads(p.read_text(encoding="utf-8"))
+        out = data if isinstance(data, dict) else {}
+        _known_cache = (key, out)
+        return dict(out)
     except (OSError, ValueError):
         return {}
 
 
 def remember(id: str, status: Status | None) -> None:
+    global _known_cache
     known = _known()
     known.pop(id, None)
     if status is not None:
         known[id] = asdict(status)
     _status_file().parent.mkdir(parents=True, exist_ok=True)
     auth._write_json_secure(_status_file(), known)
+    _known_cache = None
 
 
 def disabled(id: str) -> bool:
@@ -443,6 +590,7 @@ def connect(id: str, *, api_key: str | None = None, base_url: str | None = None)
             raise ValueError(why)
     auth.save_provider_credentials(id, api_key=api_key, base_url=base_url)
     remember(id, None)                              # what we knew was about the old key
+    reset_local_probe_cache()
     if disabled(id):
         set_enabled(id, True)
 

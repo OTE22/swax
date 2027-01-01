@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import re
 import subprocess
@@ -64,10 +65,11 @@ class Desk:
 
     def work(self) -> None:
         """The model starts a turn and doesn't end it before `free`."""
+        before = len(self.asked)
         self.free.clear()
         self.runner.start("long work")
         end = time.monotonic() + 10
-        while not self.asked and time.monotonic() < end:
+        while len(self.asked) == before and time.monotonic() < end:
             time.sleep(0.01)
 
     def git(self, *args: str) -> None:
@@ -754,3 +756,1269 @@ def test_review_leaves_the_keys_in_where_the_person_turned_that_off(repo):
     repo.runner.guardrails.set_profile("off")
     repo.write("app.py", f"key = '{KEY}'\n")
     assert KEY in asked(repo, "/review")
+
+
+def test_review_hides_untracked_secret_files(repo):
+    repo.write(".env", "SECRET_TOKEN=topsecret123\n")
+    assert asked(repo, "/review") == "" and "secrets" in repo.seen() and "topsecret123" not in repo.seen()
+    repo.write("app.py", "x = 9\n")
+    text = asked(repo, "/review")
+    assert "+x = 9" in text and "topsecret123" not in text
+    assert "- .env" not in text[:text.index("left out as they hold secrets")]
+
+
+# ------------------------------------------------------------------ /plan ---
+
+def test_plan_toggle_on_off_and_restores_previous_mode(desk):
+    desk.runner.permissions.set_mode("auto-edit")
+    assert "Plan Mode ON" in desk.say("/plan") and desk.runner.permissions.mode == "plan"
+    assert "on already" in desk.say("/plan on") and desk.runner.permissions.mode == "plan"
+    assert "restored to `auto-edit`" in desk.say("/plan") and desk.runner.permissions.mode == "auto-edit"
+    assert "off already" in desk.say("/plan off") and desk.runner.permissions.mode == "auto-edit"
+    assert "Plan Mode ON" in desk.say("/plan ON") and desk.runner.permissions.mode == "plan"
+    assert "restored to `auto-edit`" in desk.say("/plan OFF") and desk.runner.permissions.mode == "auto-edit"
+
+
+def test_plan_with_goal_switches_mode_and_asks_model(desk):
+    desk.runner.permissions.set_mode("auto-edit")
+    text = asked(desk, "/plan Design a rate limiter for /api/login")
+    assert desk.runner.permissions.mode == "plan"
+    assert "Design a rate limiter for /api/login" in text
+    assert "restored to `auto-edit`" in desk.say("/plan off")
+
+
+@pytest.mark.parametrize("line", ["/plan --off", "/plan --bogus", "/plan -x"])
+def test_plan_rejects_unknown_flags_without_asking_model(desk, line):
+    assert asked(desk, line) == "" and "Usage: /plan" in desk.seen()
+    assert desk.runner.permissions.mode == "default"
+
+
+def test_plan_blocked_while_busy(desk):
+    desk.work()
+    assert "while the agent works" in desk.say("/plan").lower()
+    assert desk.runner.permissions.mode == "default"
+
+
+# ------------------------------------------------------------------ /cost ---
+
+@pytest.mark.parametrize("line", ["/cost", "/usage", "/COST"])
+def test_cost_and_usage_show_metrics(desk, line):
+    said = desk.say(line)
+    assert "Model" in said and "Tokens" in said and "Context window" in said
+
+
+@pytest.mark.parametrize("line", ["/cost please", "/cost --json", "/usage all"])
+def test_cost_rejects_extra_words(desk, line):
+    said = desk.say(line)
+    assert "Usage: /cost" in said and "Context window" not in said
+
+
+def test_cost_escapes_markup_model_and_folds_narrow_width(desk, monkeypatch):
+    cli_app.ui.console.width = 50
+    monkeypatch.setattr(desk.runner.harness, "model_name", "local/[red]weird[/]model-long-name-v2")
+    said = desk.say("/cost")
+    flat = re.sub(r"[\s│]+", "", said)
+    assert "local/[red]weird[/]model-long-name-v2" in flat
+    desk.work()
+    assert "Tokens" in desk.say("/cost")
+
+
+# ---------------------------------------------------------------- /export ---
+
+def test_export_markdown_and_json_and_while_busy(desk):
+    assert "Nothing in conversation history" in desk.say("/export")
+    desk.say("Remember alpha_token_42")
+    md_out = desk.say("/export notes/session.md")
+    md_file = desk.folder / "notes" / "session.md"
+    assert md_file.is_file() and "alpha_token_42" in md_file.read_text(encoding="utf-8") and "session.md" in md_out
+
+    js_out = desk.say("/export --json notes/session.json")
+    js_file = desk.folder / "notes" / "session.json"
+    data = json.loads(js_file.read_text(encoding="utf-8"))
+    assert data["messages"] and "session.json" in js_out
+
+    # Works while busy too
+    desk.work()
+    busy_out = desk.say("/export busy.md")
+    assert (desk.folder / "busy.md").is_file() and "busy.md" in busy_out
+
+
+@pytest.mark.parametrize("line, want", [
+    ("/export --xml out.md", "Usage: /export"),
+    ("/export a.md b.md", "Usage: /export"),
+    ("/export ../escape.md", "inside the workspace"),
+    ("/export con.md", "reserved"),
+    ("/export bad:name.md", "not allowed"),
+])
+def test_export_rejects_bad_flags_and_unsafe_paths(desk, line, want):
+    desk.say("hello")
+    said = desk.say(line)
+    assert want in said
+
+
+def test_export_escapes_markup_path_and_handles_oserror(desk, monkeypatch):
+    desk.say("hello")
+    said = desk.say("/export [red]chat.md")
+    assert "[red]chat.md" in said and (desk.folder / "[red]chat.md").is_file()
+
+    (desk.folder / "adir").mkdir()
+    assert "folder" in desk.say("/export adir")
+
+    real_write = Path.write_text
+
+    def boom(self, *a, **kw):
+        if self.name == "locked.md":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_write(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", boom)
+    err = desk.say("/export locked.md")
+    assert "Could not export" in err and "PermissionError" not in err
+
+
+# ------------------------------- /steer, /btw, /followup, /pending, /stop ---
+
+def test_steer_btw_followup_pending_and_stop_lifecycle(desk):
+    # Idle state
+    assert "Nothing queued" in desk.say("/pending")
+    assert "working" in desk.say("/steer go fast").lower()
+    assert "working" in desk.say("/btw remember x").lower()
+    assert "working" in desk.say("/stop").lower()
+    assert "check tests" in asked(desk, "/followup check tests")
+
+    # Busy state: queue steer, btw, followup, inspect /pending, then /stop
+    desk.work()
+    assert "steer queued" in desk.say("/steer switch to pytest")
+    assert "note queued" in desk.say("/btw keep python 3.11")
+    assert "follow-up queued" in desk.say("/followup update docs")
+    pend = desk.say("/pending")
+    assert "switch to pytest" in pend and "keep python 3.11" in pend and "update docs" in pend
+    stopped = desk.say("/stop")
+    assert "Stopping" in stopped and "1 steer" in stopped and "1 note" in stopped and "1 follow-up" in stopped
+
+
+def test_pending_escapes_markup_folds_narrow_and_rejects_extra_words(desk):
+    assert "Usage: /pending" in desk.say("/pending clear")
+    desk.work()
+    cli_app.ui.console.width = 50
+    desk.say("/steer fix arr[0] and [/red] markup")
+    desk.say("/btw keep [bold]brackets[/bold] literal")
+    pend = desk.say("/pending")
+    flat = re.sub(r"\s+", " ", pend)
+    assert "arr[0]" in flat and "[/red]" in flat and "[bold]brackets[/bold]" in flat
+
+
+def test_steer_and_btw_warn_when_turn_ends_before_queueing(desk, monkeypatch):
+    desk.work()
+    real_send = desk.runner.send
+    monkeypatch.setattr(desk.runner, "send", lambda kind, *a, **kw: False if kind in ("steer", "btw") else real_send(kind, *a, **kw))
+    assert "nothing was queued" in desk.say("/steer too late").lower()
+    assert "nothing was queued" in desk.say("/btw too late").lower()
+
+
+# ------------------ /lsp, /tools, /context, /todos, /scratch, /verbose, /clear, /bench ---
+
+def test_lsp_rejects_unknown_subcommands_and_shows_help_on_empty_install(desk):
+    assert "Usage: /lsp" in desk.say("/lsp bogus")
+    assert "Usage: /lsp" in desk.say("/lsp --json")
+    assert "Which one?" in desk.say("/lsp install")
+
+
+def test_tools_shows_catalog_and_rejects_extra_words(desk):
+    assert "read_file" in desk.say("/tools") or "local" in desk.seen().lower()
+    assert "Usage: /tools" in desk.say("/tools --bogus")
+
+
+def test_context_shows_breakdown_sets_limit_and_escapes_markup_model(desk, monkeypatch):
+    monkeypatch.setattr(desk.runner.harness, "model_name", "local/[red]ctx[/]model")
+    said = desk.say("/context")
+    assert "local/[red]ctx[/]model" in said
+    set_out = desk.say("/context 100k")
+    assert "100,000" in set_out and "local/[red]ctx[/]model" in set_out
+    assert "Usage:" not in desk.say("/context auto")
+    # Invalid size warns cleanly
+    bad = desk.say("/context not-a-size")
+    assert bad and "now remembers" not in bad
+
+
+def test_todos_scratch_verbose_clear_bench_validate_arguments(desk):
+    assert "Usage: /todos" in desk.say("/todos clear")
+    assert "No todo" in desk.say("/todos")
+    assert "Usage: /scratch" in desk.say("/scratch bogus")
+    assert "Usage: /verbose" in desk.say("/verbose maybe")
+    assert "on" in desk.say("/verbose on").lower()
+    assert "off" in desk.say("/verbose off").lower()
+    assert "Usage: /bench" in desk.say("/bench --bogus")
+
+    # /clear with unexpected args MUST NOT wipe history!
+    desk.say("Keep this important message")
+    assert len(desk.runner.harness.history) > 0
+    assert "Usage: /clear" in desk.say("/clear --all")
+    assert len(desk.runner.harness.history) > 0
+    assert "Conversation cleared" in desk.say("/clear")
+    assert len(desk.runner.harness.history) == 0
+
+
+def test_skills_audit_and_unknown_flags_validation(desk):
+    said = desk.say("/skills audit")
+    assert "Upfront prompt cost" in said and "Recommendations:" in said
+    assert "Usage: /skills" in desk.say("/skills audit extra")
+    assert "Usage: /skills" in desk.say("/skills add foo --bogus")
+
+
+# ------------------------------------------------------------------- /model ---
+
+def _seed_openrouter_cache(desk):
+    import json
+    from swarm import catalog
+    cf = catalog._cache_file()
+    cf.parent.mkdir(parents=True, exist_ok=True)
+    cf.write_text(json.dumps({"fetched_at": time.time(), "data": {"data": [
+        {"id": "openai/gpt-4.1", "name": "GPT-4.1", "context_length": 1_000_000, "supported_parameters": ["tools"],
+         "pricing": {"prompt": "0.000002", "completion": "0.000008"},
+         "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+        {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "name": "Nemotron 3 Ultra", "context_length": 128_000,
+         "supported_parameters": ["tools"], "pricing": {"prompt": "0", "completion": "0"},
+         "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+    ]}}), encoding="utf-8")
+
+
+def test_model_shows_current_and_escapes_rich_markup(desk, monkeypatch):
+    monkeypatch.setattr(desk.runner.harness, "model_name", "ollama:[bold]evil[/]")
+    said = desk.say("/model")
+    assert "Active Model" in said and "Current Model" in said and "[bold]evil[/]" in said and "Provider" in said and "Ollama (Local)" in said
+    monkeypatch.setattr(desk.runner.harness, "model_name", "")
+    assert "No model selected" in desk.say("/model")
+
+
+def test_model_escapes_markup_in_errors_and_switch_confirmation(desk, monkeypatch):
+    _seed_openrouter_cache(desk)
+    from swarm import catalog
+    assert "[red]bad[/]" in desk.say("/model [red]bad[/]")
+    assert "[/]" in desk.say("/model [/]")
+    monkeypatch.setattr(catalog, "full_name", lambda spec, fetch=False: ("[red]qwen[/]", "Ollama (Local)"))
+    said = desk.say("/model ollama:[red]qwen")
+    assert "Model changed to [red]qwen[/] (Ollama (Local))." in said
+
+
+def test_model_case_insensitive_aliases_and_providers(desk, monkeypatch):
+    _seed_openrouter_cache(desk)
+    from swarm import catalog
+    assert catalog.parse_choice("ULTRA") == "ultra"
+    assert catalog.parse_choice("Super-VL") == "super-vl"
+    assert catalog.parse_choice("TEST") == "test"
+    assert catalog.parse_choice("OpenAI:gpt-4.1") == "openai:gpt-4.1"
+    assert catalog.parse_choice("Groq/llama-x") == "groq:llama-x"
+    monkeypatch.setattr(catalog, "_local_specs", lambda: ["ollama:gemma:latest"])
+    assert catalog.parse_choice("LOCAL/gemma") == "ollama:gemma:latest"
+    said = desk.say("/model TEST")
+    assert "Model changed to Test model (swax (offline))." in said
+
+
+@pytest.mark.parametrize("bad", [
+    "/model openrouter/",
+    "/model /gpt-4",
+    "/model /",
+    "/model foo//bar",
+    "/model foo/bar/",
+    "/model openai:",
+    "/model --bogus",
+    "/model --bogus/x",
+    "/model -x",
+])
+def test_model_rejects_malformed_slashes_and_unknown_flags(desk, bad):
+    _seed_openrouter_cache(desk)
+    before = desk.runner.harness.model_name
+    said = desk.say(bad)
+    assert desk.runner.harness.model_name == before
+    assert "Model changed to" not in said
+    if bad.split()[1].startswith("-"):
+        assert "Usage: /model" in said
+    else:
+        assert "Unknown model" in said
+
+
+def test_model_blocks_switch_while_busy_but_allows_read(desk):
+    desk.work()
+    before = desk.runner.harness.model_name
+    assert "Current Model" in desk.say("/model")
+    said = desk.say("/model test")
+    assert "/stop" in said and desk.runner.harness.model_name == before
+    desk.free.set()
+    desk.wait()
+    assert "Model changed to Test model" in desk.say("/model test")
+
+
+def test_model_catches_provider_user_error_and_escapes_it(desk, monkeypatch):
+    from pydantic_ai.exceptions import UserError
+    monkeypatch.setattr(desk.runner, "send", lambda kind, text="": (_ for _ in ()).throw(UserError("bad [red]cfg[/]")))
+    said = desk.say("/model test")
+    assert "bad [red]cfg[/]" in said and "Model changed to" not in said
+
+
+def test_bom_prefixed_command_is_routed_not_sent_to_model(desk):
+    """PowerShell 5.1 prepends UTF-8 BOM (\\ufeff) when piping to swax; line 1 must still route as a /command."""
+    said = desk.say("\ufeff/model")
+    assert "Active Model" in said and desk.asked == []
+
+
+# ------------------------------------------------------------------ /effort ---
+
+def test_effort_framed_panel_and_markup_safety(desk, monkeypatch):
+    from swarm import effort
+    monkeypatch.setattr(effort, "choices", lambda m, s: effort.Choices(("off", "medium", "high"), "high"))
+    monkeypatch.setattr(desk.runner.harness, "model_name", "ollama:[bold]evil[/]")
+    said = desk.say("/effort")
+    assert "Thinking Effort" in said and "[bold]evil[/]" in said and "The model's own choice (High)" in said
+    assert "Choose with /effort <off | medium | high | default>" in said
+    bad = desk.say("/effort [red]bad[/]")
+    assert "[red]bad[/]" in bad
+    ok = desk.say("/effort medium")
+    assert "[bold]evil[/]" in ok and "Medium" in ok
+
+
+def test_effort_rejects_dash_flags_and_bare_dashes(desk, monkeypatch):
+    from swarm import effort
+    monkeypatch.setattr(effort, "choices", lambda m, s: effort.Choices(("off", "medium", "high"), "high"))
+    monkeypatch.setattr(desk.runner.harness, "model_name", "openai/o3")
+    desk.say("/effort medium")
+    assert effort.chosen("openai/o3") == "medium"
+    for bad in ("/effort --high", "/effort --", "/effort ---", "/effort --bogus", "/effort -x"):
+        said = desk.say(bad)
+        assert "Usage: /effort" in said and "from the next message on" not in said
+        assert effort.chosen("openai/o3") == "medium"
+    # Even when a model has no effort levels, unknown flags are rejected cleanly
+    monkeypatch.setattr(effort, "choices", lambda m, s: effort.Choices())
+    assert "Usage: /effort" in desk.say("/effort --bogus")
+
+
+def test_effort_normalizes_none_default_without_keyerror(desk, monkeypatch):
+    from swarm import effort
+    monkeypatch.setattr(effort, "choices", lambda m, s: effort.Choices(("off", "low", "high"), "none"))
+    monkeypatch.setattr(desk.runner.harness, "model_name", "openai/o3")
+    said = desk.say("/effort")
+    assert "KeyError" not in said and "Thinking Effort" in said and "(Off)" in said
+
+
+def test_effort_does_not_open_picker_while_busy_and_handles_readonly_config(desk, monkeypatch):
+    from swarm import effort
+    monkeypatch.setattr(effort, "choices", lambda m, s: effort.Choices(("off", "medium", "high"), "high"))
+    monkeypatch.setattr(desk.runner.harness, "model_name", "openai/o3")
+    monkeypatch.setattr(cli_app.ui, "INTERACTIVE", True)
+    picked = []
+    monkeypatch.setattr("swarm.cli.picker.pick", lambda *a, **k: picked.append(1) or "off")
+    desk.work()
+    said = desk.say("/effort")
+    assert not picked and "Thinking Effort" in said
+    # Explicit level still works while busy ("from the next message on")
+    assert "Medium, from the next message on" in desk.say("/effort medium")
+    desk.free.set()
+    desk.wait()
+    # Read-only config warns cleanly instead of raw PermissionError
+    monkeypatch.setattr(effort, "choose", lambda *a, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+    err = desk.say("/effort high")
+    assert "Could not save effort" in err and "PermissionError" not in err
+
+
+# -------------------------------------------------------------------- /list ---
+
+def test_list_framed_panel_and_markup_safety(desk, monkeypatch):
+    from swarm import adapters, catalog
+    sample = [
+        catalog.Entry("openrouter:vendor/[red]beta[/]", "Model [bold]Beta[/]", "openrouter", adapters.FREE, "", "live",
+                      adapters.Model("vendor/[red]beta[/]", "openrouter", "Model [bold]Beta[/]", adapters.FREE, input=0.0, output=0.0, context=128_000, tools=True, vision=False, reasoning=True)),
+        catalog.Entry("openai:gpt-4.1", "GPT-4.1", "openai", adapters.PAID, "", "curated",
+                      adapters.Model("gpt-4.1", "openai", "GPT-4.1", adapters.PAID, input=2.0, output=8.0, context=1_000_000, tools=True, vision=True, reasoning=False)),
+    ]
+    monkeypatch.setattr(catalog, "all_models", lambda live=True: (sample, "OpenRouter: 1 model [dim]cached[/]"))
+    said = desk.say("/list free")
+    assert "Available Models" in said and "Model [bold]Beta[/]" in said and "vendor/[red]beta[/]" in said
+    assert "OpenRouter: 1 model [dim]cached[/]" in said and "GPT-4.1" not in said
+    # Escapes Rich markup in unknown filter warning
+    bad = desk.say("/list [red]bad[/]")
+    assert "/list [red]bad[/]: use all, free" in bad
+
+
+def test_list_explains_ambiguous_provider_prefix_and_case_insensitive_alias(desk, monkeypatch):
+    from swarm import adapters, catalog
+    sample = [
+        catalog.Entry("groq:llama-3", "Llama 3", "groq", adapters.FREE, "", "live",
+                      adapters.Model("llama-3", "groq", "Llama 3", adapters.FREE, 128_000, 0.0, 0.0, True, False, False)),
+    ]
+    monkeypatch.setattr(catalog, "all_models", lambda live=True: (sample, ""))
+    assert "Llama 3" in desk.say("/models GROQ")
+    amb = desk.say("/list open")
+    assert "several providers" in amb and "openai" in amb and "openrouter" in amb
+
+
+def test_list_does_not_open_picker_while_busy(desk, monkeypatch):
+    from swarm import adapters, catalog
+    sample = [
+        catalog.Entry("openrouter:a/b:free", "Demo Free", "openrouter", adapters.FREE, "", "live",
+                      adapters.Model("a/b:free", "openrouter", "Demo Free", adapters.FREE, 64_000, 0.0, 0.0, True, False, False)),
+    ]
+    monkeypatch.setattr(catalog, "all_models", lambda live=True: (sample, ""))
+    monkeypatch.setattr(cli_app.ui, "INTERACTIVE", True)
+    picked = []
+    monkeypatch.setattr("swarm.cli.models_ui.choose_model", lambda **k: picked.append(1) or "test")
+    desk.work()
+    said = desk.say("/list free")
+    assert not picked and "Available Models" in said and "Demo Free" in said
+    desk.free.set()
+    desk.wait()
+
+
+# ---------------------------------------------------------------- /provider ---
+
+def test_provider_framed_panel_and_markup_safety(desk, monkeypatch):
+    from swarm import adapters
+    monkeypatch.setattr(adapters, "status", lambda pid: adapters.Status(adapters.FAILED, "HTTP 400 [red]bad[/]", 0.0) if pid == "groq" else adapters.Status(adapters.MISSING, "", 0.0))
+    said = desk.say("/provider")
+    assert "Model Providers" in said and "OpenRouter" in said and "HTTP 400 [red]bad[/]" in said
+    assert "/provider [red]bad[/]: use connect, list" in desk.say("/provider [red]bad[/]")
+    assert "[red]bad[/]" in desk.say("/provider status [red]bad[/]")
+
+
+def test_provider_rejects_stray_args_unknown_flags_and_explains_ambiguity(desk):
+    assert "Usage: /provider list" in desk.say("/provider list extra")
+    assert "Usage: /provider list" in desk.say("/provider list openrouter")
+    assert "Usage: /provider status" in desk.say("/provider status openrouter extra")
+    assert "Usage: /provider enable" in desk.say("/provider enable groq extra")
+    assert "Usage: /provider disable" in desk.say("/provider disable groq extra")
+    assert "Usage: /provider disconnect" in desk.say("/provider disconnect groq --bogus")
+    assert "Usage: /provider test" in desk.say("/provider test groq --bogus")
+    amb = desk.say("/provider status open")
+    assert "Several providers match" in amb and "openai" in amb and "openrouter" in amb
+
+
+def test_provider_disconnect_does_not_prompt_while_busy(desk, monkeypatch):
+    monkeypatch.setattr(cli_app.ui, "INTERACTIVE", True)
+    asked = []
+    monkeypatch.setattr("swarm.cli.picker.ask_text", lambda *a, **k: asked.append(1) or "n")
+    desk.work()
+    said = desk.say("/provider disconnect groq")
+    assert not asked and "--yes" in said
+    desk.free.set()
+    desk.wait()
+
+
+# -------------------------------------------------------------------- /find ---
+
+def test_find_framed_panel_and_unknown_flags(desk, monkeypatch):
+    from swarm.meaning import client, setup
+    monkeypatch.setattr(setup, "installed", lambda: True)
+    monkeypatch.setattr(setup, "on", lambda: True)
+    monkeypatch.setattr(client, "state", lambda root: {"files": {"code": 3}, "left": 0, "problems": []})
+    said = desk.say("/find")
+    assert "Search by Meaning" in said and "3 code" in said
+    # Search results also render in a framed panel without parsing Rich markup
+    monkeypatch.setattr(client, "search", lambda root, text="", file="", **k: {"hits": {"code": [{"name": "a.py", "path": "a.py", "kind": "code", "a": 1, "b": 2, "score": 0.9, "text": "[red]x[/]"}]}})
+    res = desk.say("/find hello [bold]world[/]")
+    assert "Search by Meaning" in res and "a.py:1-2" in res and "[red]x[/]" in res
+    # Leading flags are rejected cleanly
+    assert "Usage: /find" in desk.say("/find --bogus")
+
+
+def test_find_add_empty_missing_and_setup_relative_folder(desk, monkeypatch):
+    from swarm.meaning import setup
+    monkeypatch.setattr(setup, "installed", lambda: True)
+    monkeypatch.setattr(setup, "on", lambda: True)
+    assert "Usage: /find add" in desk.say("/find add")
+    miss = desk.say("/find add nope_[red]x[/].py")
+    assert "There is no file" in miss and "[Errno" not in miss and "nope_[red]x[/].py" in miss
+    rel = desk.say("/find setup relative_garbage")
+    assert "full folder path" in rel and "Downloading" not in rel
+
+
+# ----------------------------------------------------------------- /compact ---
+
+def test_compact_rejects_unknown_flags_and_escapes_queued_focus(desk):
+    assert "Usage: /compact" in desk.say("/compact --bogus")
+    assert "Usage: /compact" in desk.say("/compact -x")
+    assert "Nothing to compact yet" in desk.say("/compact")
+    # While busy, /compact queues cleanly and preserves Rich brackets in focus text
+    desk.work()
+    q = desk.say("/compact keep [red]auth[/] notes")
+    assert "Compaction queued" in q and "keep [red]auth[/] notes" in q
+    desk.free.set()
+    desk.wait()
+    # When idle with history, renders the framed compacted panel
+    out = desk.say("/compact")
+    assert "context compacted (/compact)" in out
+
+
+# --------------------------------------------------------------- /autopilot ---
+
+def test_autopilot_framed_panel_leading_flags_and_markup_safety(desk):
+    assert "Usage: /autopilot" in desk.say("/autopilot")
+    assert "Usage: /autopilot" in desk.say("/autopilot --worktree")
+    assert "Usage: /autopilot" in desk.say("/autopilot --bogus build app")
+    # Flags inside the goal text stay in the goal and don't silently flip options
+    out = desk.say("/autopilot add --worktree flag for [red]cli[/]")
+    assert "Autopilot" in out and "add --worktree flag for [red]cli[/]" in out
+    assert "add --worktree flag for [red]cli[/]" in desk.asked[-1]
+    assert "swarm_run" not in desk.asked[-1]
+    # Leading flags are parsed cleanly
+    out2 = desk.say("/autopilot --verify-peers build [bold]api[/]")
+    assert "Autopilot" in out2 and "build [bold]api[/]" in out2
+    assert "Swax Network peers" in desk.asked[-1]
+
+
+# --------------------------------------------------------------- /workflows ---
+
+def test_workflows_framed_panel_markup_safety_and_validation(desk):
+    said = desk.say("/workflows")
+    assert "Workflow Recipes" in said and "refactor" in said and "test-gen" in said
+    assert "Usage: /workflows list" in desk.say("/workflows list extra")
+    assert "Usage: /workflows new" in desk.say("/workflows new --bogus desc")
+    # Create custom command with Rich brackets in description -> preserved literally in framed panel!
+    created = desk.say("/workflows new check-api Check [red]routes[/] safely")
+    assert "check-api" in created
+    listed = desk.say("/workflows list")
+    assert "Workflow Recipes" in listed and "/check-api" in listed and "Check [red]routes[/] safely" in listed
+    # Untrusted --project command explains why it's hidden until trusted
+    proj_out = desk.say("/workflows new proj-only --project Local check")
+    assert "proj-only" in proj_out and "--trust" in proj_out
+    # Unknown workflow escapes Rich brackets
+    miss = desk.say("/workflows run [red]nope[/]")
+    assert "[red]nope[/]" in miss
+    # Fanout rejects empty glob / empty instruction cleanly
+    assert "Usage: /workflows fanout" in desk.say("/workflows fanout :: check all")
+    assert "Usage: /workflows fanout" in desk.say("/workflows fanout *.py ::   ")
+
+
+# ---------------------------------------------------------------------- /pr ---
+
+def test_pr_outside_git_warns_cleanly(desk):
+    out = desk.say("/pr")
+    assert "Not inside a git repository" in out and desk.asked == []
+
+
+def test_pr_inside_git_framed_panel_flags_and_markup(repo):
+    assert "Usage: /pr" in repo.say("/pr --bogus")
+    assert "Usage: /pr" in repo.say("/pr main extra")
+    miss = repo.say("/pr [red]no-such-branch[/]")
+    assert "[red]no-such-branch[/]" in miss and repo.asked == []
+    out = repo.say("/pr main")
+    assert "Pull Request Draft" in out and "main" in out and len(repo.asked) == 1
+
+
+# ------------------------------------------------------------------- /swarm ---
+
+def test_swarm_framed_help_validates_model_and_preserves_urls_and_markup(desk, monkeypatch):
+    # Bare /swarm renders framed panel
+    guide = desk.say("/swarm")
+    assert "Parallel Swarm" in guide and "--worktree" in guide
+    # Rejects unknown flags and missing --model value
+    assert "Usage: /swarm" in desk.say("/swarm --bogus task1 | task2")
+    assert "Usage: /swarm" in desk.say("/swarm --model")
+    assert "Usage: /swarm" in desk.say("/swarm --model --worktree task1")
+    # Invalid model is rejected before launching workers
+    launched = []
+    monkeypatch.setattr(desk.runner, "run_swarm", lambda tasks, **kw: launched.append((tasks, kw)) or [
+        {"name": t["name"], "outcome": "done", "seconds": 0.4, "branch": "", "answer": "checked [red]arr[0][/]", "error": ""}
+        for t in tasks
+    ])
+    bad_m = desk.say("/swarm --model not-a-model check a | check b")
+    assert not launched and "Unknown model" in bad_m
+    # URLs like https://... are NOT split into worker name "https"
+    ok = desk.say("/swarm https://example.com check status | api: verify [bold]endpoint[/]")
+    assert len(launched) == 1
+    tasks = launched[0][0]
+    assert tasks[0]["name"] == "worker1" and tasks[0]["task"] == "https://example.com check status"
+    assert tasks[1]["name"] == "api" and tasks[1]["task"] == "verify [bold]endpoint[/]"
+    # Result panel preserves Rich brackets literally
+    assert "checked [red]arr[0][/]" in ok
+
+
+# -------------------------------------------------------------------- /team ---
+
+def test_team_framed_panel_markup_safety_and_strict_flags(desk):
+    assert "Usage: /team status" in desk.say("/team status extra")
+    assert "Usage: /team create" in desk.say("/team create --bogus")
+    assert "Usage: /team create" in desk.say("/team create alpha --bogus")
+    assert "Usage: /team cleanup" in desk.say("/team cleanup --bogus")
+    assert "Usage: /team mail" in desk.say("/team mail extra")
+    assert "Usage: /team delegate" in desk.say("/team delegate on extra")
+    # Create team, add task with Rich brackets, inspect framed status panel, clean up
+    assert "alpha" in desk.say("/team create alpha")
+    added = desk.say("/team task Build [red]login[/] flow")
+    assert "Build [red]login[/] flow" in added
+    status = desk.say("/team")
+    assert "Agent Team" in status and "alpha" in status and "Build [red]login[/] flow" in status
+    assert "Cleaned up team" in desk.say("/team cleanup")
+
+
+# ------------------------------------------------------------------- /merge ---
+
+def test_merge_validates_flags_shows_framed_preview_and_escapes_markup(desk, monkeypatch):
+    assert "Usage: /merge" in desk.say("/merge")
+    assert "Usage: /merge" in desk.say("/merge --bogus")
+    called = []
+    monkeypatch.setattr(desk.runner, "merge_agent", lambda *a, **k: called.append(1) or {"merged": False, "branch": "swax/w1", "cleaned": False})
+    assert "Usage: /merge" in desk.say("/merge w1 --bogus")
+    assert not called
+    # Dry-run preview renders framed panel and preserves Rich brackets in commits/diff
+    monkeypatch.setattr(desk.runner, "diff_agent", lambda name: {
+        "branch": f"swax/{name}",
+        "commits": ["abc1234 Fix [red]arr[0][/] bug"],
+        "dirty": [],
+        "stat": "app.py | 2 +-",
+        "diff": "diff --git a/app.py b/app.py\n+x = arr[0]  # [red]ok[/]\n",
+    })
+    prev = desk.say("/merge w1 --diff")
+    assert "Merge Preview" in prev and "swax/w1" in prev and "Fix [red]arr[0][/] bug" in prev and "[red]ok[/]" in prev
+
+
+# ------------------------------------------------------------------- /board ---
+
+def test_board_escapes_markup_and_validates_clear_args(desk):
+    added = desk.say("/board add Fix [red]arr[0][/] crash")
+    assert "Fix [red]arr[0][/] crash" in added
+    posted = desk.say("/board post [red]sec[/] Found [bold]bug[/] in auth")
+    assert "[red]sec[/]" in posted
+    shown = desk.say("/board")
+    assert "Swarm Blackboard" in shown and "Fix [red]arr[0][/] crash" in shown and "Found [bold]bug[/] in auth" in shown
+    # /board clear with extra args MUST NOT wipe the board!
+    assert "Usage: /board" in desk.say("/board clear --all")
+    assert "Fix [red]arr[0][/] crash" in desk.say("/board")
+    assert "Cleared swarm board" in desk.say("/board clear")
+    assert "Swarm board is empty" in desk.say("/board")
+
+
+# ------------------------------------------------------------------ /rewind ---
+
+def test_rewind_framed_markup_safe_and_validates_args(desk):
+    # Save a checkpoint with Rich markup in its label
+    saved = desk.say("/rewind save pre-[red]refactor[/red]")
+    assert "Saved checkpoint" in saved
+    listed = desk.say("/rewind list")
+    assert "Checkpoints" in listed and "pre-[red]refactor[/red]" in listed
+    # Extra/unknown flags rejected instead of ignored or treated as IDs
+    assert "Usage: /rewind" in desk.say("/rewind list --bogus")
+    assert "Usage: /rewind" in desk.say("/rewind --bogus")
+    assert "Usage: /rewind" in desk.say("/rewind diff --bogus")
+    # Modify a file with brackets in its name to verify diff Panel + markup safety
+    (desk.folder / "arr[0].py").write_text("x = 1\n", encoding="utf-8")
+    diffed = desk.say("/rewind diff")
+    assert "Checkpoint Diff" in diffed and "arr[0].py" in diffed and "pre-[red]refactor[/red]" in diffed
+    # Stray args on restore MUST NOT rewind workspace files!
+    assert "Usage: /rewind" in desk.say("/rewind latest extra")
+    assert (desk.folder / "arr[0].py").exists()
+    # Real restore removes the added file and preserves markup in confirmation
+    rewound = desk.say("/rewind latest")
+    assert "Rewound to" in rewound and "pre-[red]refactor[/red]" in rewound
+    assert not (desk.folder / "arr[0].py").exists()
+
+
+# ------------------------------------------------------------------ /memory ---
+
+def test_memory_framed_markup_safe_and_validates_args(desk):
+    assert "Saved project memory" in desk.say("/memory add Prefer [red]strict[/red] mypy")
+    listed = desk.say("/memory list")
+    assert "Durable Memory" in listed and "Prefer [red]strict[/red] mypy" in listed
+    # Extra/unknown flags rejected on list, path, add, forget
+    assert "Usage: /memory" in desk.say("/memory list --bogus")
+    assert "Usage: /memory" in desk.say("/memory path extra")
+    assert "Usage: /memory" in desk.say("/memory forget --global")
+    assert "Usage: /memory" in desk.say("/memory forget --bogus 1")
+    # Markup preserved in forget miss warning
+    miss = desk.say("/memory forget [red]missing[/red]")
+    assert "[red]missing[/red]" in miss
+    # Framed paths view
+    paths_out = desk.say("/memory path")
+    assert "Memory Paths" in paths_out and "Project" in paths_out and "Global" in paths_out
+    # Forget removes the saved rule
+    assert "Memory removed" in desk.say("/memory forget 1")
+    assert "No saved memories" in desk.say("/memory list")
+
+
+# ------------------------------------------------------------------- /hooks ---
+
+def test_hooks_framed_markup_safe_and_validates_args(desk):
+    from swarm.security import trust
+    trust.trust(desk.folder, once=True)
+    # Framed events panel & extra-arg rejection
+    ev = desk.say("/hooks events")
+    assert "Lifecycle Hook Events" in ev and "PreToolUse" in ev and "PermissionRequest" in ev
+    assert "Usage: /hooks" in desk.say("/hooks events --bogus")
+    assert "Usage: /hooks" in desk.say("/hooks on extra")
+    assert "Usage: /hooks" in desk.say("/hooks off extra")
+    assert "Usage: /hooks" in desk.say("/hooks reload extra")
+    assert "Usage: /hooks" in desk.say("/hooks init --bogus")
+    assert "Usage: /hooks" in desk.say("/hooks list extra")
+    assert not (desk.folder / ".agent" / "hooks.json").exists()
+    # Add hook with Rich markup in command -> framed list preserves markup literally
+    added = desk.say('/hooks add PreToolUse Bash "echo [red]hi[/red]" --once')
+    assert "Added command hook" in added
+    listed = desk.say("/hooks list")
+    assert "Lifecycle Hooks" in listed and "echo [red]hi[/red]" in listed
+    # /hooks remove with extra arg MUST NOT delete hook #1
+    assert "Usage: /hooks" in desk.say("/hooks remove 1 extra")
+    assert "echo [red]hi[/red]" in desk.say("/hooks list")
+    # Missing flag value rejected
+    assert "Usage: /hooks" in desk.say('/hooks add PreToolUse Bash "echo ok" --type')
+    # Clean remove preserves markup
+    removed = desk.say("/hooks remove 1")
+    assert "Removed hook #1" in removed and "echo [red]hi[/red]" in removed
+
+
+# --------------------------------------------------------------------- /web ---
+
+def test_web_framed_status_markup_safe_and_rejects_extra_args(desk):
+    # Extra args rejected without starting or stopping the server
+    assert "Usage: /web" in desk.say("/web status extra")
+    assert "Usage: /web" in desk.say("/web stop extra")
+    assert "Usage: /web" in desk.say("/web start 8795 extra")
+    assert desk.runner.web_cockpit is None
+    # Markup preserved in bad port warning
+    bad = desk.say("/web start [red]bad[/red]")
+    assert "[red]bad[/red]" in bad
+    # Framed status panel when stopped and when running
+    stopped = desk.say("/web status")
+    assert "Web Mission Control" in stopped and "stopped" in stopped.lower()
+    # Start on ephemeral port 0? /web requires 1..65535 so use a high free port
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    try:
+        started = desk.say(f"/web start {port}")
+        assert f"127.0.0.1:{port}" in started
+        running = desk.say("/web status")
+        assert "Web Mission Control" in running and f"127.0.0.1:{port}" in running
+    finally:
+        assert "Stopped" in desk.say("/web stop")
+
+
+# ---------------------------------------------------------------- /artifact ---
+
+def test_artifact_framed_markup_safe_and_rejects_extra_args(desk):
+    pub = desk.say("/artifact create markdown Release [red]v1[/red] :: # Shipped")
+    assert "Published artifact" in pub
+    aid = desk.runner.hub.artifacts.list_all()[0].artifact_id
+    # Framed list & history preserve Rich markup in title
+    listed = desk.say("/artifact list")
+    assert "Live Artifacts" in listed and "Release [red]v1[/red]" in listed
+    hist = desk.say(f"/artifact history {aid}")
+    assert "Artifact History" in hist and "Release [red]v1[/red]" in hist
+    # Extra args rejected before mutating or deleting!
+    assert "Usage: /artifact" in desk.say("/artifact list extra")
+    assert "Usage: /artifact" in desk.say(f"/artifact history {aid} extra")
+    assert "Usage: /artifact" in desk.say(f"/artifact open {aid} extra")
+    assert "Usage: /artifact" in desk.say(f"/artifact rollback {aid} 1 extra")
+    assert "Usage: /artifact" in desk.say(f"/artifact delete {aid} extra")
+    assert desk.runner.hub.artifacts.get(aid) is not None
+    # Markup preserved in unknown-id warning
+    miss = desk.say("/artifact delete [red]nope[/red]")
+    assert "[red]nope[/red]" in miss
+    # Clean delete succeeds
+    assert "Deleted artifact" in desk.say(f"/artifact delete {aid}")
+
+
+# ---------------------------------------------------------------- /channels ---
+
+def test_channels_framed_markup_safe_and_validates_args(desk):
+    # Unknown flags & bad port rejected BEFORE starting any channel!
+    assert "Usage: /channels" in desk.say("/channels status extra")
+    assert "Usage: /channels" in desk.say("/channels start fakechat --port 0 --bogus")
+    assert "port" in desk.say("/channels start fakechat --port abc").lower()
+    assert desk.runner.hub.channels.describe() == []
+    # Start a real local fakechat channel on ephemeral port 0
+    started = desk.say("/channels start fakechat --port 0 --name demo")
+    assert "demo" in started and "live at" in started
+    try:
+        # Allow sender with Rich markup -> framed status & allowlist preserve markup literally
+        allowed = desk.say("/channels allow demo [red]user1[/red]")
+        assert "[red]user1[/red]" in allowed
+        status_out = desk.say("/channels status")
+        assert "Active Channels" in status_out and "[red]user1[/red]" in status_out
+        al_out = desk.say("/channels allowlist")
+        assert "Channel Sender Allowlists" in al_out and "[red]user1[/red]" in al_out
+        # Extra args rejected before mutating or stopping!
+        assert "Usage: /channels" in desk.say("/channels allowlist demo extra")
+        assert "Usage: /channels" in desk.say("/channels relay demo off extra")
+        assert "Usage: /channels" in desk.say("/channels stop demo extra")
+        assert desk.runner.hub.channels.channels.get("demo") is not None
+        assert "[red]user1[/red]" in desk.say("/channels revoke demo [red]user1[/red]")
+    finally:
+        assert "Stopped channel" in desk.say("/channels stop demo")
+
+
+# ------------------------------------------------------------------- /spawn ---
+
+def test_spawn_rejects_unknown_flags_and_escapes_markup(desk):
+    # Unknown flags MUST NOT spawn an agent named "bogus" or treat --bogus as model!
+    assert "Usage: /spawn" in desk.say("/spawn --bogus")
+    assert "Usage: /spawn" in desk.say("/spawn w1 --bogus")
+    assert [s.name for s in desk.runner.team()] == ["main"]
+    # Markup in extra words preserved literally
+    extra = desk.say("/spawn w1 test [red]extra[/red]")
+    assert "[red]extra[/red]" in extra and "Usage: /spawn" in extra
+    # Real spawn succeeds and duplicate error is clean
+    ok = desk.say("/spawn analyst test")
+    assert "analyst is ready" in ok
+    dup = desk.say("/spawn analyst test")
+    assert "already exists" in dup
+    desk.say("/close analyst")
+
+
+# ------------------------------------------------------------------ /agents ---
+
+def test_agents_framed_profiles_markup_safe_and_validates_args(desk):
+    # Framed list & show panels
+    listed = desk.say("/agents list")
+    assert "Agent Profiles" in listed and "explore" in listed and "review" in listed
+    shown = desk.say("/agents show explore")
+    assert "Agent Profile" in shown and "explore" in shown
+    # Reject stray extra args and unknown flags before creating anything!
+    assert "Usage: /agents" in desk.say("/agents list extra")
+    assert "Usage: /agents" in desk.say("/agents show explore extra")
+    assert "Usage: /agents" in desk.say("/agents view extra")
+    assert "Usage: /agents" in desk.say("/agents new --bogus")
+    assert "Usage: /agents" in desk.say("/agents new demo --bogus desc")
+    # Markup preserved in unknown agent warning
+    miss = desk.say("/agents show [red]missing[/red]")
+    assert "[red]missing[/red]" in miss
+    # Creating a project agent succeeds cleanly (no stray files in real user home!)
+    created = desk.say("/agents new auditor --project Checks [red]security[/red] rules")
+    assert "Created agent" in created and "auditor" in created
+
+
+# -------------------------------------------------------------------- /view ---
+
+def test_view_renders_panel_and_rejects_extra_args(desk):
+    out = desk.say("/view")
+    assert "Agent View" in out and "main" in out
+    assert "Usage: /view" in desk.say("/view --bogus")
+    assert "Usage: /view" in desk.say("/view extra")
+    # Markup in unknown arg is preserved literally
+    bad = desk.say("/view [red]oops[/red]")
+    assert "[red]oops[/red]" in bad and "Usage: /view" in bad
+
+
+# ---------------------------------------------------------------------- /bg ---
+
+def test_bg_framed_peek_markup_safe_and_rejects_extra_args(desk):
+    # Extra args rejected on list, prune, peek, stop
+    assert "Usage: /bg" in desk.say("/bg list extra")
+    assert "Usage: /bg" in desk.say("/bg prune extra")
+    assert "Usage: /bg" in desk.say("/bg peek main extra")
+    assert "Usage: /bg" in desk.say("/bg stop main extra")
+    # Markup preserved in warnings and framed peek panel
+    assert "[red]missing[/red]" in desk.say("/bg peek [red]missing[/red]")
+    assert "[red]missing[/red]" in desk.say("/bg stop [red]missing[/red]")
+    assert "--[red]bogus[/red]" in desk.say("/bg --[red]bogus[/red] do work")
+    peek = desk.say("/bg peek main")
+    assert "Agent Peek" in peek and "main" in peek
+
+
+# ------------------------------------------------------------------- /peers ---
+
+def test_peers_framed_panel_markup_safe_and_validates_args(desk):
+    # Framed panel lists this terminal + sections
+    shown = desk.say("/peers")
+    assert "Reachable Peers" in shown and "This terminal" in shown
+    # Reject unknown subcommands / flags
+    assert "Usage: /peers" in desk.say("/peers extra")
+    assert "Usage: /peers" in desk.say("/peers --bogus")
+    assert "Usage: /peers" in desk.say("/peers send --bogus hi")
+    # Markup preserved in unknown peer warning
+    miss = desk.say("/peers send [red]nope[/red] hello")
+    assert "[red]nope[/red]" in miss
+
+
+# ------------------------------------------------------------------ /rename ---
+
+def test_rename_rejects_flags_and_extra_args_and_escapes_markup(desk):
+    # Unknown flags & extra args MUST NOT rename the session!
+    assert "Usage: /rename" in desk.say("/rename --bogus")
+    assert "Usage: /rename" in desk.say("/rename api extra")
+    bad = desk.say("/rename --[red]flag[/red]")
+    assert "--[red]flag[/red]" in bad and "Usage: /rename" in bad
+    # Valid rename works and /rename shows the updated name
+    assert "backend-api" in desk.say("/rename backend-api")
+    assert "backend-api" in desk.say("/rename")
+
+
+# ---------------------------------------------------------------- /subagent ---
+
+def test_subagent_framed_list_strict_leading_flags_and_markup_safe(desk, monkeypatch):
+    called = []
+    monkeypatch.setattr(desk.runner, "run_subagent", lambda q, **kw: called.append((q, kw)) or SimpleNamespace(
+        sub_id="sub-1", agent_name=kw.get("agent"), mode=kw.get("mode", "explore"),
+        model_name="test-model", steps=1, seconds=0.2, report="Found it.", partial=False,
+        worktree_branch=None, worktree_path=None,
+    ))
+    # Framed --list panel and strict extra-arg rejection
+    listed = desk.say("/subagent --list")
+    assert "Available Subagents" in listed and "explore" in listed
+    assert "Usage: /subagent" in desk.say("/subagent --list extra")
+    # Leading unknown flags or missing flag values MUST NOT invoke the subagent!
+    assert "Usage: /subagent" in desk.say("/subagent --[red]bogus[/red] inspect app")
+    assert "Usage: /subagent" in desk.say("/subagent --model")
+    assert "Usage: /subagent" in desk.say("/subagent --agent")
+    assert not called
+    # Flags inside the prompt text stay in the question and are NOT eaten
+    desk.say("/subagent --plan explain the --keep and --list flags")
+    assert called and called[0][0] == "explain the --keep and --list flags"
+    assert called[0][1]["mode"] == "plan" and called[0][1]["keep"] is False
+
+
+# ---------------------------------------------------------------------- /to ---
+
+def test_to_validates_flags_stop_extra_and_escapes_markup(desk):
+    assert "Usage: /to" in desk.say("/to")
+    assert "Usage: /to" in desk.say("/to --bogus hello")
+    assert "Type to main" in desk.say("/to main hello")
+    # Markup in unknown agent name preserved literally
+    miss = desk.say("/to [red]missing[/red] hello")
+    assert "[red]missing[/red]" in miss
+    desk.say("/spawn analyst test")
+    try:
+        # /stop with extra args rejected
+        assert "Usage: /to" in desk.say("/to analyst /stop extra")
+        # /steer on idle helper reports idle clearly
+        assert "idle" in desk.say("/to analyst /steer pivot")
+        # /stop on helper prints clear feedback
+        assert "analyst" in desk.say("/to analyst /stop")
+    finally:
+        desk.say("/close analyst")
+
+
+# ------------------------------------------------------------------- /close ---
+
+def test_close_validates_flags_extra_args_and_escapes_markup(desk):
+    assert "Usage: /close" in desk.say("/close")
+    assert "Usage: /close" in desk.say("/close main")
+    assert "Usage: /close" in desk.say("/close --bogus")
+    assert "Usage: /close" in desk.say("/close analyst extra")
+    miss = desk.say("/close [red]missing[/red]")
+    assert "[red]missing[/red]" in miss
+    desk.say("/spawn analyst test")
+    desk.say("/close analyst")
+    assert [s.name for s in desk.runner.team()] == ["main"]
+
+
+# ------------------------------------------------------------------ /borrow ---
+
+def test_borrow_framed_status_validates_flags_and_escapes_markup(desk):
+    status = desk.say("/borrow")
+    assert "Model Borrowing & Lending" in status and "Using your own model" in status
+    assert "Usage: /borrow" in desk.say("/borrow status extra")
+    assert "Usage: /borrow" in desk.say("/borrow stop extra")
+    bad = desk.say("/borrow --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /borrow" in bad
+    # Offline @friend gives helpful Swax Network message
+    assert "Swax Network" in desk.say("/borrow @alice")
+
+
+# -------------------------------------------------------------------- /chat ---
+
+def test_chat_validates_flags_extra_args_and_escapes_markup(desk):
+    assert "Usage: /chat" in desk.say("/chat --bogus")
+    assert "Usage: /chat" in desk.say("/chat off extra")
+    assert "Usage: /chat" in desk.say("/chat send extra")
+    assert "Usage: /chat" in desk.say("/chat drop extra")
+    miss = desk.say("/chat [red]alice[/red]")
+    assert "[red]alice[/red]" in miss
+    # Friends view with friends renders framed panel
+    from swarm.net.identity import Identity
+    from swarm.net.social import FriendStore
+    ident = Identity.generate("ali")
+    store = FriendStore()
+    store.add_friend(address=ident.address, handle=ident.handle, ed25519_pub=ident.ed25519_pub_b64, x25519_pub=ident.x25519_pub_b64)
+    shown = desk.say("/chat")
+    assert "Chat Friends" in shown and "@ali" in shown
+
+
+# --------------------------------------------------------------------- /net ---
+
+def test_net_framed_panels_markup_safe_and_rejects_extra_args(desk):
+    from swarm.net.identity import Identity
+    from swarm.net.social import FriendStore
+    # Framed offline status panel
+    st = desk.say("/net status")
+    assert "Swax Network" in st and "offline" in st.lower()
+    # Reject stray extra args on read-only subcommands
+    assert "Usage: /net" in desk.say("/net friends extra")
+    assert "Usage: /net" in desk.say("/net skills extra")
+    assert "Usage: /net" in desk.say("/net inbox extra")
+    assert "Usage: /net" in desk.say("/net status a b")
+    assert "Usage: /net" in desk.say("/net off extra")
+    # Framed friends panel with real friend record & markup-safe tags
+    ident = Identity.generate("walid")
+    store = FriendStore()
+    store.add_friend(address=ident.address, handle=ident.handle, ed25519_pub=ident.ed25519_pub_b64, x25519_pub=ident.x25519_pub_b64, tags=["[red]sec[/red]"])
+    fr = desk.say("/net friends")
+    assert "Swax Network Friends" in fr and "@walid" in fr and "[red]sec[/red]" in fr
+
+
+# ----------------------------------------------------------------- /sandbox ---
+
+def test_sandbox_validates_extra_args_flags_and_escapes_markup(desk):
+    shown = desk.say("/sandbox")
+    assert "Execution Sandbox" in shown
+    # Reject stray extra args BEFORE mutating sandbox state!
+    assert "Usage: /sandbox" in desk.say("/sandbox net on extra")
+    assert "Usage: /sandbox" in desk.say("/sandbox image node:22 extra")
+    assert "Usage: /sandbox" in desk.say("/sandbox refresh extra")
+    assert "Usage: /sandbox" in desk.say("/sandbox workspace extra")
+    assert desk.runner.sandbox.docker_image != "node:22"
+    # Markup preserved in bad image & unknown flag warnings
+    bad_img = desk.say("/sandbox image [red]bad[/red]")
+    assert "[red]bad[/red]" in bad_img
+    bad_flag = desk.say("/sandbox --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad_flag and "Usage: /sandbox" in bad_flag
+
+
+# ------------------------------------------------------------------ /docker ---
+
+def test_docker_framed_status_and_markup_safe_errors(desk, monkeypatch):
+    from swarm import machine
+    monkeypatch.setattr(machine, "docker_state", lambda timeout=20: (True, "running (v29.0.1)"))
+    shown = desk.say("/docker status")
+    assert "Docker Engine" in shown and "running (v29.0.1)" in shown
+    bad = desk.say("/docker --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /docker" in bad
+    assert "Usage: /docker" in desk.say("/docker status extra")
+
+
+# ------------------------------------------------------------- /permissions ---
+
+def test_permissions_escapes_glob_rules_and_rejects_extra_args(desk):
+    # Reject stray extra args BEFORE mutating permission mode or session policy!
+    assert "Usage: /permissions" in desk.say("/permissions plan extra")
+    assert desk.runner.permissions.mode == "default"
+    assert "Usage: /permissions" in desk.say("/permissions session always-ask extra")
+    assert desk.runner.permissions.session_policy == "default"
+    assert "Usage: /permissions" in desk.say("/permissions allow-once req1 extra")
+    # Markup preserved in unknown req_id & glob bracket rules inside Tool Permissions panel!
+    assert "[red]req1[/red]" in desk.say("/permissions allow-once [red]req1[/red]")
+    saved = desk.say("/permissions deny read_file:src/[red]secret[/red]*")
+    assert "src/[red]secret[/red]*" in saved
+    panel = desk.say("/permissions")
+    assert "Tool Permissions" in panel and "src/[red]secret[/red]*" in panel
+
+
+# -------------------------------------------------------------- /guardrails ---
+
+def test_guardrails_framed_audit_scan_and_rejects_extra_args(desk):
+    # Reject stray extra args BEFORE mutating profile!
+    assert "Usage: /guardrails" in desk.say("/guardrails status extra")
+    assert "Usage: /guardrails" in desk.say("/guardrails strict extra")
+    assert desk.runner.guardrails.profile == "standard"
+    assert "Usage: /guardrails" in desk.say("/guardrails clear-taint extra")
+    assert "Usage: /guardrails" in desk.say("/guardrails audit extra")
+    # Framed scan panel
+    scan = desk.say("/guardrails test eval(user_input)")
+    assert "Guardrail Scan" in scan and "dynamic_eval_exec" in scan
+    # Trigger a real audit event and verify framed audit panel
+    for _ in range(4):
+        desk.runner.guardrails.check_pre_tool("list_dir", {"path": "."})
+    audit = desk.say("/guardrails audit")
+    assert "Guardrail Audit" in audit and "list_dir" in audit
+
+
+# -------------------------------------------------------------------- /eval ---
+
+def test_eval_rejects_unknown_flags_bad_numbers_and_escapes_markup(desk, monkeypatch):
+    from swarm.evals.runner import EvalRunner
+    ran = []
+    async def fake_run(self, suite, **kw):
+        ran.append((suite, kw))
+        return {"suite": suite, "mode": "offline", "summary": {}, "cases": []}
+    monkeypatch.setattr(EvalRunner, "run_suite", fake_run)
+    # Unknown flags & missing/bad numeric values MUST NOT run the eval suite!
+    bad = desk.say("/eval offline --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /eval" in bad
+    assert "Usage: /eval" in desk.say("/eval --suite")
+    assert "positive integer" in desk.say("/eval --limit abc").lower()
+    assert "positive integer" in desk.say("/eval --trials 0").lower()
+    assert not ran
+
+
+# -------------------------------------------------------------------- /opik ---
+
+def test_opik_framed_status_rejects_extra_args_and_escapes_markup(desk, monkeypatch):
+    from types import SimpleNamespace
+    from swarm.evals.opik_bridge import OpikClient
+    monkeypatch.setattr(OpikClient, "auto_detect", classmethod(lambda cls, url=None, proj=None: (
+        SimpleNamespace(base_url="http://127.0.0.1:5173/api"),
+        {"ok": False, "tried": ["http://127.0.0.1:5173/api"], "error": "offline"},
+    )))
+    shown = desk.say("/opik status")
+    assert "Opik Observability" in shown and "not reachable" in shown.lower()
+    assert "Usage: /opik" in desk.say("/opik status extra")
+    assert "Usage: /opik" in desk.say("/opik off extra")
+    assert "Usage: /opik" in desk.say("/opik pull-failures a b")
+    bad = desk.say("/opik --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /opik" in bad
+
+
+# ------------------------------------------------------------------ /update ---
+
+def test_update_escapes_markup_and_explains_missing_method_value(desk):
+    bad_opt = desk.say("/update --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad_opt and "Usage: /update" in bad_opt
+    bad_m = desk.say("/update --method [red]bad[/red]")
+    assert "[red]bad[/red]" in bad_m
+    missing_val = desk.say("/update --method")
+    assert "needs a value" in missing_val and "Usage: /update" in missing_val
+
+
+# ------------------------------------------------------------------ /replay ---
+
+def test_replay_framed_list_rejects_extra_args_and_escapes_markup(desk):
+    from swarm.evals.replay import ReplayStore, SessionTape
+    store = ReplayStore()
+    rec = SessionTape(
+        tape_id="tape-20261230-220000-aa11bb", session="main", root=str(desk.folder),
+        model="test", prompt="Fix [red]arr[0][/red] bug", outcome="done",
+        failed=False, failure_reason="", created_at="2026-12-30T22:00:00Z",
+    )
+    store.save(rec)
+    listed = desk.say("/replay list")
+    assert "Session Replay Tapes" in listed and "Fix [red]arr[0][/red] bug" in listed
+    # Reject unknown flags & extra args on list, inspect, run, export-eval!
+    assert "Usage: /replay" in desk.say("/replay list --bogus")
+    assert "Usage: /replay" in desk.say("/replay inspect a b")
+    assert "Usage: /replay" in desk.say("/replay run a b c")
+    assert "Usage: /replay" in desk.say("/replay export-eval a b c")
+    assert not (desk.folder / "b").exists()
+    miss = desk.say("/replay inspect [red]nope[/red]")
+    assert "[red]nope[/red]" in miss
+
+
+# --------------------------------------------------------------------- /mcp ---
+
+def test_mcp_rejects_extra_args_and_escapes_markup(desk):
+    assert "Usage: /mcp" in desk.say("/mcp status extra")
+    assert "Usage: /mcp" in desk.say("/mcp reload extra")
+    assert "Usage: /mcp" in desk.say("/mcp remove a b")
+    assert "Usage: /mcp" in desk.say("/mcp reconnect a b")
+    bad = desk.say("/mcp --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /mcp" in bad
+    miss = desk.say("/mcp remove [red]nope[/red]")
+    assert "[red]nope[/red]" in miss
+    # Escapes error text inside framed MCP Servers panel
+    c = desk.runner.harness.toolbox.mcp.add_stdio("demo", "missing-bin")
+    c.status, c.last_error = "offline", "Failed with [red]err[/red]"
+    shown = desk.say("/mcp")
+    assert "MCP Servers" in shown and "[red]err[/red]" in shown
+
+
+# ---------------------------------------------------------------- /sessions ---
+
+def test_sessions_framed_paths_markup_safe_and_rejects_extra_args(desk):
+    paths_out = desk.say("/sessions paths")
+    assert "Swax Storage Paths" in paths_out and "Global swax home" in paths_out
+    assert "Usage: /sessions" in desk.say("/sessions paths extra")
+    assert "Usage: /sessions" in desk.say("/sessions pin a b")
+    assert "Usage: /sessions" in desk.say("/sessions delete a b")
+    bad = desk.say("/sessions list --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad
+    # Save a session with Rich markup in title and verify safe list & rename output
+    desk.say("hello")
+    saved = desk.say("/sessions save Fix [red]arr[0][/red]")
+    assert "Saved session" in saved
+    listed = desk.say("/sessions")
+    assert "Fix [red]arr[0][/red]" in listed
+
+
+# ------------------------------------------------------------------ /resume ---
+
+def test_resume_validates_flags_and_escapes_markup_on_resume(desk):
+    # Unknown flags rejected cleanly
+    bad = desk.say("/resume --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /resume" in bad
+    assert "Usage: /resume" in desk.say("/resume list extra")
+    # Markup preserved in not-found error
+    assert "[red]nope[/red]" in desk.say("/resume [red]nope[/red]")
+    # Resuming a session with Rich markup in prompt/title preserves markup safely
+    desk.say("Check [red]arr[0][/red] now")
+    desk.say("/sessions save My [red]chat[/red]")
+    resumed = desk.say("/resume latest")
+    assert "Resumed session" in resumed and "My [red]chat[/red]" in resumed and "Check [red]arr[0][/red] now" in resumed
+
+
+# -------------------------------------------------------------------- /fork ---
+
+def test_fork_rejects_unknown_flags_and_escapes_markup(desk):
+    desk.say("Start work")
+    # Unknown leading flags rejected instead of forked as title!
+    bad = desk.say("/fork --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /fork" in bad
+    # Missing source error preserves markup
+    assert "[red]nope[/red]" in desk.say("/fork --from [red]nope[/red]")
+    # Real fork preserves Rich markup in title
+    forked = desk.say("/fork Branch [red]v2[/red]")
+    assert "Forked session" in forked and "Branch [red]v2[/red]" in forked
+
+
+# -------------------------------------------------------------------- /exit ---
+
+def test_exit_rejects_extra_args_and_exits_cleanly_without_args(desk):
+    bad = desk.say("/exit --[red]bogus[/red]")
+    assert "--[red]bogus[/red]" in bad and "Usage: /exit" in bad
+    assert "Usage: /exit" in desk.say("/exit now")
+    with pytest.raises(SystemExit):
+        desk.say("/exit")
+
+
+# --------------------------------------------- what /budget, /gates, /route and /apps say ---
+
+def test_a_small_spending_cap_is_shown_as_it_is(desk):
+    assert "$0.005" in desk.say("/budget turn 0.005")
+    assert "$0.005" in desk.say("/budget") and "$0.005" in desk.say("/cost")
+    assert "$1.00" in desk.say("/budget turn 1") and "$1,250.50" in desk.say("/budget turn 1250.5")
+
+
+def test_amounts_are_never_rounded_to_another_amount():
+    from swarm.budget import usd
+    assert [usd(x) for x in (0, 0.004, 0.0005, 0.000001, 0.25, 2, 99.999)] == ["$0.00", "$0.004", "$0.0005", "$0.000001", "$0.25", "$2.00", "$99.999"]
+
+
+@pytest.mark.parametrize("line", ["/gates add a echo hi --timeout x", "/gates add a echo hi --timeout 1.5", "/route escalate a", "/route escalate 2 b",
+                                  "/budget warn lots", "/apps check [/x]", "/apps check http://[/x", "/apps add m http://[1 --kind web"])
+def test_a_wrong_value_is_answered_in_words_not_with_a_python_error(desk, line):
+    said = desk.say(line)
+    assert said.strip()
+    for ugly in ("invalid literal", "could not convert", "ValueError", "Traceback", "IPv6 URL", "failed:"):
+        assert ugly not in said
+
+
+def test_gates_say_the_name_and_the_limit_that_were_saved(desk):
+    assert "`red`" in desk.say("/gates add [/red] echo hi")
+    assert "5 s" in desk.say("/gates add quick echo hi --timeout 1")
+    desk.say("/gates off")
+    said = desk.say("/gates run")
+    assert "off" in said and "/gates on" in said and "Running" not in said
+
+
+def test_apps_keeps_brackets_in_what_it_answers(desk):
+    assert "[bold]" in desk.say('/apps add mail "ja[bold]va" --kind web')
+    assert "[bold]" in desk.say("/apps mode [bold]")
+    assert "[bold]" in desk.say("/apps remove [bold]")
+
+
+def test_a_model_that_can_not_be_reached_is_named_when_it_joins_the_pool(desk, monkeypatch):
+    from swarm import budget
+    monkeypatch.setattr(budget, "is_model_available", lambda spec: "gpt" in spec)
+    said = desk.say("/route pool add openai:nope-9")
+    assert "Added" in said and "not connected" in said
+    assert "not connected" not in desk.say("/route pool add openai:gpt-5-mini")
+
+
+@pytest.mark.parametrize("typed, kept", [
+    ("""python -c "import sys; sys.exit(0)" """, """python -c "import sys; sys.exit(0)\""""),
+    ("""echo "a; exit 9" """, """echo "a; exit 9\""""),
+    ("""pytest -k "a and b" --glob *.py --timeout 30 tests""", """pytest -k "a and b" tests"""),
+    ("""--optional pytest -k 'x  y'""", """pytest -k 'x  y'"""),
+    ("""echo C:\\new\\table && echo b""", """echo C:\\new\\table && echo b"""),
+    ("""echo it's""", """echo it's"""),
+    ('"npm run lint"', "npm run lint")])
+def test_a_gate_runs_exactly_the_command_that_was_typed(desk, typed, kept):
+    desk.say(f"/gates add one {typed}")
+    saved = json.loads((desk.folder / ".agent" / "gates.json").read_text(encoding="utf-8"))["gates"]
+    assert [g["command"] for g in saved] == [kept]

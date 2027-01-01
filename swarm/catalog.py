@@ -45,8 +45,14 @@ def _cache_file():
     return _paths.swax_home() / "cache" / "openrouter_models.json"
 
 
-def _get_json(url: str, timeout: float):
-    req = urllib.request.Request(url, headers={"User-Agent": "swax", "Accept": "application/json"})
+def _get_json(url: str, timeout: float, *, refresh: bool = False):
+    target_url = url
+    fast_url, lb_state = adapters.resolve_fast_loopback(url, refresh=refresh)
+    if lb_state == "down":
+        raise ConnectionRefusedError(f"local server not listening at {url}")
+    if lb_state == "up" and fast_url:
+        target_url = fast_url
+    req = urllib.request.Request(target_url, headers={"User-Agent": "swax", "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read(adapters.MAX_ANSWER + 1)
     if len(raw) > adapters.MAX_ANSWER:
@@ -68,23 +74,49 @@ def parse_openrouter(data: dict) -> list[Entry]:
     return [entry(m) for m in map(parse, data.get("data") or []) if m is not None]
 
 
+_openrouter_mem: tuple[tuple[str, int, int], float, list[Entry]] | None = None
+
+
 def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[list[Entry], str]:
     """(models, status line). Uses the cache when it is fresh; falls back to a stale cache offline."""
+    global _openrouter_mem
     path = _cache_file()
     cached = None
+    mem_hit = None
     try:
-        if path.is_file():
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if _openrouter_mem is not None and _openrouter_mem[0] == key:
+            mem_hit = _openrouter_mem
+    except OSError:
+        key = None
+    if mem_hit is not None and not refresh:
+        age = time.time() - mem_hit[1]
+        if age < CACHE_SECONDS:
+            models = list(mem_hit[2])
+            return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
+    try:
+        if key is not None:
             cached = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         cached = None
-    age = time.time() - float((cached or {}).get("fetched_at", 0))
+    fetched_at = float((cached or {}).get("fetched_at", 0))
+    age = time.time() - fetched_at
     if cached and age < CACHE_SECONDS and not refresh:
         models = parse_openrouter(cached.get("data") or {})
+        if key is not None:
+            _openrouter_mem = (key, fetched_at, list(models))
         return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
     try:
         data = _get_json(OPENROUTER_MODELS_URL, timeout)
-        _paths.write_private(path, json.dumps({"fetched_at": time.time(), "data": data}))     # whole, also if swax ends now
+        now = time.time()
+        _paths.write_private(path, json.dumps({"fetched_at": now, "data": data}))     # whole, also if swax ends now
         models = parse_openrouter(data)
+        try:
+            st2 = path.stat()
+            _openrouter_mem = ((str(path), st2.st_mtime_ns, st2.st_size), now, list(models))
+        except OSError:
+            pass
         return models, f"OpenRouter: {len(models)} models (live)"
     except Exception as exc:
         if cached:
@@ -93,14 +125,18 @@ def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[l
         return [], f"OpenRouter live list unavailable ({type(exc).__name__}); showing the built-in list"
 
 
-def ollama_models(timeout: float = 1.0) -> list[Entry]:
+def ollama_models(timeout: float = 1.0, *, refresh: bool = False) -> list[Entry]:
     """Models installed in a local Ollama, or [] when it isn't running."""
     try:
-        data = _get_json(adapters.ADAPTERS["ollama"].address().removesuffix("/v1") + "/api/tags", timeout)
+        url = adapters.ADAPTERS["ollama"].address().removesuffix("/v1") + "/api/tags"
+        data = _get_json(url, timeout, refresh=refresh) if _get_json is _ORIG_GET_JSON else _get_json(url, timeout)
         names = [str(m.get("name") or m.get("model") or "").strip() for m in data.get("models") or []]
     except Exception:
         return []
     return [entry(Model(n, "ollama", n, adapters.LOCAL), "local") for n in names if n]
+
+
+_ORIG_GET_JSON = _get_json
 
 
 # ---------------------------------------------------- one list per provider ---
@@ -140,7 +176,7 @@ def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model
         found, status = openrouter_models(refresh=refresh)
         return [e.info for e in found if e.info], "" if found and "old list" not in status else status
     if provider == "ollama":
-        found = ollama_models()
+        found = ollama_models(refresh=refresh)
         return [e.info for e in found if e.info], "" if found else "Ollama is not running, or has no models"
     models, when = cached_models(provider)
     if models and not refresh and time.time() - when < CACHE_SECONDS:
@@ -257,36 +293,40 @@ class Unknown(ValueError):
 def parse_choice(text: str) -> str:
     """A spec from what a person typed: an alias, `provider:model`, `provider/model`, `local/model`, an OpenRouter id or
     `default`. Raises Unknown."""
-    from swarm.providers import _PREFIX, ALIASES
+    import re
+    from swarm.providers import ALIASES
     s = text.strip()
-    if s.lower() == "default":
+    low = s.lower()
+    if low == "default":
         if spec := auth.load_default_model():
             return spec
         raise Unknown("No default model is saved yet. /list shows the models.")
     if not s or any(c.isspace() for c in s):
         raise Unknown("A model id has no spaces. /list lets you search by name.")
-    if s in ALIASES or s == "test":
-        return s
-    if (match := _PREFIX.match(s)) and "/" not in match.group(1):
+    if low in ALIASES or low == "test":
+        return low
+    if (match := re.match(r"^([A-Za-z][A-Za-z0-9-]*):(.+)$", s)) and "/" not in match.group(1):
         from importlib.util import find_spec
-        if match.group(1) not in {*auth.PROVIDER_BY_ID, "test", "google-gla"} and find_spec(f"pydantic_ai.providers.{match.group(1).replace('-', '_')}") is None:
+        prov = match.group(1).lower()
+        if prov not in {*auth.PROVIDER_BY_ID, "test", "google-gla"} and find_spec(f"pydantic_ai.providers.{prov.replace('-', '_')}") is None:
             near = _near(s, _local_specs())
-            raise Unknown(f"There is no provider {match.group(1)!r}.{near or ' /provider list shows them.'}")
-        return s
+            raise Unknown(f"There is no provider {prov!r}.{near or ' /provider list shows them.'}")
+        return f"{prov}:{match.group(2)}"
     head, slash, rest = s.partition("/")
-    if not slash:
+    if not slash or not head or not rest or rest.startswith("/") or rest.endswith("/") or "//" in rest:
         known = {m.id: f"{p}:{m.id}" for p in auth.PROVIDER_BY_ID if p == "openrouter" or adapters.ready(p) for m in cached_models(p)[0]}
         raise Unknown(f"Unknown model `{s if len(s) <= 80 else s[:80] + '…'}`. Write provider/model, for example openrouter/{ALIASES['ultra'].partition(':')[2]}."
                       f"{_near(s, list(known.values()))} /list shows all of them.")
-    if head == "local":
+    head_low = head.lower()
+    if head_low == "local":
         return _local(rest)
-    if s.endswith(":free") and head != "openrouter":
+    if s.endswith(":free") and head_low != "openrouter":
         return f"openrouter:{s}"
     ids = {m.id for m in cached_models("openrouter")[0]} or {e.info.id for e in openrouter_models()[0] if e.info}
     if s in ids:
         return f"openrouter:{s}"
-    if head in auth.PROVIDER_BY_ID and rest and (ids or head not in MAKERS or adapters.ready(head)):
-        return f"{head}:{rest}"
+    if head_low in auth.PROVIDER_BY_ID and rest and (ids or head_low not in MAKERS or adapters.ready(head_low)):
+        return f"{head_low}:{rest}"
     return s                                                # vendor/model: an OpenRouter id
 
 
@@ -417,7 +457,8 @@ def all_models(*, live: bool = True, refresh: bool = False) -> tuple[list[Entry]
     if live:
         mine = [p for p in adapters.ADAPTERS if p not in ("openrouter", "ollama", "compat") and adapters.ready(p)]
         with ThreadPoolExecutor(8) as pool:
-            first, local = pool.submit(openrouter_models, refresh=refresh), pool.submit(ollama_models)
+            first = pool.submit(openrouter_models, refresh=refresh)
+            local = pool.submit(ollama_models, refresh=refresh) if ollama_models is _ORIG_OLLAMA_MODELS else pool.submit(ollama_models)
             others = list(pool.map(lambda p: provider_models(p, refresh=refresh), mine))
             extra, status = first.result()
             extra = extra + local.result()
@@ -452,3 +493,6 @@ def add_recent(spec: str) -> None:
     recent = [s for s in cfg.get("recent_models") or [] if not same_model(s, spec)]
     cfg["recent_models"] = [spec, *recent][:MAX_RECENT]
     auth._write_json_secure(auth.config_path(), cfg)
+
+
+_ORIG_OLLAMA_MODELS = ollama_models

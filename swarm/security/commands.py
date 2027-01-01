@@ -27,7 +27,16 @@ _SECRET = re.compile(
     r"(?i)(?:\.env(?:\.[^\\/\s]+)?|\.envrc|id_(?:rsa|dsa|ecdsa|ed25519)|identity\.json|net-line\.json|auth\.json|trusted\.json|credentials(?:\.\w+)?|\.git-credentials|[._]netrc|\.npmrc|\.pypirc|\.pgpass|\.my\.cnf|"
     r"\.htpasswd|\.vault-token|token\.json|client_secret[^\\/]*\.json|service[-_]?account[^\\/]*\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|"
     r".*\.(?:pem|key|p12|pfx|ppk|jks|keystore|kdbx))")
-_SECRET_IN = re.compile(r"(?i)(?:^|/)(?:\.kube/config|\.docker/config\.json|\.aws/(?:config|credentials)|\.gnupg/.+|\.ssh/(?!known_hosts|.*\.pub$).+)$")
+_SECRET_IN = re.compile(
+    r"(?i)(?:^|/)(?:\.kube/config|\.docker/config\.json|\.aws/(?:config|credentials)|\.gnupg/.+|\.ssh/(?!known_hosts|.*\.pub$).+|"
+    r"\.swax/(?:apps|permissions|guardrails|auth|trusted|identity|net-line|budget|spend_daily|gates)\.json|"
+    r"\.swax/(?:apps_audit|guardrails_audit)\.jsonl(?:\.\d+)?)$"
+)
+_SWAX_SECURITY_FILES = frozenset({
+    "apps.json", "permissions.json", "guardrails.json", "auth.json", "trusted.json",
+    "budget.json", "spend_daily.json", "gates.json",
+    "apps_audit.jsonl", "apps_audit.jsonl.1", "guardrails_audit.jsonl",
+})
 _PROTECTED_CONFIG_DIR = re.compile(r"(?i)(?:^|/)(?:\.agent|\.claude|\.git)(?:/|$)")
 _REDIR_OP = re.compile(
     r"<<<|<<-?|<\(|>\(|"                                    # skipped: heredocs, herestrings, process substitutions
@@ -160,6 +169,41 @@ def is_secret(path: str) -> bool:
     """A file with keys or passwords in it, by its name."""
     path = clean_name(path)
     return _SECRET.fullmatch(path.rsplit("/", 1)[-1]) is not None or _SECRET_IN.search(path) is not None
+
+
+def is_swax_security_config(path: str) -> bool:
+    """True when `path` targets swax's own security control files (apps.json, permissions.json, guardrails.json, auth.json, trusted.json)."""
+    if not path:
+        return False
+    cleaned = clean_name(path)
+    low = cleaned.lower()
+    if re.search(r"(?:^|/)\.swax/(?:(?:apps|permissions|guardrails|auth|trusted|budget|spend_daily|gates)\.json|(?:apps_audit|guardrails_audit)\.jsonl(?:\.\d+)?)$", low):
+        return True
+    try:
+        from swarm import paths as _paths
+        home = _paths.swax_home().resolve()
+        candidate = Path(os.path.expanduser(cleaned)).resolve()
+        return candidate.parent == home and candidate.name.lower() in _SWAX_SECURITY_FILES
+    except (OSError, ValueError):
+        return False
+
+
+def targets_swax_security_config(command: str) -> bool:
+    """True when a shell command references swax's own security policy files (preventing self-modification)."""
+    if not command:
+        return False
+    for redir in redirections(command):
+        if redir.direction == "out" and is_swax_security_config(redir.target):
+            return True
+    for raw_tok in re.findall(r"[^\s;|&<>\"']+", command):
+        if is_swax_security_config(raw_tok):
+            return True
+    # by a detour: first into the folder, over a variable, or all files of the folder at once
+    flat = command.replace("\\", "/")
+    if re.search(r"(?i)\.swax/[^\s\"';|&]*[*?\[]", flat):
+        return True
+    return re.search(r"(?i)(?:\.swax(?:[/\s\"';&|)]|$)|swax_home)", flat) is not None and re.search(
+        r"(?i)(?<![\w.-])(?:" + "|".join(re.escape(n) for n in sorted(_SWAX_SECURITY_FILES, key=len, reverse=True)) + r")(?![\w-])", flat) is not None
 
 
 def _blank(command: str) -> str:

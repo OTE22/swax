@@ -216,6 +216,22 @@ Found on 26 December by using swax by hand in an Ubuntu 24.04 (WSL) and by tryin
 | B-198 | P2 | Relay: very long ids, tags and questions stayed in memory for ever; the full address of private people could be found out | limits on size, number and time; the same answer for private and offline |
 | B-199 | P2 | Network: endless empty frames, big control frames and floods of requests kept a program busy or filled the screen | cut off; at most 10 open requests of a friend, 3 of a stranger, 15 of all strangers |
 | B-200 | P3 | Network: errors of Python, colour codes and a warning about withdrawn requests came on the screen; one bad member spoiled a council; the log had no limit; an empty note was sent; more kinds of keys were not removed from questions | fixed, each with a test |
+| B-201 | P1 | `/changes`: files that are not UTF-8 or are binary came back damaged; mixed line ends were all rewritten | works on bytes: what was not changed stays byte for byte |
+| B-202 | P1 | `/changes`: taking a file back also threw away what the user wrote in it afterwards; a number could mean another change than the one that was shown | refused, with `--force` for who wants it; numbers count only for the version that was looked at |
+| B-203 | P1 | `/changes`: when the list was drawn just before swax wrote a file (the editor asks often), the original was forgotten and the edit could not be undone | the original is kept until it is accepted or taken back |
+| B-204 | P2 | `/changes`: in a sub-folder of a git repository and with special names the wrong file or none was found; a very long file stopped it for minutes | right paths; a quick comparison for very long files |
+| B-205 | P1 | `/gates add` dropped the quotes of the command: another command than the typed one ran | the command is saved exactly as typed |
+| B-206 | P2 | `/gates`: a gates.json with a mistake was overwritten; the words "false" and "no" meant yes; keys in the output of a gate went to the model | left as it is and said; words are understood; output is cleaned |
+| B-207 | P1 | `/budget`: a budget.json with a mistake in it meant no cap at all | swax stops and says why; caps that can be read go on |
+| B-208 | P2 | `/budget`: no word when the price of a model is unknown, so a cap in dollars can't work; $0.005 was shown as $0.01 | said once in each chat; amounts are shown as they are |
+| B-209 | P1 | `/apps`: many names of MCP tools that send, pay or delete (`sendMessage`, SQL that changes data) counted as harmless; any page with the name of an app in its title counted as that app | words and arguments are looked at; only the first or last piece of the title counts |
+| B-210 | P1 | A command with a detour (`cd ~/.swax && …`, `$SWAX_HOME/…`) could change swax's own rules without a question | always asks |
+| B-211 | P2 | Learned memory: a fix was learned though the work never succeeded; one-off orders became rules | learned only when the same work succeeds |
+| B-212 | P1 | Windows: saving settings failed while somebody read the file (172 of 448 tries), and one unlucky read made the next save lose all other settings | waits a moment and tries again, for settings, gates, memory and apps (0 of 175 tries failed) |
+| B-213 | P2 | VS Code, Apps page: only the first letter typed in the filter arrived, the list jumped to the top, typing stopped when swax reported something | keyboard, cursor and place stay |
+| B-214 | P2 | VS Code: "Saved to memory" was shown also when nothing was saved | shown when it is saved; otherwise the reason and the buttons again |
+| B-215 | P2 | VS Code, Undo: all line ends of a mixed file were rewritten | each line keeps its own |
+| B-216 | P3 | Wrong values in `/gates`, `/route`, `/budget`, `/apps` were answered with Python errors; text in [brackets] vanished; gates that are off said "No gate to run" | answered in words |
 
 ## Known and not fixed
 

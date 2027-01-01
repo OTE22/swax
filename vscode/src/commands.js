@@ -46,6 +46,10 @@ function route(line) {
     case '/voice': return { do: 'voice' };
     case '/mask': if (!rest) return { do: 'show', what: 'mask' };      // falls through
     case '/computer': return rest && onOff === undefined ? { do: 'about', text: OWN[word] } : { do: word.slice(1), on: onOff };
+    case '/apps': case '/app':
+      if (!rest) return { do: 'show', what: 'apps' };
+      if ((first === 'wizard' || first === 'discover') && !more) return { do: 'show', what: 'apps', tab: 'discover' };
+      return swax;
     case '/find': return first === 'setup' && !more ? { do: 'findSetup' } : FIND_WORDS.includes(first) && (!more || first === 'setup' || first === 'add') ? swax : { do: 'find', text: rest };
     case '/net': case '/chat': return rest ? swax : { do: 'show', what: 'network' };
     case '/stop': return { do: 'stop' };
@@ -76,7 +80,7 @@ class Commands {
     switch (to.do) {
       case 'new': await h.newChat(); return;
       case 'exit': await h.quit(); return;
-      case 'show': if (to.what === 'network') await h.network.open(); else h.post({ t: 'show', what: to.what, find: to.find }); return;
+      case 'show': if (to.what === 'network') await h.network.open(); else h.post({ t: 'show', what: to.what, find: to.find, tab: to.tab }); return;
       case 'about': s.add({ k: 'note', text: to.text }); return;
       case 'model': await h.setModel(to.id); return;
       case 'usedModel': await h.usedModel(); return;
@@ -127,6 +131,8 @@ class Commands {
     const quiet = r.prompt && !s.log.some((e) => e.k === 'cmdout' && e.id === id);
     if (!this.closed.has(id)) s.add({ k: 'cmdend', id, gone: quiet || Boolean(r.open) || ('page' in r && !r.keep) });
     s.setup(r); if (h.askEffort) h.askEffort(s); s.usage.used = r.used; s.usage.size = r.size;
+    if (h.refreshApps && /^\/apps?\b/i.test(trimmed)) h.refreshApps();
+    if (h.refreshBudget && /^\/(?:route|budget)\b/i.test(trimmed)) h.refreshBudget();
     h.refresh();
     if (this.stopped.delete(id)) return;                            // no turn, no other chat: the user has stopped it
     if (r.open) await h.open(r.open);

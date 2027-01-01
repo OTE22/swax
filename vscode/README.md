@@ -40,6 +40,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here?
 | `Enter` while swax works | the message waits its turn. **Steer** tells swax now, **Edit** puts it back in the box, **Delete** drops it |
 | Network icon | talk to friends' swax, ask their agents, or ask a group. *Invite someone* gives you a message to send; your friend pastes it under *I have an invitation*. It works over the internet or only on your own network |
 | Screen icon or `/computer` | let swax use your apps, on or off |
+| Shield icon (with count) or `/apps` | pre-authorize Mail, Excel, Web & MCP apps by role with read/write/send policies, or auto-detect your system defaults (`/apps wizard`) |
 | Model name or `/list` | choose a model, with class and price |
 | `/sandbox`, or the last line of the access menu | choose where commands run: on this computer or in Docker |
 | Gauge icon or `/effort` | choose how hard the model thinks, for models that offer it |
@@ -65,7 +66,7 @@ swax runs a command in the chat with the same code as in the terminal, so both d
 - **Helpers** (`/spawn`, `/to`, `/swarm`, `/team`, `/bg`) each write in a block of their own. A question of a helper says whose it is, and stays when your own turn ends.
 - **A question can be answered from outside** as well: by a person whom you paired with `/channels … --relay`, or on the page of `/web start`. The first answer counts, and the chat says where it came from.
 - **`/rewind`** brings files and chat back to a checkpoint. One is saved before every message.
-- **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net`, `/effort`, `/sandbox` and `/cache` open lists and pages instead of printing text. With more words, such as `/net status`, they print.
+- **Shown by VS Code itself:** `/list`, `/provider`, `/mode`, `/history`, `/find`, `/net`, `/effort`, `/sandbox`, `/apps`, `/apps wizard` and `/cache` open lists and pages instead of printing text. With other words, such as `/apps check excel.exe` or `/net status`, they print.
 - **`/provider connect`** asks for the key in a hidden field. A key typed after the command is not shown, sent or kept.
 - **`/exit`** closes swax. **Start swax** opens it again, with your chats.
 
@@ -98,6 +99,26 @@ swax can download Google's [EmbeddingGemma 2](https://huggingface.co/google/embe
 When the model doesn't know what you mean, or is stuck, it asks: a card with answers appears above the message box. Click one, press its number, or write your own answer in the message box. swax then goes on from where it was. **Skip** lets it choose by itself.
 
 It works with every model and every tool. Some models don't notice that they are stuck, so swax watches too: when a model does the same step again and again, or four steps in a row have failed, swax stops it and asks you what to do.
+
+## Authorized Apps & Smart Discovery (`/apps`)
+
+Instead of letting swax guess whether you use Outlook or Gmail — or letting it see all of your open windows — you can pre-authorize the exact apps it may connect to by role (`mail`, `spreadsheet`, `docs`, `chat`, `notes`, or any custom role):
+
+- **First-run Smart Discovery:** The first time swax starts (or when you click **Auto-detect & authorize your apps** / run `/apps wizard`), it checks your OS default handlers (Windows `HKCU`, macOS LaunchServices, Linux `xdg-mime`), currently running work apps, and configured MCP servers **100% locally** (nothing is uploaded). Nothing is selected until you tick it (or click **Select Recommended** → **Authorize Selected**).
+- **Strict Allowlist Privacy:** Once you authorize an app, Strict mode hides every unauthorized open window from the model and blocks opening unlisted apps — even in full-access (`yolo`) mode.
+- **Per-App Policies:** Control **Read / Look**, **Write / Edit**, and **Send / Delete** independently on every card (with 1-click *Standard*, *Draft-only*, and *Read-only* presets). Sending, deleting, paying, and signing in can only be **Ask** or **Block** — never silently auto-sent.
+- **Desktop + Web + MCP in one place:** Authorize desktop apps (`olk.exe`, `excel.exe`, `com.microsoft.excel`, `thunderbird`), browser domains (`mail.google.com`, `*.office.com`), or MCP connectors (which take priority over UI clicking), and dry-run any target in the **Policy Inspector** tab.
+
+## Spending Caps, Smart Cost Router & Auto-Learned Memory (`/budget`, `/route`, `/memory`)
+
+- **Hard Spending Guardrails (`/budget`):** Set per-turn, per-session, or daily USD caps (and token caps) that warn at 80% and pause cleanly before overspending — preserving all completed work. Settings live in `~/.swax/budget.json` and cannot be modified by the agent.
+- **Smart Cost Router (`/route auto` | `/route eco`):** Runs routine turns on a fast/cheap/free model and automatically escalates mid-turn to your primary model if the task hits consecutive tool/test failures or exceeds the fast-step limit.
+- **1-Click "Remember this rule?" & Episodic Error Memory (`/memory`):** When you correct swax ("Always use pnpm", "Never use && in PowerShell"), an inline **Remember this rule?** card appears in chat with **Save for project**, **Save globally**, and **Dismiss** buttons. Past error-to-fix recoveries are learned locally (`/memory episodes`) and recalled only when a matching error recurs.
+
+## Per-Hunk Change Review & Verification Gates (`/changes`, `/gates`)
+
+- **Per-File & Per-Hunk Review (`/changes`):** Expand any file in the **files changed** strip above the message box to inspect each diff hunk with line numbers and click **Undo hunk** to revert a single hunk while keeping every other edit in the file (CRLF/LF preserved, external edits never overwritten), or **Keep** to accept a file.
+- **Mandatory Verification Gates (`/gates`):** Configure required lint, typecheck, test, or build commands in `.agent/gates.json` (`/gates init` or `/gates add`). After any code-editing turn, swax runs matching gates automatically, shows live pass/fail cards in chat, and repairs failures before declaring the turn done. Project gates never run in untrusted folders, and the model cannot edit `.agent/gates.json` or `~/.swax/gates.json`.
 
 ## Let swax use your apps
 

@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const crypto = require('node:crypto');
+const { isUtf8 } = require('node:buffer');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -13,7 +14,7 @@ const { Problems } = require('./problems.js');
 const { Session } = require('./session.js');
 const { Voice } = require('./voice.js');
 const { inEditorWords, draftOf, kindOf, promptBlocks, relative, titleOf } = require('./text.js');
-const { rank } = require('../media/lib.js');
+const { rank, revertHunkText, withLineEnds } = require('../media/lib.js');
 
 const NO_KEY = -32000;
 const SKIP = '**/{node_modules,.git,.venv,venv,__pycache__,.pytest_cache,dist,build,.next,target}/**';
@@ -72,6 +73,7 @@ class Swax {
     command('stop', () => this.stop());
     command('mask', () => this.toggleMask());
     command('computer', () => this.toggleComputer());
+    command('apps', async () => { await this.show(); this.post({ t: 'show', what: 'apps' }); });
     command('add', async () => { await this.show(); await this.find.pick(); });
     command('find', async (text) => { if (!this.client) await this.start(); await this.find.open(typeof text === 'string' ? text : ''); });
     command('voice', async () => { await this.show(); await this.voice.press(); });
@@ -115,7 +117,7 @@ class Swax {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src ${web.cspSource}; script-src 'nonce-${nonce}'">
 <link rel="stylesheet" href="${at('app.css')}"><title>swax</title></head>
-<body><div id="app"></div><script nonce="${nonce}" src="${at('lib.js')}"></script><script nonce="${nonce}" src="${at('app.js')}"></script><script nonce="${nonce}" src="${at('net.js')}"></script><script nonce="${nonce}" src="${at('mask.js')}"></script></body></html>`;
+<body><div id="app"></div><script nonce="${nonce}" src="${at('lib.js')}"></script><script nonce="${nonce}" src="${at('app.js')}"></script><script nonce="${nonce}" src="${at('net.js')}"></script><script nonce="${nonce}" src="${at('mask.js')}"></script><script nonce="${nonce}" src="${at('apps.js')}"></script></body></html>`;
     this.views.add(entry);
     view.onDidDispose(() => this.views.delete(entry));
   }
@@ -147,7 +149,29 @@ class Swax {
     return {
       problem: this.problem, ready: Boolean(s && s.id), opening: Boolean(this.opening), old: this.old, selection: this.selection,
       folder: this.root() ? path.basename(this.root()) : '',
-      computer: { able: this.computes, on: this.computing }, find: this.find.state(), voice: this.voice.state(),
+      computer: { able: this.computes, on: this.computing },
+      apps: {
+        able: Boolean(this.appsAble),
+        count: (this.appsInfo && this.appsInfo.count) || 0,
+        strict: Boolean(this.appsInfo && this.appsInfo.strict),
+        mode: (this.appsInfo && this.appsInfo.mode) || 'balanced',
+        onboarded: Boolean(this.appsInfo && this.appsInfo.onboarded),
+        needsOnboarding: Boolean(this.appsInfo && this.appsInfo.needs_onboarding),
+      },
+      strategy: {
+        able: Boolean(this.budgetAble),
+        mode: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.mode) || 'off',
+        effectiveMode: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.effective_mode) || 'off',
+        pinSingle: Boolean(this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.pin_single),
+        poolCount: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.pool_count) || 0,
+        activePoolCount: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.active_pool_count) || 0,
+        routeSubagents: Boolean(!this.budgetInfo || !this.budgetInfo.route || this.budgetInfo.route.route_subagents !== false),
+        cacheStickyTokens: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.cache_sticky_tokens) ?? 25000,
+        pool: (this.budgetInfo && this.budgetInfo.route && this.budgetInfo.route.pool) || [],
+        savedSession: Number((this.budgetInfo && this.budgetInfo.session && this.budgetInfo.session.router_saved_usd) || 0),
+        savedDaily: Number((this.budgetInfo && this.budgetInfo.daily && this.budgetInfo.daily.router_saved_usd) || 0),
+      },
+      find: this.find.state(), voice: this.voice.state(),
       cache: { able: this.caches, keep: this.keep() },
       contextView: this.contextView,
       mask: { able: this.masks, view: this.maskViews, on: this.masking, count: s ? s.masked : 0 },
@@ -215,6 +239,13 @@ class Swax {
         this.contextView = Boolean(!this.old && caps._meta.swax.context);
         this.maskViews = Boolean(!this.old && caps._meta.swax.maskView);
         this.computes = Boolean(!this.old && caps._meta.swax.computer); this.computing = false;
+        this.appsAble = Boolean(!this.old && caps._meta.swax.apps);
+        this.budgetAble = Boolean(!this.old && caps._meta.swax.budget);
+        this.memoryAble = Boolean(!this.old && caps._meta.swax.memory);
+        this.changesAble = Boolean(!this.old && caps._meta.swax.changes);
+        this.gatesAble = Boolean(!this.old && caps._meta.swax.gates);
+        if (this.appsAble) this.refreshApps();
+        if (this.budgetAble) this.refreshBudget();
         if (!await this.applyMask()) return;
         this.caches = Boolean(!this.old && caps._meta.swax.cache);
         await this.applyCache();
@@ -315,6 +346,9 @@ class Swax {
     const now = (await client.request('_swax/computer', { on })).on;
     if (this.client !== client) return;
     this.showComputer(now, this.active);
+    if (now && this.appsAble && this.appsInfo && !this.appsInfo.count) {
+      this.post({ t: 'show', what: 'apps', tab: 'discover', onboarding: Boolean(this.appsInfo.needs_onboarding) });
+    }
   }
   showComputer(on, s) {
     this.computing = on;
@@ -328,6 +362,7 @@ class Swax {
     this.log.appendLine(`${reason}\n${said}`);
     if (this.client !== client) return;
     this.client = null; this.masking = false; this.computing = false;
+    this.budgetInfo = null; this.budgetAble = false; this.appsInfo = null;
     this.network.ended(); this.find.ended(); this.voice.ended(); this.commands.ended();
     for (const s of this.sessions.values()) { s.questions.clear(); s.busy = false; s.summarizing = 0; }
     this.problem = { kind: 'failed', text: `${reason}\n${said}`.trim() };
@@ -338,6 +373,7 @@ class Swax {
     const reopen = this.active && this.active.id && this.active.log.length && !this.old ? this.active.id : '';
     if (this.client) this.client.stop();
     this.client = null; this.active = null; this.sessions.clear(); this.folder = ''; this.computing = false;
+    this.budgetInfo = null; this.budgetAble = false; this.appsInfo = null;
     this.post({ t: 'log', log: [] });
     await this.start();
     if (reopen && this.client && !this.problem) await this.open(reopen).catch(() => {});
@@ -352,6 +388,7 @@ class Swax {
     }
     const client = this.client;
     this.client = null; this.active = null; this.sessions.clear(); this.folder = ''; this.masking = false; this.computing = false;
+    this.budgetInfo = null; this.budgetAble = false; this.appsInfo = null;
     if (client) client.stop();
     this.network.ended(); this.find.ended(); this.voice.ended(); this.commands.ended();
     this.problem = { kind: 'closed' };
@@ -385,10 +422,20 @@ class Swax {
       if (p.kind === 'output') s.add({ k: 'out', id: p.toolCallId, d: p.line.replace(/\r?\n$/, '') + '\n' });
       else if (p.kind === 'wait') s.add({ k: 'note', text: `${p.why === 'no connection' ? 'No model can be reached. Is the internet on?' : p.why === 'overloaded' ? 'The provider says that this model is overloaded.' : p.why === 'broke off' ? 'The answer broke off in the middle. It is asked for again.' : p.why ? 'The model does not answer.' : 'The model gets too many requests this minute.'} Going on by itself in ${Math.max(1, Math.round(p.seconds))}s.` });
       else if (p.kind === 'model_switched') s.add({ k: 'note', text: `${p.old} ${p.why}. This turn uses ${p.new} instead.` });
+      else if (p.kind === 'route_selected') s.add({ k: 'note', text: `⇄ Smart Router: fast tier ${p.display_name || p.spec} (${p.reason || 'routine'}).` });
+      else if (p.kind === 'route_escalated') s.add({ k: 'note', text: `↑ Smart Router escalated to ${p.to_display || p.to} (${p.reason || ''}).` });
+      else if (p.kind === 'budget_warning') s.add({ k: 'note', text: `⚠ ${p.reason || 'Approaching spending cap.'}` });
+      else if (p.kind === 'budget_exceeded') s.add({ k: 'note', text: `🛑 ${p.reason || 'Spending cap reached.'}` });
+      else if (p.kind === 'memory_suggestion' && p.rule) s.add({ k: 'memsug', rule: String(p.rule), scope: p.scope === 'global' ? 'global' : 'project', reason: String(p.reason || '') });
+      else if (p.kind === 'episode_recalled') this.log.appendLine('Episodic memory: injected a matching past verified fix');
+      else if (p.kind === 'episode_learned') this.log.appendLine(`Episodic memory learned fix: ${p.fix || ''}`);
+      else if (p.kind === 'gates_start') s.add({ k: 'gates', phase: 'start', gates: p.gates || [], files: p.files || [] });
+      else if (p.kind === 'gate_result') s.add({ k: 'gate', name: p.name || '', command: p.command || '', ok: Boolean(p.ok), exitCode: p.exit_code ?? 0, seconds: Number(p.seconds || 0), output: p.output || '', required: p.required !== false, timedOut: Boolean(p.timed_out) });
+      else if (p.kind === 'gates_done') s.add({ k: 'gates', phase: 'done', ok: Boolean(p.ok), total: Number(p.total || 0), failed: p.failed || [], retry: Boolean(p.retry), attempt: Number(p.attempt || 1), maxRetries: Number(p.max_retries || 0), error: p.error || '' });
       else if (p.kind === 'cache') { s.cached(p); this.refresh(); }
       else if (p.kind === 'masked') { s.masked = p.count; if (p.new && Object.keys(p.new).length) s.add({ k: 'mask', kinds: p.new }); this.refresh(); }
       else if (p.kind === 'compacting') { s.summarizing = p.on ? s.summarizing || Date.now() : 0; s.summary = p.on && p.parts > 1 ? `part ${p.part} of ${p.parts}` : ''; this.refresh(); }
-      else if (p.kind === 'compacted') s.cache = null, s.add({ k: 'note', text: 'Older messages were summarized to make room.' });
+      else if (p.kind === 'compacted') { s.cache = null; s.add({ k: 'note', text: 'Older messages were summarized to make room.' }); if (s === this.active) this.refreshBudget(); }
       else if (p.kind === 'outside_changes') s.add({ k: 'note', text: 'Files changed outside swax while it worked — swax saw the diff and will reconcile before editing.' });
       else if (p.kind === 'pruned') this.log.appendLine(`Pruned ${p.count || 0} superseded tool output(s): ${p.before || 0} -> ${p.after || 0} tokens`);
       else if (p.kind === 'delivered' && p.how === 'followup') s.add({ k: 'user', text: p.text, chips: [] });
@@ -404,6 +451,7 @@ class Swax {
       else if (p.kind === 'turn_end') {
         if (p.error) s.add({ k: 'error', text: inEditorWords(p.error) });
         s.dropQuestions(); s.busy = false; s.summarizing = 0; s.add({ k: 'end', reason: p.error ? 'error' : p.cancelled ? 'cancelled' : 'end_turn', ms: Date.now() - s.since }); this.refresh();
+        if (s === this.active) this.refreshBudget();
         if (s.queue.length && !p.error && !p.cancelled) this.run(s, s.queue.shift()).catch((e) => this.fail(e));
       }
     }
@@ -461,7 +509,7 @@ class Swax {
     this.active = s;
     s.unread = false;
     this.post({ t: 'log', log: s.log });
-    this.refresh(); this.askEffort(s);
+    this.refresh(); this.askEffort(s); this.refreshBudget();
   }
 
   async newChat() {
@@ -572,6 +620,7 @@ class Swax {
       if (!s.queue.length && end.reason !== 'cancelled') this.notify(s, end.reason === 'error' ? `swax hit a problem: ${s.title}` : end.reason === 'max_turn_requests' ? `swax has paused and asks to go on: ${s.title}` : `swax has finished: ${s.title}`);
     }
     this.refresh();
+    if (s === this.active) this.refreshBudget();
     if (!s.queue.length) return;
     if (end.reason === 'end_turn' && this.client) { await this.run(s, s.queue.shift()); return; }
     if (s === this.active) this.post({ t: 'insert', ...draftOf(s.queue) });     // stopped: hand it back
@@ -685,13 +734,23 @@ class Swax {
       `${path.basename(file)} (${before === null ? 'new' : 'swax'})`, { preview: true, viewColumn: this.tab && this.tab.active ? vscode.ViewColumn.One : undefined });
   }
 
+  /** A file that is not UTF-8 can't be written from here without breaking its letters: the user is told how it is done. */
+  async otherLetters(file) {
+    const raw = await fs.readFile(file).catch(() => null);
+    if (!raw || isUtf8(raw)) return false;
+    vscode.window.showInformationMessage(`${path.basename(file)} is not UTF-8 text, so it can't be undone from here. Type /changes revert ${path.basename(file)} to put it back exactly as it was.`);
+    return true;
+  }
+
   /** Puts a file back as it was before swax changed it, unless someone else has changed it since. */
   async undo(file) {
     const s = this.active, c = s && s.changes.get(file);
     if (!c) return;
     if (s.busy) { vscode.window.showInformationMessage('swax is still working. Stop it first, then undo.'); return; }
+    if (await this.otherLetters(file)) return;
     const now = await this.now(file);
-    if ((now ?? '') !== c.after) {
+    const afterNorm = c.after == null ? '' : String(c.after).replace(/\r\n?/g, '\n');
+    if ((now ?? '') !== afterNorm) {
       if (await vscode.window.showWarningMessage(`${path.basename(file)} has changed since swax edited it, so it was left alone.`, 'Show Diff')) await this.showDiff(file, c.before, now ?? '');
       return;
     }
@@ -700,13 +759,45 @@ class Swax {
     else {
       let text = c.before;
       const raw = now === null ? '' : await fs.readFile(file, 'utf8');
-      if (raw.includes('\r\n')) text = text.replace(/\n/g, '\r\n');
+      if (raw.includes('\r\n')) text = withLineEnds(raw, text.replace(/\r\n?/g, '\n'));
       const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
       if (doc && doc.isDirty) await doc.save();
       await vscode.workspace.fs.writeFile(uri, Buffer.from(text));
     }
     s.changes.delete(file);
     s.add({ k: 'note', text: `Undid the changes to ${relative(s.root, file)}.` });
+    this.refresh();
+  }
+
+  /** Puts only hunk `index` (1-based) of a file back as it was before swax changed it, keeping every other change. */
+  async undoHunk(file, index) {
+    const s = this.active, c = s && s.changes.get(file);
+    if (!c) return;
+    if (s.busy) { vscode.window.showInformationMessage('swax is still working. Stop it first, then undo.'); return; }
+    if (await this.otherLetters(file)) return;
+    const now = await this.now(file);
+    const afterNorm = c.after == null ? '' : String(c.after).replace(/\r\n?/g, '\n');
+    if ((now ?? '') !== afterNorm) {
+      if (await vscode.window.showWarningMessage(`${path.basename(file)} has changed since swax edited it, so it was left alone.`, 'Show Diff')) await this.showDiff(file, c.before, now ?? '');
+      return;
+    }
+    const n = Number(index), next = revertHunkText(c.before, c.after, n);
+    if (next === null) return;
+    const uri = vscode.Uri.file(file);
+    if (c.before === null && next === '') {
+      await vscode.workspace.fs.delete(uri, { useTrash: true });
+    } else {
+      let text = next;
+      const raw = now === null ? '' : await fs.readFile(file, 'utf8');
+      text = withLineEnds(raw, text);
+      const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+      if (doc && doc.isDirty) await doc.save();
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(text));
+    }
+    const beforeNorm = c.before === null ? null : String(c.before).replace(/\r\n?/g, '\n');
+    if ((beforeNorm ?? '') === next && (c.before !== null || !next)) s.changes.delete(file);
+    else s.changes.set(file, { before: beforeNorm, after: next });
+    s.add({ k: 'note', text: `Undid hunk #${n} in ${relative(s.root, file)}.` });
     this.refresh();
   }
 
@@ -762,6 +853,11 @@ class Swax {
       case 'effort': await this.applyEffort(s, m.level); return;
       case 'sandbox': await this.showSandbox(s, { ...(m.where && { where: m.where }), ...(m.network !== undefined && { network: m.network }) }, reply); return;
       case 'computer': await this.toggleComputer(); return;
+      case 'apps': await this.handleApps(m.params || { do: 'state' }, reply); return;
+      case 'budget': await this.handleBudget(m.params || { do: 'state' }, reply); return;
+      case 'memory': await this.handleMemory(m.params || { do: 'state' }, reply); return;
+      case 'changes': await this.handleChanges(m.params || { do: 'state' }, reply); return;
+      case 'gates': await this.handleGates(m.params || { do: 'state' }, reply); return;
       case 'add': await this.find.pick(m.what); return;
       case 'voice': await this.voice.act(m.what); return;
       case 'dropped': await this.find.dropped(m.name, m.data); return;
@@ -777,7 +873,9 @@ class Swax {
       case 'diff': await this.showDiff(m.path, m.old, m.new); return;
       case 'review': { const c = s && s.changes.get(m.path); if (c) await this.showDiff(m.path, c.before, c.after); return; }
       case 'undo': await this.undo(m.path); return;
-      case 'keep': if (s) { s.changes.clear(); this.refresh(); } return;
+      case 'undoHunk': await this.undoHunk(m.path, m.index); return;
+      case 'keepFile': if (s) { s.changes.delete(m.path); if (this.client && this.changesAble && s.id) this.client.request('_swax/changes', { sessionId: s.id, do: 'keep_file', file: m.path }).catch(() => {}); this.refresh(); } return;
+      case 'keep': if (s) { s.changes.clear(); if (this.client && this.changesAble && s.id) this.client.request('_swax/changes', { sessionId: s.id, do: 'keep_all' }).catch(() => {}); this.refresh(); } return;
       case 'insert': {
         const e = vscode.window.activeTextEditor || vscode.window.visibleTextEditors[0];
         if (e) await e.edit((b) => b.replace(e.selection, m.text)); else await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ content: m.text }));
@@ -818,6 +916,104 @@ class Swax {
     s.add({ k: 'note', text: `Current Model: ${r.name}\nProvider: ${r.provider}` });
   }
 
+  refreshApps() {
+    if (!this.client || !this.appsAble) return;
+    this.client.request('_swax/apps', { do: 'state' }).then((data) => {
+      this.appsInfo = data;
+      this.post({ t: 'apps', data });
+      this.refresh();
+      if (data.needs_onboarding && !this.appsOnboardPrompted && !this.problem) {
+        this.appsOnboardPrompted = true;
+        this.post({ t: 'show', what: 'apps', tab: 'discover', onboarding: true });
+      }
+    }).catch((e) => this.log.appendLine(`Apps: ${e.message}`));
+  }
+
+  async handleApps(params, reply) {
+    if (!this.client || !this.appsAble) {
+      reply({ t: 'apps', error: 'Update swax CLI to manage Authorized Apps.' });
+      return;
+    }
+    try {
+      const data = await this.client.request('_swax/apps', params);
+      this.appsInfo = data;
+      this.post({ t: 'apps', data, req: params.do || 'state' });
+      this.refresh();
+    } catch (e) {
+      reply({ t: 'apps', error: e.message || String(e), req: params.do || 'state' });
+    }
+  }
+
+  refreshBudget() {
+    if (!this.client || !this.budgetAble) return;
+    const s = this.active;
+    const reqSid = s && s.id ? s.id : null;
+    this.client.request('_swax/budget', { ...(reqSid ? { sessionId: reqSid } : {}), do: 'state' }).then((data) => {
+      if (reqSid && this.active && this.active.id !== reqSid) return;
+      this.budgetInfo = data;
+      this.post({ t: 'budget', data, req: 'state' });
+      this.refresh();
+    }).catch((e) => this.log.appendLine(`Budget: ${e.message}`));
+  }
+
+  async handleBudget(params, reply) {
+    if (!this.client || !this.budgetAble) {
+      reply({ t: 'budget', error: 'Update swax CLI to manage Spending Caps & Smart Routing.' });
+      return;
+    }
+    try {
+      const s = this.active;
+      const data = await this.client.request('_swax/budget', { ...(s && s.id ? { sessionId: s.id } : {}), ...params });
+      this.budgetInfo = data;
+      this.post({ t: 'budget', data, req: params.do || 'state' });
+      this.refresh();
+    } catch (e) {
+      reply({ t: 'budget', error: e.message || String(e), req: params.do || 'state' });
+    }
+  }
+
+  async handleMemory(params, reply) {
+    if (!this.client || !this.memoryAble) {
+      reply({ t: 'memory', error: 'Update swax CLI to manage Auto-Learned Memory.', req: params.do || 'state', rule: params.rule });
+      return;
+    }
+    try {
+      const s = this.active;
+      const data = await this.client.request('_swax/memory', { ...(s && s.id ? { sessionId: s.id } : {}), cwd: this.folder || '', ...params });
+      reply({ t: 'memory', data, req: params.do || 'state', rule: params.rule });
+    } catch (e) {
+      reply({ t: 'memory', error: e.message || String(e), req: params.do || 'state', rule: params.rule });
+    }
+  }
+
+  async handleChanges(params, reply) {
+    if (!this.client || !this.changesAble) {
+      reply({ t: 'changes', error: 'Update swax CLI to review per-hunk changes.' });
+      return;
+    }
+    try {
+      const s = this.active;
+      const data = await this.client.request('_swax/changes', { ...(s && s.id ? { sessionId: s.id } : {}), ...params });
+      reply({ t: 'changes', data, req: params.do || 'state' });
+    } catch (e) {
+      reply({ t: 'changes', error: e.message || String(e), req: params.do || 'state' });
+    }
+  }
+
+  async handleGates(params, reply) {
+    if (!this.client || !this.gatesAble) {
+      reply({ t: 'gates', error: 'Update swax CLI to manage Verification Gates.' });
+      return;
+    }
+    try {
+      const s = this.active;
+      const data = await this.client.request('_swax/gates', { ...(s && s.id ? { sessionId: s.id } : {}), ...params });
+      reply({ t: 'gates', data, req: params.do || 'state' });
+    } catch (e) {
+      reply({ t: 'gates', error: e.message || String(e), req: params.do || 'state' });
+    }
+  }
+
   async setMode(id) {
     const s = this.active;
     if (!s || id === s.mode) return;
@@ -853,7 +1049,7 @@ class Swax {
       s.model = now.id || id;
       s.models = [{ modelId: s.model, name: now.name || id }, ...s.models.filter((x) => x.modelId !== s.model)];
       if (now.fullName) s.add({ k: 'note', text: `Model changed to ${now.fullName} (${now.provider}).` });
-      this.refresh(); this.askEffort(s);
+      this.refresh(); this.askEffort(s); this.refreshBudget();
     } catch (e) {
       if (e.code !== NO_KEY) throw e;
       if (await vscode.window.showInformationMessage(e.message, 'Set Up API Key')) await this.providers.open();

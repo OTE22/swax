@@ -64,9 +64,11 @@ from pydantic_ai.usage import RequestUsage
 from pydantic_graph import End
 
 from swarm import machine, workspace
+from swarm.context import learned_memory as _learned_memory
 from swarm.context import scratch, skills
 from swarm.context import own_data, own_files
 from swarm.context.edits import Edits
+from swarm.changes import ChangeTracker
 from swarm.context.proof import Proof
 from swarm.context.review import Review
 from swarm.context.todos import Todo, TodoList
@@ -85,6 +87,8 @@ LOCAL_TOOLS = {
     "board_read", "board_add_task", "board_claim_task", "board_complete_task", "board_post_finding",
 }
 EXPLORE_STREAK_TOOLS = {"grep", "glob", "list_dir", "repo_map", "file_info", "read_file"}
+CHANGE_ARGS = {"write_file": ("file_path",), "str_replace": ("path",), "multi_edit": ("path",),
+               "delete_path": ("path",), "move_path": ("src", "dst")}     # which arguments name the files a tool changes
 PARALLEL_SAFE_TOOLS = frozenset({
     "read_file", "grep", "glob", "search_meaning", "list_dir", "file_info",
     "git_status", "git_diff", "git_log", "repo_map",
@@ -653,6 +657,8 @@ class ContextEngineering(AbstractCapability[Any]):
     own_data: own_data.OwnData = field(default_factory=own_data.OwnData)     # databases of the project, as they were before the turn
     review: Review = field(default_factory=Review)          # somebody else reads the change
     own_files: own_files.OwnFiles = field(default_factory=own_files.OwnFiles)       # papers and notes of the user, which must not get lost
+    episodes: _learned_memory.EpisodeTracker = field(default_factory=_learned_memory.EpisodeTracker)
+    changes: ChangeTracker = field(default_factory=ChangeTracker)       # the file edits of this chat, to look at and take back by hunk
     can_use: frozenset[str] = frozenset()     # the built-in tools of this agent; none: it is never asked to try
     _cut: tuple[int, int] = (0, 0)            # (step, how many in a row) of answers that were all thinking
     _explore_streak: int = 0
@@ -1006,6 +1012,14 @@ class ContextEngineering(AbstractCapability[Any]):
             self.own_files.answered(question, answer)
             self.review.asked(f"{answer}\n(their answer to: {question})", new=False)
         out = self.process_tool_result(call.tool_name, args, result, call.tool_call_id)
+        if not self.omit_memory and not self.sandboxed:
+            raw_res = result if isinstance(result, str) else _as_text(result)
+            ep_hint, ep_learned = self.episodes.observe_tool(workspace.current().root, call.tool_name, args, raw_res)
+            if ep_hint and isinstance(out, str):
+                out += ep_hint
+                self._emit("episode_recalled", {"tool": call.tool_name})
+            if ep_learned is not None:
+                self._emit("episode_learned", ep_learned)
         if isinstance(out, str):
             out += self.proof.failing(ASK_USER if self.circles is not None else "") + self.proof.again() + self.proof.subsumed_read()
             if self.can_use and call.tool_name in own_files.LOOKS:
@@ -1048,11 +1062,21 @@ class ContextEngineering(AbstractCapability[Any]):
             self.review.keep(call.tool_name, args, workspace.current().root)
             if self.edits is not None:
                 self.edits.keep(call.tool_name, args, workspace.current().root)
+            touched: list[str] = []
+            if call.tool_name in CHANGE_ARGS and not self.sandboxed and isinstance(args, dict):
+                touched = [name for key in CHANGE_ARGS[call.tool_name] if isinstance(name := args.get(key), str) and name]
+                for name in touched:
+                    await asyncio.to_thread(self.changes.record_before_edit, workspace.current().root, name)
             if self.can_use and call.tool_name in own_files.STARTS:
                 await asyncio.to_thread(self.own_files.keep, workspace.current().root, Path(scratch.session_dir()))
             if self.can_use and call.tool_name in own_data.STARTS:
                 await asyncio.to_thread(self.own_data.keep, workspace.current().root, Path(scratch.session_dir()))
-            return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+            root = workspace.current().root
+            try:
+                return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+            finally:
+                for name in touched:
+                    self.changes.record_after_edit(root, name)
 
     async def _out_of_circles(self, ctx, *, call, **how):
         """The step, and the question to the user when the model seems to be stuck (tools/ask.py)."""
@@ -1283,10 +1307,12 @@ class ContextEngineering(AbstractCapability[Any]):
         self._cut = (0, 0)
         self._user_spoke()
         self._hook_context.clear()
+        self.changes.begin_turn()
         self.proof.new_turn()
         self.review.new_turn()
         self.own_data.new_turn()
         self.own_files.new_turn()
+        self.episodes.new_turn()
         if self.circles is not None:
             self.circles.new_turn()
         with self.inbox.lock:
@@ -1514,7 +1540,15 @@ class ContextEngineering(AbstractCapability[Any]):
         lead = leading_system_parts(messages)
         part = CompactionPart(content=summary)
         result = [ModelRequest(parts=[*lead, part]), *tail]
-        report.update(summarized=len(head), after=self.meter.tokens(result), summary=summary)
+        used_model = self.summary_model or request.conversation_request.model
+        report.update(
+            summarized=len(head),
+            after=self.meter.tokens(result),
+            summary=summary,
+            model=str(getattr(used_model, "model_name", "") or ""),
+            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+        )
         self.last_report = report
         if self.hooks is not None:
             post_res = await self.hooks.trigger("PostCompact", {

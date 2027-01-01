@@ -787,6 +787,10 @@ class SessionStore:
     def _put(harness: "Harness", messages: list[ModelMessage], todos: list[Todo]) -> None:
         harness.history = messages
         harness.ce.freshness = type(harness.ce.freshness)()
+        if hasattr(harness, "_warm_cache") and isinstance(harness._warm_cache, dict):
+            harness._warm_cache.clear()
+        if hasattr(harness, "_last_response_spec"):
+            harness._last_response_spec = ""
         harness.ce.todos.items = todos
         harness.ce._emit("todos", harness.ce.todos.event())
 

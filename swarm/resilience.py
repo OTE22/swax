@@ -188,6 +188,14 @@ class PatientModel(WrapperModel):
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
             self._switch("did not answer a moment ago")
 
+    def rebind(self, wrapped: Any, *, own_settings: dict[str, Any] | None = None) -> None:
+        """Switch the active model mid-turn (e.g. Smart Router escalation) with fresh settings & _too_big binding."""
+        self.wrapped = wrapped
+        self._for = wrapped
+        self._own_settings = own_settings or {}
+        self._fresh()
+        self.broke_off = 0
+
     def _fresh(self) -> None:
         """A new request: nothing was tried for it yet."""
         self._resent = 0

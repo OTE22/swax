@@ -241,7 +241,8 @@ class Runner:
         return self.call(self.hub.spawn(name, model or self.harness.model, root=root, worktree=worktree,
                                         agent=agent, parent=self.name, sandbox=self.sandbox,
                                         permissions=self.permissions,
-                                        guardrails=self.guardrails.clone_for_child()), timeout=120)
+                                        guardrails=self.guardrails.clone_for_child(),
+                                        budget_controller=self.harness.budget), timeout=120)
 
     def send_to(self, name: str, kind: str, text: str = ""):
         """A command to any session. A prompt returns at once; its progress shows as helper lines."""
@@ -770,6 +771,49 @@ class Runner:
         if event.kind == "thinking_boost":
             ui.show_agent_line("think", "⚡", f"ultrathink -> effort `{event.data.get('level')}` for this turn", dim=True)
             return
+        if event.kind == "route_selected":
+            d = event.data
+            ui.show_agent_line("route", "⇄", f"fast tier `{d.get('display_name') or d.get('spec')}` ({d.get('reason', 'routine')})", dim=True)
+            return
+        if event.kind == "route_escalated":
+            d = event.data
+            ui.show_agent_line("route", "↑", f"escalated to `{d.get('to_display') or d.get('to')}` ({d.get('reason', '')})")
+            return
+        if event.kind == "budget_warning":
+            ui.warn(str(event.data.get("reason") or "Approaching spending cap."))
+            return
+        if event.kind == "budget_exceeded":
+            ui.warn(str(event.data.get("reason") or "Spending cap reached."))
+            return
+        if event.kind == "gates_start":
+            ui.show_agent_line("gates", "✅", "checking: " + ", ".join(map(str, event.data.get("gates") or [])), dim=True)
+            return
+        if event.kind == "gate_result":
+            d = event.data
+            ui.show_agent_line("gates", "✓" if d.get("ok") else "✗", f"{d.get('name')} {'passed' if d.get('ok') else 'failed'} ({d.get('seconds')}s)", dim=bool(d.get("ok")))
+            return
+        if event.kind == "gates_done":
+            d = event.data
+            if d.get("error"):
+                ui.warn(f"Verification gates could not run: {ui.escape(str(d['error']))}")
+            elif d.get("ok"):
+                ui.show_agent_line("gates", "✅", f"all {d.get('total')} gate(s) passed", dim=True)
+            elif d.get("retry"):
+                ui.show_agent_line("gates", "↻", f"{', '.join(map(str, d.get('failed') or []))} failed: swax repairs it (round {d.get('attempt')} of {d.get('max_retries')})")
+            else:
+                ui.warn(f"Verification gates still fail: {ui.escape(', '.join(map(str, d.get('failed') or [])))}. /gates run shows the output.")
+            return
+        if event.kind == "memory_suggestion":
+            d = event.data
+            ui.show_agent_line("memory", "💡", f"Remember for {d.get('scope', 'project')}? \"{d.get('rule', '')}\" -> /memory accept", dim=True)
+            return
+        if event.kind == "episode_recalled":
+            ui.show_agent_line("memory", "⚡", "matched a past verified fix from episodic error memory", dim=True)
+            return
+        if event.kind == "episode_learned":
+            d = event.data
+            ui.show_agent_line("memory", "✓", f"learned error fix: {str(d.get('fix') or '')[:90]}", dim=True)
+            return
         if event.kind == "perm_denied":
             d = event.data
             ui.show_agent_line("perm", "✕", f"denied {d['tool']} ({d['target'][:60]}): {d['reason']}")
@@ -1037,7 +1081,7 @@ class Runner:
     def _on_subagent_tool(self, d):
         ui.show_agent_line(d["id"], "·", ui.tool_summary(d["tool"], d["args"]), dim=True)
 
-    def count(self, u, model: str) -> None:
+    def count(self, u, model: str, *, cost_usd: float | None = None, priced: bool | None = None) -> None:
         """Add what a turn or a subagent used to the totals of this session."""
         from swarm.costs import estimate_cost, pricing_for
 
@@ -1048,10 +1092,12 @@ class Runner:
         self.totals["reasoning"] += of("output_reasoning_tokens")
         self.totals["cached"] += of("cache_read_tokens")
         self.totals["calls"] += of("requests")
-        cost, saved = estimate_cost(model, input_tokens=of("input_tokens"), output_tokens=of("output_tokens"),
-                                    cached_tokens=of("cache_read_tokens"), cache_write_tokens=of("cache_write_tokens"),
-                                    cache_write_1h_tokens=of("cache_write_1h_tokens"))
-        self.totals["unpriced"] += of("requests") if pricing_for(model) is None else 0
+        est_cost, saved = estimate_cost(model, input_tokens=of("input_tokens"), output_tokens=of("output_tokens"),
+                                        cached_tokens=of("cache_read_tokens"), cache_write_tokens=of("cache_write_tokens"),
+                                        cache_write_1h_tokens=of("cache_write_1h_tokens"))
+        cost = float(cost_usd) if cost_usd is not None else est_cost
+        is_unpriced = (priced is False) if priced is not None else (pricing_for(model) is None)
+        self.totals["unpriced"] += of("requests") if is_unpriced else 0
         self.totals["cost_usd"] = round(self.totals["cost_usd"] + cost, 6)
         self.totals["cache_saved_usd"] = round(self.totals["cache_saved_usd"] + saved, 6)
 
@@ -1067,7 +1113,7 @@ class Runner:
         u = d["usage"]
         turn = {"prompt": u.input_tokens, "completion": u.output_tokens,
                 "cached": u.cache_read_tokens or 0, "reasoning": u.output_reasoning_tokens or 0}
-        self.count(u, d.get("model", ""))
+        self.count(u, d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
         if self.harness.history:
             try:
                 self.save_session()
@@ -1077,7 +1123,7 @@ class Runner:
 
     def _on_spent(self, d):
         """A turn that was stopped, paused or failed: its tokens count like any other's."""
-        self.count(d["usage"], d.get("model", ""))
+        self.count(d["usage"], d.get("model", ""), cost_usd=d.get("turn_usd"), priced=d.get("priced"))
         try:
             self.save_session()
         except Exception:

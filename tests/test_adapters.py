@@ -291,9 +291,14 @@ def running(home, monkeypatch, openrouter_list):
     return r
 
 
-def test_model_says_only_name_and_provider(running, said):
+def test_model_says_only_name_and_provider(running, said, monkeypatch):
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    monkeypatch.setattr(cli_app.ui, "console", Console(file=buf, width=120, color_system=None, highlight=False))
     cli_app.handle_command("/model")
-    assert said == ["info: Current Model: GPT-4.1", "info: Provider: OpenRouter"]
+    out = buf.getvalue()
+    assert "Current Model" in out and "GPT-4.1" in out and "Provider" in out and "OpenRouter" in out
     running.harness.model_name = ""
     said.clear()
     cli_app.handle_command("/model")

@@ -344,11 +344,17 @@ def test_cli_artifact_command_lifecycle(tmp_path: Path, isolated_swax_home: Path
     app.handle_command("/artifact create markdown Release Notes :: # v1.0\n- [x] Shipped")
     assert any("OK:Published artifact" in s for s in seen)
 
-    app.handle_command("/artifacts list")
-    assert any("release-notes" in s for s in seen)
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    monkeypatch.setattr(app.ui, "console", Console(file=buf, width=120, force_terminal=False, highlight=False))
 
+    app.handle_command("/artifacts list")
+    assert "release-notes" in buf.getvalue()
+
+    buf.truncate(0); buf.seek(0)
     app.handle_command("/artifact history release-notes")
-    assert any("v1" in s for s in seen)
+    assert "v1" in buf.getvalue()
 
     out_html = tmp_path / "rel.html"
     app.handle_command(f"/artifact export release-notes {out_html}")

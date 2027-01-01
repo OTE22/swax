@@ -44,6 +44,11 @@ def _in_order(levels: Any) -> tuple[str, ...]:
     return tuple(x for x in ORDER if x in found)
 
 
+def _default(value: str) -> str:
+    d = "off" if value == "none" else value
+    return d if d in LABELS else ""
+
+
 def choices(model: Any, spec: str) -> Choices:
     """Builds the model if that has not happened yet, so call it from a thread."""
     if not spec or getattr(model, "loan", None):            # a borrowed one: its owner decides
@@ -52,12 +57,12 @@ def choices(model: Any, spec: str) -> Choices:
     if provider == "openrouter":
         base = next((id.removesuffix(v) for v in catalog.VARIANTS if id.endswith(v)), id)
         found = catalog.find(provider, id) or catalog.find(provider, base)
-        return Choices(_in_order(found.efforts or ()), found.effort) if found else Choices()
+        return Choices(_in_order(found.efforts or ()), _default(found.effort)) if found else Choices()
     built = getattr(model, "wrapped", model)
     levels = _in_order(_from_profile(built, built.profile))
     if levels and (known := _listed(provider, id)):
         off = ("none",) if "off" in levels and built.profile.get("anthropic_disables_thinking_with_between_tools") else ()     # only known here
-        return Choices(_in_order((*known.efforts, *off)), known.effort)
+        return Choices(_in_order((*known.efforts, *off)), _default(known.effort))
     return Choices(levels)
 
 
@@ -125,13 +130,17 @@ def chosen(spec: str) -> str:
 
 def understood(word: str, can: Choices) -> str:
     """The level someone means, "" for the model's own. Raises ValueError with the levels there are."""
-    word = " ".join(word.lower().replace("-", " ").split())
-    if word in OWN:
+    raw = word.strip()
+    if raw.startswith("-"):
+        raise ValueError(f"This model has no effort {raw!r}. It has: {', '.join(can.levels)}, or default." if can.levels
+                         else "This model has no effort to choose.")
+    norm = " ".join(raw.lower().replace("-", " ").split())
+    if not raw or norm in OWN[1:]:
         return ""
     names = {"none": "off", **{x: x for x in ORDER}, **{label.lower(): x for x, label in LABELS.items()}}
-    if (level := names.get(word)) and level in can.levels:
+    if (level := names.get(norm)) and level in can.levels:
         return level
-    raise ValueError(f"This model has no effort {word!r}. It has: {', '.join(can.levels)}, or default." if can.levels
+    raise ValueError(f"This model has no effort {norm!r}. It has: {', '.join(can.levels)}, or default." if can.levels
                      else "This model has no effort to choose.")
 
 

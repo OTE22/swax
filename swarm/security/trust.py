@@ -24,7 +24,7 @@ from pathlib import Path
 
 from swarm import paths as _paths
 
-FILES = ("hooks.json", "mcp.json", "permissions.json", "guardrails.json")
+FILES = ("hooks.json", "mcp.json", "permissions.json", "guardrails.json", "gates.json")
 # Every sandbox program that is also looked for in the project. sandbox.py finds no other one there.
 PROGRAMS = ("bwrap", "runsc", "firecracker", "docker", "sandbox-exec", "unshare", "firejail", "limactl", "multipass", "wsl", "WindowsSandbox",
             "cloud-hypervisor", "kata-runtime")
@@ -237,6 +237,10 @@ def wants(root: str | Path) -> list[str]:
         out += [f"allow without asking: {short(rule)}" for rule in raw.get("allow") or []]
     if ".agent/guardrails.json" in found:
         out.append("change the guardrails")
+    if ".agent/gates.json" in found:
+        gates = read("gates.json").get("gates")
+        out += [f"run a check after every edit: {short(g.get('command'))}" for g in (gates if isinstance(gates, list) else ())
+                if isinstance(g, dict) and g.get("command")][:8]
     from swarm.context.skills import find_dynamic_commands
     for key in sorted(found):
         if key.endswith(".md") and "/agents/" in f"/{key}":

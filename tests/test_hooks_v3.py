@@ -321,8 +321,13 @@ def test_cli_hooks_add_toggle_remove_and_events(tmp_path: Path, monkeypatch: pyt
     app.handle_command("/hooks on")
     assert hm.disabled is False
 
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    monkeypatch.setattr(app.ui, "console", Console(file=buf, width=120, force_terminal=False, highlight=False))
     app.handle_command("/hooks events")
-    assert any("PermissionRequest" in s and "StopFailure" in s for s in seen)
+    ev_out = buf.getvalue()
+    assert "PermissionRequest" in ev_out and "StopFailure" in ev_out
 
     app.handle_command("/hooks remove 1")
     assert hm.describe() == []

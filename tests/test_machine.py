@@ -233,12 +233,12 @@ def screen(monkeypatch):
     return lines
 
 
-def test_the_docker_command(docker, screen, monkeypatch, tmp_path):
+def test_the_docker_command(docker, screen, monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     sb = Sandbox(mode="auto", _probe=docker_probe(False))
     monkeypatch.setattr(cli_app, "runner", SimpleNamespace(sandbox=sb))
     cli_app.cmd_docker("")
-    assert docker.starts == 0 and any("/docker start" in line for line in screen)
+    assert docker.starts == 0 and "/docker start" in capsys.readouterr().out
     cli_app.cmd_docker("start")
     assert docker.starts == 1 and "ok: Docker is ready." in screen
     cli_app.cmd_docker("start")

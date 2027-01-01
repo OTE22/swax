@@ -310,6 +310,7 @@ class TeamManager:
             sandbox=sandbox,
             permissions=start_perms,
             guardrails=child_gr,
+            budget_controller=lead_sess.harness.budget if lead_sess is not None else None,
         )
         # Attach teammate coordination tools
         if "teammate" not in sess.harness.toolbox.sources:

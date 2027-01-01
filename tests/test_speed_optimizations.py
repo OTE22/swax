@@ -182,3 +182,123 @@ def test_bench_runner_returns_all_metrics(tmp_path, monkeypatch):
     report = bench.run_benchmark(tmp_path)
     assert len(report["metrics"]) == 6
     assert all(m["ms"] >= 0 for m in report["metrics"])
+
+
+def test_acp_import_defers_pydantic_ai(tmp_path):
+    """Importing swarm.cli.acp must stay lightweight so VS Code `initialize` responds immediately."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).parent.parent
+    env = {**os.environ, "PYTHONPATH": str(repo), "SWAX_HOME": str(tmp_path / "home")}
+    code = (
+        "import sys, swarm.cli.acp\n"
+        "print('loaded:', any(k == 'pydantic_ai' or k.startswith('pydantic_ai.') for k in sys.modules))\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "loaded: False" in out.stdout
+
+
+def test_fast_loopback_probe_caches_closed_port_and_reaches_open_server():
+    """Loopback probe fast-fails closed local ports (<0.6s) and succeeds quickly on a live local server."""
+    import http.server
+    import socket
+    import threading
+    from swarm import adapters
+
+    adapters.reset_local_probe_cache()
+
+    # Reserve an ephemeral unused port and immediately close it
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    closed_port = s.getsockname()[1]
+    s.close()
+
+    t0 = time.perf_counter()
+    url_out, state1 = adapters.resolve_fast_loopback(f"http://127.0.0.1:{closed_port}/api/tags", timeout=0.15)
+    dt1 = time.perf_counter() - t0
+    assert state1 == "down" and url_out is None and dt1 < 1.0
+
+    # Cached negative hit should be instantaneous
+    t1 = time.perf_counter()
+    _, state2 = adapters.resolve_fast_loopback(f"http://127.0.0.1:{closed_port}/api/tags", timeout=0.15)
+    dt2 = time.perf_counter() - t1
+    assert state2 == "down" and dt2 < 0.05
+
+    # Open local server must resolve to "up" immediately
+    class QuietHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), QuietHandler)
+    open_port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        adapters.reset_local_probe_cache()
+        rewritten, state_up = adapters.resolve_fast_loopback(f"http://localhost:{open_port}/api/tags", timeout=0.5)
+        assert state_up == "up" and rewritten == f"http://127.0.0.1:{open_port}/api/tags"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        adapters.reset_local_probe_cache()
+
+
+def test_sandbox_detect_backends_cache_and_force_refresh(tmp_path):
+    """Real backend probes cache cleanly and reset_docker_cache() clears them."""
+    from swarm.security import sandbox
+
+    sandbox.reset_docker_cache()
+    first = sandbox.detect_backends(workspace_root=tmp_path, check_docker=False)
+    t0 = time.perf_counter()
+    second = sandbox.detect_backends(workspace_root=tmp_path, check_docker=False)
+    dt = (time.perf_counter() - t0) * 1000
+    assert first["os"] == second["os"]
+    assert first["native_default"] == second["native_default"]
+    assert dt < 50.0, f"Expected cached detect_backends() < 50ms, took {dt:.1f}ms"
+    # Returned dict must be a shallow copy of backends so caller mutation never poisons cache
+    second["backends"]["workspace"]["detail"] = "mutated"
+    third = sandbox.detect_backends(workspace_root=tmp_path, check_docker=False)
+    assert third["backends"]["workspace"]["detail"] != "mutated"
+    sandbox.reset_docker_cache()
+
+
+def test_work_programs_of_batches_and_survives_errors():
+    """Base screens.Work.programs_of resolves multiple apps in one call and isolates per-app errors."""
+    from swarm.tools import computer, screens
+
+    class DummyWork(screens.Work):
+        def program_of(self, app):
+            if app.id == "bad":
+                raise OSError("boom")
+            return f"{app.name.lower()}.exe"
+
+    w = DummyWork(stop=None)  # type: ignore[arg-type]
+    got = w.programs_of([computer.App("Excel", "1"), computer.App("Broken", "bad"), computer.App("Outlook", "2")])
+    assert got == {"1": "excel.exe", "bad": "", "2": "outlook.exe"}
+
+
+def test_late_model_loan_attr_does_not_trigger_eager_build():
+    """Checking getattr(model, 'loan', None) in ACP/_choices must never force LateModel.wrapped() to import openai."""
+    from swarm import late_model
+    from swarm.security.masking import Mask, MaskedModel
+
+    built = []
+
+    def fail_build():
+        built.append(True)
+        raise AssertionError("LateModel.wrapped() should not be built just to check .loan")
+
+    lm = late_model.LateModel("super-vl", fail_build)
+    wrapped = MaskedModel(lm, Mask())
+    assert getattr(lm, "loan", None) is None
+    assert getattr(wrapped, "loan", None) is None
+    assert built == []

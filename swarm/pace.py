@@ -55,13 +55,23 @@ class Pace:
             self._new = self._new or call not in self._seen
             self._seen.add(call)
 
-    def pause(self, steps: int, usage: Any) -> str:
+    def on_escalate(self, model: str) -> None:
+        """Model escalated mid-turn to a stronger rung: adopt its rate/pricing and clear weak-rung failure history."""
+        self.model = model
+        self.priced = costs.pricing_for(model) is not None
+        self._steps.clear()
+        self._new = False
+
+    def pause(self, steps: int, usage: Any, *, cost_usd: float | None = None) -> str:
         """Why the turn should pause before its next step, or "". `steps`: how many it has made."""
         if steps:
             self._steps.append(self._new)
             self._new = False
-        cost = costs.estimate_cost(self.model, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
-                                   cached_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens)[0]
+        if cost_usd is not None:
+            cost = max(0.0, float(cost_usd))
+        else:
+            cost = costs.estimate_cost(self.model, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                                       cached_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens)[0]
         if self.most_cost and cost >= self.most_cost:
             return f"This message has cost about ${cost:.2f} so far."
         if self.limit is not None:

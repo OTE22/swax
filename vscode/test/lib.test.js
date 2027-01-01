@@ -164,3 +164,56 @@ test('the steps in a page can be read, and a password is not shown', () => {
   assert.equal(L.inputLines({ url: 'https://example.com', verify: false, timeout: 9, body: 'a\nurl: https://x' }, 'http_request'),
     'url: https://example.com\nverify: false\ntimeout: 9\nbody: a\n    url: https://x');
 });
+
+test('splitStableMarkdown freezes only complete top-level blocks with exact AST equivalence', () => {
+  const sample = [
+    '# Heading One',
+    '',
+    'First paragraph with **bold** and `inline`.',
+    '',
+    '```js',
+    'function fast(x) {',
+    '  // blank line inside fence must NOT split!',
+    '',
+    '  return x * 2;',
+    '}',
+    '```',
+    '',
+    '- item one',
+    '',
+    '- loose list item two',
+    '  continued indent',
+    '',
+    '| Col A | Col B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+    '',
+    'Final trailing paragraph still streaming...',
+  ].join('\n');
+
+  // Verify open fence never splits inside the fence
+  const midFence = sample.slice(0, sample.indexOf('return x * 2;'));
+  const cutOpen = L.splitStableMarkdown(midFence);
+  assert.ok(cutOpen > 0 && cutOpen <= midFence.indexOf('```js'));
+  assert.deepEqual(
+    [...L.markdown(midFence.slice(0, cutOpen)), ...L.markdown(midFence.slice(cutOpen))],
+    L.markdown(midFence),
+  );
+
+  // Verify incremental streaming prefix freezing matches full L.markdown(sample) at every chunk
+  let frozen = 0;
+  const built = [];
+  for (let n = 10; n <= sample.length; n += 17) {
+    const partial = sample.slice(0, n);
+    const rel = L.splitStableMarkdown(partial.slice(frozen));
+    if (rel > 0) {
+      built.push(...L.markdown(partial.slice(frozen, frozen + rel)));
+      frozen += rel;
+    }
+    const combined = [...built, ...L.markdown(partial.slice(frozen))];
+    assert.deepEqual(combined, L.markdown(partial), `mismatch at char ${n}`);
+  }
+  const finalCombined = [...built, ...L.markdown(sample.slice(frozen))];
+  assert.deepEqual(finalCombined, L.markdown(sample));
+  assert.ok(frozen > sample.length / 2, 'should freeze completed blocks before the end');
+});

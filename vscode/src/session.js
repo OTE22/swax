@@ -1,7 +1,7 @@
 // One chat: everything that happened in it as a list of events, which the panel draws.
 // The list can be replayed at any time, so the panel may be closed, moved or reloaded.
 'use strict';
-const { diffLines, countChanges } = require('../media/lib.js');
+const { diffLines, countChanges, changeHunks } = require('../media/lib.js');
 const { readPrompt, relative, titleOf } = require('./text.js');
 
 const MAX_TEXT = 60000;
@@ -116,7 +116,13 @@ class Session {
   changed() {
     return [...this.changes].map(([p, c]) => {
       if (!c.counts) c.counts = countChanges(diffLines(c.before, c.after));
-      return { path: p, name: relative(this.root, p), created: c.before === null, ...c.counts };
+      if (!c.hunks) {
+        c.hunks = changeHunks(c.before, c.after).map((h) => ({
+          index: h.index, line: h.line, added: h.added, removed: h.removed,
+          rows: h.rows.slice(0, 24), more: Math.max(0, h.rows.length - 24),
+        }));
+      }
+      return { path: p, name: relative(this.root, p), created: c.before === null, ...c.counts, hunks: c.hunks };
     });
   }
 

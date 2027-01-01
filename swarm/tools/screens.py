@@ -480,3 +480,13 @@ class Work:
 
     def _wheel(self, x: int, y: int, direction: str) -> None:
         raise NotImplementedError
+
+    def programs_of(self, apps: list[App]) -> dict[str, str]:
+        """Batch-resolve executable/bundle IDs for many apps in one worker-thread round-trip."""
+        out: dict[str, str] = {}
+        for app in apps:
+            try:
+                out[app.id] = str(self.program_of(app) or "")
+            except Exception:
+                out[app.id] = ""
+        return out

@@ -136,6 +136,9 @@ class _Work(screens.Work):
             self.uia.ControlViewCondition, self.uia.CreatePropertyCondition(self.P["IsOffscreen"], False))
         self._names: dict[str, str] = {}
         self._parents: tuple[float, set[int]] = (0.0, set())
+        self._apps_folder: Any = None
+        self._apps_cache: tuple[float, list[App]] = (0.0, [])
+        self._program_cache: dict[str, tuple[float, str]] = {}
 
     def _request(self, subtree: bool) -> Any:
         r = self.uia.CreateCacheRequest()
@@ -563,18 +566,54 @@ class _Work(screens.Work):
 
     # ------------------------------------------------------------- opening ---
 
-    def apps(self) -> list[App]:
-        """What the Start menu has."""
-        return [App(clean(entry.Name), str(entry.Path)) for entry in self._start_menu().Items()]
+    def apps(self, force: bool = False) -> list[App]:
+        """What the Start menu has (60s TTL cache on the COM worker thread)."""
+        now = time.monotonic()
+        if not force and self._apps_cache[1] and (now - self._apps_cache[0]) < 60.0:
+            return list(self._apps_cache[1])
+        found = [App(clean(entry.Name), str(entry.Path)) for entry in self._start_menu().Items()]
+        self._apps_cache = (time.monotonic(), found)
+        return list(found)
 
     def _start_menu(self) -> Any:
-        return self.com.client.CreateObject("Shell.Application", dynamic=True).NameSpace("shell:AppsFolder")
+        if self._apps_folder is None:
+            self._apps_folder = self.com.client.CreateObject("Shell.Application", dynamic=True).NameSpace("shell:AppsFolder")
+        return self._apps_folder
 
     def program_of(self, app: App) -> str:
         """"notepad.exe"; "" for a Store app, and for a shortcut to something else than a program."""
-        entry = self._start_menu().ParseName(app.id)
+        now = time.monotonic()
+        cached = self._program_cache.get(app.id)
+        if cached is not None and (now - cached[0]) < 60.0:
+            return cached[1]
+        folder = self._start_menu()
+        entry = folder.ParseName(app.id)
         path = str((entry.ExtendedProperty("System.Link.TargetParsingPath") if entry else "") or "")
-        return path.rsplit("\\", 1)[-1].lower() if path.lower().endswith(".exe") else ""
+        exe = path.rsplit("\\", 1)[-1].lower() if path.lower().endswith(".exe") else ""
+        self._program_cache[app.id] = (now, exe)
+        return exe
+
+    def programs_of(self, apps: list[App]) -> dict[str, str]:
+        """Resolve many Start Menu apps in one COM round-trip using the cached AppsFolder handle."""
+        now = time.monotonic()
+        out: dict[str, str] = {}
+        folder = None
+        for app in apps:
+            cached = self._program_cache.get(app.id)
+            if cached is not None and (now - cached[0]) < 60.0:
+                out[app.id] = cached[1]
+                continue
+            try:
+                if folder is None:
+                    folder = self._start_menu()
+                entry = folder.ParseName(app.id)
+                path = str((entry.ExtendedProperty("System.Link.TargetParsingPath") if entry else "") or "")
+                exe = path.rsplit("\\", 1)[-1].lower() if path.lower().endswith(".exe") else ""
+            except Exception:
+                exe = ""
+            self._program_cache[app.id] = (now, exe)
+            out[app.id] = exe
+        return out
 
     def open_app(self, app: App) -> None:
         subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app.id}"], creationflags=0x08000000)

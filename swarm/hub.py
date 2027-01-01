@@ -211,7 +211,8 @@ class Hub:
                     parent: str | None = None, allow_messaging: bool = True,
                     allow_subagent: bool = True, allow_board: bool = True, sandboxed: bool = False,
                     include_skills_tool: bool = True, sandbox: Any = None,
-                    permissions: Any = None, guardrails: Any = None) -> Session:
+                    permissions: Any = None, guardrails: Any = None,
+                    budget_controller: Any = None) -> Session:
         """Start a session on the running loop.
 
         root=None works in the process's working directory. worktree=True works in a new git
@@ -379,7 +380,8 @@ class Hub:
                           omit_memory=bool(agent_spec.omit_memory) if agent_spec is not None and name != "main" else False,
                           omit_git=bool(agent_spec.omit_git) if agent_spec is not None and name != "main" else False,
                           max_steps=(agent_spec.max_turns if agent_spec is not None and agent_spec.max_turns and name != "main" else None),
-                          is_helper=(parent is not None))
+                          is_helper=(parent is not None),
+                          budget_controller=budget_controller)
         await harness.__aenter__()                    # connects this session's MCP servers
         session = Session(self, name, harness, self.messages.open(name), sandboxed=sandboxed)
         session.parent = parent
@@ -422,6 +424,7 @@ class Hub:
         base_sandbox = parent_sess.workspace.sandbox if parent_sess is not None else None
         base_perms = parent_sess.harness.ce.permissions if parent_sess is not None else None
         base_guardrails = parent_sess.harness.guardrails if parent_sess is not None else None
+        base_budget = parent_sess.harness.budget if parent_sess is not None else None
 
         slots = max(0, agents.MAX_AGENTS - len(self.sessions))
         if len(tasks) > slots:
@@ -459,12 +462,25 @@ class Hub:
                 True if (w_spec is not None and w_spec.isolation == "worktree") else bool(worktree)
             )
             w_model = item.get("model")
+            parent_spec = getattr(parent_sess.harness, "model_spec", None) if parent_sess is not None else None
+            parent_bc = getattr(parent_sess.harness, "budget", None) if parent_sess is not None else None
+            force_fast = False
             if not w_model and w_spec is not None and w_spec.model and w_spec.model.lower() != "inherit":
                 if w_spec.model.lower() == "fast":
-                    parent_spec = getattr(parent_sess.harness, "model_spec", None) if parent_sess is not None else None
-                    w_model = fast_model_spec(parent_spec) or base_model
+                    force_fast = True
                 else:
                     w_model = w_spec.model
+            if not w_model and parent_bc is not None and isinstance(parent_spec, str):
+                from swarm import budget as _budget_mod
+                parent_bc.reload_if_changed()
+                sub_dec = _budget_mod.choose_subagent_route(
+                    parent_spec, parent_bc.policy, worktree=w_wt, task=prompt_text,
+                    force_fast=force_fast, pin_single=parent_bc.pin_single,
+                )
+                if sub_dec is not None:
+                    w_model = sub_dec.spec
+            if not w_model and force_fast:
+                w_model = fast_model_spec(parent_spec) or base_model
             specs.append({
                 "name": w_name,
                 "task": prompt_text,
@@ -492,6 +508,7 @@ class Hub:
                     sandbox=base_sandbox,
                     permissions=base_perms,
                     guardrails=base_guardrails.clone_for_child() if base_guardrails is not None else None,
+                    budget_controller=base_budget,
                 )
                 answer = await within(
                     self.ask(sess.name, spec["task"], sender=parent),

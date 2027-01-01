@@ -18,7 +18,9 @@ test('streamed words become one entry, and every piece is passed on', () => {
 test('changes add up over several edits and vanish when undone by swax itself', () => {
   const s = new Session(root, () => {});
   s.update(edit('1', 'a\n', 'b\n')); s.update(edit('2', 'b\n', 'b\nc\n'));
-  assert.deepEqual(s.changed(), [{ path: file, name: 'src/a.py', created: false, added: 2, removed: 1 }]);
+  const [one] = s.changed();
+  assert.deepEqual({ path: one.path, name: one.name, created: one.created, added: one.added, removed: one.removed }, { path: file, name: 'src/a.py', created: false, added: 2, removed: 1 });
+  assert.equal(one.hunks.length, 1);
   s.update(edit('3', 'b\nc\n', 'a\n'));
   assert.deepEqual(s.changed(), []);
   s.update(edit('4', null, 'new\n'));

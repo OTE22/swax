@@ -88,6 +88,18 @@ def ensure_home_dirs() -> Path:
     return home
 
 
+def put_in_place(tmp: Path, path: Path) -> None:
+    """The finished file takes the place of the old one. Windows refuses that while somebody reads the old one: wait a moment."""
+    for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or not wait:
+                raise
+            time.sleep(wait)
+
+
 def write_private(path: Path, text: str) -> None:
     """Whole or not at all, and at no moment readable for other users of this computer."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,14 +107,7 @@ def write_private(path: Path, text: str) -> None:
     try:
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
             f.write(text)
-        for wait in (0.02, 0.05, 0.1, 0.2, 0.3, 0):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:                     # Windows: somebody is reading the old one just now
-                if os.name != "nt" or not wait:
-                    raise
-                time.sleep(wait)
+        put_in_place(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 

@@ -103,12 +103,24 @@ def agent_toolset(hub: "Hub", me: str) -> FunctionToolset:
             spec = _agents_def.get_agent(agent, mine.workspace.root)
             if spec is not None and spec.model and spec.model.lower() != "inherit":
                 resolved_model = ""
+        if not model and resolved_model is mine.harness.model:
+            bc = getattr(mine.harness, "budget", None)
+            parent_spec = getattr(mine.harness, "model_spec", None)
+            if bc is not None and isinstance(parent_spec, str):
+                from swarm import budget as _budget_mod
+                bc.reload_if_changed()
+                sub_dec = _budget_mod.choose_subagent_route(
+                    parent_spec, bc.policy, worktree=bool(worktree), task=task_role, pin_single=bc.pin_single,
+                )
+                if sub_dec is not None:
+                    resolved_model = sub_dec.spec
         try:
             session = await hub.spawn(name, resolved_model, root=mine.workspace.root,
                                       worktree=worktree, role=task_role, agent=agent, parent=me,
                                       sandbox=mine.workspace.sandbox,
                                       permissions=mine.harness.ce.permissions,
-                                      guardrails=mine.harness.guardrails.clone_for_child() if mine.harness.guardrails is not None else None)
+                                      guardrails=mine.harness.guardrails.clone_for_child() if mine.harness.guardrails is not None else None,
+                                      budget_controller=mine.harness.budget)
         except Exception as exc:              # a taken name, no git repo for a worktree, a bad model spec
             return f"Error: could not start {name}: {type(exc).__name__}: {exc}"
         used_wt = ".agent" in session.workspace.root.parts and "worktrees" in session.workspace.root.parts

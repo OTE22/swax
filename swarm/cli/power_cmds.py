@@ -492,9 +492,20 @@ def status_rows(runner, queued: dict[str, int], *, delegating: bool = False) -> 
     box = _sandbox_state(sb)
     part = f" ({100 * c['context_tokens'] / c['context_budget']:.0f}%)" if c["context_budget"] else ""
     saved = f" (the cache saved ${c['cache_saved_usd']:.4f})" if c["cache_saved_usd"] >= 0.00005 else ""
+    bc = getattr(harness, "budget", None)
+    if bc is not None:
+        eff_mode = bc.effective_route_mode()
+        strat_label = {"off": "single", "auto": "smart", "eco": "eco"}.get(eff_mode, eff_mode)
+        if bc.pin_single and bc.policy.route_mode != "off":
+            strat_label += " (pinned)"
+        active_pool = sum(1 for e in bc.policy.pool if e.enabled)
+        pool_info = f" · pool={active_pool}/{len(bc.policy.pool)}" if bc.policy.pool else ""
+        route_summary = f"strategy={strat_label}{pool_info}"
+    else:
+        route_summary = f"fast={fast_model_spec(getattr(harness, 'model_spec', None)) or 'off'}"
     return [
         ("Now", now + (f"  ·  queued: {waits}" if waits else "")),
-        ("Model / Fast tier", f"{model}  ·  fast={fast_model_spec(getattr(harness, 'model_spec', None)) or 'off'}"),
+        ("Model / Strategy", f"{model}  ·  {route_summary}"),
         ("Session ID", runner.session_id or "(unsaved until first turn)"),
         ("Workspace", str(harness.workspace.root)),
         ("Git", _git_state(harness.workspace.root)["detail"]),
@@ -531,6 +542,8 @@ def _line_ends(diff: str) -> str:
 def _path_in(root: Path, word: str) -> str | None:
     """What git calls this file, folder or pattern, None if there is none: not in the folder, and not in git."""
     inside = word
+    if os.name == "nt" and re.fullmatch(r"[A-Za-z]:", word):
+        raise ValueError(f"{word} is outside of this project.")
     if word[:1] in ("/", os.sep) or os.path.splitdrive(word)[0]:
         try:
             whole = Path(os.path.abspath(word))
@@ -676,12 +689,19 @@ def review_of(root: Path, words: list[str], *, staged: bool = False, redact: boo
     new: list[str] = []
     if not staged and not base:
         rc, listed = _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *paths)
-        new = [n for n in listed.split("\0") if n] if rc == 0 else []
+        untracked = [n for n in listed.split("\0") if n] if rc == 0 else []
+        for n in untracked:
+            if is_secret(n):
+                if n not in hidden:
+                    hidden.append(n)
+            else:
+                new.append(n)
     later = [line for line in _git(root, "status", "--short", "--", *paths)[1].splitlines() if line] if base and ".." not in base else []
     if not diff.strip() and not new:
         if hidden:
             return no(f"Only files with secrets were changed ({', '.join(hidden)}): swax does not send them to a model.")
-        return no(f"No {label} to review" + (f". {len(later)} changed files are not committed yet: /review looks at them." if later else "."))
+        clean = ": everything is committed, the working tree is clean" if against == ["HEAD"] and not paths else ""
+        return no(f"No {label} to review{clean}" + (f". {len(later)} changed files are not committed yet: /review looks at them." if later else "."))
 
     diff = seen(diff)
     if redact:
@@ -772,6 +792,7 @@ def export_conversation(
     target = _export_target(ws_root, out_path or f"swax-chat-{stamp}{ext}")
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    msgs = harness.so_far() if hasattr(harness, "so_far") else harness.history
     if as_json:
         from swarm.sessions import as_json as plain
         payload = {
@@ -779,7 +800,7 @@ def export_conversation(
             "model": harness.model_name,
             "root": str(ws_root),
             "todos": harness.ce.todos.to_dicts(),
-            "messages": plain(harness.history),
+            "messages": plain(msgs),
         }
         target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return target
@@ -789,12 +810,12 @@ def export_conversation(
         "",
         f"- **Model:** `{harness.model_name}`",
         f"- **Workspace:** `{ws_root}`",
-        f"- **Messages:** {len(harness.history)}",
+        f"- **Messages:** {len(msgs)}",
         "",
         "---",
         "",
     ]
-    for msg in harness.history:
+    for msg in msgs:
         for part in getattr(msg, "parts", ()):
             if isinstance(part, UserPromptPart):
                 from swarm.sessions import for_people, user_text
@@ -830,8 +851,10 @@ def cost_summary(runner) -> dict[str, Any]:
         for key, name in (("calls", "requests"), ("prompt", "input_tokens"), ("completion", "output_tokens"),
                           ("cached", "cache_read_tokens"), ("reasoning", "output_reasoning_tokens")):
             t[key] = t.get(key, 0) + (getattr(u, name, 0) or 0)
-        cost, saved = _costs.estimate_cost(model_name, input_tokens=u.input_tokens or 0, output_tokens=u.output_tokens or 0,
-                                           cached_tokens=u.cache_read_tokens or 0, cache_write_tokens=u.cache_write_tokens or 0)
+        est_cost, saved = _costs.estimate_cost(model_name, input_tokens=u.input_tokens or 0, output_tokens=u.output_tokens or 0,
+                                               cached_tokens=u.cache_read_tokens or 0, cache_write_tokens=u.cache_write_tokens or 0)
+        live_usd = getattr(runner.harness, "live_turn_usd", None)
+        cost = float(live_usd) if isinstance(live_usd, (int, float)) else est_cost
         t["cost_usd"], t["cache_saved_usd"] = t.get("cost_usd", 0.0) + cost, t.get("cache_saved_usd", 0.0) + saved
         t["unpriced"] = t.get("unpriced", 0) + (0 if rates else u.requests)
     return {

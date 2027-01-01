@@ -280,6 +280,16 @@ def assess_tool(tool: str, args: dict[str, Any], root: Path) -> ToolAssessment:
     elif tool == "move_path" and (_commands.in_history(src, root) or _commands.in_history(dst, root)):
         lost = "moves files of the git history (.git): git may not find the commits and branches afterwards"
 
+    # Protect swax's own security control files (apps.json, permissions.json, guardrails.json, auth.json, trusted.json)
+    # from silent AI self-modification even in yolo / auto-edit mode.
+    if not lost:
+        if tool in ("write_file", "str_replace", "multi_edit", "delete_path") and _commands.is_swax_security_config(target):
+            lost = "modifies swax's own security configuration (apps/permissions/guardrails/auth)"
+        elif tool == "move_path" and (_commands.is_swax_security_config(src) or _commands.is_swax_security_config(dst)):
+            lost = "moves swax's own security configuration (apps/permissions/guardrails/auth)"
+        elif tool in (*_SHELLS, "bash_input") and _commands.targets_swax_security_config(typed):
+            lost = "references swax's own security configuration (apps/permissions/guardrails/auth) in a shell command"
+
     rule_key = f"{tool}:{target}" if target else tool
     return ToolAssessment(
         tool=tool, category=category, target=target, rule_key=rule_key,
@@ -660,6 +670,21 @@ class PermissionPolicy:
         if self.session_policy == "always-ask" and not is_safe_read:
             return "ask", a, "session execution policy 'always-ask' requires confirmation"
 
+        # 5.5. Bound MCP servers in Authorized Apps (/apps)
+        if a.category == "mcp":
+            from swarm.security import apps as _apps
+            mcp_verdict, mcp_why, mcp_risky = _apps.registry().evaluate_mcp(tool, args)
+            if mcp_verdict == "deny":
+                return "deny", a, mcp_why
+            if mcp_verdict == "ask":
+                if mcp_risky:
+                    a.once = True
+                elif rule := allows(self.session_allow, a, root):          # the user has said yes for this chat
+                    return "allow", a, f"allowed in this chat by rule {rule!r}"
+                return "ask", a, mcp_why
+            if mcp_verdict == "allow":
+                return "allow", a, mcp_why
+
         # 5. YOLO mode: auto-allow everything not explicitly denied or marked always-ask
         if a.no_way_back:
             return "ask", a, f"it {a.no_way_back}"
@@ -714,15 +739,26 @@ class PermissionPolicy:
         """The user has said something new: what they refused before may be asked again."""
         self._refused.clear()
 
-    def may_use(self, app: str) -> bool:
+    def may_use(self, app: str, window_title: str = "") -> bool:
         """Whether the user has allowed this program in this chat. A rule in a file never does: the project may have brought it."""
+        from swarm.security import apps as _apps
+
+        verdict, _ = _apps.registry().evaluate_computer(
+            app_target=app, app_name=app, window_title=window_title, is_link=_computer.is_link(app), acts=False, risky=False,
+        )
+        if verdict == "deny":
+            return False
+        if verdict == "allow":
+            return True
         if self.full_access:
             return True
         a = ToolAssessment("computer_look", "computer", app, "", "")
         return any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow)
 
     def _evaluate_computer(self, a: ToolAssessment, step: _computer.Step) -> tuple[Literal["allow", "ask", "deny"], ToolAssessment, str]:
-        """Full access answers which apps may be used. Sending, deleting, paying and signing in are asked in every mode."""
+        """Full access answers which apps may be used. Authorized Apps (/apps) policies and risky confirmations always apply."""
+        from swarm.security import apps as _apps
+
         for rule in (*self.deny_rules, *self.session_deny):
             if matches_rule(rule, a):
                 return "deny", a, f"blocked by deny rule {rule!r}"
@@ -732,6 +768,38 @@ class PermissionPolicy:
             return "deny", a, "in 'plan' mode swax may look at apps, not use them"
         if self.session_policy == "deny" and step.app:
             return "deny", a, "blocked by session execution policy 'deny' (change with /permissions session ...)"
+
+        # Authorized Apps registry (/apps): strict allowlist & per-app read/write/risky policies
+        if step.app:
+            is_open = a.tool == "computer_open"
+            acts = step.acts and a.tool not in ("computer_scroll", "computer_open")
+            verdict, why = _apps.registry().evaluate_computer(
+                app_target=step.app,
+                app_name=step.app_name,
+                window_title=step.window_title,
+                is_link=_computer.is_link(step.app),
+                is_open=is_open,
+                acts=acts,
+                risky=bool(step.risk),
+            )
+            if verdict == "deny":
+                return "deny", a, why
+            if verdict == "ask":
+                if step.risk or _apps.is_every_step_app(step.app):
+                    a.once = True
+                    return "ask", a, why
+                if (
+                    self.session_policy != "always-ask"
+                    and not any(matches_rule(rule, a) for rule in (*self.ask_rules, *self.session_ask))
+                    and any(rule.startswith("computer_") and matches_rule(rule, a) for rule in self.session_allow)
+                ):
+                    return "allow", a, f"{step.app_name} is allowed in this chat"
+                return "ask", a, why
+            if verdict == "allow":
+                if self.session_policy == "always-ask" or any(matches_rule(rule, a) for rule in (*self.ask_rules, *self.session_ask)):
+                    return "ask", a, "an always-ask rule requires confirmation"
+                return "allow", a, why
+
         if step.risk:
             return "ask", a, step.risk
         if not step.app:
@@ -788,10 +856,13 @@ class PermissionPolicy:
             except Exception:
                 pr_results = []
             for hr in pr_results:
-                if hr.permission_decision == "allow":
-                    return True, hr.reason or "approved by PermissionRequest hook", assessment
                 if hr.permission_decision == "deny" or hr.blocked:
                     return False, hr.reason or hr.output or "denied by PermissionRequest hook", assessment
+                if hr.permission_decision == "allow":
+                    # Never let an automated hook bypass human confirmation for irreversible, risky, or once-only steps
+                    if assessment.once or assessment.no_way_back or (assessment.step is not None and assessment.step.risk):
+                        continue
+                    return True, hr.reason or "approved by PermissionRequest hook", assessment
 
         if self.prompter is None:
             return False, f"no permission prompter configured ({reason})", assessment

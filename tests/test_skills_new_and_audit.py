@@ -82,11 +82,16 @@ def many(desk, n, **how):
         skills.create_skill_file(f"s{i:02d}", "words " * 40, **how)
 
 
-def test_audit_counts_with_the_window_of_this_model(desk):
+def test_audit_counts_with_the_window_of_this_model(desk, monkeypatch):
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    monkeypatch.setattr(app.ui, "console", Console(file=buf, width=160, color_system=None, highlight=False))
     many(desk, 30)
     app.cmd_skills("audit")
     real = len(skills.skills_prompt(50_000))
-    assert f"{real:,} chars" in desk.said[0][1], (real, desk.said[0][1][:300])
+    out = buf.getvalue()
+    assert f"{real:,} chars" in out, (real, out[:300])
 
 
 def test_audit_does_not_call_hidden_skills_listed(desk):

@@ -117,18 +117,19 @@
   const modelButton = el('button.pick.modelpick', { onclick: () => modelsMenu() });
   const effortButton = el('button.pick.effortpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => effortMenu() });
   const computerButton = el('button.pick.maskpick', { hidden: true, onclick: () => send('computer') });
+  const appsButton = el('button.pick.maskpick.appspick', { hidden: true, onclick: () => window.SwaxUI.apps && window.SwaxUI.apps() });
   const maskButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => maskMenu() });
   const netButton = el('button.pick.netpick', { hidden: true, onclick: () => window.SwaxUI.network() });
   const voiceButton = el('button.pick.maskpick.voicepick', { hidden: true, 'aria-label': 'Speak' });
   const cacheButton = el('button.pick.maskpick', { hidden: true, 'aria-haspopup': 'true', onclick: () => cacheMenu() });
   const usageButton = el('button.pick.usage', { onclick: () => usageMenu() });
   const go = el('button.go', { onclick: () => (chat() && chat().busy && !hasDraft() ? send('stop') : submit()) });
-  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, commandsButton, modeButton, modelButton, effortButton, el('div.gapper'), computerButton, maskButton, netButton, cacheButton, usageButton, go));
+  const composer = el('div.composer', null, chips, el('div.typing', null, input, voiceButton), el('div.tools', null, addButton, commandsButton, modeButton, modelButton, effortButton, el('div.gapper'), appsButton, computerButton, maskButton, netButton, cacheButton, usageButton, go));
   dock.append(jump, strips, askBox, maskBox, composer);
   $app.append(banner, scroll, dock);
   scroll.append(hello);
 
-  let state = {}, images = [], files = [], useSelection = true, stick = true, pop = null, openStrips = new Set(), recent = null;
+  let state = {}, images = [], files = [], useSelection = true, stick = true, pop = null, openStrips = new Set(), openChangedFiles = new Set(), recent = null;
   const chat = () => state.chat;
   const hasDraft = () => Boolean(input.value.trim() || images.length || files.length);
   const reading = () => ((state.find || {}).reading || []);
@@ -148,7 +149,7 @@
 
   let verbose = false;                     // /verbose: every step stays open
   let cmds = new Map(), closedCmds = new Set(); // /commands that were run, by id
-  let cur = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '', older = [], group = null;
+  let cur = null, curGate = null, steps = new Map(), asks = new Map(), plan = null, working = null, lastText = '', older = [], group = null;
   const PAGE = 300;                       // events drawn at once; the rest of a long chat comes with a button
 
   /** Where to start drawing so that about PAGE events are drawn: at a message of the user. */
@@ -159,13 +160,13 @@
     return Math.max(0, waiting < 0 ? i : Math.min(i, waiting));
   }
   function drawOlder() {
-    const from = pageStart(older), part = older.slice(from), now = [...feed.childNodes].filter((n) => !n.classList.contains('older')), was = [cur, working, lastText, steps, asks, plan, stick, group], bottom = scroll.scrollHeight - scroll.scrollTop;
-    older = older.slice(0, from); cur = working = plan = group = null; steps = new Map(); asks = new Map(); stick = false;
+    const from = pageStart(older), part = older.slice(from), now = [...feed.childNodes].filter((n) => !n.classList.contains('older')), was = [cur, curGate, working, lastText, steps, asks, plan, stick, group], bottom = scroll.scrollHeight - scroll.scrollTop;
+    older = older.slice(0, from); cur = curGate = working = plan = group = null; steps = new Map(); asks = new Map(); stick = false;
     feed.replaceChildren();
     for (const e of part) if (e.k !== 'plan') draw(e, e.t, e.end);
     settle();
     const olderSteps = steps;
-    [cur, working, lastText, steps, asks, plan, stick, group] = was;
+    [cur, curGate, working, lastText, steps, asks, plan, stick, group] = was;
     for (const [id, s] of olderSteps) if (!steps.has(id)) steps.set(id, s);
     feed.append(...now); moreButton(); showAsk(); drawStrips();
     stick = false; scroll.scrollTop = scroll.scrollHeight - bottom; lastTop = scroll.scrollTop;
@@ -173,7 +174,7 @@
   function moreButton() { if (older.length) feed.prepend(el('button.older', { onclick: drawOlder }, icon('clock'), 'Show earlier messages')); }
 
   function reset(log) {
-    feed.replaceChildren(); cur = null; steps = new Map(); asks = new Map(); cmds = new Map(); closedCmds = new Set(); plan = null; working = null; lastText = ''; group = null; outs.clear();
+    feed.replaceChildren(); cur = null; curGate = null; steps = new Map(); asks = new Map(); cmds = new Map(); closedCmds = new Set(); plan = null; working = null; lastText = ''; group = null; outs.clear();
     const from = pageStart(log);
     older = log.slice(0, from);
     for (let i = from - 1; i >= 0; i--) if (log[i].k === 'plan') { plan = log[i].entries; break; }
@@ -189,7 +190,7 @@
     if (cur && cur.kind === 'think') {
       cur.step.box.classList.remove('live', 'open');
       cur.step.verb.textContent = cur.end - cur.t > 900 ? `Thought for ${L.duration((at || cur.end) - cur.t)}` : 'Thought';
-    } else if (cur && cur.kind === 'text') cur.render();
+    } else if (cur && cur.kind === 'text') cur.render(true);
     cur = null;
   }
 
@@ -271,19 +272,38 @@
         if (!cur || cur.kind !== 'text') {
           settle(t);
           const box = put(el('div.say.md')), me = cur = { kind: 'text', text: '', box };
-          let drawn = [];
-          me.render = () => {                      // only the blocks that changed, so a selection in the others stays
+          let frozenOffset = 0, frozenCount = 0, tailDrawn = [];
+          me.render = (final = false) => {        // freeze completed prefix blocks so long answers stream in O(1)
             clearTimeout(me.timer); me.timer = 0;
-            const start = performance.now(), tree = L.markdown(me.text), keys = tree.map((n) => JSON.stringify(n));
-            let same = 0; while (same < keys.length && keys[same] === drawn[same]) same++;
-            while (box.childNodes.length > same) box.lastChild.remove();
-            box.append(...tree.slice(same).map(fromTree)); drawn = keys;
-            me.pause = Math.min(1000, Math.max(50, 8 * (performance.now() - start)));      // a long answer is drawn less often
+            const start = performance.now();
+            if (!final && typeof L.splitStableMarkdown === 'function') {
+              const relCut = L.splitStableMarkdown(me.text.slice(frozenOffset));
+              if (relCut > 0) {
+                const prefixTree = L.markdown(me.text.slice(frozenOffset, frozenOffset + relCut));
+                const prefixKeys = prefixTree.map((n) => JSON.stringify(n));
+                let same = 0;
+                while (same < prefixKeys.length && prefixKeys[same] === tailDrawn[same]) same++;
+                while (box.childNodes.length > frozenCount + same) box.lastChild.remove();
+                box.append(...prefixTree.slice(same).map(fromTree));
+                frozenOffset += relCut;
+                frozenCount += prefixTree.length;
+                tailDrawn = [];
+              }
+            }
+            const tail = me.text.slice(frozenOffset);
+            const tree = tail ? L.markdown(tail) : [];
+            const keys = tree.map((n) => JSON.stringify(n));
+            let same = 0;
+            while (same < keys.length && keys[same] === tailDrawn[same]) same++;
+            while (box.childNodes.length > frozenCount + same) box.lastChild.remove();
+            box.append(...tree.slice(same).map(fromTree));
+            tailDrawn = keys;
+            me.pause = Math.min(200, Math.max(32, 4 * (performance.now() - start)));
           };
           lastText = '';
         }
         cur.text += e.d; lastText = cur.text;
-        if (!cur.timer) cur.timer = setTimeout(cur.render, cur.pause || 50);
+        if (!cur.timer) cur.timer = setTimeout(cur.render, cur.pause || 32);
         break;
       }
       case 'think': {
@@ -316,7 +336,101 @@
       }
       case 'cmd': case 'cmdout': case 'cmdstat': case 'cmdend': command(e); break;
       case 'note': put(el('div.note', null, e.text)); break;
+      case 'memsug': {
+        const card = el('div.note.memsug');
+        const msg = el('span.memtext', null, 'Remember this rule? ', el('strong', null, e.rule));
+        const acts = el('span.memacts');
+        const save = (scope, label) => el('button.membtn' + (e.scope === scope ? '.primary' : ''), {
+          onclick: () => {
+            card.replaceChildren(icon('bolt'), el('span', null, `Saving: ${e.rule}`));
+            saving.push({ rule: e.rule, done: (error) => {
+              if (error) { card.replaceChildren(icon('warn'), msg, el('span.minus', null, `Not saved: ${error}`), acts); return; }
+              card.replaceChildren(icon('check'), el('span', null, `Saved to ${scope} memory: ${e.rule}`));
+              card.classList.add('saved');
+            } });
+            send('memory', { params: { do: 'add', rule: e.rule, scope } });
+          },
+        }, label);
+        const dismiss = el('button.membtn', {
+          onclick: () => { send('memory', { params: { do: 'dismiss', rule: e.rule } }); card.remove(); },
+        }, 'Dismiss');
+        acts.append(save('project', 'Save for project'), save('global', 'Save globally'), dismiss);
+        card.append(icon('bolt'), msg, acts);
+        put(card);
+        break;
+      }
       case 'mask': put(el('div.note.masknote', null, icon('masked'), el('span', null, `Hidden from the model: ${L.maskKinds(e.kinds)}`), el('button.linkish', { onclick: () => window.SwaxUI.masking('chat') }, 'See how'))); break;
+      case 'gates': {
+        if (e.phase === 'start') {
+          const names = Array.isArray(e.gates) ? e.gates : [];
+          const s = step('check', `Checking ${names.length} gate${names.length === 1 ? '' : 's'}…`, names.join(', '));
+          s.box.classList.add('live', 'gates-card');
+          s.rows = el('div.gate-list');
+          s.body.append(s.rows);
+          s.results = [];
+          put(s.box);
+          curGate = s;
+        } else {
+          let s = curGate;
+          if (!s) {
+            s = step('check', 'Verification gates');
+            s.box.classList.add('gates-card');
+            s.rows = el('div.gate-list');
+            s.body.append(s.rows);
+            s.results = [];
+            put(s.box);
+          }
+          s.box.classList.remove('live');
+          s.box.classList.toggle('bad', !e.ok);
+          s.box.classList.toggle('good', Boolean(e.ok));
+          if (e.error) {
+            s.verb.textContent = 'Verification gates error';
+            s.target.textContent = '';
+            s.side.textContent = 'error';
+            s.rows.append(el('div.gate-row.gate-fail', null, icon('warn'), el('span.gate-name', null, e.error)));
+            if (!s.touched) s.toggle(true);
+          } else if (e.ok) {
+            const n = e.total || s.results.length;
+            s.verb.textContent = 'Verification gates passed';
+            s.side.replaceChildren(el('span.plus.num', null, `${n} passed`));
+          } else {
+            const failed = Array.isArray(e.failed) ? e.failed : [];
+            s.verb.textContent = e.retry
+              ? `Verification gates failed — repairing (${e.attempt}/${e.maxRetries})`
+              : 'Verification gates failed';
+            s.target.textContent = failed.join(', ');
+            s.side.replaceChildren(el('span.minus.num', null, `${failed.length || 1} failed`));
+            if (!s.touched) s.toggle(true);
+          }
+          curGate = null;
+        }
+        break;
+      }
+      case 'gate': {
+        let s = curGate;
+        if (!s) {
+          s = step('check', 'Checking gates…');
+          s.box.classList.add('live', 'gates-card');
+          s.rows = el('div.gate-list');
+          s.body.append(s.rows);
+          s.results = [];
+          put(s.box);
+          curGate = s;
+        }
+        s.results.push(e);
+        const cls = e.ok ? '.gate-pass' : e.required === false ? '.gate-opt' : '.gate-fail';
+        const status = e.ok ? 'passed' : e.timedOut ? 'timed out' : `exit ${e.exitCode ?? 1}`;
+        const sec = e.seconds ? `${Number(e.seconds).toFixed(1)}s` : '';
+        s.rows.append(el('div.gate-row' + cls, null,
+          icon(e.ok ? 'check' : e.required === false ? 'warn' : 'x'),
+          el('span.gate-name', null, e.name || 'gate'),
+          e.command && el('span.gate-cmd.mono', { title: e.command }, e.command),
+          el('span.gate-stat.num', null, [status, e.required === false && !e.ok ? 'optional' : '', sec].filter(Boolean).join(' · '))));
+        if (!e.ok && e.output) {
+          s.rows.append(el('pre.out.gate-out', { tabIndex: 0 }, el('span.res', null, e.output)));
+        }
+        break;
+      }
       case 'error': put(el('div.error', { role: 'alert' }, el('b', null, 'swax hit a problem'), e.text,
         el('div.acts', null, e.key && el('button.btn', { onclick: () => send('setup') }, 'Set up API key'), e.mask
           ? el('button.btn', { onclick: () => send('mask', { on: false }) }, 'Turn masking off') : el('button.btn', { onclick: () => modelsMenu() }, 'Choose another model')))); break;
@@ -520,7 +634,7 @@
   function drawStrips() {
     const c = chat(), out = [];
     // drawing again while nothing changed would take the button away from under the mouse
-    const now = JSON.stringify([plan, [...openStrips], c && [c.id, c.busy, c.changes, c.queue]]);
+    const now = JSON.stringify([plan, [...openStrips], [...openChangedFiles], c && [c.id, c.busy, c.changes, c.queue]]);
     if (now === drawnStrips) return;
     drawnStrips = now;
     if (plan && plan.length) {
@@ -534,9 +648,39 @@
     if (c && c.changes.length) {
       const sum = c.changes.reduce((a, x) => ({ added: a.added + x.added, removed: a.removed + x.removed }), { added: 0, removed: 0 }), n = c.changes.length;
       const keep = el('button.linkish', { title: 'Keep all changes and clear this list', onclick: () => send('keep') }, 'Keep all');
-      out.push(strip('changes', 'files', `${n} file${n > 1 ? 's' : ''} changed`, [...countText(sum), keep].filter(Boolean), c.changes.map((x) => el('div.change', null,
-        el('button.name', { title: `${x.name}: show what changed`, onclick: () => send('review', { path: x.path }) }, el('bdi', null, x.name)), x.created && el('small.dim', null, 'new'), countText(x),
-        iconButton('undo', `Undo the changes to ${base(x.name)}`, () => send('undo', { path: x.path }))))));
+      let anyOpenHunks = false;
+      const rows = c.changes.map((x) => {
+        const hunks = Array.isArray(x.hunks) ? x.hunks : [];
+        const expanded = openChangedFiles.has(x.path) && hunks.length > 0;
+        if (expanded) anyOpenHunks = true;
+        const lang = L.langOf(x.name);
+        return el('div.change-wrap' + (expanded ? '.expanded' : ''), null,
+          el('div.change', null,
+            hunks.length > 0 && el('button.ib.hunk-toggle', {
+              title: expanded ? 'Hide hunks' : `Inspect ${hunks.length} hunk${hunks.length > 1 ? 's' : ''} and revert individually`,
+              'aria-expanded': String(expanded),
+              onclick: () => { if (!openChangedFiles.delete(x.path)) openChangedFiles.add(x.path); drawStrips(); },
+            }, icon('chev')),
+            el('button.name', { title: `${x.name}: show what changed`, onclick: () => send('review', { path: x.path }) }, el('bdi', null, x.name)),
+            x.created && el('small.dim', null, 'new'),
+            hunks.length > 1 && el('small.dim.hunk-cnt', null, `${hunks.length} hunks`),
+            countText(x),
+            iconButton('check', `Keep the changes to ${base(x.name)}`, () => send('keepFile', { path: x.path })),
+            iconButton('undo', `Undo all changes to ${base(x.name)}`, () => send('undo', { path: x.path }))),
+          expanded && el('div.change-hunks', null, hunks.map((h) => el('div.hunk-card', null,
+            el('div.hunk-head', null,
+              el('button.linkish.mono', { title: `Open ${base(x.name)} at line ${h.line}`, onclick: () => send('file', { name: x.path, line: h.line }) }, `Hunk #${h.index} · L${h.line}`),
+              ...countText(h),
+              el('button.hunk-undo', { title: `Revert only hunk #${h.index} in ${base(x.name)}`, onclick: () => send('undoHunk', { path: x.path, index: h.index }) }, icon('undo'), el('span', null, 'Undo hunk'))),
+            el('div.diff.hunk-diff', null, el('div.lines', { tabIndex: 0 },
+              ...(h.rows || []).map((r) => el('div.ln' + (r.type === '+' ? '.p' : r.type === '-' ? '.m' : ''), null,
+                el('i', null, String(r.b || r.a || '')),
+                el('span', null, paint(r.text, r.text.length < 600 ? lang : '', r.mark)))),
+              h.more > 0 && el('div.gap', null, `… ${h.more} more line${h.more > 1 ? 's' : ''}`)))))));
+      });
+      const box = strip('changes', 'files', `${n} file${n > 1 ? 's' : ''} changed`, [...countText(sum), keep].filter(Boolean), rows);
+      if (anyOpenHunks) box.classList.add('has-hunks');
+      out.push(box);
     }
     if (c && c.queue.length) {
       out.push(el('div.strip.queue', { role: 'list', 'aria-label': 'Messages waiting for swax' }, c.queue.map((q) => {
@@ -572,8 +716,18 @@
       modeButton.className = `pick mode ${c.mode}`;
       modeButton.replaceChildren(icon(MODE_ICONS[c.mode] || 'shield'), el('span', null, mode ? mode.name : 'Ask first'));
       modeButton.title = `${mode ? `${mode.name}\n${mode.description}` : 'Permissions'}\nShift+Tab switches`;
-      modelButton.title = `Model\n${(model && model.name) || c.model}`;
-      modelButton.replaceChildren(el('span', null, shortModel((model && model.name) || c.model) || 'Model'), icon('down'));
+      const strat = state.strategy || {};
+      const effStrat = strat.able ? (strat.effectiveMode || 'off') : 'off';
+      const stratTag = strat.able && strat.pinSingle && strat.mode !== 'off'
+        ? 'Pinned'
+        : (effStrat === 'auto' ? 'Smart' : (effStrat === 'eco' ? 'Eco' : ''));
+      const modelLabel = shortModel((model && model.name) || c.model) || 'Model';
+      modelButton.title = `Model\n${(model && model.name) || c.model}${strat.able ? `\nStrategy: ${stratTag || 'Single model'}${strat.activePoolCount ? ` (${strat.activePoolCount} in pool)` : ''}${strat.savedSession > 0 ? ` · saved $${strat.savedSession.toFixed(4)}` : ''}` : ''}`;
+      modelButton.replaceChildren(
+        el('span', null, modelLabel),
+        stratTag ? el('span.stratbadge' + (effStrat === 'eco' ? '.eco' : (strat.pinSingle ? '.pin' : '')), null, stratTag) : '',
+        icon('down')
+      );
       const share = c.usage.size ? Math.min(1, c.usage.used / c.usage.size) : 0, round = 2 * Math.PI * 7;
       usageButton.title = `Context ${Math.round(share * 100)}% full\n${L.short(c.usage.used)} of ${L.short(c.usage.size)} tokens`; usageButton.setAttribute('aria-label', usageButton.title);
       usageButton.replaceChildren(svg({ viewBox: '0 0 18 18', class: 'ring' + (share > 0.8 ? ' hot' : '') }, ['circle', { cx: 9, cy: 9, r: 7 }], ['circle', { cx: 9, cy: 9, r: 7, 'stroke-dasharray': `${share * round} ${round}`, opacity: share ? 1 : 0 }]), el('span.num', null, `${Math.round(share * 100)}%`));
@@ -590,6 +744,14 @@
     computerButton.replaceChildren(icon(p.on ? 'computing' : 'computer')); computerButton.setAttribute('aria-label', 'Computer');
     computerButton.title = p.on ? 'Computer is on\nswax can look at your apps and click and type in them\nEsc twice stops it, in any window\nIt asks before it uses a new app, and before it sends, deletes or pays\nOff limits: terminals, code editors and password apps\nClick to turn it off'
       : 'Computer is off\nswax works with files and commands only\nClick to let it use your apps too';
+    const a = state.apps || {};
+    appsButton.hidden = !a.able || !c;
+    appsButton.className = 'pick maskpick appspick' + (a.strict ? ' on' : '');
+    appsButton.replaceChildren(icon('shield'), a.count ? el('span.num', null, String(a.count)) : '');
+    appsButton.setAttribute('aria-label', 'Authorized Apps');
+    appsButton.title = a.strict
+      ? `Authorized Apps (Strict Allowlist: ${a.count})\nswax only sees and uses your pre-authorized apps\nOther open windows are hidden\nClick to manage roles and read/write/send policies`
+      : `Authorized Apps (${a.count ? `${a.count} bound` : 'not set up'})\nPre-authorize Mail, Excel, Web & MCP apps by role so swax never guesses\nClick to configure`;
     const f = state.find || {}; addButton.hidden = !c; addButton.className = 'pick addpick' + (f.downloading ? ' on' : '');
     addButton.title = `Add to your message\nText, code, pictures, voice and video${f.downloading ? `\nThe search is being downloaded: ${Math.round(100 * f.part)}%` : f.on ? '\nswax can search all of it by meaning' : ''}`;
     modeButton.hidden = modelButton.hidden = usageButton.hidden = !c || !c.modes.length;
@@ -700,6 +862,7 @@
     hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : early ? 'Starting swax… Your message goes as soon as it is ready.' : 'Starting swax…'),
       ...IDEAS.map(([i, text]) => el('button.start', { onclick: () => { input.value = text; changed(); input.focus(); } }, icon(i), el('span', null, text))),
       el('button.start.all', { onclick: () => commandsMenu() }, icon('slash'), el('span', null, 'Show all commands'), el('small', null, canRun ? String(allCommands().length) : '')),
+      state.apps && state.apps.able && !state.apps.count && el('button.start', { onclick: () => window.SwaxUI.apps && window.SwaxUI.apps('discover') }, icon('shield'), el('span', null, 'Auto-detect & authorize your apps'), el('small', null, 'Mail, Excel, Web & MCP')),
       ...(recent && recent.length ? [el('h2', null, 'Recent chats'), ...recent.slice(0, 4).map((r) => el('button.start', { onclick: () => send('open', { id: r.id }) }, icon('clock'), el('span', null, r.title), el('small', null, ago(r.at))))] : []));
     return undefined;
   }
@@ -737,7 +900,7 @@
       me.shown[me.index].el.classList.remove('on'); me.index = (i + me.shown.length) % me.shown.length;
       const on = me.shown[me.index].el; on.classList.add('on'); if (!mouse) on.scrollIntoView({ block: 'nearest' });
     };
-    me.run = (i = me.index) => { const x = me.shown[i]; if (x) { closePop(true); x.run(); } };
+    me.run = (i = me.index) => { const x = me.shown[i]; if (x) { if (!x.keepOpen) closePop(true); x.run(); } };
     me.key = (e) => {
       if (e.key === 'ArrowDown') me.move(me.index + 1); else if (e.key === 'ArrowUp') me.move(me.index - 1);
       else if (e.key === 'Tab' && !e.shiftKey && me.shown.length && me.shown[me.index].complete) me.shown[me.index].complete();
@@ -761,7 +924,7 @@
       me.box.append(closeBtn);
     }
     if (head) me.box.append(head);
-    if (!head || items.length) { me.box.append(list); me.draw(); }
+    if (!head || items.length || search || kind === 'pool') { me.box.append(list); me.draw(); }
     dock.append(me.box); pop = me;
     if (search) search.focus();
     return me;
@@ -777,13 +940,123 @@
   }
   const MODEL_TABS = [['Ready', (x) => x.ready], ['Free', (x) => x.tier === 'free'], ['Paid', (x) => x.tier === 'paid'], ['Plan', (x) => x.tier === 'plan'], ['Local', (x) => x.tier === 'local'], ['All', null]];
   const TIER = { free: 'Free', plan: 'Plan', local: 'Local' };
+  const COST_CYCLE = ['local', 'subscribed', 'free', 'paid'];
+  const TIER_CYCLE = ['fast', 'balanced', 'strong'];
+  let poolDetected = null, poolLoading = false, poolNotice = '';
+  function strategyHead() {
+    const st = state.strategy || {};
+    if (!st.able) return undefined;
+    const mode = st.mode || 'off';
+    const setMode = (m) => send('budget', { params: { do: 'route', mode: m } });
+    return el('div.stratbar', null,
+      el('div.stratrow', null,
+        el('span.stratlbl', null, 'Strategy'),
+        el('div.stratseg', null,
+          [['off', 'Single model', 'Always stick to the model you selected'],
+           ['auto', 'Smart', 'Route routine turns to your registered cheap/local/subscribed pool; stay on warm cache'],
+           ['eco', 'Eco', 'Start almost every turn on your cheapest pool model and escalate on failure']].map(([id, lbl, tip]) =>
+            el('button', {
+              className: mode === id ? 'on' : '',
+              'aria-pressed': String(mode === id),
+              title: tip,
+              onclick: (e) => { e.stopPropagation(); setMode(id); },
+            }, lbl)))),
+      el('div.stratrow.sub', null,
+        mode !== 'off' && el('button.linkish', {
+          title: 'Pin this chat to Single model without changing your global strategy',
+          onclick: (e) => { e.stopPropagation(); send('budget', { params: { do: 'route', pin_single: !st.pinSingle } }); },
+        }, st.pinSingle ? 'Unpin this chat' : 'Pin single for this chat'),
+        el('span.grow'),
+        el('button.linkish', {
+          title: 'Register your local, subscribed, free, or paid models for cost-efficient routing',
+          onclick: (e) => { e.stopPropagation(); poolMenu(); },
+        }, `Model Pool (${st.activePoolCount || 0})…`)));
+  }
   function modelsMenu(find = '') {
     if (!chat()) return;
     if (pop && pop.kind === 'models' && !find) { closePop(true); return; }
-    const p = openPop({ kind: 'models', find: 'Search models', tabs: MODEL_TABS, empty: 'No model like that here. Try the "All" tab.' });
+    const p = openPop({ kind: 'models', head: strategyHead(), find: 'Search models', tabs: MODEL_TABS, empty: 'No model like that here. Try the "All" tab.' });
     const tab = MODEL_TABS.findIndex(([name]) => name.toLowerCase() === find.toLowerCase());
     if (tab >= 0) p.box.querySelectorAll('.tabs button')[tab].click(); else if (find) p.box.querySelector('input').value = find;
     p.items.wait = 'Loading models…'; p.draw(); send('models');
+  }
+  function poolMenu() {
+    if (!chat()) return;
+    const st = state.strategy || {};
+    const pool = st.pool || [];
+    const nextOf = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
+    const head = el('div.stratbar.poolhead', null,
+      el('div.stratrow', null,
+        el('button.linkish', { onclick: () => modelsMenu() }, '← Models'),
+        el('strong', null, `My Model Pool (${pool.length})`),
+        el('span.grow'),
+        el('button.linkish', {
+          disabled: poolLoading,
+          onclick: () => { poolLoading = true; poolNotice = ''; poolMenu(); send('budget', { params: { do: 'pool_detect' } }); },
+        }, poolLoading ? 'Detecting…' : 'Auto-detect')),
+      el('div.stratrow.sub', null,
+        el('span.dim', null, 'Only these models are used in Smart / Eco mode.'),
+        el('span.grow'),
+        el('button.linkish', {
+          title: 'Route read-only research/exploration subagents to your cheapest pool model',
+          onclick: () => send('budget', { params: { do: 'route', route_subagents: !st.routeSubagents } }),
+        }, `Subagents: ${st.routeSubagents ? 'Pool' : 'Inherit'}`)),
+      poolNotice && el('div.stratrow.sub', null, el('span.dim', null, poolNotice)),
+      pool.length > 0 && el('div.poollist', null, pool.map((e) =>
+        el('div.poolrow' + (e.enabled ? '' : '.paused'), null,
+          el('span.poolspec', { title: `${e.spec} (vision: ${e.effective_vision ? 'yes' : 'no'})` }, e.label || e.spec),
+          el('button.pooltag', {
+            title: 'Click to change billing tag (local / subscribed / free / paid)',
+            onclick: () => send('budget', { params: { do: 'pool_update', spec: e.spec, cost: nextOf(COST_CYCLE, e.cost) } }),
+          }, e.cost),
+          el('button.pooltag', {
+            title: 'Click to change tier (fast / balanced / strong)',
+            onclick: () => send('budget', { params: { do: 'pool_update', spec: e.spec, tier: nextOf(TIER_CYCLE, e.tier) } }),
+          }, e.tier),
+          el('button.linkish', {
+            onclick: () => send('budget', { params: { do: 'pool_update', spec: e.spec, enabled: !e.enabled } }),
+          }, e.enabled ? 'Pause' : 'On'),
+          el('button.linkish', {
+            onclick: () => send('budget', { params: { do: 'pool_remove', spec: e.spec } }),
+          }, '×')))));
+    const normSpec = (s) => {
+      const low = String(s || '').trim().toLowerCase();
+      return low.startsWith('ollama:') && low.endsWith(':latest') ? low.slice(0, -7) : low;
+    };
+    const inPool = new Set(pool.map((e) => normSpec(e.spec)));
+    const items = (poolDetected || []).filter((c) => !inPool.has(normSpec(c.spec))).map((c) => ({
+      group: 'Detected local & connected models (click to add)',
+      title: c.label || c.spec,
+      note: `${c.spec} · ${c.cost} · ${c.tier}${c.vision ? ' · vision' : ''}${c.price ? ` · ${c.price}` : ''}`,
+      side: el('small.free', null, '+ Add'),
+      keepOpen: true,
+      run: () => send('budget', { params: { do: 'pool_add', spec: c.spec, cost: c.cost, tier: c.tier, label: c.label, vision: c.vision, max_context: c.max_context } }),
+    }));
+    const p = openPop({ kind: 'pool', head, items, empty: poolDetected ? 'All detected models are already in your pool.' : 'Click "Auto-detect" above to find your local & connected models, or run /route pool add <model>.' });
+    p.draw();
+  }
+  const saving = [];             // rules on their way to the memory file
+  function gotMemory(m) {
+    const at = m.req === 'add' ? saving.findIndex((x) => x.rule === m.rule) : -1;
+    if (at >= 0) saving.splice(at, 1)[0].done(m.error);
+  }
+  function gotBudget(m) {
+    if (m.req === 'pool_detect') poolLoading = false;
+    if (m.error) { poolNotice = m.error; if (pop && pop.kind === 'pool') poolMenu(); return; }
+    if (m.data && Array.isArray(m.data.candidates)) poolDetected = m.data.candidates;
+    if (m.req === 'pool_add' && m.data && m.data.saved) {
+      poolNotice = `Added ${m.data.saved.spec} (${m.data.saved.cost}, ${m.data.saved.tier}).`;
+      if (poolDetected) poolDetected = poolDetected.map((c) => (c.spec === m.data.saved.spec ? { ...c, already_in_pool: true } : c));
+    } else if (m.req === 'pool_remove' && m.data && m.data.removed) {
+      poolNotice = `Removed ${m.data.removed.spec}.`;
+      if (poolDetected) poolDetected = poolDetected.map((c) => (c.spec === m.data.removed.spec ? { ...c, already_in_pool: false } : c));
+    }
+    if (pop && pop.kind === 'pool') poolMenu();
+    else if (pop && pop.kind === 'models') {
+      const old = pop.box.querySelector('.stratbar');
+      const next = strategyHead();
+      if (old && next) old.replaceWith(next);
+    }
   }
   function gotModels(m) {
     if (!pop || pop.kind !== 'models') return;
@@ -1044,14 +1317,19 @@
     else if (m.t === 'event') { draw(m.event, m.event.t); if (!feed.isConnected) drawState(); else if (!['text', 'think', 'out'].includes(m.event.k)) { drawWorking(); drawStrips(); } }
     else if (m.t === 'state') {
       state = m.state;
-      if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); checked = []; }
+      if (!state.strategy || !state.strategy.able) { poolDetected = null; poolLoading = false; }
+      if (chat() && chat().id !== chatId) { chatId = chat().id; openStrips = new Set(); openChangedFiles = new Set(); checked = []; }
       drawChecked();
       drawState();
       sendEarly();
       if (pop && pop.kind === 'usage' && state.contextView && chat() && chat().usage.used !== fullFor) { fullFor = chat().usage.used; send('context'); }
+      if (pop && pop.kind === 'pool') poolMenu();
+      else if (pop && pop.kind === 'models') { const old = pop.box.querySelector('.stratbar'), next = strategyHead(); if (old && next) old.replaceWith(next); }
     } else if (m.t === 'maskChecked') { checked = [...checked.filter((x) => x.name !== m.file.name), m.file].slice(-3); drawChecked(); }
     else if (m.t === 'context') { const box = document.querySelector('.fullness'); if (m.view && box && chat() && chat().id === m.chat) { fullFor = m.view.used; drawFullness(box, chat().usage, m.view); } }
     else if (m.t === 'models') gotModels(m);
+    else if (m.t === 'budget') gotBudget(m);
+    else if (m.t === 'memory') gotMemory(m);
     else if (m.t === 'history') gotHistory(m);
     else if (m.t === 'sandbox') gotSandbox(m);
     else if (m.t === 'commands') { listed = m.list; canRun = m.able; if (pop && pop.kind === 'commands') { closePop(); commandsMenu(); } if (!feed.isConnected) drawState(); if (canRun) sendEarly(); }
@@ -1059,7 +1337,7 @@
     else if (m.t === 'insert' && m.spoken) insertText((input.selectionStart && !/\s$/.test(input.value.slice(0, input.selectionStart)) ? ' ' : '') + m.text + (/^\S/.test(input.value.slice(input.selectionEnd)) ? ' ' : ''));
     else if (m.t === 'insert' && m.add) { images = [...images, ...(m.images || [])].slice(0, 8); files = [...files, ...(m.files || [])]; if (m.text) insertText(m.text); else changed(); input.focus(); }
     else if (m.t === 'insert') { input.value = [m.text, input.value].filter(Boolean).join('\n\n'); images = [...(m.images || []), ...images].slice(0, 8); files = [...(m.files || []), ...files]; changed(); if (m.focus) { input.focus(); input.setSelectionRange(m.text.length, m.text.length); } }
-    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'sandbox') sandboxMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
+    else if (m.t === 'show') { if (m.what === 'history') historyMenu(); else if (m.what === 'effort') effortMenu(); else if (m.what === 'sandbox') sandboxMenu(); else if (m.what === 'mask') maskMenu(); else if (m.what === 'apps') { if (window.SwaxUI.apps) window.SwaxUI.apps(m.tab, { onboarding: Boolean(m.onboarding) }); } else if (m.what === 'models') modelsMenu(m.find); else if (m.what === 'commands') showCommands(); else if (m.what === 'usage') usageMenu(); else if (m.what === 'modes') modesMenu(); else if (m.what === 'cache') cacheMenu(); else if (m.what === 'verbose') setVerbose(); else if (m.what !== 'network') (askBox.firstChild || input).focus(); }
   });
 
   // ------------------------------------------------------------ tooltips ---

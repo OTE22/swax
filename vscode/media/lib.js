@@ -108,6 +108,58 @@
     return { added, removed };
   }
 
+  /** The separate changes of a file, as git would group them: [{index, oldStart, oldEnd, newStart, newEnd, added, removed, rows}].
+   *  oldStart..oldEnd and newStart..newEnd are 0-based line ranges, so one hunk can be taken back alone. */
+  function changeHunks(before, after, context = 3) {
+    const norm = (t) => (t == null ? null : String(t).replace(/\r\n?/g, '\n'));
+    const rows = diffLines(norm(before), norm(after)), at = [];
+    let a = 0, b = 0;
+    rows.forEach((r) => { at.push([a, b]); if (r.type !== '+') a++; if (r.type !== '-') b++; });
+    at.push([a, b]);
+    const out = [];
+    for (let i = 0; i < rows.length;) {
+      if (rows[i].type === ' ') { i++; continue; }
+      let last = i, quiet = 0;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (rows[j].type !== ' ') { last = j; quiet = 0; } else if (++quiet > context * 2) break;
+      }
+      const lo = Math.max(0, i - context), hi = Math.min(rows.length, last + 1 + context), shown = rows.slice(lo, hi), first = rows[i];
+      out.push({ index: out.length + 1, oldStart: at[i][0], oldEnd: at[last + 1][0], newStart: at[i][1], newEnd: at[last + 1][1],
+        ...countChanges(shown), rows: shown, line: first.b || first.a || 1 });
+      i = last + 1;
+    }
+    return out;
+  }
+
+  /** The text of `after` with ONLY hunk number `index` (1-based) taken back; every other change stays. null if there is no such hunk. */
+  /** `next` (\n only) as it must be written over `raw`: each line that stays keeps its own line end, a new one takes that of the line before it. */
+  function withLineEnds(raw, next) {
+    if (!raw.includes('\r\n')) return next;
+    const old = raw.split('\n'), ends = old.map((l) => (l.endsWith('\r') ? '\r\n' : '\n'));
+    if (!ends.slice(0, -1).includes('\n')) return next.replace(/\n/g, '\r\n');
+    let at = 0, last = ends[0], out = '';
+    const lines = next.split('\n'), tail = lines.pop(), texts = [];
+    for (const r of diffLines(raw.replace(/\r\n/g, '\n'), next)) {
+      if (r.type !== '+') last = ends[at++] || last;
+      if (r.type !== '-') texts.push(last);
+    }
+    lines.forEach((l, i) => { out += l + (texts[i] || last); });
+    return out + tail;
+  }
+
+  function revertHunkText(before, after, index, context = 3) {
+    const norm = (t) => (t == null ? null : String(t).replace(/\r\n?/g, '\n'));
+    const bNorm = norm(before), aNorm = norm(after);
+    const h = changeHunks(bNorm, aNorm, context)[index - 1];
+    if (!h) return null;
+    const split = (t) => { if (!t) return []; const l = t.split('\n'); if (l[l.length - 1] === '') l.pop(); return l; };
+    const A = split(bNorm), B = split(aNorm);
+    const lines = [...B.slice(0, h.newStart), ...A.slice(h.oldStart, h.oldEnd), ...B.slice(h.newEnd)];
+    if (!lines.length) return '';
+    if (bNorm !== null && lines.length === A.length && lines.every((l, i) => l === A[i])) return bNorm;
+    const endsLine = h.newEnd >= B.length ? (bNorm || '').endsWith('\n') || (!bNorm && (aNorm || '').endsWith('\n')) : (aNorm || '').endsWith('\n');
+    return lines.join('\n') + (endsLine ? '\n' : '');
+  }
   // ---------------------------------------------------------------- colour ---
 
   const WORDS = {
@@ -234,6 +286,59 @@
   const cells = (row) => row.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
 
   function markdown(text) { return blocks(String(text).replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n')); }
+
+  /** Highest character index in `text` where all preceding top-level blocks are guaranteed complete and
+   *  cannot merge with anything appended after it (so streaming render can freeze prefix DOM nodes in O(1)). */
+  function splitStableMarkdown(text) {
+    const s = String(text || '');
+    if (!s) return 0;
+    const norm = s.replace(/\r\n?/g, '\n');
+    // Only split on raw-index-aligned `\n` positions (if input had `\r`, fall back to 0 so slice offsets stay exact)
+    if (norm.length !== s.length) return 0;
+    let i = 0, fenceChar = '', fenceLen = 0, inList = false, lastCut = 0;
+    while (i < s.length) {
+      const nl = s.indexOf('\n', i);
+      const end = nl < 0 ? s.length : nl;
+      const line = s.slice(i, end);
+      const nextPos = nl < 0 ? s.length : nl + 1;
+      if (fenceChar) {
+        const trimmed = line.trim();
+        if (trimmed.length >= fenceLen && trimmed[0] === fenceChar && trimmed === fenceChar.repeat(trimmed.length)) {
+          fenceChar = ''; fenceLen = 0;
+        }
+        i = nextPos; continue;
+      }
+      const fm = /^(\s*)(`{3,}|~{3,})\s*([^\s`]*)?.*$/.exec(line);
+      if (fm) { fenceChar = fm[2][0]; fenceLen = fm[2].length; inList = false; i = nextPos; continue; }
+      if (!line.trim()) {
+        // Peek ahead past any consecutive blank lines to the next non-blank line
+        let j = nextPos;
+        while (j < s.length) {
+          const nl2 = s.indexOf('\n', j);
+          const end2 = nl2 < 0 ? s.length : nl2;
+          const peek = s.slice(j, end2);
+          if (peek.trim()) {
+            const indented = /^\s/.test(peek);
+            const isBullet = BULLET.test(peek);
+            const isQuote = /^\s{0,3}>/.test(peek);
+            // Safe boundary when the next line starts a fresh unindented top-level block
+            // and cannot extend a loose list or blockquote
+            if (!indented && !(inList && isBullet) && !isQuote) {
+              lastCut = j;
+              if (!isBullet) inList = false;
+            }
+            break;
+          }
+          j = nl2 < 0 ? s.length : nl2 + 1;
+        }
+        i = nextPos; continue;
+      }
+      if (BULLET.test(line)) inList = true;
+      else if (!/^\s/.test(line)) inList = false;
+      i = nextPos;
+    }
+    return lastCut;
+  }
 
   function blocks(lines, depth = 0) {
     const out = [];
@@ -450,10 +555,10 @@
   const COMMAND_GROUPS = [
     ['Chat', 'clock', '/new /history /clear /resume /fork /sessions /rename /export /rewind /compact /context /usage /cost /pending /steer /btw /followup /stop'],
     ['Add to your message', 'plus', '/add /voice /find'],
-    ['Model', 'chip', '/model /list /provider /effort /cache'],
-    ['Code and project', 'edit', '/init /plan /review /diff /pr /autopilot /workflows /todos /memory /scratch /lsp'],
+    ['Model', 'chip', '/model /list /provider /route /budget /effort /cache'],
+    ['Code and project', 'edit', '/init /plan /review /diff /changes /gates /pr /autopilot /workflows /todos /memory /scratch /lsp'],
     ['Helpers and teams', 'agent', '/spawn /agents /to /close /subagent /bg /view /swarm /team /board /merge'],
-    ['Safety and permissions', 'shield', '/mode /permissions /guardrails /sandbox /docker /mask /computer'],
+    ['Safety and permissions', 'shield', '/mode /permissions /apps /guardrails /sandbox /docker /mask /computer'],
     ['Tools and add-ons', 'execute', '/tools /skills /mcp /hooks /artifact /channels /web'],
     ['Swax Network', 'net', '/net /chat /peers /borrow'],
     ['Settings, help and checks', 'list', '/help /settings /status /doctor /verbose /update /replay /eval /bench /opik /restart /exit'],
@@ -488,6 +593,6 @@
     return Object.entries(input || {}).filter(([k, v]) => says(k, v)).map(([k, v]) => `${k.replace(/_/g, ' ')}: ${(typeof v === 'string' ? v : JSON.stringify(v, null, 2)).replace(/\r?\n|\r/g, '\n    ')}`).join('\n');
   }
 
-  const api = { inputLines, typedFile, typedFirst, commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, langOf, colour, withMark, markdown, inline, short, autoCompact, turnTokens, percent, duration, plainOutput, rank };
+  const api = { inputLines, typedFile, typedFirst, commandGroups, commandTip, ansi, invitation, cacheView, sandboxSay, sandboxItems, pageSteps, maskKind, maskKinds, diffLines, hunks, countChanges, changeHunks, revertHunkText, withLineEnds, langOf, colour, withMark, markdown, splitStableMarkdown, inline, short, autoCompact, turnTokens, percent, duration, plainOutput, rank };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SwaxLib = api;
 })(typeof self !== 'undefined' ? self : this);

@@ -172,14 +172,7 @@ def config_path() -> Path:
 
 
 def _write_json_secure(path: Path, data: dict[str, Any], *, secret: bool = False) -> None:
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    if secret:
-        _paths.write_private(path, text)
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    _paths.write_private(path, json.dumps(data, indent=2, ensure_ascii=False))     # also right when two swax save at once
 
 
 _read: dict[str, tuple[Any, dict[str, dict[str, str]]]] = {}     # file -> its state, what it said (with the keys)
@@ -330,7 +323,15 @@ def load_config() -> dict[str, Any]:
     try:
         p = config_path()
         if p.is_file():
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            for wait in (0.02, 0.05, 0.1, 0.2, 0):
+                try:
+                    text = p.read_text(encoding="utf-8")
+                    break
+                except PermissionError:          # Windows: it is being saved just now. {} here, and the next save would lose every setting
+                    if not wait:
+                        raise
+                    time.sleep(wait)
+            raw = json.loads(text)
             if isinstance(raw, dict):
                 return raw
     except Exception:

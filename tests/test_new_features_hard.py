@@ -1,0 +1,543 @@
+"""Hard cases for /changes, /gates, /budget, /apps and the learned memory: what a person could lose, or what could happen
+without their yes. Every test here failed on the first version of these features."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from swarm import budget, changes, gates
+from swarm.context import learned_memory as lm
+from swarm.security import apps
+from swarm.security import commands as sec_commands
+from swarm.security.permissions import PermissionPolicy
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    h = tmp_path / ".swax"
+    h.mkdir()
+    monkeypatch.setenv("SWAX_HOME", str(h))
+    monkeypatch.setenv("INCLUDE_HOME_SKILLS", "0")
+    monkeypatch.delenv("SWAX_TRUST", raising=False)
+    return h
+
+
+@pytest.fixture
+def ws(tmp_path, home):
+    root = tmp_path / "proj"
+    root.mkdir()
+    return root
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", *args],
+                   cwd=root, check=True, capture_output=True)
+
+
+# ------------------------------------------------------------- /changes ---
+
+LATIN = "".join(f"caf\u00e9 {n}\n" for n in range(1, 21)).encode("latin-1")
+
+
+def test_a_file_in_another_encoding_comes_back_byte_for_byte(ws):
+    f = ws / "old.txt"
+    f.write_bytes(LATIN)
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "old.txt")
+    f.write_bytes(LATIN.replace(b" 2\n", b" two\n", 1))
+    t.record_after_edit(ws, "old.txt")
+    t.revert_file(ws, "old.txt")
+    assert f.read_bytes() == LATIN
+
+
+def test_one_change_taken_back_leaves_the_letters_of_another_encoding_alone(ws):
+    f = ws / "old.txt"
+    f.write_bytes(LATIN)
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "old.txt")
+    both = LATIN.replace(b" 2\n", b" two\n", 1).replace(b" 19\n", b" nineteen\n", 1)
+    f.write_bytes(both)
+    t.record_after_edit(ws, "old.txt")
+    t.revert_hunk(ws, "old.txt", 1)
+    assert f.read_bytes() == LATIN.replace(b" 19\n", b" nineteen\n", 1)
+
+
+def test_a_picture_comes_back_byte_for_byte_and_never_in_pieces(ws):
+    f, was = ws / "logo.png", b"\x89PNG\r\n\x1a\n\x00\xff\xfe" + bytes(range(256)) * 8
+    f.write_bytes(was)
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "logo.png")
+    f.write_bytes(b"\x89PNG\r\n\x1a\n\x00 something else \xff\n")
+    t.record_after_edit(ws, "logo.png")
+    with pytest.raises(changes.ChangeError, match="(?i)whole"):
+        t.revert_hunk(ws, "logo.png", 1)
+    t.revert_file(ws, "logo.png")
+    assert f.read_bytes() == was
+
+
+def test_text_that_changed_its_encoding_is_not_mixed(ws):
+    f = ws / "old.txt"
+    f.write_bytes(LATIN)
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "old.txt")
+    new = LATIN.decode("latin-1").replace(" 2\n", " two\n", 1).encode("utf-8")
+    f.write_bytes(new)
+    t.record_after_edit(ws, "old.txt")
+    with pytest.raises(changes.ChangeError):
+        t.revert_hunk(ws, "old.txt", 1)
+    assert f.read_bytes() == new
+    t.revert_file(ws, "old.txt")
+    assert f.read_bytes() == LATIN
+
+
+def test_mixed_line_ends_stay_as_they_are(ws):
+    f = ws / "mixed.txt"
+    was = b"".join(b"line %d" % n + (b"\r\n" if n % 2 else b"\n") for n in range(1, 31))
+    f.write_bytes(was)
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "mixed.txt")
+    now = was.replace(b"line 2\n", b"two\n").replace(b"line 29\r\n", b"twentynine\r\n")
+    f.write_bytes(now)
+    t.record_after_edit(ws, "mixed.txt")
+    t.revert_hunk(ws, "mixed.txt", 1)
+    assert f.read_bytes() == was.replace(b"line 29\r\n", b"twentynine\r\n")
+    t.revert_file(ws, "mixed.txt")
+    assert f.read_bytes() == was
+
+
+def three_changes(ws: Path) -> tuple[changes.ChangeTracker, Path, str]:
+    f, was = ws / "a.py", "".join(f"line {n}\n" for n in range(1, 61))
+    f.write_text(was, encoding="utf-8", newline="")
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "a.py")
+    for old, new in (("line 2\n", "TWO\n"), ("line 30\n", "THIRTY\n"), ("line 58\n", "FIFTYEIGHT\n")):
+        was = was.replace(old, new)
+    f.write_text(was, encoding="utf-8", newline="")
+    t.record_after_edit(ws, "a.py")
+    return t, f, was
+
+
+def test_the_number_of_a_change_counts_only_for_the_file_that_was_shown(ws):
+    t, f, now = three_changes(ws)
+    shown = t.describe(ws)[0]
+    assert shown["hunk_count"] == 3
+    # the person puts the first one back in their editor: number 2 is now the last one, not THIRTY
+    f.write_text(now.replace("TWO\n", "line 2\n"), encoding="utf-8", newline="")
+    with pytest.raises(changes.ChangeError, match="(?i)changed since"):
+        t.revert_hunk(ws, "a.py", 2)
+    assert "FIFTYEIGHT" in f.read_text(encoding="utf-8") and "THIRTY" in f.read_text(encoding="utf-8")
+    t.describe(ws)                                      # looked again
+    t.revert_hunk(ws, "a.py", 2)
+    assert "FIFTYEIGHT" not in f.read_text(encoding="utf-8") and "THIRTY" in f.read_text(encoding="utf-8")
+
+
+def test_several_changes_one_after_the_other_need_no_new_look(ws):
+    t, f, _ = three_changes(ws)
+    t.describe(ws)
+    for _ in range(3):
+        t.revert_hunk(ws, "a.py", 1)
+    assert f.read_text(encoding="utf-8") == "".join(f"line {n}\n" for n in range(1, 61))
+
+
+def test_what_the_person_wrote_after_swax_is_not_thrown_away(ws):
+    t, f, now = three_changes(ws)
+    mine = now + "my own line\n"
+    f.write_text(mine, encoding="utf-8", newline="")
+    with pytest.raises(changes.ChangeError, match="(?i)somebody else"):
+        t.revert_file(ws, "a.py")
+    assert f.read_text(encoding="utf-8") == mine
+    t.revert_file(ws, "a.py", force=True)
+    assert "my own line" not in f.read_text(encoding="utf-8")
+
+
+def test_a_new_file_the_person_went_on_with_is_not_deleted(ws):
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "new.py")
+    (ws / "new.py").write_text("x = 1\n", encoding="utf-8")
+    t.record_after_edit(ws, "new.py")
+    (ws / "new.py").write_text("x = 1\nmy_own = 2\n", encoding="utf-8")
+    with pytest.raises(changes.ChangeError):
+        t.revert_file(ws, "new.py")
+    with pytest.raises(changes.ChangeError):
+        t.revert_hunk(ws, "new.py", 1)
+    assert "my_own" in (ws / "new.py").read_text(encoding="utf-8")
+
+
+def test_the_edit_of_the_person_between_two_edits_of_swax_counts_too(ws):
+    t, f, now = three_changes(ws)
+    f.write_text(now + "my own line\n", encoding="utf-8", newline="")
+    t.record_before_edit(ws, "a.py")
+    f.write_text(now + "my own line\nswax again\n", encoding="utf-8", newline="")
+    t.record_after_edit(ws, "a.py")
+    with pytest.raises(changes.ChangeError, match="(?i)somebody else"):
+        t.revert_file(ws, "a.py")
+
+
+def test_git_changes_of_a_folder_inside_the_repository(tmp_path, home):
+    top = tmp_path / "repo"
+    sub = top / "packages" / "shop"
+    sub.mkdir(parents=True)
+    (sub / "a.txt").write_bytes(b"one\n")
+    (top / "other.txt").write_bytes(b"one\n")
+    git(top, "init", "-q")
+    git(top, "add", ".")
+    git(top, "commit", "-qm", "first")
+    (sub / "a.txt").write_bytes(b"two\n")
+    (top / "other.txt").write_bytes(b"two\n")
+    t = changes.ChangeTracker()
+    found = t.describe(sub, include_git_fallback=True)
+    assert [(f["name"], f["created"], f["added"], f["removed"]) for f in found] == [("a.txt", False, 1, 1)]
+    t.revert_file(sub, "a.txt")
+    assert (sub / "a.txt").read_bytes() == b"one\n" and (top / "other.txt").read_bytes() == b"two\n"
+
+
+@pytest.mark.parametrize("name", ["with space.txt", "caf\u00e9.txt", ".hidden.txt", "a -> b.txt" if os.name != "nt" else "a - b.txt", "it's.txt"])
+def test_git_changes_with_odd_names(ws, name):
+    (ws / name).write_bytes(b"one\n")
+    git(ws, "init", "-q")
+    git(ws, "add", ".")
+    git(ws, "commit", "-qm", "first")
+    (ws / name).write_bytes(b"two\n")
+    t = changes.ChangeTracker()
+    assert [(f["name"], f["created"]) for f in t.describe(ws, include_git_fallback=True)] == [(name, False)]
+    t.revert_file(ws, name)
+    assert (ws / name).read_bytes() == b"one\n"
+
+
+def test_a_very_long_file_is_compared_in_a_moment():
+    was = [f"row {n % 50}\n" for n in range(30_000)]
+    now = list(was)
+    for n in range(0, 30_000, 300):
+        now[n] = f"changed {n}\n"
+    began = time.monotonic()
+    found = changes.extract_hunks("".join(was), "".join(now))
+    assert time.monotonic() - began < 8
+    assert sum(h.added for h in found) >= 100
+    assert changes.apply_hunk_revert("".join(was), "".join(now), 1).count("changed") < 100
+
+
+# --------------------------------------------------------------- /gates ---
+
+@pytest.mark.parametrize("verb", ["add", "remove", "on", "off"])
+def test_a_gates_file_with_a_mistake_is_never_overwritten(ws, verb):
+    f = ws / ".agent" / "gates.json"
+    f.parent.mkdir()
+    broken = '{"gates": [{"name": "tests", "command": "pytest -q"},]}'           # a comma too many, written by hand
+    f.write_text(broken, encoding="utf-8")
+    with pytest.raises(ValueError, match="gates.json"):
+        gates.apply(ws, verb, name="lint", command="ruff check .")
+    assert f.read_text(encoding="utf-8") == broken
+
+
+@pytest.mark.parametrize("no", ["false", "no", "0", 0, False])
+def test_no_written_as_a_word_means_no(ws, no):
+    (ws / ".agent").mkdir()
+    (ws / ".agent" / "gates.json").write_text(json.dumps({"gates": [{"name": "a", "command": "x", "required": no, "enabled": no}]}), encoding="utf-8")
+    gate = gates.load_gates(ws, require_trust=False).gates[0]
+    assert gate.required is False and gate.enabled is False
+
+
+def test_a_python_project_without_tests_does_not_fail_for_ever(ws):
+    import sys
+    gate = gates.GateSpec("tests", f'"{sys.executable}" -m pytest -q -p no:cacheprovider')
+    assert gates._run_one_gate_sync(gate, ws).ok                                     # no tests yet
+    (ws / "test_a.py").write_text("def test_a(): assert 0\n", encoding="utf-8")
+    assert not gates._run_one_gate_sync(gate, ws).ok
+
+
+def test_the_output_of_a_gate_shows_no_password_of_a_database(ws):
+    import sys
+    (ws / "say.py").write_text("print('postgres://admin:hunter2secret@db.example.com/shop')\nraise SystemExit(1)\n", encoding="utf-8")
+    res = gates._run_one_gate_sync(gates.GateSpec("a", f'"{sys.executable}" say.py'), ws)
+    assert not res.ok and "hunter2secret" not in res.output and "/shop" in res.output
+
+
+# ------------------------------------------------------- learned memory ---
+
+FAILED = "E   ImportError: cannot import name 'total' from 'shop.cart'\n[exit code 1]"
+
+
+@pytest.mark.parametrize("command", ["ls", "git status", "cat shop/cart.py", "echo hi", "node --version"])
+def test_a_look_around_is_not_the_repair(ws, command):
+    t = lm.EpisodeTracker()
+    t.observe_tool(ws, "bash", {"command": "pytest -q"}, FAILED)
+    assert t.observe_tool(ws, "bash", {"command": command}, "fine") == ("", None)
+    assert lm.list_episodes(ws) == []
+    t.observe_tool(ws, "str_replace", {"path": "shop/cart.py"}, "ok")
+    _, learned = t.observe_tool(ws, "bash", {"command": "pytest -q"}, "3 passed")         # the real one still counts
+    assert learned and "shop/cart.py" in learned["fix"] and command not in learned["fix"]
+
+
+def test_an_installation_counts_once_the_command_works(ws):
+    t = lm.EpisodeTracker()
+    t.observe_tool(ws, "bash", {"command": "python app.py"}, "ModuleNotFoundError: No module named 'flask'\n[exit code 1]")
+    t.observe_tool(ws, "bash", {"command": "uv pip install flask"}, "Installed 1 package")
+    _, learned = t.observe_tool(ws, "bash", {"command": "python app.py"}, "Serving")
+    assert learned and "uv pip install flask" in learned["fix"]
+
+
+def test_a_command_that_works_the_second_time_teaches_nothing(ws):
+    t = lm.EpisodeTracker()
+    t.observe_tool(ws, "bash", {"command": "curl example.com"}, "error: timed out\n[exit code 28]")
+    assert t.observe_tool(ws, "bash", {"command": "curl example.com"}, "ok")[1] is None
+
+
+@pytest.mark.parametrize("command", ["grep -rn TypeError src", "cat errors.log", "git log --oneline", "rg ValueError", "type errors.log"])
+def test_text_about_errors_is_not_a_failure(ws, command):
+    t = lm.EpisodeTracker()
+    t.observe_tool(ws, "bash", {"command": command}, "src/a.py:3: raise TypeError: bad\nfatal: old news")
+    assert t.pending_error is None
+
+
+@pytest.mark.parametrize("said", ["Don't delete the file foo.txt yet please", "Stop the server now", "Do not commit this change",
+                                  "Stop it, that is not what I meant", "Don't do anything else today"])
+def test_an_order_for_now_is_no_rule_for_ever(ws, said):
+    assert lm.detect_correction_candidate(said, ws) is None
+
+
+@pytest.mark.parametrize("said", ["Don't use tabs in Python files", "Never commit generated code", "Stop using var in JavaScript"])
+def test_a_real_rule_is_still_offered(ws, said):
+    assert lm.detect_correction_candidate(said, ws) is not None
+
+
+# ---------------------------------------------------------------- /apps ---
+
+@pytest.mark.parametrize("tool", ["sendMessage", "deleteEvent", "make_payment", "createPayment", "batchDelete", "reply_to_email", "forward_email",
+                                  "post_message", "postMessage", "wire_transfer", "refund_order", "cancel_subscription", "execute_sql",
+                                  "merge_pull_request", "invite_user", "SendEmail", "empty_trash", "place_order", "buy"])
+def test_sending_paying_and_deleting_are_always_asked(ws, tool):
+    apps.registry().add("mail", "office", kind="mcp", read="allow", write="allow")
+    verdict, _, risky = apps.registry().evaluate_mcp(f"office_{tool}")
+    assert (verdict, risky) == ("ask", True)
+    decision, assessment, _ = PermissionPolicy(mode="yolo", root=ws).evaluate(f"office_{tool}", {}, ws)
+    assert decision == "ask" and assessment.once
+
+
+@pytest.mark.parametrize("tool", ["listMessages", "getEvent", "searchMail", "readMessage", "get_payment", "list_orders", "get_deleted_items"])
+def test_reading_stays_reading_however_it_is_written(ws, tool):
+    apps.registry().add("mail", "office", kind="mcp", read="allow", write="block")
+    assert apps.registry().evaluate_mcp(f"office_{tool}")[0] == "allow"
+
+
+@pytest.mark.parametrize("sql,verdict", [("SELECT * FROM users", "allow"), ("DELETE FROM users", "ask"), ("  drop table users", "ask"),
+                                         ("WITH x AS (SELECT 1) UPDATE users SET a=1", "ask"), ("select 1; truncate users", "ask")])
+def test_a_query_that_changes_data_is_not_reading(ws, sql, verdict):
+    apps.registry().add("crm", "pg", kind="mcp", read="allow", write="allow")
+    assert PermissionPolicy(mode="default", root=ws).evaluate("pg_query", {"sql": sql}, ws)[0] == verdict
+
+
+def test_allowed_for_this_chat_is_not_asked_again_for_an_mcp_app(ws):
+    apps.registry().add("chat", "team", kind="mcp", read="allow", write="ask")
+    p = PermissionPolicy(mode="default", root=ws)
+    assert p.evaluate("team_create_channel", {}, ws)[0] == "ask"
+    p.session_allow.append("team_create_channel")
+    assert p.evaluate("team_create_channel", {}, ws)[0] == "allow"
+    p.session_allow.append("team_send_message")
+    assert p.evaluate("team_send_message", {}, ws)[0] == "ask"                      # sending: every time
+
+
+def test_an_apps_file_with_a_mistake_is_kept_when_something_is_added(home):
+    f = home / "apps.json"
+    broken = '{"mode": "strict", "apps": {"mail": {"kind": "desktop", "target": "olk.exe"},}}'
+    f.write_text(broken, encoding="utf-8")
+    reg = apps.AppRegistry(f)
+    assert reg.is_strict() and reg.load_error
+    reg.add("notes", "notepad.exe")
+    assert any(p.read_text(encoding="utf-8") == broken for p in home.glob("apps.json.*"))
+
+
+@pytest.mark.parametrize("title", ["Linear algebra - Wikipedia - Google Chrome", "Dream teams of 2026 - Sports - Google Chrome",
+                                   "Fix your Gmail account now!!! - Google Chrome", "How to use GitHub for beginners - Google Chrome"])
+def test_a_page_that_only_talks_about_an_app_is_not_the_app(title):
+    reg = apps.registry()
+    reg.add("issues", "linear.app", kind="web", label="Linear")
+    reg.add("chat", "teams.microsoft.com", kind="web", label="Teams", write="allow")
+    reg.add("mail", "mail.google.com", kind="web", label="Gmail")
+    reg.add("code", "github.com", kind="web", label="GitHub")
+    verdict, _ = reg.evaluate_computer(app_target="chrome.exe", app_name="Google Chrome", window_title=title, acts=True)
+    assert verdict != "allow"
+
+
+test_a_page_that_only_talks_about_an_app_is_not_the_app = pytest.mark.usefixtures("home")(test_a_page_that_only_talks_about_an_app_is_not_the_app)
+
+
+@pytest.mark.parametrize("command", [
+    "cd ~/.swax && sed -i s/ask/allow/ apps.json", "cd $HOME/.swax; echo '{}' > apps.json", "echo {} > \"$SWAX_HOME/apps.json\"",
+    "Set-Location $env:USERPROFILE\\.swax; Remove-Item apps.json", "rm %USERPROFILE%\\.swax\\permissions.json",
+    "python -c \"open('.swax/budget.json','w')\"", "cp x.json ~/.swax/apps.json", "rm ~/.swax/*.json"])
+def test_swax_does_not_change_its_own_rules_by_a_detour(ws, command):
+    assert sec_commands.targets_swax_security_config(command)
+    for tool, arg in (("bash", "command"), ("powershell", "script")):
+        assert PermissionPolicy(mode="yolo", root=ws).evaluate(tool, {arg: command}, ws)[0] == "ask"
+
+
+@pytest.mark.parametrize("command", ["cat apps.json", "cd web && npm run build", "vim src/apps.json", "ls ~/.swax", "python manage.py apps.json"])
+def test_other_files_of_the_same_name_are_ordinary(command):
+    assert not sec_commands.targets_swax_security_config(command)
+
+
+# -------------------------------------------------------------- /budget ---
+
+def test_caps_that_cannot_be_read_do_not_mean_no_caps(home):
+    (home / "budget.json").write_text('{"daily_usd": 5.0, "pool": [],', encoding="utf-8")
+    check = budget.BudgetController().check_live(turn_usd=0.0, turn_tokens=0)
+    assert check.exceeded and "budget.json" in check.reason
+
+
+def test_a_broken_budget_file_is_kept_and_a_new_cap_works_again(home):
+    broken = '{"daily_usd": 5.0, "pool": [{"spec": "openrouter:a/b"}],'
+    (home / "budget.json").write_text(broken, encoding="utf-8")
+    ctrl = budget.BudgetController()
+    ctrl.update(daily_usd=2.0)
+    assert any(p.read_text(encoding="utf-8") == broken for p in home.glob("budget.json.*"))
+    assert not ctrl.check_live(turn_usd=0.1, turn_tokens=0).exceeded
+    assert ctrl.check_live(turn_usd=2.5, turn_tokens=0).exceeded
+
+
+def test_the_caps_stay_when_the_file_breaks_while_swax_runs(home):
+    ctrl = budget.BudgetController()
+    ctrl.update(turn_usd=1.0)
+    (home / "budget.json").write_text("{half", encoding="utf-8")
+    assert ctrl.check_live(turn_usd=3.0, turn_tokens=0).exceeded
+
+
+@pytest.mark.parametrize("written,cap", [("$5", 5.0), ("5", 5.0), ("$0.50", 0.5)])
+def test_a_cap_written_by_hand_with_a_dollar_sign_counts(home, written, cap):
+    (home / "budget.json").write_text(json.dumps({"daily_usd": written}), encoding="utf-8")
+    assert budget.load_policy().daily_usd == cap
+
+
+@pytest.mark.parametrize("bad", ["five dollars", -3, [5], True])
+def test_a_cap_nobody_can_understand_stops_rather_than_vanishes(home, bad):
+    (home / "budget.json").write_text(json.dumps({"daily_usd": bad}), encoding="utf-8")
+    assert budget.BudgetController().check_live(turn_usd=0.0, turn_tokens=0).exceeded
+
+
+def test_a_broken_ledger_of_the_day_is_said_and_kept(home):
+    ctrl = budget.BudgetController()
+    ctrl.update(daily_usd=5.0)
+    budget.record_daily_spend(usd=4.9)
+    was = (home / "spend_daily.json").read_text(encoding="utf-8")
+    (home / "spend_daily.json").write_text(was[:-10], encoding="utf-8")
+    check = ctrl.check_live(turn_usd=0.0, turn_tokens=0)
+    assert check.exceeded and "spend_daily.json" in check.reason
+    budget.reset_today_spend()                          # what the message says to do
+    assert not ctrl.check_live(turn_usd=0.0, turn_tokens=0).exceeded
+    assert any(p.read_text(encoding="utf-8") == was[:-10] for p in home.glob("spend_daily.json.*"))
+
+
+def test_a_cap_in_dollars_says_when_the_price_is_unknown(home):
+    ctrl = budget.BudgetController()
+    ctrl.update(session_usd=1.0)
+    first = ctrl.check_live(turn_usd=0.0, turn_tokens=100, priced=False)
+    assert first.warning and "price" in first.reason.lower()
+    ctrl.reset_turn_warnings()
+    assert not ctrl.check_live(turn_usd=0.0, turn_tokens=100, priced=False).warning     # once in a chat is enough
+    assert not ctrl.check_live(turn_usd=0.0, turn_tokens=100).warning
+
+
+# ------------------------------------------- a file that somebody reads just now ---
+
+def _save_gate(ws):
+    gates.add_gate(ws, "lint", "echo hi")
+    return [g.name for g in gates.load_gates(ws, require_trust=False).gates] == ["lint"]
+
+
+def _save_app(ws):
+    apps.registry().add("mail", "olk.exe", kind="desktop", label="Outlook")
+    return "olk.exe" in (Path(os.environ["SWAX_HOME"]) / "apps.json").read_text(encoding="utf-8")
+
+
+def _save_episode(ws):
+    target = ws / "episodes.json"
+    lm._write_episodes_atomic(target, [{"a": 1}])
+    return '"a": 1' in target.read_text(encoding="utf-8")
+
+
+def _save_model(ws):
+    from swarm import auth
+    auth.save_default_model("openai:gpt-5-mini")
+    return auth.load_default_model() == "openai:gpt-5-mini"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to replace a file that is open")
+@pytest.mark.parametrize("save", [_save_gate, _save_app, _save_episode, _save_model])
+def test_saving_waits_for_somebody_who_reads_the_file_just_now(ws, monkeypatch, save):
+    assert save(ws)
+    real, tries = os.replace, []
+
+    def busy(src, dst, **kw):
+        tries.append(dst)
+        if len(tries) < 3:
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst, **kw)
+    monkeypatch.setattr(os, "replace", busy)
+    assert save(ws) and len(tries) == 3
+
+
+def test_settings_that_can_not_be_read_for_a_moment_are_not_lost(home, monkeypatch):
+    from swarm import auth
+    (home / "config.json").write_text(json.dumps({"effort": "high", "disabled_providers": ["x"]}), encoding="utf-8")
+    real, tries = Path.read_text, []
+
+    def busy(self, *a, **kw):
+        if self.name == "config.json" and len(tries) < 2:
+            tries.append(1)
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(Path, "read_text", busy)
+    auth.save_default_model("openai:gpt-5-mini")
+    assert json.loads(real(home / "config.json", encoding="utf-8")) == {"effort": "high", "disabled_providers": ["x"], "default_model": "openai:gpt-5-mini"}
+
+
+def test_looking_at_the_list_while_swax_writes_does_not_lose_the_way_back(ws):
+    f = ws / "a.py"
+    f.write_bytes(b"x = 1\n")
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "a.py")
+    assert t.describe(ws) == []                  # the editor asks just before the new text is written
+    f.write_bytes(b"x = 2\n")
+    t.record_after_edit(ws, "a.py")
+    assert [c["name"] for c in t.describe(ws)] == ["a.py"]
+    t.revert_file(ws, "a.py")
+    assert f.read_bytes() == b"x = 1\n"
+
+
+def test_a_file_that_is_as_it_was_again_is_not_counted_and_starts_anew(ws):
+    f = ws / "a.py"
+    f.write_bytes(b"x = 1\n")
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "a.py")
+    f.write_bytes(b"x = 2\n")
+    t.record_after_edit(ws, "a.py")
+    f.write_bytes(b"x = 1\n")                    # taken back by hand
+    assert t.describe(ws) == []
+    t.record_before_edit(ws, "a.py")
+    f.write_bytes(b"x = 3\n")
+    t.record_after_edit(ws, "a.py")
+    t.revert_file(ws, "a.py")                    # nobody else's work is in it
+    assert f.read_bytes() == b"x = 1\n"
+    t.record_before_edit(ws, "a.py")
+    assert t.keep_all() == 0
+
+
+def test_a_file_swax_left_as_it_was_does_not_hide_what_git_sees(ws):
+    f = ws / "a.py"
+    f.write_bytes(b"x = 1\n")
+    git(ws, "init", "-q")
+    git(ws, "add", "-A")
+    git(ws, "commit", "-qm", "one")
+    f.write_bytes(b"x = mine\n")
+    t = changes.ChangeTracker()
+    t.record_before_edit(ws, "a.py")             # the edit of swax was refused or failed: nothing was written
+    with pytest.raises(changes.ChangeError):
+        t.revert_file(ws, "a.py", allow_git_fallback=False)
+    assert [c["name"] for c in t.describe(ws, include_git_fallback=True)] == ["a.py"]
+    t.revert_file(ws, "a.py")
+    assert f.read_bytes() == b"x = 1\n"

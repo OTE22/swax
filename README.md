@@ -174,6 +174,7 @@ swarm/
     sandbox.py                 Zero-probe lazy startup + gVisor, microVM (Kata/Firecracker/Lima/Multipass/WSL2),
                                Docker, Bubblewrap, Seatbelt, Win32 Job
     permissions.py             4-mode permission engine (default, auto-edit, plan, yolo), dangerous-cmd & secret checks
+    apps.py                    Authorized Apps allowlist (desktop, web domains, MCP) + cross-platform smart OS discovery
     guardrails.py              6-layer AI Guardrails (injection quarantine, DLP/secrets, SSRF, exfil, loop/budget, audit log)
     masking.py                 Personal data becomes placeholders on the way to the model, and real values again on the way back
     said.py, people.py         Personal data in ordinary sentences ("my name is ... and my id is ..."), and the word lists for it
@@ -239,7 +240,9 @@ docs/                          getting-started.md (walk-through), commands.md (e
 | `/diff [--staged\|--stat\|FILE]` | Syntax-highlighted `git status` + `git diff` with zero LLM token usage |
 | `/review [--staged\|<base>]` | Automated senior-engineer code review (Critical/High/Medium/Low + `file:line`) |
 | `/plan [on\|off\|<goal>]` | Toggles read-only Plan Mode (or plans `<goal>` immediately without modifying files) |
-| `/cost` | Dedicated USD spend, prompt-cache savings, per-1M model rates, and context utilization |
+| `/cost` | Dedicated USD spend, daily ledger, prompt-cache & router savings, per-1M model rates, and context utilization |
+| `/budget [turn\|session\|daily <$amt\|off>]` | Hard USD & token spending caps + daily UTC ledger that pauses cleanly before overspending |
+| `/route [auto\|eco\|off\|fast <model>\|test <prompt>]` | Smart Cost Cascade Router: starts routine turns on a fast/cheap/free model and auto-escalates mid-turn on failures |
 | `/borrow @friend [200k]` | Out of tokens? Run on a friend's account, with their approval (see section 9) |
 | `/export [--json] [file]` | Exports the current conversation & todos to clean Markdown or JSON |
 
@@ -357,6 +360,11 @@ docs/                          getting-started.md (walk-through), commands.md (e
   - `default`, `auto-edit`, `plan` (read-only), `yolo` (full access: asks nothing, except your own always-ask rules, before a command deletes the git history (`.git`, or the whole project with it), and, in VS Code, before it sends, deletes or pays in an app).
   - swax asks above the input line: `y` once, `a` until swax closes, `s` always in this project, `n` no. It opens no windows. In a `/chat` with a friend, put a `/` in front.
   - Persistent rules merge global `~/.swax/permissions.json` + project `.agent/permissions.json` (`/perm allow bash:pytest*`, `/perm deny bash:rm*`).
+- **Authorized Apps & Smart Discovery (`/apps`):**
+  - Pre-authorize external desktop apps, web app domains, and MCP connectors by role (`mail`, `spreadsheet`, `docs`, `chat`, or any custom role) with per-app `read`, `write`, and `send/delete` policies stored only in `~/.swax/apps.json` (never in project folders).
+  - **Smart local discovery (`/apps wizard`, `/apps suggest`):** Checks OS default handlers (Windows `HKCU`, macOS LaunchServices, Linux `xdg-mime`), currently running work apps, and configured MCP servers locally — nothing is uploaded, nothing is pre-authorized without your explicit selection.
+  - **Strict allowlist privacy:** Adding your first app activates `strict` mode automatically so `swax` never guesses which app to open, hides all unauthorized open windows, and enforces per-app read-only / draft-only locks even in `yolo` mode. Risky actions (Send, Delete, Pay, Sign-in) can only be `ask` or `block`, and terminals, code editors, password managers, and OS security dialogs remain permanently off-limits.
+  - Test any target anytime with `/apps check <app-or-url>` or manage visually in VS Code via the shield icon or `/apps`.
 - **6-Layer AI Guardrails (`--guardrails` / `/guardrails`):**
   - Profiles: `relaxed`, `standard` (default), `strict`, `off`.
   - **Layer 1:** Indirect prompt-injection detection & taint quarantine on untrusted tool outputs (`web_search`, `web_fetch`, `http_request`, MCP tools, files).
@@ -410,7 +418,13 @@ docs/                          getting-started.md (walk-through), commands.md (e
   - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
-- **Project memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):** Automatically injected into system prompts for all sessions and subagents. Use `/memory add [--global] <rule>` (shortcut: `/remember <rule>`) and `/memory [list | forget <idx|text> | path]`.
+- **Project & Auto-Learned Memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):**
+  - Durable rules are injected into system prompts for all sessions and subagents (`/memory add [--global] <rule>`, shortcut `/remember <rule>`, `/memory forget <idx|text>`).
+  - **Correction capture (`/memory accept`):** Detects durable user preferences/corrections ("Always use pnpm", "Never use && in PowerShell 5.1") and surfaces a 1-click approval chip in VS Code (or `/memory accept` in CLI) — never writes silently, and blocks secrets & prompt injections.
+  - **Episodic Error Memory (`/memory episodes`):** Automatically learns `(error signature -> verified fix)` pairs when a failing command/test is resolved, and injects a 2-line `<past_fix>` hint *only* when a matching error recurs (0 tokens on normal turns).
+- **Hard Spending Caps & Smart Cost Router (`/budget` + `/route`):**
+  - Set per-turn, per-session, and daily UTC USD caps (`/budget turn 0.50`, `/budget daily 5.00`) or token caps (`/budget tokens turn 150k`) backed by `~/.swax/budget.json` (protected from agent self-modification even in `yolo` mode).
+  - Enable `/route auto` (or `/route eco`) to route routine turns to a fast/cheap/free model and automatically escalate mid-turn to your primary model after consecutive tool/test failures or step thresholds.
 - **Lifecycle hooks (`.agent/hooks.json` & `~/.swax/hooks.json`):** Run your own command, web address, prompt, helper or MCP tool at fixed moments: before and after a tool (`PreToolUse`, `PostToolUse`), after an edit (`PostEdit`), when a turn ends (`Stop`), when a question is asked (`PermissionRequest`) and about 15 more, see `/hooks events`. Hooks in `.claude/settings.json` work too. `/hooks add`, `/hooks test`, `/hooks off`. `{path}` and the others are quoted by swax; scripts can also read `SWAX_HOOK_PATH` and JSON on stdin. Inspect with `/hooks` / `/hooks reload`.
 - **AST Repo Map, Multimodal Vision & Cost Telemetry:** Built-in `repo_map` tool maps Python/TS/JS/Go/Rust/Java/C# symbols with disk caching. Reference `@screenshot.png` in any prompt to attach images (up to 10, 10 MB each; a question from the Swax Network never takes one of your pictures along). Check live token spend & prompt-cache USD savings anytime with `/cost` (alias `/usage`).
 

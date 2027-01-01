@@ -11,6 +11,8 @@ wheels/
 
 # Secrets
 .env
+.env.*
+!.env.example
 
 # ego-browser scratch scripts
 .ego/

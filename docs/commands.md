@@ -47,6 +47,8 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | [`/model`](#model) | The model in use, or switch: /model [<provider>/<id> \| default] |
 | [`/list`](#list) | Choose a model: /list [free \| paid \| plan \| local \| connected \| <provider>] |
 | [`/provider`](#provider) | Providers and keys: /provider [connect \| list \| test \| refresh \| usage \| disconnect ...] |
+| [`/route`](#route) | Smart Cost Router (fast/strong auto-escalation): /route [auto \| eco \| off \| fast <model> \| test <prompt>] |
+| [`/budget`](#budget) | Hard USD/token spending caps & daily spend ledger: /budget [turn\|session\|daily <$amt\|off>] |
 | [`/effort`](#effort) | How hard the model thinks: /effort [off \| low \| medium \| high \| ... \| default] |
 | `/cache` | Choose how long the provider keeps the prompt *(only in VS Code)* |
 
@@ -58,11 +60,13 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | [`/plan`](#plan) | Toggle read-only Plan Mode: /plan [on \| off], or /plan <goal> to plan now |
 | [`/review`](#review) | Senior code review on diff: /review [--staged \| <base>] [<file>] |
 | [`/diff`](#diff) | Show syntax-highlighted git diff: /diff [--staged\|--stat\|FILE] |
+| [`/changes`](#changes) | Review what swax changed, file by file and hunk by hunk: /changes [list \| show \| revert \| keep] [--git] |
+| [`/gates`](#gates) | Checks that must pass before the work is done: /gates [list \| init \| run \| add \| remove \| on \| off] |
 | [`/pr`](#pr) | Draft a structured Pull Request summary from branch diff: /pr [base] |
 | [`/autopilot`](#autopilot) | Guided pipeline: /autopilot [--worktree] [--verify-peers] <goal> |
 | [`/workflows`](#workflows) | Workflow recipes, custom /commands & parallel fan-out: /workflows [list\|run\|new\|fanout] |
 | [`/todos`](#todos) | The agent's todo list: done, in progress, still to do |
-| [`/memory`](#memory) | Saved rules: /memory [list \| add [--global] <rule> \| forget <idx\|text> \| path] |
+| [`/memory`](#memory) | Saved rules & learned error fixes: /memory [list \| add \| accept \| episodes \| forget \| path] |
 | [`/scratch`](#scratch) | Saved outputs and notes in plan.md (/scratch clear-plan) |
 | [`/lsp`](#lsp) | Language servers that lay out and check what swax writes: /lsp [all \| install <name>] |
 
@@ -88,6 +92,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 |---|---|
 | `/mode` | Choose what swax may do without asking *(only in VS Code)* |
 | [`/permissions`](#permissions) | Tool permissions: /permissions default\|auto-edit\|plan\|yolo \| allow\|deny |
+| [`/apps`](#apps) | Authorized apps by role: /apps [list \| suggest \| wizard \| scan \| add \| policy \| mode \| check \| remove] |
 | [`/guardrails`](#guardrails) | 6-layer AI Guardrails: /guardrails [relaxed\|standard\|strict\|off \| audit \| test \| clear-taint] |
 | [`/sandbox`](#sandbox) | Sandbox: /sandbox [auto\|gvisor\|microvm\|docker\|bubblewrap\|seatbelt\|os\|workspace\|off\|net\|image] |
 | [`/docker`](#docker) | Docker: is it running? /docker start starts it and waits |
@@ -337,7 +342,7 @@ Examples:
 
 ### /cost
 
-Show session usage and spend: model calls, input/output/reasoning/cached tokens (including subagents), estimated USD cost, prompt-cache savings, per-million rates for the active model, and context window use.
+Show session usage and spend: model calls, input/output/reasoning/cached tokens (including subagents), estimated USD cost, prompt-cache savings, active spending caps, Smart Router savings, per-million rates for the active model, and context window use.
 
 ```text
 /cost
@@ -345,9 +350,9 @@ Show session usage and spend: model calls, input/output/reasoning/cached tokens 
 
 Examples:
 
-- `/cost`: Inspect token counts, estimated session cost and cache savings.
+- `/cost`: Inspect token counts, estimated session cost, daily spend, and router/cache savings.
 
-*Good to know:* Alias: `/usage`. Pair with `FAST_MODEL` (or `SWAX_AUTO_FAST=1`) in `.env` to cut subagent and compaction costs. Also: `/usage`.
+*Good to know:* Alias: `/usage`. Set hard USD/token guardrails with `/budget` and automatic fast/strong model routing with `/route auto`. Also: `/usage`.
 
 ### /pending
 
@@ -542,6 +547,63 @@ Examples:
 
 *Good to know:* `/connect`, `/login`, `/setup` and `/auth` are `/provider connect`. A provider is only shown as connected after a real test. Keys set in `.env` are used as they are, and disconnecting never edits `.env`. Also: `/providers`.
 
+### /route
+
+Smart Cost Cascade Router: automatically run routine turns on a fast/cheap/free model and escalate mid-turn to your primary model on complex tasks or consecutive failures.
+
+```text
+/route [status | auto | eco | off | fast <model|auto> | escalate <failures> [steps] | test <prompt>]
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args) / status` | Show current routing mode, primary vs fast tier model, escalation thresholds, and dollars saved. |
+| `auto` | Route routine/short tasks to the fast tier; send complex/multi-file/debugging/ultrathink turns straight to primary, and auto-escalate on failures. |
+| `eco` | Aggressive cost savings: start almost every turn (except `ultrathink`) on the fast tier and escalate automatically if tests/tools fail. |
+| `off` | Disable Smart Cost Routing and always use your selected primary model. |
+| `fast <model\|auto>` | Pin a custom fast-tier model (e.g. `super-vl`, `openai:gpt-4.1-mini`, `ollama:qwen3:8b`) or `auto` to choose automatically. |
+| `escalate <failures> [steps]` | Tune how many consecutive tool failures (default `2`) or fast steps (default `6`) trigger escalation to the primary model. |
+| `test <prompt>` | Dry-run the complexity classifier on a sample prompt with zero LLM calls. |
+
+Examples:
+
+- `/route auto`: Enable Smart Cost Routing with automatic mid-turn escalation.
+- `/route fast openai:gpt-4.1-mini`: Use GPT-4.1-mini as the fast tier before escalating to your primary model.
+- `/route test fix the typo in README.md`: Preview which tier and model would handle that prompt.
+- `/route off`: Turn off Smart Cost Routing.
+
+*Good to know:* Never routes to a model without valid credentials, and never alters `/borrow` or eval comparisons.
+
+### /budget
+
+Configure hard spending caps (per-turn USD, per-session USD, daily USD across all sessions, and token limits) that automatically pause execution before overspending.
+
+```text
+/budget [status | turn <$amt|off> | session <$amt|off> | daily <$amt|off> | tokens <turn|session> <count|off> | warn <pct> | allow-once | reset-daily | off]
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args) / status` | Show active caps, session spend, daily UTC ledger, and Smart Router stats. |
+| `turn <$amt\|off>` | Set or clear the maximum USD allowed for a single turn (e.g. `/budget turn 0.50`). |
+| `session <$amt\|off>` | Set or clear the maximum USD allowed for this session (e.g. `/budget session 2.00`). |
+| `daily <$amt\|off>` | Set or clear the daily UTC USD cap shared across all swax sessions on this PC. |
+| `tokens <turn\|session> <N\|off>` | Set a hard token cap (supports `50k`, `250k`, `1m`, or `off`) even for unknown-price models. |
+| `warn <pct>` | Set the soft warning threshold percentage (default `80`). |
+| `allow-once` | Allow the next turn to bypass a reached spending cap once. |
+| `reset-daily` | Reset today's accumulated UTC daily spend counter to `$0.00`. |
+| `off` | Clear all active USD and token spending caps. |
+
+Examples:
+
+- `/budget`: View active spending caps, today's spend, and router savings.
+- `/budget turn 0.50`: Pause automatically if a single turn reaches $0.50.
+- `/budget daily 5.00`: Enforce a $5.00/day hard cap across all swax sessions.
+- `/budget tokens turn 150k`: Cap any single turn at 150,000 tokens.
+- `/budget off`: Remove all spending caps.
+
+*Good to know:* Stored in `~/.swax/budget.json` and protected from modification by the agent (even in `yolo` mode). Pair with `/route auto` to cut spend by 60-80%.
+
 ### /effort
 
 Choose how hard the model thinks before it answers. More effort gives better answers to hard questions, and takes longer and costs more. Only models that offer such a choice have it, each with its own levels. It is remembered for this model, in the terminal and in VS Code, and used from the next message on.
@@ -656,6 +718,59 @@ Examples:
 
 *Good to know:* Follow up with `/review` when you want the AI to audit the diff for bugs and security issues.
 
+### /changes
+
+Review every file swax changed in this chat, hunk by hunk, with exact line numbers and +added / -removed counts. Accept a file, or take back one hunk or a whole file without losing your other edits.
+
+```text
+/changes [list | show <file|#> | revert <file|#> [hunk#] [--force] | keep <file|#|all>] [--git]
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args) / list` | A numbered table of the changed files: new, edited or deleted, `+added -removed`, and how many hunks. |
+| `show <file\|#>` | Every hunk of one file, with its number and the line numbers. |
+| `revert <file\|#>` | Put the whole file back as it was before swax first touched it. A file swax created is deleted. |
+| `revert <file\|#> <hunk#>` | Take back ONE hunk. The other changes in the file stay, and so do its line endings (CRLF or LF). |
+| `revert <file\|#> --force` | Put the whole file back also when somebody else (you, or a command) has written in it after swax. Without it swax refuses, because those changes would be lost too. |
+| `keep <file\|#\|all>` | Accept the change: the file is no longer listed. The file on disk is not touched. |
+| `--git` | Also list what git sees as changed (everything since `HEAD`), not only what swax changed. A new file that git does not know is never deleted by this. |
+
+Examples:
+
+- `/changes`: See the files swax changed in this chat.
+- `/changes show 2`: Look at the hunks of the second file.
+- `/changes revert app.py 3`: Take back only the third hunk of `app.py`.
+- `/changes keep all`: Accept everything and clear the list.
+
+*Good to know:* Only available between turns for revert and keep: while the model works they are refused, so nothing is changed under it. Files such as `.agent/gates.json` and `~/.swax/*.json` can not be reverted from here. In VS Code each changed file has a hunk list with a revert button per hunk.
+
+### /gates
+
+Checks that must pass before swax calls code work done: lint, typecheck, tests, build or any command. After a turn that edited files swax runs the matching gates; if a required gate fails it reads the output and repairs the code (up to 2 rounds, never more than 5).
+
+```text
+/gates [list | init [--force] | run | add <name> <command> [--glob PAT] [--timeout N] [--optional] [--global] | remove <name|#> [--global] | on | off [--global]]
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args) / list` | The gates of this project and whether they run. |
+| `init [--force]` | Write `.agent/gates.json` with gates suggested from the project files (pytest, ruff, npm scripts, cargo, go). |
+| `run` | Run every gate now and show which passed. Shows the end of the output of a failed gate. |
+| `add <name> <command>` | Add a gate. `--glob '*.py'` runs it only when such a file was edited, `--timeout N` seconds (5-600), `--optional` reports but does not block, `--global` saves it for every project in `~/.swax/gates.json`. |
+| `remove <name\|#>` | Remove a gate by name or number. |
+| `on / off` | Turn all gates of the project (or `--global`) on or off. |
+
+Examples:
+
+- `/gates init`: Let swax suggest gates for this project.
+- `/gates add lint ruff check . --glob *.py`: Run ruff after Python files are edited.
+- `/gates run`: Try the gates now.
+- `/gates off`: Pause the checks for this project.
+
+*Good to know:* A gate file that comes with a project you did not write does not run until you trust the folder. The model can not edit `.agent/gates.json` or `~/.swax/gates.json`, even in `yolo` mode, so it can not switch a failing check off. Gates run through the sandbox you chose, without your secrets in the environment, and keys are removed from the output the model reads.
+
 ### /pr
 
 Run the built-in Pull Request workflow: inspect git status, commits, and diff vs base branch, check tests, and draft a structured PR title, summary, changes, and test plan.
@@ -737,29 +852,35 @@ Examples:
 
 ### /memory
 
-Add, list, locate, or forget durable project and global memories. Memories are injected into the system prompt of all future sessions and subagents.
+Add, list, accept, locate, or forget durable project/global rules and auto-learned episodic error fixes. Rules are injected into future prompts; episodic error fixes inject ONLY when a matching error recurs (0 tokens on normal turns).
 
 ```text
-/memory [list | add [--global] <rule> | forget [--global] <index|text> | path]
+/memory [list | add [--global] <rule> | accept [--global] | dismiss | forget [--global] <index|text> | episodes | forget-episode <index|text> | clear-episodes | path]
 ```
 
 | Part | Meaning |
 |---|---|
-| `(no args) / list` | Show numbered project memories and global memories. |
+| `(no args) / list` | Show numbered project memories, global memories, and any pending auto-detected suggestion. |
 | `add <rule>` | Save a convention, preference, or lesson for this project. |
 | `add --global <rule>` | Save to `~/.swax/memory/global.md` (applies in every folder on this PC). |
+| `accept [--global]` | Save the latest auto-detected preference/correction suggested from your chat. |
+| `dismiss` | Dismiss the latest auto-detected memory suggestion for this session. |
 | `forget <idx\|text>` | Delete a project memory by its 1-based number or matching text. |
 | `forget --global <idx\|text>` | Delete a global memory entry. |
+| `episodes` | List auto-learned episodic error -> verified fix pairs for this project. |
+| `forget-episode <idx\|text>` | Remove a learned episodic error fix by number or substring. |
+| `clear-episodes` | Delete all learned episodic error fixes for this project. |
 | `path` | Print the file paths of the project and global memory files. |
 
 Examples:
 
 - `` /memory add Always run tests with `uv run pytest -q` ``: Saved to this project's memory.
 - `/memory add --global Prefer pathlib.Path over os.path`: Applied in every repo on your PC.
-- `/memory`: List all saved project and global rules.
+- `/memory accept`: Accept the latest auto-detected correction suggestion.
+- `/memory episodes`: Inspect error fixes swax learned automatically in this repo.
 - `/memory forget 1`: Remove project memory #1.
 
-*Good to know:* `/remember <rule>` still works as a shortcut for `/memory add <rule>`. `SWAX.md`, `AGENTS.md` and `CLAUDE.md` in the repo root are loaded too.
+*Good to know:* `/remember <rule>` still works as a shortcut for `/memory add <rule>`. Secrets and prompt-injection strings are automatically stripped/blocked.
 
 ### /scratch
 
@@ -1097,6 +1218,42 @@ Examples:
 - `/perm deny *:git push*`: Block `git push` in every shell tool: bash, powershell and background commands.
 
 *Good to know:* Alias: `/perm`. Startup flag: `swax --permissions auto-edit` or `swax --yolo`. Also: `/perm`.
+
+### /apps
+
+Pre-authorize external desktop apps, web app domains, and MCP connectors by role (such as `mail`, `spreadsheet`, `docs`, `chat`, or any custom role) with per-app `read`, `write`, and `send/delete` policies so `swax` never guesses which app to use and hides unauthorized windows in strict mode. Includes 100%-local Smart App Discovery (`wizard` / `suggest`) using OS default handlers and running apps.
+
+```text
+/apps [list | suggest | wizard | scan [query] | add <role> <app|url> [--kind desktop|web|mcp] [--read allow|ask|block] [--write allow|ask|block] [--risky ask|block] | policy <role> <read|write|risky> <allow|ask|block> | enable|disable|remove <role> | mode strict|balanced | check <target> | audit [N] | clear --yes]
+```
+
+| Part | Meaning |
+|---|---|
+| `(no args) / list` | Show enforcement mode (`strict` or `balanced`), Computer status, and all authorized apps with their policies. |
+| `suggest` | Preview curated app recommendations detected locally on this computer (OS default handlers, running windows, installed work apps, and configured MCP servers). |
+| `wizard` | Interactive first-run discovery wizard: pick recommended apps by number or press `r` to authorize recommended defaults with safe policies. |
+| `scan [query]` | Scan installed apps on Windows, macOS, or Linux (excluding off-limits security/terminal/password apps) with suggested roles. |
+| `add <role> <app\|url>` | Bind a desktop app, web URL/domain, or MCP server to a role. Adding your first app turns strict allowlist mode on automatically. |
+| `policy <role> <read\|write\|risky> <allow\|ask\|block>` | Set granular permissions per app. Risky actions (Send, Delete, Pay, Sign-in) can only be `ask` or `block`. |
+| `enable \| disable \| remove <role>` | Pause, resume, or remove an app authorization. |
+| `mode strict \| balanced` | Switch between `strict` (only authorized apps are visible/usable) and `balanced` (prefer authorized apps, ask for unlisted ones). |
+| `check <target>` | Dry-run the policy engine on any app executable, name, or URL to verify what `swax` will allow, ask, or block. |
+| `audit [N]` | Inspect the most recent security audit events (authorizations, policy changes, mode switches, and strict-mode denials) from `~/.swax/apps_audit.jsonl`. |
+| `clear --yes` | Remove all authorized apps. |
+
+Examples:
+
+- `/apps`: Inspect your Authorized Apps table and active enforcement mode.
+- `/apps wizard`: Run the interactive local app discovery wizard to authorize your default Mail, Excel, and work apps.
+- `/apps suggest`: Preview locally detected default and running work apps (nothing is uploaded).
+- `/apps scan`: List installed apps on this computer with suggested roles.
+- `/apps add mail "Outlook"`: Authorize Outlook for Mail (read/write allowed, ask before sending).
+- `/apps add spreadsheet "Excel" --write block --risky block`: Authorize Excel as strictly read-only.
+- `/apps add mail https://mail.google.com`: Authorize Gmail in the browser for Mail.
+- `/apps policy mail risky block`: Lock Mail to draft-only mode (sending/deleting blocked).
+- `/apps check cmd.exe`: Verify that off-limits system tools are permanently blocked.
+
+*Good to know:* Alias: `/app`. Saved only in `~/.swax/apps.json` (never inside project folders). In VS Code, `/apps` opens the visual Authorized Apps panel and `/apps wizard` opens Smart App Discovery. Also: `/app`.
 
 ### /guardrails
 

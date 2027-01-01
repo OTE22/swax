@@ -356,7 +356,11 @@ def test_cli_channels_flag_and_slash_commands(tmp_path: Path, monkeypatch: pytes
 
     app.handle_command("/channels allow telegram 998877")
     assert hub.channels.allowlist.is_allowed("telegram", "998877")
+    import io
+    from rich.console import Console
+    buf = io.StringIO()
+    monkeypatch.setattr(app.ui, "console", Console(file=buf, width=120, force_terminal=False, highlight=False))
     app.handle_command("/channel allowlist")
-    assert any("998877" in s for s in seen)
+    assert "998877" in buf.getvalue()
     app.handle_command("/channels revoke telegram 998877")
     assert not hub.channels.allowlist.is_allowed("telegram", "998877")

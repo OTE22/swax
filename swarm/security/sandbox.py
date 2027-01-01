@@ -29,6 +29,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,20 +110,71 @@ def _find_binary(
     return None, ""
 
 
+_ORIG_WHICH = shutil.which
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_DOCKER_CACHE_LOCK = threading.Lock()
+_DOCKER_CACHE_TTL = 30.0
+_DOCKER_INFO_CACHE: dict[str, tuple[float, tuple[bool, str, set[str], str | None]]] = {}
+_BACKENDS_CACHE: dict[tuple[str, str, bool, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def reset_docker_cache() -> None:
+    """Clear the cached Docker daemon & backend probes (used in tests and after starting Docker)."""
+    with _DOCKER_CACHE_LOCK:
+        _DOCKER_INFO_CACHE.clear()
+        _BACKENDS_CACHE.clear()
+
+
 def _docker_daemon_info(which_fn=shutil.which, run_fn=subprocess.run,
                         workspace_root: Path | None = None,
-                        timeout: float = 3) -> tuple[bool, str, set[str], str | None]:
+                        timeout: float = 3,
+                        *,
+                        force: bool = False) -> tuple[bool, str, set[str], str | None]:
     """Return (ready, detail, runtimes, docker_exe) for Docker availability + registered OCI runtimes."""
     exe, _ = _find_binary("docker", workspace_root=workspace_root, which_fn=which_fn)
     if not exe:
         return False, "not installed", set(), None
+    real_probe = (
+        which_fn is _ORIG_WHICH
+        and run_fn is _ORIG_SUBPROCESS_RUN
+        and shutil.which is _ORIG_WHICH
+        and subprocess.run is _ORIG_SUBPROCESS_RUN
+    )
+    if real_probe and not force:
+        with _DOCKER_CACHE_LOCK:
+            cached = _DOCKER_INFO_CACHE.get(exe)
+        if cached is not None and (time.monotonic() - cached[0]) < _DOCKER_CACHE_TTL:
+            ready, detail, rts, c_exe = cached[1]
+            return ready, detail, set(rts), c_exe
     try:
+        if real_probe:
+            # Single `docker info` call gets both ServerVersion and Runtimes (halves Windows Docker Desktop latency)
+            r = run_fn([exe, "info", "--format", "{{.ServerVersion}}\n{{json .Runtimes}}"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+            if r.returncode != 0 or not (r.stdout or "").strip():
+                result = (False, "installed (daemon not running)", set(), exe)
+            else:
+                lines = (r.stdout or "").strip().splitlines()
+                version = lines[0].strip()
+                runtimes: set[str] = set()
+                if len(lines) >= 2 and lines[1].strip().startswith("{"):
+                    try:
+                        parsed = json.loads(lines[1].strip())
+                        if isinstance(parsed, dict):
+                            runtimes = {str(k).lower() for k in parsed.keys()}
+                    except Exception:
+                        pass
+                result = (True, f"running (v{version})", runtimes, exe)
+            with _DOCKER_CACHE_LOCK:
+                _DOCKER_INFO_CACHE[exe] = (time.monotonic(), (result[0], result[1], set(result[2]), result[3]))
+            return result
+
         r = run_fn([exe, "info", "--format", "{{.ServerVersion}}"],
                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
         if r.returncode != 0 or not (r.stdout or "").strip():
             return False, "installed (daemon not running)", set(), exe
         version = r.stdout.strip()
-        runtimes: set[str] = set()
+        runtimes = set()
         try:
             rt = run_fn([exe, "info", "--format", "{{json .Runtimes}}"],
                         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
@@ -133,7 +186,14 @@ def _docker_daemon_info(which_fn=shutil.which, run_fn=subprocess.run,
             pass
         return True, f"running (v{version})", runtimes, exe
     except Exception:
-        return False, "installed (daemon unreachable)", set(), exe
+        result = (False, "installed (daemon unreachable)", set(), exe)
+        if real_probe:
+            with _DOCKER_CACHE_LOCK:
+                _DOCKER_INFO_CACHE[exe] = (time.monotonic(), (result[0], result[1], set(), exe))
+        return result
+
+
+_ORIG_DOCKER_DAEMON_INFO = _docker_daemon_info
 
 
 def _detect_microvm(
@@ -231,15 +291,40 @@ def detect_backends(
     run_fn=subprocess.run,
     check_docker: bool = True,
     docker_timeout: float = 3,
+    force_docker: bool = False,
 ) -> dict[str, Any]:
     """Probe workspace, ~/.swax/bin, and host OS for gVisor, microVM, Docker, Bubblewrap, Seatbelt, and native tools."""
     kind = os_kind(platform_name)
     ws_root = Path(workspace_root).resolve() if workspace_root is not None else None
+    real_probe = (
+        which_fn is _ORIG_WHICH
+        and run_fn is _ORIG_SUBPROCESS_RUN
+        and shutil.which is _ORIG_WHICH
+        and subprocess.run is _ORIG_SUBPROCESS_RUN
+        and _docker_daemon_info is _ORIG_DOCKER_DAEMON_INFO
+    )
+    cache_key = (
+        kind,
+        str(ws_root) if ws_root is not None else "",
+        bool(check_docker),
+        os.environ.get("PATH", ""),
+        os.environ.get("SWAX_MICROVM_CMD", ""),
+    )
+    if real_probe and not force_docker:
+        with _DOCKER_CACHE_LOCK:
+            hit = _BACKENDS_CACHE.get(cache_key)
+        if hit is not None and (time.monotonic() - hit[0]) < _DOCKER_CACHE_TTL:
+            return {
+                **hit[1],
+                "backends": {k: dict(v) for k, v in hit[1]["backends"].items()},
+            }
     backends: dict[str, dict[str, Any]] = {}
 
     if check_docker:
-        d_ok, d_detail, d_runtimes, d_exe = _docker_daemon_info(
-            which_fn=which_fn, run_fn=run_fn, workspace_root=ws_root, timeout=docker_timeout)
+        d_kw: dict[str, Any] = {"which_fn": which_fn, "run_fn": run_fn, "workspace_root": ws_root, "timeout": docker_timeout}
+        if force_docker and _docker_daemon_info is _ORIG_DOCKER_DAEMON_INFO:
+            d_kw["force"] = True
+        d_ok, d_detail, d_runtimes, d_exe = _docker_daemon_info(**d_kw)
     else:
         d_ok, d_detail, d_runtimes, d_exe = False, "skipped", set(), None
     backends["docker"] = {
@@ -339,7 +424,7 @@ def detect_backends(
         "available": True, "kind": "fallback", "source": "built-in", "path": "",
         "detail": "workspace cwd + scrubbed env + process tree kill",
     }
-    return {
+    result = {
         "os": kind,
         "workspace_root": str(ws_root) if ws_root is not None else "",
         "backends": backends,
@@ -351,6 +436,13 @@ def detect_backends(
             and backends["microvm"].get("engine") in ("kata", "custom")
         ),
     }
+    if real_probe:
+        with _DOCKER_CACHE_LOCK:
+            _BACKENDS_CACHE[cache_key] = (
+                time.monotonic(),
+                {**result, "backends": {k: dict(v) for k, v in backends.items()}},
+            )
+    return result
 
 
 def scrub_env(env: dict[str, str] | None = None, *, extra_allow: set[str] | None = None) -> dict[str, str]:
@@ -437,12 +529,13 @@ class Sandbox:
         else:
             self._docker_checked = True
 
-    def refresh(self, *, which_fn=shutil.which, run_fn=subprocess.run, check_docker: bool = True) -> dict[str, Any]:
+    def refresh(self, *, which_fn=shutil.which, run_fn=subprocess.run, check_docker: bool = True, force: bool = False) -> dict[str, Any]:
         self._probe = detect_backends(
             platform_name=self.platform_name, workspace_root=self.workspace_root,
             which_fn=which_fn, run_fn=run_fn, check_docker=check_docker,
             # a busy Docker answers slowly: wait for it when the user asked for a container
             docker_timeout=20 if self.image_chosen or self.mode in ("docker", "gvisor", "microvm") else 3,
+            force_docker=force,
         )
         if check_docker:
             self._docker_checked = True
@@ -511,7 +604,7 @@ class Sandbox:
         wanted = BY_NAME.get(self.mode)
         if wanted is None or self.active_backend == wanted:
             return
-        self.refresh()                          # it may have been started since
+        self.refresh(force=True)                # it may have been started since
         if self.active_backend != wanted:
             why = self._probe["backends"].get(wanted, {}).get("detail", "not available")
             raise SandboxUnavailable(f"the {self.mode} sandbox is not available ({why}), so the command was not run. "
@@ -591,7 +684,7 @@ class Sandbox:
         """Where commands run, for a person. `look`: ask Docker again now."""
         from swarm import machine
 
-        self.refresh() if look else self._look_everywhere()
+        self.refresh(force=True) if look else self._look_everywhere()
         docker = self._probe["backends"].get("docker", {})
         image, why = machine.suggest_image(root)
         return {

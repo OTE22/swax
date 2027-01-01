@@ -330,21 +330,28 @@ def _disk_cache_path() -> Path:
 
 
 _CACHE_FORMAT = 2         # one more when parse_frontmatter reads something in another way
+_disk_cache_mem: tuple[tuple[str, int, int], dict[str, dict]] | None = None
 
 
 def _load_disk_cache() -> dict[str, dict]:
+    global _disk_cache_mem
     try:
         p = _disk_cache_path()
-        if p.is_file():
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return raw
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        if _disk_cache_mem is not None and _disk_cache_mem[0] == key:
+            return _disk_cache_mem[1]
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            _disk_cache_mem = (key, raw)
+            return raw
     except Exception:
         pass
     return {}
 
 
 def _save_disk_cache(cache: dict[str, dict]) -> None:
+    global _disk_cache_mem
     try:
         p = _disk_cache_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -352,6 +359,8 @@ def _save_disk_cache(cache: dict[str, dict]) -> None:
         # default=str: YAML turns `date_added: 2026-01-31` into a date, which JSON does not know
         tmp.write_text(json.dumps(cache, ensure_ascii=False, default=str), encoding="utf-8")
         tmp.replace(p)
+        st = p.stat()
+        _disk_cache_mem = ((str(p), st.st_mtime_ns, st.st_size), cache)
     except Exception:
         pass
 
@@ -373,12 +382,11 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
                 continue
         except OSError:
             continue
-        skill_file = Path(entry.path) / "SKILL.md"
+        key = os.path.join(entry.path, "SKILL.md")
         try:
-            st = skill_file.stat()
+            st = os.stat(key)
         except OSError:
             continue
-        key = str(skill_file)
         cached = disk_cache.get(key) if disk_cache is not None else None
         if (
             cached
@@ -387,10 +395,11 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
             and cached.get("size") == st.st_size
             and isinstance(cached.get("data"), dict)
         ):
-            found[entry.name] = (cached["data"], skill_file)
+            found[entry.name] = (cached["data"], Path(key))
             continue
+        skill_file = Path(key)
         try:
-            with open(skill_file, "r", encoding="utf-8") as fh:
+            with open(key, "r", encoding="utf-8") as fh:
                 head = fh.read(_FRONTMATTER_READ_BYTES)
             data = parse_frontmatter(head)
         except Exception as exc:
@@ -409,11 +418,14 @@ def _scan(skill_dir, disk_cache: dict[str, dict] | None = None, dirty: list[bool
 
 def _scan_dirs(dirs):
     """Scan an ordered list of skill folders; earlier folders win on duplicate skill names."""
+    existing = [Path(folder) for folder in dirs if Path(folder).is_dir()]
+    if not existing:
+        return {}
     disk_cache = _load_disk_cache()
     dirty = [False]
     merged = {}
-    for folder in dirs:
-        for name, entry in _scan(Path(folder), disk_cache=disk_cache, dirty=dirty, known=merged).items():
+    for folder in existing:
+        for name, entry in _scan(folder, disk_cache=disk_cache, dirty=dirty, known=merged).items():
             if name not in merged:
                 merged[name] = entry
     if dirty[0]:
@@ -471,10 +483,11 @@ SHIPPED = "shipped"      # in place of a name: all skills that come with swax
 
 def reset_cache() -> None:
     """Clear cached skill catalogs (used after installing skills or changing SWAX_HOME in tests)."""
-    global _home, _home_key
+    global _home, _home_key, _disk_cache_mem
     with _lock:
         _home = None
         _home_key = None
+        _disk_cache_mem = None
         _catalogs.clear()
 
 

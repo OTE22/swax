@@ -44,44 +44,49 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
-from pydantic_ai.messages import (
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
-)
-
 from swarm import auth as _auth
 from swarm import catalog as _catalog
 from swarm import paths as _paths
 from swarm import effort as _effort
 from swarm import prompt_cache as _prompt_cache
 from swarm.costs import estimate_cost, pricing_for
-from swarm.harness import base_prompt
 from swarm.updater import repair_hint as _repair_hint
-from swarm.hub import Hub, Session
-from swarm.security import masking as _masking
 from swarm.security.permissions import PermissionDecision, PermissionPolicy, PermissionRequest
 from swarm.security.sandbox import Sandbox
-from swarm.sessions import SessionStore, for_people, new_session_id, user_text
-from swarm.resilience import explain
 from swarm.pace import tool_failed
-from swarm.tools import agents as _agents
-from swarm.tools import ask as _ask
 from swarm.tools import computer as _computer
-from swarm.tools.local import planned_edit
-from swarm.tools.lsp import Problem
-from swarm.tools.mcp_client import MCPServerSpec
-from swarm.tools.toolbox import Toolbox
 from swarm.updater import package_version
 from swarm import workspace as _workspace
 from swarm.within import within
 
 if TYPE_CHECKING:
     from swarm.cli.acp_net import NetDesk
+    from swarm.hub import Hub, Session
+    from swarm.sessions import SessionStore
+    from swarm.tools import ask as _ask
+    from swarm.tools.lsp import Problem
+    from swarm.tools.mcp_client import MCPServerSpec
+
+_ASK_TOOL = "ask_user"
+_WARM_LOCK = threading.Lock()
+_WARMED = False
+
+
+def _warm_runtime() -> None:
+    """Pre-import heavy agent runtime modules in a background thread after `initialize` replies."""
+    global _WARMED
+    with _WARM_LOCK:
+        if _WARMED:
+            return
+        _WARMED = True
+    try:
+        import pydantic_ai.messages  # noqa: F401
+        import swarm.harness  # noqa: F401
+        import swarm.hub  # noqa: F401
+        import swarm.sessions  # noqa: F401
+        import swarm.tools.toolbox  # noqa: F401
+    except Exception:
+        pass
 
 PROTOCOL_VERSION = 1
 
@@ -160,7 +165,7 @@ TOOL_KINDS: dict[str, str] = {
     "send_message": "fetch",
     "list_peers": "read",
     **dict.fromkeys(_computer.TOOLS, "other"),
-    _ask.TOOL: "other",
+    _ASK_TOOL: "other",
     _computer.TURN_ON: "other",
 }
 
@@ -205,7 +210,7 @@ def replayed_diffs(cwd: Path, name: str, args: dict[str, Any]) -> list[dict[str,
 
 
 def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
-    if name == _ask.TOOL:
+    if name == _ASK_TOOL:
         return str(args.get("question") or "A question")[:160]
     if name == _computer.TURN_ON:
         return "Ask to turn Computer on"
@@ -268,6 +273,7 @@ def prompt_text(blocks: list[dict[str, Any]]) -> str:
 
 def parse_acp_mcp_servers(entries: list[dict[str, Any]] | None) -> list[MCPServerSpec]:
     """Translate ACP's `mcpServers` list into `MCPServerSpec` items for `MCPManager`."""
+    from swarm.tools.mcp_client import MCPServerSpec
     specs: list[MCPServerSpec] = []
     for entry in entries or []:
         name = str(entry["name"])
@@ -385,6 +391,7 @@ class ACPPermissionPrompter:
         call_id = req.call_id or req.req_id
         a = req.assessment
         title = a.question or (f"{req.tool}: {a.target}" if a.target else req.tool)
+        from swarm.tools.local import planned_edit
         edit = planned_edit(self.chat.session.workspace, req.tool, req.args)
         try:
             answer = await self._first_answer(req, {
@@ -456,6 +463,7 @@ class ACPQuestions:
                 answer = (await server.conn.request("_swax/ask", call, timeout=PERMISSION_TIMEOUT) or {}).get("answer")
                 return str(answer) if answer else None
             if not q.options:
+                from swarm.tools import ask as _ask
                 raise _ask.NotPossible
             answer = await server.conn.request("session/request_permission", {
                 "sessionId": self.chat_id,
@@ -476,6 +484,7 @@ class EditorCare:
         self.conn, self.chat_id, self.tidies = conn, chat_id, tidies
 
     async def problems(self, file: Path) -> tuple[list[Problem], int] | None:
+        from swarm.tools.lsp import Problem
         try:
             said = await self.conn.request("_swax/problems", {"sessionId": self.chat_id, "path": str(file), "since": int(file.stat().st_mtime * 1000)}, timeout=15) or {}
             found = [Problem(int(p["line"]), str(p["text"])[:240], p["kind"] == "error", str(p.get("from") or ""), str(p.get("code") or "")) for p in said.get("problems") or []]
@@ -570,18 +579,41 @@ class ACPServer:
 
         _paths.ensure_home_dirs()
         self.conn = ACPConnection(stdout)
-        self.hub = Hub()
-        self.store = SessionStore()
+        self._hub: Hub | None = None
+        self._store: SessionStore | None = None
         self.chats: dict[str, ACPChat] = {}
         self._by_hub_name: dict[str, ACPChat] = {}
         self._helpers: dict[str, ACPChat] = {}  # helper -> the chat it works for
         self._bg_tasks: set[asyncio.Task] = set()
-        self.hub.events.subscribe(self._on_hub_event)
-        self.hub.channels.bind_permission_decider(
-            lambda req_id, action: any(c.permissions.prompter.decide(req_id, action) for c in list(self.chats.values())))
         self.net: NetDesk | None = None         # the Swax Network, once the editor asks for it
         self.cockpit: Any = None                # /web
         self.borrower: Any = None               # the chat that asked a friend for tokens
+
+    @property
+    def hub(self) -> Hub:
+        if self._hub is None:
+            from swarm.hub import Hub
+            h = Hub()
+            h.events.subscribe(self._on_hub_event)
+            h.channels.bind_permission_decider(
+                lambda req_id, action: any(c.permissions.prompter.decide(req_id, action) for c in list(self.chats.values())))
+            self._hub = h
+        return self._hub
+
+    @hub.setter
+    def hub(self, value: Hub | None) -> None:
+        self._hub = value
+
+    @property
+    def store(self) -> SessionStore:
+        if self._store is None:
+            from swarm.sessions import SessionStore
+            self._store = SessionStore()
+        return self._store
+
+    @store.setter
+    def store(self, value: SessionStore | None) -> None:
+        self._store = value
 
     # ---------------------------------------------- EventBus -> session/update
 
@@ -665,7 +697,11 @@ class ACPServer:
             if name in _computer.TOOLS:
                 loop = asyncio.get_running_loop()
                 _computer.watch.begin(chat.id, lambda: loop.call_soon_threadsafe(self._escaped, chat))
-            edit = planned_edit(chat.session.workspace, name, args) if name in EDIT_TOOLS else None
+            if name in EDIT_TOOLS:
+                from swarm.tools.local import planned_edit
+                edit = planned_edit(chat.session.workspace, name, args)
+            else:
+                edit = None
             if edit:
                 chat.before[call_id] = edit[:2]
             self._notify_update(chat.id, {
@@ -705,6 +741,7 @@ class ACPServer:
         elif kind == "hook_blocked":
             self._refused(chat, d, f"[Blocked by a PreToolUse hook: {d.get('output')}]")
         elif kind == "error":
+            from swarm.resilience import explain
             exc = d.get("exc")
             detail = f"{type(exc).__name__}: {exc}"[:600]
             chat.error = "\n".join(filter(None, [explain(exc), detail])) if isinstance(exc, BaseException) else detail
@@ -717,6 +754,22 @@ class ACPServer:
                               why=str(d.get("why") or ""))
         elif kind == "model_switched":
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
+        elif kind == "route_selected":
+            self._notify_swax(chat.id, "route_selected", **d)
+        elif kind == "route_escalated":
+            self._notify_swax(chat.id, "route_escalated", **d)
+        elif kind == "budget_warning":
+            self._notify_swax(chat.id, "budget_warning", **d)
+        elif kind == "budget_exceeded":
+            self._notify_swax(chat.id, "budget_exceeded", **d)
+        elif kind == "memory_suggestion":
+            self._notify_swax(chat.id, "memory_suggestion", **d)
+        elif kind in ("gates_start", "gate_result", "gates_done"):
+            self._notify_swax(chat.id, kind, **d)
+        elif kind == "episode_recalled":
+            self._notify_swax(chat.id, "episode_recalled", **d)
+        elif kind == "episode_learned":
+            self._notify_swax(chat.id, "episode_learned", **d)
         elif kind == "compacting":
             self._notify_swax(chat.id, "compacting", on=bool(d.get("on")), part=int(d.get("part") or 0), parts=int(d.get("parts") or 0))
         elif kind == "compacted" and not d.get("error"):
@@ -772,17 +825,19 @@ class ACPServer:
         elif kind in ("done", "spent"):
             u = d.get("usage")
             delta = chat.record_usage(u) if u is not None else {}
+            turn_usd = d.get("turn_usd")
             self._notify_update(chat.id, {
                 "sessionUpdate": "usage_update",
                 "used": int(d.get("tokens") or 0),
                 "size": int(d.get("budget") or chat.session.harness.ce.budget),
-                **self._cost(chat, d.get("model"), delta),
+                **self._cost(chat, d.get("model"), delta, turn_usd=turn_usd),
                 "_meta": {"swax": {"last_call": delta, "session_usage": dict(chat.usage),
-                                   "price_unknown": pricing_for(str(d.get("model") or "")) is None,
+                                   "price_unknown": (d.get("priced") is False) if "priced" in d else (pricing_for(str(d.get("model") or "")) is None),
                                    "seconds": d.get("seconds"), "steps": d.get("steps"), "model": d.get("model")}},
             })
 
         if kind == "turn_start" and d.get("sender") != "acp":           # /web started it, or another agent
+            from swarm.sessions import for_people
             chat.outside = True
             self._notify_swax(chat.id, "turn", text=for_people(str(d.get("prompt") or "")))
         elif kind == "idle" and chat.outside:
@@ -827,7 +882,8 @@ class ACPServer:
                           "model_wait", "model_switched", "idle", "closed"):
             owner.desk.on_helper(event)
         elif event.kind in ("done", "spent") and event.data.get("usage") is not None:
-            owner.desk.count(event.data["usage"], str(event.data.get("model") or ""))
+            owner.desk.count(event.data["usage"], str(event.data.get("model") or ""),
+                             cost_usd=event.data.get("turn_usd"), priced=event.data.get("priced"))
         if event.kind == "closed" and session is None:
             self._helpers.pop(name, None)
 
@@ -842,14 +898,17 @@ class ACPServer:
             except Exception:
                 pass
 
-    def _cost(self, chat: ACPChat, model: Any, delta: dict[str, int] | None = None) -> dict[str, Any]:
+    def _cost(self, chat: ACPChat, model: Any, delta: dict[str, int] | None = None, *, turn_usd: float | None = None) -> dict[str, Any]:
         """The session's estimated cost so far; left out for free models and prices we don't know."""
-        src = delta if delta is not None else chat.turn_usage
-        turn, _ = estimate_cost(str(model or ""), input_tokens=src.get("input_tokens", 0),
-                                output_tokens=src.get("output_tokens", 0),
-                                cached_tokens=src.get("cached_tokens", 0),
-                                cache_write_tokens=src.get("cache_write_tokens", 0),
-                                cache_write_1h_tokens=src.get("cache_write_1h_tokens", 0))
+        if turn_usd is not None:
+            turn = max(0.0, float(turn_usd))
+        else:
+            src = delta if delta is not None else chat.turn_usage
+            turn, _ = estimate_cost(str(model or ""), input_tokens=src.get("input_tokens", 0),
+                                    output_tokens=src.get("output_tokens", 0),
+                                    cached_tokens=src.get("cached_tokens", 0),
+                                    cache_write_tokens=src.get("cache_write_tokens", 0),
+                                    cache_write_1h_tokens=src.get("cache_write_1h_tokens", 0))
         chat.cost += turn
         return {"cost": {"amount": round(chat.cost, 6), "currency": "USD"}} if chat.cost else {}
 
@@ -860,6 +919,8 @@ class ACPServer:
         self.swax_client, self.asks = bool(client.get("swax")), bool(client.get("swaxAsk"))
         self.computer_follows = bool(client.get("swaxComputer"))
         self.checks, self.tidies = bool(client.get("swaxProblems")), bool(client.get("swaxTidy"))
+        if not _WARMED:
+            threading.Thread(target=_warm_runtime, daemon=True, name="acp-warm").start()
         return {
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
@@ -867,7 +928,7 @@ class ACPServer:
                 "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
                 "sessionCapabilities": {"systemPrompt": {}, "list": {}},
-                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "maskView": 1, "documents": 1, "cache": 1, "context": 1, "effort": 1, "sandbox": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "find": 1}},
+                "_meta": {"swax": {"extension": 1, "network": 1, "mask": 1, "maskView": 1, "documents": 1, "cache": 1, "context": 1, "effort": 1, "sandbox": 1, "voice": 1, "commands": 1, "computer": int(_computer.supported()), "apps": 1, "budget": 1, "memory": 1, "find": 1, "changes": 1, "gates": 1}},
             },
             "agentInfo": {"name": "swax", "title": "swax", "version": package_version()},
             "authMethods": [],
@@ -897,8 +958,13 @@ class ACPServer:
         if isinstance(self.model, str) and not _auth.has_credentials_for(self.model):
             raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")
 
+        from swarm.harness import base_prompt
+        from swarm.tools import agents as _agents
+        from swarm.tools import ask as _ask
+        from swarm.tools.toolbox import Toolbox
+
         hub_name = f"acp_{chat_id}"
-        sb = Sandbox(mode=self.sandbox_mode, workspace_root=cwd)  # type: ignore[arg-type]
+        sb = Sandbox(mode=self.sandbox_mode, workspace_root=cwd, lazy=True)  # type: ignore[arg-type]
         perms = PermissionPolicy(mode=self.permission_mode, root=cwd)  # type: ignore[arg-type]
         tb = Toolbox(mcp_config=cwd / ".agent" / "mcp.json", enable_mcp=True)
         for spec in parse_acp_mcp_servers(mcp_entries):
@@ -957,6 +1023,7 @@ class ACPServer:
                 raise ProtocolError(INVALID_PARAMS, f"system prompt mode {sys_cfg.get('mode')!r} is not supported")
             extra_prompt = prompt_text(sys_cfg.get("content") or [])
 
+        from swarm.sessions import new_session_id
         chat_id = new_session_id()
         while chat_id in self.chats:
             chat_id = new_session_id()
@@ -967,6 +1034,8 @@ class ACPServer:
             mcp_entries=params.get("mcpServers"),
             extra_system_prompt=extra_prompt,
         )
+        from swarm import late_model
+        late_model.warm_up(self.chats[chat_id].session.harness.own_model)
         return {"sessionId": chat_id, **self._choices(self.chats[chat_id])}
 
     def _choices(self, chat: ACPChat) -> dict[str, Any]:
@@ -1131,6 +1200,9 @@ class ACPServer:
         words = params.get("words") or []
         if not isinstance(params.get("on"), bool) or not isinstance(words, list):
             raise ProtocolError(INVALID_PARAMS, "expected {on: true or false, words: [...]}")
+        if not params["on"] and not words and "swarm.security.masking" not in sys.modules:
+            return {"on": False, "words": 0}
+        from swarm.security import masking as _masking
         try:
             now = _masking.configure(params["on"], [str(w) for w in words])
         except ImportError:
@@ -1142,6 +1214,7 @@ class ACPServer:
         """What masking does, for the user's own screen. {}: this chat so far. {path}: a file as the model would get it.
         {path, read: true}: a Word, Excel, PowerPoint, PDF or database file as text, to add it to a message."""
         from swarm.security import mask_view
+        from swarm.security import masking as _masking
         mask, path = self._chat(params).session.harness.mask, params.get("path")
 
         def run() -> dict[str, Any]:
@@ -1205,6 +1278,464 @@ class ACPServer:
             return {"on": await asyncio.to_thread(_computer.configure, params["on"])}
         except _computer.ComputerError as exc:
             raise ProtocolError(INTERNAL_ERROR, str(exc)) from None
+
+    async def apps(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Authorized Apps manager: {do: state | scan | add | update | remove | mode | check | clear, ...}."""
+        from swarm.security import apps as _apps
+
+        reg = _apps.registry()
+        do = str(params.get("do") or "state").strip().lower()
+
+        def mcp_servers() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for chat in self.chats.values():
+                try:
+                    for row in chat.session.harness.toolbox.mcp.describe():
+                        name = str(row.get("name") or "")
+                        if name and name not in seen:
+                            seen.add(name)
+                            out.append({
+                                "name": name,
+                                "status": str(row.get("status") or ""),
+                                "tools": len(row.get("tools") or []),
+                            })
+                except Exception:
+                    continue
+            return out
+
+        def state_payload(**extra: Any) -> dict[str, Any]:
+            info = reg.describe()
+            info["computer_on"] = _computer.on()
+            info["computer_supported"] = _computer.supported()
+            info["mcp_servers"] = mcp_servers()
+            info["count"] = sum(1 for a in info["apps"] if a.get("enabled", True))
+            info.update(extra)
+            return info
+
+        def run() -> dict[str, Any]:
+            if do == "state":
+                return state_payload()
+            if do == "scan":
+                q = str(params.get("query") or "")
+                return state_payload(installed=_apps.scan_installed_apps(q, limit=100))
+            if do == "suggest":
+                try:
+                    raw_lim = int(params.get("limit") if params.get("limit") is not None else 8)
+                except (TypeError, ValueError):
+                    raise ProtocolError(INVALID_PARAMS, "limit must be an integer") from None
+                lim = max(1, min(20, raw_lim))
+                sug = _apps.suggest_apps(mcp_servers=mcp_servers(), limit=lim)
+                return state_payload(**sug)
+            if do == "add_batch":
+                items = params.get("items")
+                if not isinstance(items, list):
+                    raise ProtocolError(INVALID_PARAMS, "expected items list")
+                batch = reg.add_batch(items)
+                return state_payload(batch=batch)
+            if do == "dismiss_onboarding":
+                reg.mark_onboarded(True)
+                return state_payload()
+            if do == "mode":
+                reg.set_mode(str(params.get("mode") or ""))
+                return state_payload()
+            if do == "add":
+                role = str(params.get("role") or "")
+                kind = str(params.get("kind") or "desktop").strip().lower()
+                raw_target = str(params.get("target") or "").strip()
+                label = str(params.get("label") or "").strip()
+                if kind == "desktop" and raw_target and not params.get("exact"):
+                    target, auto_label = _apps.resolve_desktop_target(raw_target)
+                    label = label or auto_label
+                else:
+                    target = raw_target
+                entry = reg.add(
+                    role,
+                    target,
+                    kind=kind,  # type: ignore[arg-type]
+                    label=label or target,
+                    read=params.get("read"),
+                    write=params.get("write"),
+                    risky=params.get("risky"),
+                    notes=str(params.get("notes") or ""),
+                    enabled=_apps._parse_bool(params.get("enabled", True), default=True),
+                )
+                return state_payload(saved=entry.to_dict())
+            if do == "update":
+                role = str(params.get("role") or "")
+                entry = reg.update(
+                    role,
+                    read=params.get("read"),
+                    write=params.get("write"),
+                    risky=params.get("risky"),
+                    enabled=params.get("enabled") if "enabled" in params else None,
+                    label=params.get("label") if "label" in params else None,
+                    notes=params.get("notes") if "notes" in params else None,
+                )
+                return state_payload(saved=entry.to_dict())
+            if do == "remove":
+                removed = reg.remove(str(params.get("role") or ""))
+                return state_payload(removed=removed.to_dict())
+            if do == "check":
+                return state_payload(check=reg.check_diagnostic(str(params.get("target") or "")))
+            if do == "clear":
+                cleared = reg.clear()
+                return state_payload(cleared=cleared)
+            if do == "audit":
+                try:
+                    raw_lim = int(params.get("limit") if params.get("limit") is not None else 30)
+                except (TypeError, ValueError):
+                    raise ProtocolError(INVALID_PARAMS, "limit must be an integer") from None
+                return state_payload(audit=_apps.recent_audit(max(1, min(200, raw_lim))))
+            raise ProtocolError(INVALID_PARAMS, f"unknown apps action {do!r}")
+
+        try:
+            return await asyncio.to_thread(run)
+        except _apps.AppAuthError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
+    def _chat_of(self, params: dict[str, Any]):
+        chat = self.chats.get(str(params.get("sessionId") or "")) if params.get("sessionId") else next(iter(self.chats.values()), None)
+        if chat is None:
+            raise ProtocolError(INVALID_PARAMS, "no session")
+        return chat
+
+    async def changes(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Per-file and per-hunk review: {do: state | revert_file | revert_hunk | keep_file | keep_all, file, hunk, git}."""
+        from swarm import changes as _changes
+
+        do = str(params.get("do") or "state").strip().lower()
+        chat = self._chat_of(params)
+        h = chat.session.harness
+        root, tracker = h.workspace.root, h.ce.changes
+
+        def run() -> dict[str, Any]:
+            if do == "state":
+                return {"files": tracker.describe(root, include_git_fallback=bool(params.get("git")), include_hunks=bool(params.get("hunks", True)))}
+            if do not in ("revert_file", "revert_hunk", "keep_file", "keep_all"):
+                raise ProtocolError(INVALID_PARAMS, f"unknown changes action {do!r}")
+            if getattr(chat.session, "busy", False):
+                raise ProtocolError(INVALID_PARAMS, "the model is working: change this when it is done")
+            file = str(params.get("file") or "")
+            if do == "keep_all":
+                done: dict[str, Any] = {"kept": tracker.keep_all()}
+            elif do == "keep_file":
+                done = {"kept": int(tracker.keep_file(root, file))}
+            elif do == "revert_file":
+                done = tracker.revert_file(root, file, force=params.get("force") is True)
+            else:
+                try:
+                    hunk = int(params.get("hunk"))
+                except (TypeError, ValueError):
+                    raise ProtocolError(INVALID_PARAMS, "hunk must be a number") from None
+                done = tracker.revert_hunk(root, file, hunk)
+            return {**done, "files": tracker.describe(root, include_hunks=False, looking=False)}
+
+        try:
+            return await asyncio.to_thread(run)
+        except (_changes.ChangeError, OSError) as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
+    async def gates(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Verification gates: {do: state | init | run | add | remove | on | off, name, command, globs, timeout, required, global, force}."""
+        from swarm import gates as _gates
+
+        do = str(params.get("do") or "state").strip().lower()
+        chat = self._chat_of(params)
+        h = chat.session.harness
+        root = h.workspace.root
+
+        def run() -> dict[str, Any]:
+            if do == "state":
+                return _gates.describe(root)
+            if do == "run":
+                data, results = _gates.run_now(root, sandbox=h.workspace.sandbox)
+                return {**data, "results": [r.to_dict() for r in results]}
+            if do not in ("init", "add", "remove", "on", "off"):
+                raise ProtocolError(INVALID_PARAMS, f"unknown gates action {do!r}")
+            raw_globs = params.get("globs")
+            raw_timeout = params.get("timeout")
+            if isinstance(raw_timeout, bool):
+                raise ValueError("timeout must be an integer")
+            timeout_val = int(raw_timeout) if raw_timeout is not None else _gates.DEFAULT_GATE_TIMEOUT
+            from swarm.security.apps import _parse_bool as _pb
+            message = _gates.apply(
+                root, do, name=str(params.get("name") or ""), command=str(params.get("command") or ""),
+                globs=[str(g) for g in raw_globs] if isinstance(raw_globs, list) else None,
+                timeout=timeout_val, required=_pb(params.get("required", True), default=True),
+                global_scope=_pb(params.get("global", False), default=False), force=_pb(params.get("force", False), default=False),
+            )
+            return {**_gates.describe(root), "message": message}
+
+        try:
+            return await asyncio.to_thread(run)
+        except (ValueError, OSError) as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+    async def budget(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Spending caps & Smart Cost Router: {do: state | set | route | allow_once | reset_daily | test_route, ...}."""
+        from swarm import budget as _budget
+
+        do = str(params.get("do") or "state").strip().lower()
+        chat = self.chats.get(str(params.get("sessionId") or "")) if params.get("sessionId") else next(iter(self.chats.values()), None)
+        bc = getattr(chat.session.harness, "budget", None) if chat is not None else None
+        primary = (chat.session.harness.model_spec or chat.session.harness.model_name) if chat is not None else (self.model if isinstance(self.model, str) else "")
+
+        def _sync_harness() -> None:
+            if chat is not None and hasattr(chat.session.harness, "_sync_summary_model"):
+                try:
+                    chat.session.harness._sync_summary_model()
+                except Exception:
+                    pass
+
+        def run() -> dict[str, Any]:
+            ctrl = bc if bc is not None else _budget.BudgetController()
+            if do == "state":
+                return ctrl.describe(primary_model=primary)
+            if do == "set":
+                import math
+                changes: dict[str, Any] = {}
+                for k in ("turn_usd", "session_usd", "daily_usd"):
+                    if k in params:
+                        v = params[k]
+                        if isinstance(v, bool):
+                            raise ValueError(f"Invalid USD amount for {k}: {v!r}")
+                        changes[k] = None if v in (None, "", 0, "off") else _budget.parse_usd_arg(str(v))
+                for k in ("turn_tokens", "session_tokens"):
+                    if k in params:
+                        v = params[k]
+                        if isinstance(v, bool):
+                            raise ValueError(f"Invalid token limit for {k}: {v!r}")
+                        changes[k] = None if v in (None, "", 0, "off") else _budget.parse_tokens_arg(str(v))
+                if "warn_pct" in params and params["warn_pct"] is not None:
+                    raw_w = params["warn_pct"]
+                    if isinstance(raw_w, bool):
+                        raise ValueError(f"Invalid warn_pct: {raw_w!r}")
+                    w = float(raw_w)
+                    pct = w / 100.0 if w > 1.0 else w
+                    if not math.isfinite(pct) or not (0.10 <= pct <= 1.0):
+                        raise ValueError("warn_pct must be between 10% and 100% (or 0.10..1.0).")
+                    changes["warn_pct"] = round(pct, 3)
+                if changes:
+                    ctrl.update(**changes)
+                _sync_harness()
+                return ctrl.describe(primary_model=primary)
+            if do == "route":
+                changes = {}
+                if "mode" in params and params["mode"] is not None:
+                    changes["route_mode"] = _budget.normalize_route_mode(str(params["mode"]))
+                if "pin_single" in params and params["pin_single"] is not None:
+                    ctrl.set_pin_single(_budget._parse_bool(params["pin_single"], default=False))
+                if "route_subagents" in params and params["route_subagents"] is not None:
+                    changes["route_subagents"] = _budget._parse_bool(params["route_subagents"], default=True)
+                if "cache_sticky_tokens" in params and params["cache_sticky_tokens"] is not None:
+                    raw_cs = params["cache_sticky_tokens"]
+                    if isinstance(raw_cs, bool):
+                        raise ValueError("cache_sticky_tokens must be an integer or token count (e.g. 25k, 0)")
+                    cs_val = 0 if raw_cs in ("", 0, "0", "off", "none") else (_budget.parse_tokens_arg(str(raw_cs)) or 0)
+                    if cs_val > 5_000_000:
+                        raise ValueError("cache_sticky_tokens must be between 0 and 5,000,000.")
+                    changes["cache_sticky_tokens"] = cs_val
+                if "fast_model" in params:
+                    fm = str(params["fast_model"] or "").strip()
+                    if fm.lower() in ("", "auto", "default", "off", "none"):
+                        changes["fast_model"] = ""
+                    else:
+                        spec = _catalog.parse_choice(fm)
+                        if not _budget.is_model_available(spec):
+                            raise ValueError(f"Model {spec} is not connected or reachable")
+                        changes["fast_model"] = spec
+                if "escalate_after_failures" in params and params["escalate_after_failures"] is not None:
+                    raw_f = params["escalate_after_failures"]
+                    if isinstance(raw_f, bool):
+                        raise ValueError("escalate_after_failures must be an integer (1..10)")
+                    f_val = int(raw_f)
+                    if not (1 <= f_val <= 10):
+                        raise ValueError("escalate_after_failures must be between 1 and 10.")
+                    changes["escalate_after_failures"] = f_val
+                if "escalate_after_steps" in params and params["escalate_after_steps"] is not None:
+                    raw_s = params["escalate_after_steps"]
+                    if isinstance(raw_s, bool):
+                        raise ValueError("escalate_after_steps must be an integer (2..30)")
+                    s_val = int(raw_s)
+                    if not (2 <= s_val <= 30):
+                        raise ValueError("escalate_after_steps must be between 2 and 30.")
+                    changes["escalate_after_steps"] = s_val
+                if changes:
+                    ctrl.update(**changes)
+                _sync_harness()
+                return ctrl.describe(primary_model=primary)
+            if do == "pool_detect":
+                cands = _budget.detect_pool_candidates(ctrl.policy.pool)
+                return {**ctrl.describe(primary_model=primary), "candidates": cands}
+            if do == "pool_add":
+                raw_spec = str(params.get("spec") or "").strip()
+                if not raw_spec:
+                    raise ValueError("Model spec cannot be empty.")
+                try:
+                    spec = _catalog.parse_choice(raw_spec)
+                except Exception:
+                    spec = _budget.validate_pool_spec(raw_spec)
+                raw_ctx = params.get("max_context")
+                ctx_val = None
+                if raw_ctx not in (None, "", "auto"):
+                    if isinstance(raw_ctx, bool):
+                        raise ValueError("max_context must be a positive integer or token count")
+                    ctx_val = _budget.parse_tokens_arg(str(raw_ctx))
+                entry = ctrl.pool_add(
+                    spec,
+                    cost=str(params.get("cost") or "") or None,
+                    tier=str(params.get("tier") or "") or None,
+                    label=str(params.get("label") or ""),
+                    enabled=_budget._parse_bool(params.get("enabled", True), default=True),
+                    vision=params.get("vision") if "vision" in params else None,
+                    tools=_budget._parse_bool(params.get("tools", True), default=True),
+                    max_context=ctx_val,
+                )
+                _sync_harness()
+                return {**ctrl.describe(primary_model=primary), "saved": entry.to_dict()}
+            if do == "pool_add_batch":
+                items = params.get("items")
+                if not isinstance(items, list):
+                    raise ValueError("expected items list")
+                norm_items = []
+                for it in items:
+                    if isinstance(it, dict) and isinstance(it.get("spec"), str) and it["spec"].strip():
+                        raw_s = it["spec"].strip()
+                        try:
+                            parsed_s = _catalog.parse_choice(raw_s)
+                        except Exception:
+                            parsed_s = raw_s
+                        norm_items.append({**it, "spec": parsed_s})
+                    else:
+                        norm_items.append(it)
+                batch = ctrl.pool_add_batch(norm_items)
+                _sync_harness()
+                return {**ctrl.describe(primary_model=primary), "batch": batch}
+            if do == "pool_update":
+                target = str(params.get("spec") or params.get("index") or "").strip()
+                if not target:
+                    raise ValueError("Specify spec or index of the pool model to update.")
+                kwargs: dict[str, Any] = {}
+                for k in ("cost", "tier", "label", "enabled", "vision", "tools"):
+                    if k in params:
+                        kwargs[k] = params[k]
+                if "max_context" in params:
+                    rc = params["max_context"]
+                    if rc in (None, "", "auto"):
+                        kwargs["max_context"] = None
+                    elif isinstance(rc, bool):
+                        raise ValueError("max_context must be a positive integer")
+                    else:
+                        kwargs["max_context"] = _budget.parse_tokens_arg(str(rc))
+                entry = ctrl.pool_update(target, **kwargs)
+                _sync_harness()
+                return {**ctrl.describe(primary_model=primary), "saved": entry.to_dict()}
+            if do == "pool_remove":
+                target = str(params.get("spec") or params.get("index") or "").strip()
+                if not target:
+                    raise ValueError("Specify spec or index of the pool model to remove.")
+                removed = ctrl.pool_remove(target)
+                _sync_harness()
+                return {**ctrl.describe(primary_model=primary), "removed": removed.to_dict()}
+            if do == "pool_clear":
+                n = ctrl.pool_clear()
+                _sync_harness()
+                return {**ctrl.describe(primary_model=primary), "cleared": n}
+            if do == "allow_once":
+                ctrl.allow_next_turn_overrun()
+                return ctrl.describe(primary_model=primary)
+            if do == "reset_daily":
+                _budget.reset_today_spend()
+                return ctrl.describe(primary_model=primary)
+            if do == "test_route":
+                sample = str(params.get("prompt") or "")
+                mode_t = ctrl.policy.route_mode if ctrl.policy.route_mode != "off" else "auto"
+                pol = _budget.BudgetPolicy.from_dict({**ctrl.policy.to_dict(), "route_mode": mode_t})
+                dec = _budget.choose_turn_route(
+                    sample, primary, pol,
+                    has_images=_budget._parse_bool(params.get("has_images", False), default=False),
+                    context_tokens=int(params.get("context_tokens") or 0) if not isinstance(params.get("context_tokens"), bool) else 0,
+                    warm_cache_tokens=int(params.get("warm_cache_tokens") or 0) if not isinstance(params.get("warm_cache_tokens"), bool) else 0,
+                    warm_cache_model=primary if params.get("warm_cache_tokens") else "",
+                    allow_routing=True,
+                )
+                return {**ctrl.describe(primary_model=primary), "preview": dec.to_dict()}
+            raise ProtocolError(INVALID_PARAMS, f"unknown budget action {do!r}")
+
+        try:
+            return await asyncio.to_thread(run)
+        except ValueError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
+
+    async def memory(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Durable rules & episodic error memory: {do: state | add | forget | dismiss | forget_episode | clear_episodes, ...}."""
+        from swarm.context import learned_memory as _learned
+        from swarm.context import memory as _memory
+
+        do = str(params.get("do") or "state").strip().lower()
+        chat = self.chats.get(str(params.get("sessionId") or "")) if params.get("sessionId") else next(iter(self.chats.values()), None)
+        cwd_param = str(params.get("cwd") or "").strip()
+        root = (
+            chat.session.harness.workspace.root
+            if chat is not None
+            else (Path(cwd_param).resolve() if cwd_param else Path.cwd().resolve())
+        )
+        ep_tracker = getattr(chat.session.harness.ce, "episodes", None) if chat is not None else None
+
+        def state_payload(**extra: Any) -> dict[str, Any]:
+            mem = _memory.list_memories(root)
+            eps = _learned.list_episodes(root)
+            pending = ep_tracker.last_suggestion.to_dict() if (ep_tracker and ep_tracker.last_suggestion) else None
+            return {
+                "project": mem["project"],
+                "global": mem["global"],
+                "episodes": eps,
+                "pending_suggestion": pending,
+                "project_path": str(_memory.project_memory_path(root)),
+                "global_path": str(_memory.global_memory_path()),
+                **extra,
+            }
+
+        def run() -> dict[str, Any]:
+            if do == "state":
+                return state_payload()
+            if do == "add":
+                rule = str(params.get("rule") or "").strip()
+                scope = str(params.get("scope") or "project").strip().lower()
+                is_global = bool(params.get("global")) or scope == "global"
+                if not rule:
+                    raise ValueError("Memory rule cannot be empty.")
+                _memory.remember(root, rule, global_scope=is_global)
+                if ep_tracker is not None and ep_tracker.last_suggestion and ep_tracker.last_suggestion.rule.lower() == rule.lower():
+                    ep_tracker.last_suggestion = None
+                return state_payload(saved=rule, scope="global" if is_global else "project")
+            if do == "dismiss":
+                rule = str(params.get("rule") or "").strip()
+                if ep_tracker is not None:
+                    if rule:
+                        ep_tracker.dismissed_rules.add(rule.lower())
+                    if ep_tracker.last_suggestion is not None:
+                        ep_tracker.dismissed_rules.add(ep_tracker.last_suggestion.rule.lower())
+                        ep_tracker.last_suggestion = None
+                return state_payload(dismissed=True)
+            if do == "forget":
+                q = str(params.get("query") or "").strip()
+                is_global = bool(params.get("global")) or str(params.get("scope") or "").lower() == "global"
+                ok = _memory.forget_memory(root, q, global_scope=is_global)
+                return state_payload(removed=ok)
+            if do == "forget_episode":
+                q = str(params.get("query") or "").strip()
+                ok = _learned.forget_episode(root, q)
+                return state_payload(removed=ok)
+            if do == "clear_episodes":
+                n = _learned.clear_episodes(root)
+                return state_payload(cleared=n)
+            raise ProtocolError(INVALID_PARAMS, f"unknown memory action {do!r}")
+
+        try:
+            return await asyncio.to_thread(run)
+        except ValueError as exc:
+            raise ProtocolError(INVALID_PARAMS, str(exc)) from None
 
     async def voice(self, params: dict[str, Any]) -> dict[str, Any]:
         """Speaking a message. {do: state | setup | stop | record | finish | cancel, model, folder, language}. Everything stays on this
@@ -1359,13 +1890,27 @@ class ACPServer:
 
         chat.session.harness.history = list(messages)
         chat.session.harness.ce.todos.items = list(todos)
+        if hasattr(chat.session.harness, "_warm_cache") and isinstance(chat.session.harness._warm_cache, dict):
+            chat.session.harness._warm_cache.clear()
+        if hasattr(chat.session.harness, "_last_response_spec"):
+            chat.session.harness._last_response_spec = ""
         self.store.opened(chat.session.harness, rec)
         self.replay(chat)
         return self._choices(chat)
 
     def replay(self, chat: ACPChat, again: bool = False) -> None:
         """Sends the whole conversation, oldest first. `again`: the editor has shown it, but it is another one now (/rewind)."""
+        from pydantic_ai.messages import (
+            ModelRequest,
+            ModelResponse,
+            TextPart,
+            ThinkingPart,
+            ToolCallPart,
+            ToolReturnPart,
+            UserPromptPart,
+        )
         from swarm.context.engineering import BTW_NOTE, STEER_NOTE
+        from swarm.sessions import for_people, user_text
         cwd, messages, todos = chat.session.workspace.root, chat.session.harness.history, chat.session.harness.ce.todos.items
         if again:
             self._notify_swax(chat.id, "replay")
@@ -1574,6 +2119,11 @@ class ACPServer:
             "_swax/effort": self.effort,
             "_swax/sandbox": self.sandbox,
             "_swax/computer": self.computer,
+            "_swax/apps": self.apps,
+            "_swax/budget": self.budget,
+            "_swax/changes": self.changes,
+            "_swax/gates": self.gates,
+            "_swax/memory": self.memory,
             "_swax/find": self.find,
             "_swax/voice": self.voice,
             "_swax/commands": self.commands,
@@ -1609,7 +2159,8 @@ class ACPServer:
             return
         if method in (
             "session/new", "session/load",
-            "_swax/compact", "_swax/context", "_swax/steer", "_swax/computer",
+            "_swax/compact", "_swax/context", "_swax/steer", "_swax/computer", "_swax/apps",
+            "_swax/budget", "_swax/memory", "_swax/changes", "_swax/gates",
             "_swax/net", "_swax/find", "_swax/voice", "_swax/provider", "_swax/models",
             "_swax/effort", "_swax/sandbox", "_swax/mask_view", "_swax/commands", "_swax/command",
         ):  # may take a while: stdin must stay responsive for session/cancel and permission replies
@@ -1669,7 +2220,8 @@ class ACPServer:
                 await self.net.close()
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
-            await self.hub.close()
+            if self._hub is not None:
+                await self._hub.close()
         return 0
 
 

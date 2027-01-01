@@ -24,6 +24,7 @@ Try it:  uv run python -m swarm.harness "list the python files here"   (CONTEXT_
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import os
 import sys
 import time
@@ -31,7 +32,15 @@ from collections.abc import Callable
 from typing import Any
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import RunCancelled, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelHTTPError,
+    ModelQuotaExceededError,
+    ModelRequestRejectedError,
+    ModelTimeoutError,
+    RunCancelled,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -46,8 +55,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import UsageLimits
 
-from swarm import catalog, effort, late_model, prompt_cache
+from swarm import budget as _budget_mod
+from swarm import gates as _gates_mod
+from swarm import catalog, costs as _costs, effort, late_model, prompt_cache
 from swarm import workspace as _workspace
+from swarm.context import learned_memory as _learned_memory
 from swarm.context import size
 from swarm.context.edits import Edits
 from swarm.context.engineering import ContextEngineering
@@ -59,7 +71,7 @@ from swarm.security.guardrails import GuardrailEngine
 from swarm.security.masking import Mask, MaskedModel
 from swarm.tools.ask import Circles
 from swarm.tools.toolbox import Toolbox
-from swarm.pace import Pace
+from swarm.pace import Pace, tool_failed
 from swarm.within import aside, within
 from swarm.workspace import Workspace
 
@@ -124,6 +136,78 @@ def base_prompt(root) -> str:
 - Swax Network: use `send_message(to="@handle#fp" | "?system-design,python", text=...)` when genuinely stuck on architecture, planning, or hard system-design trade-offs and the Swax Network is connected. Keep questions concise, self-contained, and free of secrets (both developers explicitly confirm before anything leaves either machine)."""
 
 
+def _provider_of(spec: str | None) -> str:
+    """Resolve provider id for a model spec, or '' if unknown."""
+    if not spec or not isinstance(spec, str):
+        return ""
+    try:
+        return resolve(spec)[0]
+    except Exception:
+        return ""
+
+
+def _sanitize_history_for_provider_switch(
+    messages: list[ModelMessage],
+    from_spec: str | None,
+    to_spec: str | None,
+) -> list[ModelMessage]:
+    """Strip provider-specific ThinkingPart blocks when crossing providers mid-conversation, mid-turn, or after /resume.
+
+    Keeps ThinkingPart blocks intact when staying on the same provider (e.g., Anthropic Sonnet -> Opus),
+    and preserves TextPart / ToolCallPart and Request/Response alternation across providers.
+    """
+    if not messages:
+        return messages
+    from_prov = _provider_of(from_spec)
+    to_prov = _provider_of(to_spec)
+    same_hint = bool(from_prov and to_prov and from_prov == to_prov)
+    changed = False
+    cleaned: list[ModelMessage] = []
+    for msg in messages:
+        if isinstance(msg, ModelResponse) and any(isinstance(p, ThinkingPart) for p in msg.parts):
+            # Inspect the message's own recorded model_name too (handles /resume when from_spec is empty)
+            msg_model = str(getattr(msg, "model_name", "") or "")
+            msg_prov = _provider_of(msg_model)
+            if msg_prov and to_prov:
+                strip_this = msg_prov != to_prov
+            elif same_hint:
+                strip_this = False
+            elif from_prov and to_prov:
+                strip_this = from_prov != to_prov
+            elif not from_spec:
+                # Resumed response with unknown/unprefixed model_name: strip unless it clearly matches to_spec
+                strip_this = bool(msg_model and to_spec and msg_model.lower() not in to_spec.lower())
+            else:
+                strip_this = (from_spec or "") != (to_spec or "")
+            if strip_this:
+                kept = [p for p in msg.parts if not isinstance(p, ThinkingPart)]
+                if not kept:
+                    kept = [TextPart(content="")]
+                cleaned.append(replace(msg, parts=kept))
+                changed = True
+                continue
+        cleaned.append(msg)
+    return cleaned if changed else messages
+
+
+def _is_escalatable_provider_error(exc: BaseException) -> str | None:
+    """Return a concise reason if `exc` is a provider failure on a routed rung that should step up the ladder."""
+    if isinstance(exc, ModelHTTPError):
+        code = getattr(exc, "status_code", None)
+        if code in (402, 404, 408, 429, 500, 502, 503, 504, 529):
+            return f"HTTP {code}"
+        return None
+    if isinstance(exc, ModelQuotaExceededError):
+        return "provider quota exceeded"
+    if isinstance(exc, ModelTimeoutError):
+        return "model timeout"
+    if isinstance(exc, ModelConnectionError):
+        return "connection error"
+    if isinstance(exc, ModelRequestRejectedError):
+        return "request rejected"
+    return None
+
+
 def _answer(response, model: str, began: float) -> dict[str, Any]:
     """One answer of the model, for who records the run (Opik)."""
     usage, parts = response.usage, response.parts
@@ -146,7 +230,8 @@ class Harness:
                  effort_override: str = "",
                  omit_memory: bool = False,
                  omit_git: bool = False,
-                 is_helper: bool = False):
+                 is_helper: bool = False,
+                 budget_controller: Any = None):
         """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
         self.listener = listener
         self.workspace = workspace or _workspace.current()
@@ -161,15 +246,7 @@ class Harness:
         self.model_name = display_name(model) if isinstance(model, str) else getattr(model, "model_name", "model")
         self.model = make_model(model) if isinstance(model, str) else model
         self.mask = Mask(self._emit)
-        summary_model = self._summary_spec = None
-        if isinstance(model, str):
-            fspec = fast_model_spec(model)
-            if fspec:
-                try:
-                    summary_model = MaskedModel(make_model(fspec), self.mask)
-                    self._summary_spec = fspec
-                except Exception:
-                    summary_model = None
+        self._summary_spec: str | None = None
         self.toolbox = toolbox or Toolbox(local=not sandboxed,
                                           mcp_config=None if sandboxed else self.workspace.root / ".agent" / "mcp.json")
         self.hooks = None if sandboxed else HookManager(self.workspace.root)
@@ -178,7 +255,7 @@ class Harness:
         self.guardrails = None if sandboxed else (guardrails if guardrails is not None else GuardrailEngine(root=self.workspace.root))
         self.ce = ContextEngineering(base_prompt=prompt or base_prompt(self.workspace.root), listener=self._emit,
                                      budget=budget or int(os.environ.get("CONTEXT_BUDGET") or size.UNKNOWN),
-                                     summary_model=summary_model,
+                                     summary_model=None,
                                      sandboxed=sandboxed, include_skills_tool=include_skills_tool,
                                      include_todos=include_todos,
                                      omit_memory=omit_memory, omit_git=omit_git,
@@ -215,10 +292,92 @@ class Harness:
         self.effort_override: str = (effort_override or "").strip().lower()
         self._stand_ins = stand_ins
         self.is_helper = bool(is_helper)                # a subagent/helper: fires SubagentStart/Stop, not SessionStart/Stop/End
+        self.budget = None if sandboxed else (
+            budget_controller if budget_controller is not None else _budget_mod.BudgetController()
+        )
+        self._last_turn_failed: bool = False
+        self._turn_tool_failures: int = 0
+        self._warm_cache: dict[str, Any] = {}          # {"model": str, "tokens": int, "expires_at": float}
+        self._last_response_spec: str = ""
+        self._active_model_name: str = self.model_name
+        self.live_turn_usd: float = 0.0
+        self._sync_summary_model()
+
+    def _cost_bucket_for(self, spec: str | None) -> str:
+        """Return pool cost bucket ('local'|'subscribed'|'free'|'paid') for `spec`."""
+        if not spec:
+            return ""
+        if self.budget is not None:
+            for entry in self.budget.policy.pool:
+                if _budget_mod._same_spec(entry.spec, spec):
+                    return entry.cost
+        try:
+            return _budget_mod.infer_pool_cost(spec)
+        except Exception:
+            return "paid"
+
+    @staticmethod
+    def _marginal_usd(
+        model_name: str,
+        cost_bucket: str,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cached_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
+    ) -> float:
+        """Marginal USD cost for tokens on `model_name`: $0 for local, subscribed (flat-rate), and free tiers."""
+        if cost_bucket in ("local", "subscribed", "free"):
+            return 0.0
+        usd, _ = _costs.estimate_cost(
+            model_name,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_tokens=cached_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
+        )
+        return float(usd)
+
+    def _sync_summary_model(self) -> None:
+        """Align `ce.summary_model` with the active Strategy, Model Pool, and primary model."""
+        if self._own is not None:
+            return
+        if not isinstance(self.model_spec, str):
+            self.ce.summary_model = None
+            self._summary_spec = None
+            self.ce.summary_window = None
+            return
+        fspec: str | None = None
+        if self.budget is not None:
+            self.budget.reload_if_changed()
+            fspec = _budget_mod.choose_summary_model(
+                self.model_spec, self.budget.policy, pin_single=self.budget.pin_single,
+            )
+        if fspec:
+            if fspec != self._summary_spec or self.ce.summary_model is None:
+                try:
+                    self.ce.summary_model = MaskedModel(make_model(fspec), self.mask)
+                    self._summary_spec = fspec
+                except Exception:
+                    self.ce.summary_model = None
+                    self._summary_spec = None
+        else:
+            self.ce.summary_model = None
+            self._summary_spec = None
+        self.ce.summary_window = catalog.window(self._summary_spec) if self._summary_spec else None
 
     def _emit(self, kind: str, data: dict) -> None:
         if kind == "tool_result":
-            self.pace.result(data.get("tool", ""), data.get("args"), data.get("result", ""))
+            res_text = str(data.get("result", ""))
+            self.pace.result(data.get("tool", ""), data.get("args"), res_text)
+            if tool_failed(res_text):
+                self._turn_tool_failures += 1
+            else:
+                self._turn_tool_failures = 0
+        elif kind == "compacted" and not data.get("error"):
+            self._warm_cache.clear()
         if self.listener:
             self.listener(kind, data)
 
@@ -243,7 +402,10 @@ class Harness:
         model = make_model(name)
         self.use_own_model()
         self.model = model
+        self.model_spec = name if isinstance(name, str) else None
         self.model_name = display_name(name)
+        self._warm_cache.clear()
+        self._sync_summary_model()
         self._refit()
         return self.model_name
 
@@ -264,17 +426,20 @@ class Harness:
             return False
         self.model, self.model_name, self.ce.summary_model = self._own
         self._own = None
+        self._sync_summary_model()
         self._refit()
         return True
 
-    def _refit(self) -> None:
+    def _refit(self, model_name: str | None = None) -> None:
         """Another model: its budget is shown at once, not only after the next message."""
-        self._fit(int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS") or ROOM), catalog.window(self.model_name))
+        target = model_name or self.model_name
+        self._fit(int(os.environ.get("SWAX_MAX_OUTPUT_TOKENS") or ROOM), catalog.window(target), model_name=target)
 
     def _more_room(self, model: PatientModel, usual: int) -> None:
         """An answer was cut off: twice as long from now on in this turn, if the model that answers is known to allow it."""
+        target = self._active_model_name or self.model_name
         try:
-            provider, id = resolve(self.model_name)
+            provider, id = resolve(target)
             most = getattr(catalog.find(provider, model.model_name if model.wrapped is not self.model else id, fetch=False),
                            "max_output", None)
         except ValueError:
@@ -283,12 +448,13 @@ class Harness:
         if room > (model.room or usual):
             model.room = room
 
-    def _fit(self, room: int, window: int | None) -> int:
+    def _fit(self, room: int, window: int | None, *, model_name: str | None = None) -> int:
         """The room for an answer. Question and answer share the model's window: the budget is all that is left of it, and
         trimming and summarizing are parts of the budget. So a chat with a large model remembers more, by itself."""
         if window:
             room = min(room, max(1024, window // 4))
-        most = self._budget or size.chosen(self.model_name)
+        target = model_name or self.model_name
+        most = self._budget or size.chosen(target)
         fits = max(1024, window - room) if window else None
         self.ce.budget = min(filter(None, (most, fits)), default=size.UNKNOWN)
         self.ce.summary_window = catalog.window(self._summary_spec) if self._summary_spec else None
@@ -296,8 +462,9 @@ class Harness:
 
     def _too_big(self, refusal: str) -> None:
         """The provider refused a request for its size. What follows (a summary, and every later turn) goes by the number it named."""
-        if size.learn(self.model_name, refusal):
-            self._refit()
+        target = self._active_model_name or self.model_name
+        if size.learn(target, refusal):
+            self._refit(target)
 
     def _may_attach(self, path: str) -> bool:
         """A picture named by an agent, not by a person: only one that it could read without a question."""
@@ -325,6 +492,8 @@ class Harness:
 
         output = None
         stop_blocks = 0
+        gate_retries = 0
+        turn_edited: set[str] = set()
         pending_followups: list[str] = []
         while prompt is not None:
             self._stop_hook_reason = ""
@@ -334,6 +503,16 @@ class Harness:
                 pending_followups.clear()
             else:
                 pending_followups.extend(text for kind, text in left if kind == "followup")
+            # Verification gates: the checks of the project must pass before the work is called done
+            if not self.last_cancelled and not self.last_hit_limit and not self._last_turn_failed:
+                turn_edited.update(self.ce.changes.turn_edited_files())
+                if turn_edited and not self.sandboxed and not self.is_helper:
+                    again = await self._verify(sorted(turn_edited), gate_retries)
+                    if again:
+                        gate_retries += 1
+                        self._last_turn_failed = True
+                        prompt = again
+                        continue
             # Stop hook continuation (loop-guarded by MAX_STOP_HOOK_BLOCKS + stop_hook_active=True)
             if self._stop_hook_reason and not self.last_cancelled and stop_blocks < MAX_STOP_HOOK_BLOCKS:
                 stop_blocks += 1
@@ -349,6 +528,27 @@ class Harness:
                 prompt = None
         return output
 
+    async def _verify(self, edited: list[str], retries: int) -> str:
+        """Run the project's verification gates after edits. Returns the next prompt if a required gate failed and
+        there are retries left, else ""."""
+        root = self.workspace.root
+        try:
+            cfg, results = await _gates_mod.run_gates(
+                root, edited_files=edited, sandbox=self.workspace.sandbox, require_trust=True,
+                on_result=lambda r: self._emit("gate_result", r.to_dict()),
+                on_start=lambda names: self._emit("gates_start", {"gates": names, "files": edited[:20]}),
+            )
+        except Exception as exc:                    # a broken gate must never break the turn
+            self._emit("gates_done", {"ok": False, "error": f"{type(exc).__name__}: {exc}", "retry": False})
+            return ""
+        if cfg is None or not results:
+            return ""
+        failed = [r for r in results if not r.ok and r.required]
+        retry = bool(failed) and retries < cfg.max_retries
+        self._emit("gates_done", {"ok": not failed, "total": len(results), "failed": [r.name for r in failed],
+                                  "retry": retry, "attempt": retries + 1, "max_retries": cfg.max_retries})
+        return _gates_mod.format_gate_failures(results) if retry else ""
+
     async def _run(self, prompt: str, by_person: bool = True, *, stop_hook_active: bool = False):
         with _workspace.use(self.workspace):          # tools and hooks see this session's folder
             return await self._run_in_workspace(prompt, by_person, stop_hook_active=stop_hook_active)
@@ -361,10 +561,23 @@ class Harness:
         self.last_hit_limit = self.last_cut = False
         self.last_cancelled = False
         self.why_paused = ""
+        self._turn_tool_failures = 0
+        self.live_turn_usd = 0.0
         self.pace, limits = Pace(self.model_name, self.max_steps), UsageLimits(request_limit=None)
         if self.guardrails is not None:
             self.guardrails.reset_turn(by_person=by_person)
+        if self.budget is not None:
+            self.budget.reset_turn_warnings()
+        self._sync_summary_model()
+        bypass_budget = self.budget.consume_bypass() if self.budget is not None else False
         self.ce.begin_turn()
+        if by_person and not self.sandboxed and not self.ce.omit_memory and not self.is_helper:
+            sug = _learned_memory.detect_correction_candidate(
+                prompt, self.workspace.root, dismissed=self.ce.episodes.dismissed_rules,
+            )
+            if sug is not None:
+                self.ce.episodes.last_suggestion = sug
+                self._emit("memory_suggestion", sug.to_dict())
         if self.hooks is not None and by_person:
             up_results = await self.hooks.trigger("UserPromptSubmit", {"prompt": prompt, "model": self.model_name})
             for hr in up_results:
@@ -377,6 +590,49 @@ class Harness:
                     return f"[Blocked by UserPromptSubmit hook: {why}]", []
         self.ce.review.asked(prompt, new=True)
         run_ref, counted = None, False
+        routed_fast = False
+        escalated = False
+        active_model = self.model
+        active_name = self.model_name
+        active_spec = self.model_spec or self.model_name
+        active_bucket = "free" if self._own is not None else self._cost_bucket_for(active_spec)
+        prev_usage = (0, 0, 0, 0, 0)
+        step_usd_total = 0.0
+        step_saved_total = 0.0
+
+        def _account_delta(u: Any, u_spec: str, u_name: str, u_bucket: str, *, is_routed: bool) -> None:
+            nonlocal prev_usage, step_usd_total, step_saved_total
+            if u is None:
+                return
+            cur = (
+                int(getattr(u, "input_tokens", 0) or 0),
+                int(getattr(u, "output_tokens", 0) or 0),
+                int(getattr(u, "cache_read_tokens", 0) or 0),
+                int(getattr(u, "cache_write_tokens", 0) or 0),
+                int(getattr(u, "cache_write_1h_tokens", 0) or 0),
+            )
+            din = max(0, cur[0] - prev_usage[0])
+            dout = max(0, cur[1] - prev_usage[1])
+            dc = max(0, cur[2] - prev_usage[2])
+            dcw = max(0, cur[3] - prev_usage[3])
+            dcw1 = max(0, cur[4] - prev_usage[4])
+            prev_usage = cur
+            if din or dout or dc or dcw or dcw1:
+                d_usd = self._marginal_usd(
+                    u_name, u_bucket,
+                    input_tokens=din, output_tokens=dout,
+                    cached_tokens=dc, cache_write_tokens=dcw, cache_write_1h_tokens=dcw1,
+                )
+                step_usd_total = round(step_usd_total + d_usd, 6)
+                self.live_turn_usd = step_usd_total
+                if is_routed and self.model_spec and not _budget_mod._same_spec(u_spec, self.model_spec):
+                    d_saved = _budget_mod.estimate_router_savings(
+                        self.model_spec, u_spec,
+                        input_tokens=din, output_tokens=dout, cached_tokens=dc,
+                        fast_cost_bucket=u_bucket,
+                    )
+                    step_saved_total = round(step_saved_total + d_saved, 6)
+
         try:
             prompt_payload: Any = prompt
             attached_imgs: list[str] = []
@@ -392,27 +648,138 @@ class Harness:
                 detect_ultrathink = lambda _p: False
             if attached_imgs:
                 self._emit("vision_attached", {"images": attached_imgs})
+            # Smart Cost Router: optionally start routine turns on user's pool / fast tier with multi-rung escalation
+            route_decision = None
+            ladder: list[str] = []
+            ladder_idx = 0
+            if (
+                self.budget is not None
+                and isinstance(self.model_spec, str)
+                and self._own is None
+                and self._stand_ins
+                and not self.is_helper
+            ):
+                self.budget.reload_if_changed()
+                wc = self._warm_cache
+                warm_tok = int(wc.get("tokens") or 0) if wc and time.time() < float(wc.get("expires_at") or 0.0) else 0
+                warm_model = str(wc.get("model") or "") if warm_tok > 0 else ""
+                route_decision = _budget_mod.choose_turn_route(
+                    prompt,
+                    self.model_spec,
+                    self.budget.policy,
+                    has_images=bool(attached_imgs),
+                    prev_failed=self._last_turn_failed,
+                    allow_routing=True,
+                    context_tokens=self.ce.tokens(self.history),
+                    warm_cache_tokens=warm_tok,
+                    warm_cache_model=warm_model,
+                    pin_single=self.budget.pin_single,
+                )
+                if route_decision.active:
+                    try:
+                        active_model = make_model(route_decision.spec)
+                        active_name = display_name(route_decision.spec)
+                        active_spec = route_decision.spec
+                        active_bucket = route_decision.cost_bucket or self._cost_bucket_for(active_spec)
+                        routed_fast = True
+                        ladder = list(route_decision.ladder) or [self.model_spec]
+                        self.pace.on_escalate(active_name)
+                        self._emit("route_selected", {
+                            **route_decision.to_dict(),
+                            "display_name": active_name,
+                            "primary_name": self.model_name,
+                        })
+                    except Exception:
+                        active_model = self.model
+                        active_name = self.model_name
+                        active_spec = self.model_spec or self.model_name
+                        active_bucket = "free" if self._own is not None else self._cost_bucket_for(active_spec)
+                        routed_fast = False
+                        ladder = []
+
             fixed = os.environ.get("SWAX_MAX_OUTPUT_TOKENS")
+            self._active_model_name = active_name
             try:                                # a slow list keeps nobody waiting: it is there for the next message
-                window = await within(aside(catalog.fetch_window, self.model_name), 5)
+                window = await within(aside(catalog.fetch_window, active_name), 5)
             except TimeoutError:
                 window = None
-            max_out = self._fit(int(fixed or ROOM), window)
-            await asyncio.to_thread(late_model.load, self.model)     # only slow right after the start
+            max_out = self._fit(int(fixed or ROOM), window, model_name=active_name)
+            await asyncio.to_thread(late_model.load, active_model)   # only slow right after the start
             turn_effort = self.effort_override
             if detect_ultrathink(prompt):
-                if boost := await asyncio.to_thread(effort.highest, self.model, self.model_name):
+                if boost := await asyncio.to_thread(effort.highest, active_model, active_name):
                     turn_effort = boost
                     self._emit("thinking_boost", {"level": boost, "trigger": "ultrathink"})
-            thinks = await asyncio.to_thread(effort.settings, self.model, self.model_name, 0 if fixed else max_out, turn_effort)
+            thinks = await asyncio.to_thread(effort.settings, active_model, active_name, 0 if fixed else max_out, turn_effort)
             if more := thinks.get("max_tokens"):
-                thinks["max_tokens"] = self._fit(more, window)
-            model = PatientModel(self.model, self._emit, stand_ins=None if self._stand_ins else list, own_settings=thinks,
+                thinks["max_tokens"] = self._fit(more, window, model_name=active_name)
+            # Pool-routed turns stay strictly within the user's pool ladder (never escape to hardcoded FREE_MODELS)
+            use_stand_ins = None if (self._stand_ins and not (route_decision and route_decision.source == "pool")) else list
+            model = PatientModel(active_model, self._emit, stand_ins=use_stand_ins, own_settings=thinks,
                                  too_big=self._too_big)
             self.ce.more_room = None if fixed else lambda: self._more_room(model, thinks.get("max_tokens") or max_out)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
-            ask, history, spent = prompt_payload, self.history, {}
+            ask = prompt_payload
+            history = (
+                _sanitize_history_for_provider_switch(self.history, self._last_response_spec, active_spec)
+                if self.history
+                else self.history
+            )
+            spent: dict[str, Any] = {}
+            steps_on_rung = 0
+
+            async def _escalate_rung(reason: str) -> tuple[str, str]:
+                nonlocal ladder_idx, active_model, active_name, active_spec, active_bucket, escalated, max_out, thinks, steps_on_rung
+                prev_spec = active_spec
+                next_spec = ladder[ladder_idx]
+                ladder_idx += 1
+                if self.model_spec and _budget_mod._same_spec(next_spec, self.model_spec):
+                    next_model = self.model
+                    next_name = self.model_name
+                else:
+                    try:
+                        next_model = make_model(next_spec)
+                        next_name = display_name(next_spec)
+                    except Exception:
+                        next_spec = self.model_spec or self.model_name
+                        next_model = self.model
+                        next_name = self.model_name
+                        ladder_idx = len(ladder)
+                try:
+                    next_window = await within(aside(catalog.fetch_window, next_name), 5)
+                except TimeoutError:
+                    next_window = None
+                next_max_out = self._fit(int(fixed or ROOM), next_window, model_name=next_name)
+                await asyncio.to_thread(late_model.load, next_model)
+                next_thinks = await asyncio.to_thread(
+                    effort.settings, next_model, next_name, 0 if fixed else next_max_out, turn_effort,
+                )
+                if more_t := next_thinks.get("max_tokens"):
+                    next_thinks["max_tokens"] = self._fit(more_t, next_window, model_name=next_name)
+                max_out = next_max_out
+                thinks = next_thinks
+                model.rebind(next_model, own_settings=next_thinks)
+                self.pace.on_escalate(next_name)
+                active_model = next_model
+                active_name = next_name
+                active_spec = next_spec
+                active_bucket = self._cost_bucket_for(next_spec)
+                self._active_model_name = next_name
+                self._turn_tool_failures = 0
+                steps_on_rung = 0
+                escalated = True
+                self._emit("route_escalated", {
+                    "from": prev_spec,
+                    "to": next_spec,
+                    "to_display": next_name,
+                    "reason": reason,
+                    "rung": ladder_idx,
+                    "total_rungs": len(ladder),
+                })
+                return prev_spec, next_spec
+
             while True:
+                escalate_restart = False
                 async with self.agent.iter(ask, message_history=history, model=MaskedModel(model, self.mask),
                                            model_settings={"max_tokens": max_out, **cache},
                                            usage_limits=limits, **spent) as run:
@@ -423,10 +790,48 @@ class Harness:
                     try:
                         async for node in run:
                             if Agent.is_model_request_node(node):
-                                self.why_paused = self.pace.pause(step, run.usage)
-                                if self.why_paused:
-                                    limits.request_limit = 0        # the library stops there, with every result in the history
+                                cur_name = active_name if model.wrapped is active_model else model.model_name
+                                cur_spec = active_spec if model.wrapped is active_model else model.model_name
+                                cur_bucket = active_bucket if model.wrapped is active_model else self._cost_bucket_for(cur_spec)
+                                _account_delta(run.usage, cur_spec, cur_name, cur_bucket, is_routed=routed_fast)
+                                # 1. Hard Spending Caps (checked before every model call using exact split-turn USD)
+                                if self.budget is not None:
+                                    u = run.usage
+                                    live_in = int(getattr(u, "input_tokens", 0) or 0)
+                                    live_out = int(getattr(u, "output_tokens", 0) or 0)
+                                    bcheck = self.budget.check_live(
+                                        turn_usd=step_usd_total, turn_tokens=live_in + live_out, bypass=bypass_budget,
+                                        priced=cur_bucket in ("local", "subscribed", "free") or _costs.pricing_for(cur_name) is not None,
+                                    )
+                                    if bcheck.exceeded:
+                                        self.why_paused = bcheck.reason
+                                        self._emit("budget_exceeded", bcheck.to_dict())
+                                        raise UsageLimitExceeded(bcheck.reason)
+                                    elif bcheck.warning:
+                                        self._emit("budget_warning", bcheck.to_dict())
+                                # 2. Mid-turn Smart Router escalation (walk up the user's pool ladder on failures/steps)
+                                if routed_fast and ladder_idx < len(ladder) and self.budget is not None and not self.why_paused:
+                                    pol = self.budget.policy
+                                    esc_why = ""
+                                    if self._turn_tool_failures >= pol.escalate_after_failures:
+                                        esc_why = f"{self._turn_tool_failures} consecutive tool/test failures"
+                                    elif steps_on_rung >= pol.escalate_after_steps:
+                                        esc_why = f"{steps_on_rung} steps on fast tier ({active_spec})"
+                                    if esc_why:
+                                        prev_s, next_s = await _escalate_rung(esc_why)
+                                        history = _sanitize_history_for_provider_switch(
+                                            [*run.all_messages(), node.request], prev_s, next_s,
+                                        )
+                                        ask, spent = None, {"usage": run.usage}
+                                        self.ce.keep_queued()
+                                        escalate_restart = True
+                                        break
+                                if not self.why_paused:
+                                    self.why_paused = self.pace.pause(step, run.usage, cost_usd=step_usd_total)
+                                    if self.why_paused:
+                                        limits.request_limit = 0        # the library stops there, with every result in the history
                                 step += 1
+                                steps_on_rung += 1
                                 self.last_steps = step
                                 self._emit("thinking", {"step": step})
                                 began = time.time()
@@ -442,20 +847,52 @@ class Harness:
                                         elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, ThinkingPartDelta) and ev.delta.content_delta:
                                             self._emit("thinking_delta", {"step": step, "delta": ev.delta.content_delta})
                             elif Agent.is_call_tools_node(node):
-                                self._emit("cache", prompt_cache.report(model, cache, node.model_response.usage, began))
+                                cur_name = active_name if model.wrapped is active_model else model.model_name
+                                cur_spec = active_spec if model.wrapped is active_model else model.model_name
+                                cur_bucket = active_bucket if model.wrapped is active_model else self._cost_bucket_for(cur_spec)
+                                _account_delta(run.usage, cur_spec, cur_name, cur_bucket, is_routed=routed_fast)
+                                self._last_response_spec = cur_spec
+                                crep = prompt_cache.report(model, cache, node.model_response.usage, began)
+                                self._emit("cache", crep)
+                                cached_n = max(int(crep.get("read") or 0), int(crep.get("write") or 0))
+                                if cached_n > 0:
+                                    ttl = int(crep.get("seconds") or 300)
+                                    self._warm_cache = {
+                                        "model": cur_spec,
+                                        "tokens": cached_n,
+                                        "expires_at": began + ttl,
+                                    }
                                 self._emit("model_answer", _answer(node.model_response, model.model_name, began))
                                 txt = "".join(p.content for p in node.model_response.parts if isinstance(p, TextPart)).strip()
                                 if txt:
                                     self.last_partial_text = txt
                                 self._emit_response(node.model_response, step)
+                        if escalate_restart:
+                            continue
                         break
-                    except Exception as exc:        # an answer that broke off: nothing of it has run, so the same can be asked again
+                    except UsageLimitExceeded:
+                        raise
+                    except Exception as exc:        # an answer that broke off or a routed provider failure
                         history = list(run.all_messages())
                         if history and isinstance(history[-1], ModelResponse) and history[-1].state == "interrupted":
                             history.pop()               # the half that came
+                        err_why = _is_escalatable_provider_error(exc) if (routed_fast and ladder_idx < len(ladder)) else None
+                        if err_why is not None:
+                            cur_name = active_name if model.wrapped is active_model else model.model_name
+                            cur_spec = active_spec if model.wrapped is active_model else model.model_name
+                            cur_bucket = active_bucket if model.wrapped is active_model else self._cost_bucket_for(cur_spec)
+                            _account_delta(run.usage, cur_spec, cur_name, cur_bucket, is_routed=routed_fast)
+                            prev_s, next_s = await _escalate_rung(f"{err_why} on {cur_spec}")
+                            history = _sanitize_history_for_provider_switch(history, prev_s, next_s)
+                            step = max(0, step - 1)
+                            ask = None if (history and isinstance(history[-1], ModelRequest)) else ask
+                            spent = {"usage": run.usage}
+                            self.ce.keep_queued()
+                            continue
                         if not history or not isinstance(history[-1], ModelRequest) or not await model.ask_again(exc):
                             raise
-                        step -= 1
+                        step = max(0, step - 1)
+                        steps_on_rung = max(0, steps_on_rung - 1)
                         ask, spent = None, {"usage": run.usage}
                         self.ce.keep_queued()
             self.ce.keep_queued()  # AgentRun has ended; buffer any follow-ups/steers sent during Stop hooks
@@ -468,10 +905,27 @@ class Harness:
                 )
             if isinstance(output, str) and output.strip():
                 self.last_partial_text = output.strip()
+            used_model_name = active_name if model.wrapped is active_model else model.model_name
+            used_spec = active_spec if model.wrapped is active_model else model.model_name
+            used_bucket = active_bucket if model.wrapped is active_model else self._cost_bucket_for(used_spec)
+            self._last_response_spec = used_spec
+            if run.result.usage is not None:
+                _account_delta(run.result.usage, used_spec, used_model_name, used_bucket, is_routed=routed_fast)
+            if self.budget is not None and run.result.usage is not None:
+                u = run.result.usage
+                in_t = int(getattr(u, "input_tokens", 0) or 0)
+                out_t = int(getattr(u, "output_tokens", 0) or 0)
+                self.budget.record_turn(
+                    usd=step_usd_total, tokens=in_t + out_t, calls=int(getattr(u, "requests", 0) or 0),
+                    router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated,
+                )
+            self._last_turn_failed = False
             counted = True
             self._emit("done", {"usage": run.result.usage, "seconds": time.perf_counter() - started,
                                 "steps": step,          # the one that answered, when another stood in
-                                "model": self.model_name if model.wrapped is self.model else model.model_name,
+                                "model": used_model_name,
+                                "turn_usd": round(step_usd_total, 6),
+                                "priced": (used_bucket in ("local", "subscribed", "free") or _costs.pricing_for(used_model_name) is not None),
                                 "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
             if self.hooks is not None and not self.is_helper:
                 await self.hooks.trigger("OnTurnDone", {"steps": step, "model": self.model_name})
@@ -493,8 +947,10 @@ class Harness:
             if run_ref is not None:
                 self._keep_work(run_ref)
             self.last_steps = step = max(0, step - 1)       # the last one was not made
+            self._last_turn_failed = True
             self._emit("step_limit", {"max_steps": step, "why": self.why_paused})
         except Exception as exc:                        # rate limit, network
+            self._last_turn_failed = True
             if run_ref is not None and step > 1:        # after the first step there is work worth keeping
                 self._keep_work(run_ref)
             safe_exc = without_keys(exc)
@@ -511,9 +967,26 @@ class Harness:
         finally:
             self.run_now = None
             if run_ref is not None and not counted and run_ref.usage.requests:       # stopped, paused or failed: paid for all the same
+                used_m = active_name if model.wrapped is active_model else model.model_name
+                used_s = active_spec if model.wrapped is active_model else model.model_name
+                used_b = active_bucket if model.wrapped is active_model else self._cost_bucket_for(used_s)
+                _account_delta(run_ref.usage, used_s, used_m, used_b, is_routed=routed_fast)
+                if self.budget is not None:
+                    u = run_ref.usage
+                    in_t = int(getattr(u, "input_tokens", 0) or 0)
+                    out_t = int(getattr(u, "output_tokens", 0) or 0)
+                    self.budget.record_turn(
+                        usd=step_usd_total, tokens=in_t + out_t, calls=int(getattr(u, "requests", 0) or 0),
+                        router_saved_usd=step_saved_total, routed_fast=routed_fast, escalated=escalated,
+                    )
                 self._emit("spent", {"usage": run_ref.usage, "seconds": time.perf_counter() - started, "steps": step,
-                                     "model": self.model_name if model.wrapped is self.model else model.model_name,
+                                     "model": used_m,
+                                     "turn_usd": round(step_usd_total, 6),
+                                     "priced": (used_b in ("local", "subscribed", "free") or _costs.pricing_for(used_m) is not None),
                                      "tokens": self.ce.tokens(self.history), "budget": self.ce.budget})
+            if routed_fast:
+                self._refit()                           # restore primary model's context budget
+            self._active_model_name = self.model_name
             left = self.ce.detach()
         return output, left
 
@@ -563,11 +1036,22 @@ class Harness:
 
     async def compact(self, focus: str = "") -> bool:
         """/compact: queued for the next model request while busy (True), done now while idle (False)."""
+        self._sync_summary_model()
         if self.ce.compact(focus):
             return True
         with _workspace.use(self.workspace):
             self.history = await self.ce.compact_idle(self.agent, self.history, focus,
                                                          model=MaskedModel(self.model, self.mask))
+        rep = self.ce.last_report or {}
+        if self.budget is not None and not rep.get("error") and rep.get("summarized"):
+            in_t = int(rep.get("input_tokens") or 0)
+            out_t = int(rep.get("output_tokens") or 0)
+            if in_t or out_t:
+                sum_spec = self._summary_spec or self.model_spec or self.model_name
+                sum_model = str(rep.get("model") or display_name(sum_spec))
+                bucket = "free" if self._own is not None else self._cost_bucket_for(sum_spec)
+                c_usd = self._marginal_usd(sum_model, bucket, input_tokens=in_t, output_tokens=out_t)
+                self.budget.record_turn(usd=c_usd, tokens=in_t + out_t, calls=1)
         return False
 
     async def context_view(self) -> dict[str, Any]:
@@ -582,6 +1066,7 @@ class Harness:
         self.ce.freshness = type(self.ce.freshness)()      # forget seen files, copies and the git baseline
         self.ce.clear_todos()
         self.ce.proof.finished = True
+        self.ce.changes.clear()
         self.ce.proof.new_turn()
         self.ce.review.wishes.clear()
         self.ce.review.new_turn()
@@ -589,6 +1074,15 @@ class Harness:
         self.ce.own_data.new_turn()
         self.ce.own_files.finished = True
         self.ce.own_files.new_turn()
+        self._warm_cache.clear()
+        self._last_response_spec = ""
+        self._last_turn_failed = False
+        if self.budget is not None:
+            self.budget.set_pin_single(False)
+            self._sync_summary_model()
+        self.ce.episodes.pending_error = None
+        self.ce.episodes.edited_files.clear()
+        self.ce.episodes.new_turn()
         if self.ce.edits is not None:
             self.ce.edits.broken.clear()
             self.ce.edits.held.clear()

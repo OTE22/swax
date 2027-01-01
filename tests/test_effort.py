@@ -204,14 +204,19 @@ def test_new_openai_models_use_the_api_where_they_can_think_with_tools(home, mon
 
 
 def test_the_command(home, monkeypatch):
+    import io
+    from rich.console import Console
     said = []
     for how in ("info", "ok", "warn"):
         monkeypatch.setattr(cli_app.ui, how, lambda text, how=how: said.append((how, text)))
+    buf = io.StringIO()
+    monkeypatch.setattr(cli_app.ui, "console", Console(file=buf, width=120, color_system=None, highlight=False))
     monkeypatch.setattr(cli_app.ui, "INTERACTIVE", False)
     harness = SimpleNamespace(model=None, model_name=ULTRA)
-    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(harness=harness))
+    monkeypatch.setattr(cli_app, "runner", SimpleNamespace(harness=harness, busy=False))
     cli_app.cmd_effort("")
-    assert said == [("info", "Effort of Nemotron 3 Ultra: The model's own choice (High)"), ("info", "Choose with /effort <off | medium | high | default>")]
+    out = buf.getvalue()
+    assert "Thinking Effort" in out and "Nemotron 3 Ultra" in out and "The model's own choice (High)" in out and "Choose with /effort <off | medium | high | default>" in out
     said.clear(); cli_app.cmd_effort("Medium"); cli_app.cmd_effort("low"); cli_app.cmd_effort("default")
     assert [h for h, _ in said] == ["ok", "warn", "ok"] and "It has: off, medium, high" in said[1][1] and effort.chosen("ultra") == ""
 

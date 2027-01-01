@@ -2,7 +2,7 @@
   "name": "swax",
   "displayName": "swax",
   "description": "The swax coding agent in VS Code: chat, live diffs, interactive artifacts, channels, hooks, agent teams, workflows, thinking, permissions, plans and token use.",
-  "version": "0.1.31",
+  "version": "0.1.39",
   "publisher": "ote22",
   "license": "MIT",
   "private": true,
@@ -34,6 +34,7 @@
       { "command": "swax.model", "category": "swax", "title": "Choose Model" },
       { "command": "swax.mask", "category": "swax", "title": "Turn Data Masking On or Off" },
       { "command": "swax.computer", "category": "swax", "title": "Turn Computer Use On or Off" },
+      { "command": "swax.apps", "category": "swax", "title": "Authorized Apps", "icon": "$(shield)" },
       { "command": "swax.add", "category": "swax", "title": "Add Files, Pictures, Voice or Video to the Chat" },
       { "command": "swax.find", "category": "swax", "title": "Search by Meaning" },
       { "command": "swax.voice", "category": "swax", "title": "Speak a Message, or Stop Speaking" },
@@ -54,7 +55,8 @@
         { "command": "swax.commands", "when": "view == swax.chat", "group": "navigation@4" },
         { "command": "swax.openInTab", "when": "view == swax.chat", "group": "navigation@5" },
         { "command": "swax.setup", "when": "view == swax.chat", "group": "1_swax@1" },
-        { "command": "swax.restart", "when": "view == swax.chat", "group": "1_swax@2" }
+        { "command": "swax.apps", "when": "view == swax.chat", "group": "1_swax@2" },
+        { "command": "swax.restart", "when": "view == swax.chat", "group": "1_swax@3" }
       ],
       "editor/title": [
         { "command": "swax.newChat", "when": "activeWebviewPanelId == 'swax.tab'", "group": "navigation@1" },

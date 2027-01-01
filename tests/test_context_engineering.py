@@ -574,7 +574,8 @@ def test_auto_trim_in_a_run():
 
 
 @pytest.mark.anyio
-async def test_auto_summary_when_trimming_is_not_enough():
+async def test_auto_summary_when_trimming_is_not_enough(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)                 # not the notes of the folder the tests are run from: they fill the small budget
     events = []
     ce = ContextEngineering(budget=2000, summary_model=summarizer(), listener=lambda k, d: events.append(k + str(d.get("on", ""))))
     tools = FunctionToolset()

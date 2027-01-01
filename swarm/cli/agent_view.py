@@ -61,11 +61,13 @@ class AgentViewItem:
 
 def _short_model(spec: str) -> str:
     s = (spec or "").strip()
+    if ":" in s and ("/" not in s or s.index(":") < s.index("/")):
+        prov, rest = s.split(":", 1)
+        if prov.lower() != "ollama":
+            s = rest
     if "/" in s:
         s = s.rsplit("/", 1)[-1]
-    if ":" in s and not s.startswith("ollama:"):
-        s = s.split(":", 1)[-1]
-    return s[:28] or "model"
+    return s[:36] or "model"
 
 
 def _fmt_age(started_at: float) -> str:

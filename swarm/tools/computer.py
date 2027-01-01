@@ -33,10 +33,11 @@ import urllib.parse
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic_ai import RunContext
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+if TYPE_CHECKING:
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import AbstractToolset
 
 from swarm.tools.ask import Ask, NotPossible, Question
 from swarm.tools.computer_apps import EVERY_STEP, FAMILIES, OFF_LIMITS, OFF_LIMITS_NAMES, WRITING_APPS
@@ -430,6 +431,7 @@ class Step:
     acts: bool = False
     risk: str = ""              # why the user has to allow this very step
     never: str = ""             # why nobody can allow it
+    window_title: str = ""      # active window title (for web-app domain matching inside browsers)
 
 
 def step_of(tool: str, args: dict[str, Any]) -> Step:
@@ -444,12 +446,25 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
     window, item = find(target)
     if window is None:
         return Step(f"{'Wait for' if what == 'wait' else what.capitalize()} {target}".strip())      # the tool says that there is no such thing
+    # Prevent browser tab-switch TOCTOU: when strict /apps web rules are active and the target is a
+    # browser window (possibly from a cached item ref), refresh the live window title before evaluating.
+    live_title = window.title
+    if BROWSERS.search(window.exe):
+        from swarm.security import apps as _apps
+        if _apps.registry().is_strict():
+            for live_w in _windows():
+                if live_w.handle == window.handle and live_w.pid == window.pid:
+                    live_title = live_w.title
+                    break
     never = off_limits(window.exe, window.pid, window.app)
     place = f"in {window.app}"
+    # In strict mode, never leak an unauthorized window's private title inside step.text
+    from swarm.security import apps as _apps
+    title_for_text = "" if (_apps.registry().is_strict() and not _apps.registry().window_visible(window.exe, live_title)) else live_title
     if what == "wait":
-        return Step(f"Wait for {window.app}", window.exe, window.app, never=never)
+        return Step(f"Wait for {window.app}", window.exe, window.app, never=never, window_title=live_title)
     if what == "look":
-        return Step(f"Look at “{cut(window.title, 60)}”" if window.title else f"Look at {window.app}", window.exe, window.app, never=never)
+        return Step(f"Look at “{cut(title_for_text, 60)}”" if title_for_text else f"Look at {window.app}", window.exe, window.app, never=never, window_title=live_title)
     thing = f"“{cut(item.name, 60)}”" if item and item.name else f"the {item.role} without a name" if item else ""
     risk = ""
     if what == "click":
@@ -472,7 +487,7 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
         try:
             mods, key = keys_of(str(args.get("keys") or ""))
         except ComputerError:
-            return Step(f"Press {args.get('keys')} {place}", window.exe, window.app, True, never=never)      # the tool explains it
+            return Step(f"Press {args.get('keys')} {place}", window.exe, window.app, True, never=never, window_title=live_title)      # the tool explains it
         if "win" in mods or key in ("win", "cmd", "printscreen") or (mods, key) in SYSTEM_KEYS or (MAC and (mods, key) in MAC_KEYS):
             never = never or NEVER_KEYS
         text = f"Press {'+'.join([m.capitalize() for m in ('cmd', 'ctrl', 'alt', 'shift') if m in mods] + [key.capitalize()])} {place}"
@@ -488,7 +503,7 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
         text = f"Scroll {args.get('direction') or 'down'} {place}"
     if window.exe in EVERY_STEP and what != "scroll" and not risk:
         risk = f"in {window.app} a step can start a program or change the computer"
-    return Step(text, window.exe, window.app, True, risk, never)
+    return Step(text, window.exe, window.app, True, risk, never, window_title=live_title)
 
 
 SYSTEM_KEYS = {(frozenset({"alt"}), "tab"), (frozenset({"alt", "shift"}), "tab"), (frozenset({"alt"}), "escape"), (frozenset({"ctrl"}), "escape"),
@@ -606,8 +621,15 @@ def find(target: str) -> tuple[Window | None, Item | None]:
     if target in desk.windows:
         return desk.windows[target], None
     low = target.lower()
-    for match in (lambda w: low in (w.app.lower(), w.exe, w.exe.removesuffix(".exe")), lambda w: low in w.app.lower() or low in w.title.lower()):
-        if low and (hits := [w for w in windows if match(w)]):
+    from swarm.security import apps as _apps
+    reg = _apps.registry()
+    strict = reg.is_strict()
+    # In strict mode, title-substring lookups only search authorized/visible windows to prevent a hidden-window title oracle.
+    for by_title, match in (
+        (False, lambda w: low in (w.app.lower(), w.exe, w.exe.removesuffix(".exe"))),
+        (True, lambda w: low in w.app.lower() or low in w.title.lower()),
+    ):
+        if low and (hits := [w for w in windows if match(w) and (not (strict and by_title) or reg.window_visible(w.exe, w.title))]):
             return hits[0], None                    # the one in front comes first
     return None, None
 
@@ -821,7 +843,11 @@ def _after(did: str, window: Window, before: set[int]) -> str:
         if w.exe == window.exe and w.pid == window.pid:             # a dialog of the same app
             out.append("A new window has opened:\n" + _screen_text(w, _fit(_look_again(w)[1], "")))
         else:
-            out.append(f"A window of another app has opened: [{w.id}] {w.app}.")
+            from swarm.security import apps as _apps
+            if _apps.registry().is_strict() and not _apps.registry().window_visible(w.exe, w.title):
+                out.append("A window of another app has opened (hidden by strict /apps allowlist).")
+            else:
+                out.append(f"A window of another app has opened: [{w.id}] {w.app}.")
     return "\n".join(out)
 
 
@@ -893,6 +919,9 @@ OFF = f"""## The user's own apps, browser and mail ({TURN_ON})
 def switch(ask: Ask, told: Callable[[], None]) -> AbstractToolset:
     """While the button is off, the model can ask for it. Only a click of the user on "Turn it on" does it, nothing that is written.
     `told` is called then, so that the button in the panel shows it."""
+    global RunContext
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import FunctionToolset
     answered: set[Any] = set()                      # the turn in which the user has said no
 
     async def computer_turn_on(ctx: RunContext[Any], why: str) -> str:
@@ -1025,19 +1054,50 @@ def _target(target: str, *, item_needed: bool = True, said: str = "") -> tuple[W
 
 
 def _window_list(allowed: Callable[[str], bool]) -> str:
+    from swarm.security import apps as _apps
+
+    reg = _apps.registry()
+    strict = reg.is_strict()
     lines = []
+    hidden = 0
     for w in _windows():
         if off_limits(w.exe, w.pid, w.app):
-            lines.append(f"[{w.id}] {w.app} (off limits)")
-        elif allowed(w.exe):
+            if strict:
+                hidden += 1
+            else:
+                lines.append(f"[{w.id}] {w.app} (off limits)")
+            continue
+        if strict and not reg.window_visible(w.exe, w.title):
+            hidden += 1
+            continue
+        read_ok = allowed(w.exe) or (
+            reg.evaluate_computer(app_target=w.exe, app_name=w.app, window_title=w.title, is_link=False, acts=False, risky=False)[0] == "allow"
+        )
+        if read_ok:
             lines.append(f'[{w.id}] {w.app}: "{cut(clean(w.title), 120)}"')
         else:
             lines.append(f"[{w.id}] {w.app} (you may use it: swax asks the user by itself the first time)")
-    return "\n".join(lines) or "No windows are open."
+    if hidden:
+        noun = "window is" if hidden == 1 else "windows are"
+        lines.append(f"({hidden} other open {noun} hidden by your strict /apps allowlist)")
+    return "\n".join(lines) or ("No authorized windows are currently open." if strict else "No windows are open.")
+
+
+def _instructions_for_chat() -> str | None:
+    if not on():
+        return None
+    from swarm.security import apps as _apps
+    manifest = _apps.registry().prompt_manifest()
+    if not manifest:
+        return INSTRUCTIONS
+    return f"{INSTRUCTIONS}\n\n{manifest}"
 
 
 def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
     """The tools of one chat. They are there only while the button is on. `allowed`: may this chat use the app?"""
+    global RunContext
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import FunctionToolset
     patience = _Patience()
 
     def window_text(w: Window) -> str:
@@ -1092,12 +1152,18 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             began = time.monotonic()
             until = began + max(1, min(60, seconds))
             w, _ = find(window)
+            from swarm.security import apps as _apps
+            reg = _apps.registry()
+            if w is not None and reg.is_strict() and not reg.window_visible(w.exe, w.title):
+                raise ComputerError(f"{w.app} is not in your Authorized Apps list (strict allowlist mode)")
             if w is None:
                 if not window.strip() or re.fullmatch(r"\[?[ew]\d+\]?", window.strip()):
                     _target(window, item_needed=False)
-                while w is None:
+                while w is None or (reg.is_strict() and not reg.window_visible(w.exe, w.title)):
                     if time.monotonic() >= until:
-                        raise ComputerError(f"No window of {window!r} has come in {time.monotonic() - began:.0f} seconds. The open windows are:\n{_window_list(allowed)}")
+                        raise ComputerError(f"No authorized window of {window!r} has come in {time.monotonic() - began:.0f} seconds. The open windows are:\n{_window_list(allowed)}"
+                                            if reg.is_strict() else
+                                            f"No window of {window!r} has come in {time.monotonic() - began:.0f} seconds. The open windows are:\n{_window_list(allowed)}")
                     if _stop.wait(0.5):
                         raise ComputerError("The user pressed Stop")
                     w, _ = find(window)
@@ -1232,6 +1298,9 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
                     others = others or time.monotonic()
                     w = other if time.monotonic() - others >= OTHER_WAIT else None
                 if w is not None:
+                    from swarm.security import apps as _apps
+                    if _apps.registry().is_strict() and not _apps.registry().window_visible(w.exe, w.title):
+                        return f"{step.text}: done, but the resulting window belongs to an unauthorized app (hidden by strict /apps allowlist)."
                     if off_limits(w.exe, w.pid, w.app) or not allowed(w.exe):
                         return f"{step.text}: done. Its window is [{w.id}] {w.app}. Look at it with computer_look(\"{w.id}\")."
                     time.sleep(SETTLE)
@@ -1241,5 +1310,5 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
         return _said(work)
 
     tools = FunctionToolset([computer_look, computer_wait, computer_click, computer_type, computer_press, computer_scroll, computer_open], id="computer",
-                            instructions=lambda ctx: INSTRUCTIONS if on() else None)
+                            instructions=lambda ctx: _instructions_for_chat())
     return tools.filtered(lambda ctx, tool: on())

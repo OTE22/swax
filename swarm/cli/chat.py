@@ -66,12 +66,12 @@ class Chat:
         friends = self._friends()
         address = friends.resolve(name)
         if not friends.is_friend(address):
-            ui.warn(f"{address} is not your friend yet. Send a request with /net greet {address}, or see /net friends.")
+            ui.warn(f"{ui.escape(str(address))} is not your friend yet. Send a request with /net greet {ui.escape(str(address))}, or see /net friends.")
             return False
         self.peer = address
         who = self.name
         earlier = self._log.get(address)
-        ui.ok(f"Chatting with {who}. Everything you type goes to them, not to your agent. /chat off to leave.")
+        ui.ok(f"Chatting with {ui.escape(str(who))}. Everything you type goes to them, not to your agent. /chat off to leave.")
         ui.info("@me <request>: your agent drafts a message for you · @agent <question>: their agent answers, if they approve")
         for mine, author, text in list(earlier or ())[-10:]:
             ui.show_chat(author, text, mine=mine)
@@ -84,7 +84,7 @@ class Chat:
     def close(self) -> bool:
         if self.peer is None:
             return False
-        ui.ok(f"Left the chat with {self.name}. What you type goes to your agent again.")
+        ui.ok(f"Left the chat with {ui.escape(str(self.name))}. What you type goes to your agent again.")
         self.peer = None
         return True
 
@@ -93,11 +93,10 @@ class Chat:
         if not known:
             ui.info("No friends yet. Type /net invite and send them the line it shows, or paste the line they sent you.")
             return
-        for address in known:
-            new = self.unread.get(address, 0)
-            ui.info(f"  {self.short(address)}" + (f"  [yellow]{new} new[/]" if new else "")
-                    + ("  (chatting now)" if address == self.peer else ""))
-        ui.info("Type /chat @name to talk, /chat off to leave.")
+        ui.show_chat_friends([
+            (self.short(address), self.unread.get(address, 0), address == self.peer)
+            for address in known
+        ])
 
     # ---------------------------------------------------------------- agents
 

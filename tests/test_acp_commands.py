@@ -110,7 +110,8 @@ def test_lists_show_the_time_of_this_computer_and_the_audit_says_what_happened(h
         said = await c.type("/guardrails audit")
         assert "list_dir" in said and local_time(h.guardrails.recent_audit(1)[0]["ts"]) in said, said
         await c.type("/rewind save here")
-        assert re.search(r"msgs · \d{4}-\d\d-\d\d \d\d:\d\d$", (await c.type("/rewind list")).strip(), re.M)
+        cp_out = await c.type("/rewind list")
+        assert "here" in cp_out and re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d", cp_out), cp_out
     editor(go, here)
 
 

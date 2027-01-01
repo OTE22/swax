@@ -278,6 +278,8 @@ class CheckpointManager:
                     continue
             harness.history = msgs
             harness.ce.freshness = type(harness.ce.freshness)()
+            if hasattr(harness, "_warm_cache") and isinstance(harness._warm_cache, dict):
+                harness._warm_cache.clear()
             harness.ce.todos.items = todos
             harness.ce._emit("todos", harness.ce.todos.event())
             history_restored = True

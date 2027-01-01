@@ -19,6 +19,8 @@ def openai_loaded() -> bool:
 
 
 class LateModel(WrapperModel):
+    loan = None                                 # checked by ACP/_choices & status; never force wrapped() build
+
     def __init__(self, name: str, build: Callable[[], Model]):
         Model.__init__(self)                    # not WrapperModel's: it would ask for the model now
         self._name, self._build = name, build

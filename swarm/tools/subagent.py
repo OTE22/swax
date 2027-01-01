@@ -361,24 +361,51 @@ def _resolve_subagent_model(
     explicit_model: str | object | None,
     agent_def: "AgentDef | None",
     mode: str,
+    want_worktree: bool = False,
+    task_text: str = "",
 ) -> str | object:
     if explicit_model is not None:
         return explicit_model
     borrowing = parent.model is not getattr(parent, "own_model", parent.model)
     if borrowing:
         return parent.model
+    from swarm import budget as _budget_mod
     from swarm.providers import fast_model_spec
+    parent_spec = getattr(parent, "model_spec", None)
+    bc = getattr(parent, "budget", None)
+
+    force_fast = False
     if agent_def is not None and agent_def.model and agent_def.model.lower() != "inherit":
         if agent_def.model.lower() == "fast":
-            return fast_model_spec(getattr(parent, "model_spec", None)) or parent.model
-        return agent_def.model
+            force_fast = True
+        else:
+            return agent_def.model
+
     env_sub = (os.environ.get("SWAX_SUBAGENT_MODEL") or "").strip()
-    if env_sub:
+    if env_sub and not force_fast:
         return env_sub
-    if mode in ("explore", "plan"):
-        fast_sub = fast_model_spec(getattr(parent, "model_spec", None))
-        if fast_sub:
-            return fast_sub
+
+    if bc is not None and isinstance(parent_spec, str):
+        bc.reload_if_changed()
+        if bc.effective_route_mode() == "off":
+            # Single-model strategy or per-chat pin: never silently switch subagents to another model
+            if not force_fast:
+                return parent.model
+        elif force_fast or mode in ("explore", "plan"):
+            sub_dec = _budget_mod.choose_subagent_route(
+                parent_spec, bc.policy, worktree=want_worktree, task=task_text,
+                force_fast=force_fast, pin_single=bc.pin_single,
+            )
+            if sub_dec is not None:
+                return sub_dec.spec
+            if bc.policy.pool:
+                return parent.model
+
+    if force_fast or mode in ("explore", "plan"):
+        if bc is None or bc.effective_route_mode() != "off" or force_fast:
+            fast_sub = fast_model_spec(parent_spec)
+            if fast_sub:
+                return fast_sub
     return parent.model
 
 
@@ -460,14 +487,14 @@ async def run_subagent(
     effective_max_turns = max_turns if max_turns is not None else (
         agent_def.max_turns if agent_def and agent_def.max_turns else MAX_TURNS
     )
-    resolved_model = _resolve_subagent_model(
-        parent, explicit_model=model, agent_def=agent_def, mode=mode,
-    )
-
     # Worktree isolation (explicit param or agent frontmatter `isolation: worktree`)
     want_worktree = (
         (isolation or "").strip().lower() == "worktree"
         or (agent_def is not None and agent_def.isolation == "worktree")
+    )
+    resolved_model = _resolve_subagent_model(
+        parent, explicit_model=model, agent_def=agent_def, mode=mode,
+        want_worktree=want_worktree, task_text=description,
     )
     work_root = resumed_root or parent.workspace.root
     created_worktree = False
@@ -573,6 +600,7 @@ async def run_subagent(
         omit_memory=bool(agent_def.omit_memory) if agent_def else False,
         omit_git=bool(agent_def.omit_git) if agent_def else False,
         is_helper=True,
+        budget_controller=parent.budget,
     )
     if prior_history:
         child.history = prior_history

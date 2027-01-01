@@ -16,10 +16,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from pydantic_ai import RunContext
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+if TYPE_CHECKING:
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import AbstractToolset
 
 TOOL = "ask_user"
 MOST = 6                        # answers to choose from
@@ -110,6 +111,9 @@ class Circles:
 
 
 def toolset(ask: Ask) -> AbstractToolset:
+    global RunContext
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import FunctionToolset
     one_by_one = asyncio.Lock()
 
     async def ask_one(asked: Question) -> str | None:

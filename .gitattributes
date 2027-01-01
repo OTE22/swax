@@ -1,0 +1,4 @@
+# Linux and macOS refuse these with Windows line ends, also in a package that is made on Windows
+*.sh text eol=lf
+bin/*.js text eol=lf
+scripts/*.js text eol=lf

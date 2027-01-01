@@ -26,7 +26,7 @@ from typing import Any
 
 from swarm import machine, shared_files, workspace
 from swarm.security.sandbox import SandboxUnavailable, extra_reach, no_nul_file
-from swarm.tools import processes
+from swarm.tools import ego, processes
 from swarm.tools.search import SKIP_DIRS
 
 BASH_TIMEOUT = 180
@@ -472,7 +472,10 @@ def _container_hint(sandbox, output: str) -> str:
 
 def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
+    hidden = ego.show(command)
     output = _bash(command, timeout, shell)
+    if hidden:
+        output = _add_note(output, hidden)
     asked = [int(p) for p in re.findall(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})\b", command or "")]
     return _add_note(output, note) if asked and (note := not_yours(asked)) else output
 
@@ -544,6 +547,13 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
     ws = workspace.current()
     if refused := _ends_others(body, ws):
         return refused
+    if hidden := ego.show(body):
+        return _add_note(_powershell(body, exe, timeout), hidden)
+    return _powershell(body, exe, timeout)
+
+
+def _powershell(body: str, exe: str, timeout: int) -> str:
+    ws = workspace.current()
     label = body.splitlines()[0][:80]
     if ws.sandbox is not None:
         try:
@@ -659,7 +669,7 @@ def bash_background(command: str, name: str = "") -> str:
             return no
 
     ws.bg_counter += 1
-    slug, note = _safe_slug(name), ""
+    slug, note = _safe_slug(name), f"\n{hidden}" if (hidden := ego.show(command)) else ""
     task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
     if ws.sandbox is not None:
         try:
@@ -668,7 +678,7 @@ def bash_background(command: str, name: str = "") -> str:
             return f"Error: {exc}"
         popen_args, use_shell, env, holds = prep.args, prep.shell, prep.env, prep.holds
         if ports and ws.sandbox.in_container:
-            note = ("\nIt runs in a container without a network, so nothing on this computer can reach its port. The user can allow it with /sandbox net on."
+            note += ("\nIt runs in a container without a network, so nothing on this computer can reach its port. The user can allow it with /sandbox net on."
                     if not ws.sandbox.allow_network else
                     "\nIt runs in a container: the server must listen on 0.0.0.0 there. On this computer it is " + ", ".join(f"http://127.0.0.1:{p}" for p in ports))
     else:

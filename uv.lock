@@ -2142,7 +2142,7 @@ wheels = [
 
 [[package]]
 name = "swax"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "comtypes", marker = "sys_platform == 'win32'" },

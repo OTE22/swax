@@ -51,6 +51,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from swarm import paths as _paths
 from swarm.auth import _changing, _read_object
 from swarm.security.sandbox import scrub_env
+from swarm.security.shown import shown
 from swarm.tools import processes
 from swarm.within import end_server, within
 
@@ -229,7 +230,7 @@ class BaseChannel:
             return
         msg = (
             f"[Permission Request `{req_id}`]\n"
-            f"Tool: {tool}\nTarget: {target[:160]}\nReason: {reason[:200]}\n"
+            f"Tool: {tool}\nTarget: {shown(target, 2400, lines=True)}\nReason: {shown(reason, 400)}\n"
             f"Reply `allow {req_id}` or `deny {req_id}`."
         )
         seen_chats: set[str] = set()
@@ -272,6 +273,16 @@ def _check_rate_window(bucket: deque[float], limit: int) -> tuple[bool, int, int
         return False, 0, retry
     bucket.append(now)
     return True, max(0, limit - len(bucket)), 0
+
+
+def _json_object(body: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(body) if body else {}
+    except (ValueError, RecursionError) as exc:         # nested a hundred thousand times
+        raise _HttpRejection(400, "invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise _HttpRejection(400, "JSON object required")
+    return data
 
 
 async def _read_http(reader: asyncio.StreamReader) -> tuple[str, str, dict[str, str], bytes]:
@@ -538,12 +549,7 @@ class FakechatChannel(LocalHttpChannel):
                 await _write_http(writer, 200, "application/json; charset=utf-8", raw, extra=rl_hdr)
                 return
             if method == "POST" and path == "/send":
-                try:
-                    data = json.loads(body) if body else {}
-                except ValueError as exc:
-                    raise _HttpRejection(400, "invalid JSON") from exc
-                if not isinstance(data, dict):
-                    raise _HttpRejection(400, "JSON object required")
+                data = _json_object(body)
                 sender_id = str(data.get("sender_id") or "dev-user").strip()
                 chat_id = str(data.get("chat_id") or sender_id).strip()
                 content = str(data.get("content") or data.get("text") or "").strip()
@@ -649,12 +655,7 @@ class WebhookChannel(LocalHttpChannel):
                     extra=f"Retry-After: {retry_rl}\r\nX-RateLimit-Limit: {self.rate_limit}\r\nX-RateLimit-Remaining: 0\r\n",
                 )
                 return
-            try:
-                data = json.loads(body) if body else {}
-            except ValueError as exc:
-                raise _HttpRejection(400, "invalid JSON") from exc
-            if not isinstance(data, dict):
-                raise _HttpRejection(400, "JSON object required")
+            data = _json_object(body)
             sender_id = str(data.get("sender_id") or data.get("source") or "webhook").strip()
             chat_id = str(data.get("chat_id") or sender_id).strip()
             content = str(data.get("content") or data.get("text") or json.dumps(data, ensure_ascii=False))
@@ -980,8 +981,8 @@ class MCPChannel(BaseChannel):
             "params": {
                 "request_id": req_id,
                 "tool_name": tool,
-                "description": reason[:200],
-                "input_preview": target[:200],
+                "description": shown(reason, 400),
+                "input_preview": shown(target, 2400, lines=True),
             },
         })
 

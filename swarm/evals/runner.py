@@ -46,6 +46,7 @@ from swarm.security import trust
 from swarm.security.guardrails import GuardrailEngine
 from swarm.security.permissions import PermissionPolicy
 from swarm.security.sandbox import Sandbox, scrub_env
+from swarm.security.shown import shown
 from swarm.tools.toolbox import Toolbox
 from swarm.updater import build_version
 from swarm.within import within
@@ -338,7 +339,7 @@ def unknown_suite(suite: str | Path) -> str:
     if not cases or trust.knows(p, _digest(cases)):
         return ""
     commands = [x for c in cases for x in (c.setup, *(str(g.get("command", "")) for g in c.graders if g.get("type") in ("command_passes", "checks"))) if x]
-    first = f", such as: {' '.join(commands[0].split())[:110]}" if commands else ""
+    first = f", such as: {shown(commands[0])}" if commands else ""
     return f"{p} was not made by swax. Its {len(cases)} case(s) run commands on this computer without asking{first}"
 
 

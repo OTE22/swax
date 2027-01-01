@@ -27,6 +27,7 @@ from pydantic_ai.messages import TextPart, ToolCallPart, UserPromptPart
 
 from swarm import costs as _costs
 from swarm import paths as _paths
+from swarm.security import own_git
 from swarm.tools import repo_map as _repo_map
 from swarm.tools import search as _search
 
@@ -35,7 +36,7 @@ def _git(root: Path, *args: str, timeout: int = 15, ends: bool = False) -> tuple
     """(exit code, what git says). `ends`: keep the line ends of the files as they are."""
     try:
         proc = subprocess.run(
-            ["git", "-c", "core.quotepath=off", "-c", "color.ui=false", *args],
+            own_git.argv(root, "-c", "core.quotepath=off", "-c", "color.ui=false", *args),
             cwd=str(root),
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LANGUAGE": "en"},      # only to look: never in the way of a git that works now
             capture_output=True,
@@ -48,6 +49,8 @@ def _git(root: Path, *args: str, timeout: int = 15, ends: bool = False) -> tuple
         return proc.returncode, out.strip("\n" if ends else "\r\n")             # not the space before the first line of `git status --short`
     except subprocess.TimeoutExpired:
         return 1, f"git took longer than {timeout} seconds"
+    except own_git.Unknown as exc:
+        return 1, str(exc)
     except Exception as exc:
         return 1, f"{type(exc).__name__}: {exc}"
 
@@ -346,6 +349,8 @@ def _git_state(root: Path) -> dict[str, str]:
         rc, _ = _git(root, "rev-parse", "--git-dir", timeout=5)
         if rc and not any((p / ".git").exists() for p in (root, *root.parents)):
             status, detail = "info", "Not a git repository (checkpoints still work)"
+        elif _.startswith(own_git.REFUSED):             # and no advice to start git by hand: that would start the program
+            status, detail = "warn", _
         elif rc:
             why = next((line for line in _.splitlines() if line.strip()), "no answer")
             status, detail, fix = "warn", f"git can not read this repository: {why.strip()[:300]}", "Run `git status` in a terminal: it says what to do"
@@ -583,7 +588,7 @@ def _no_work_tree(root: Path) -> str:
         return "Git is not installed, or not on the PATH."
     if "dubious ownership" in said:
         return f'Git does not open this repository, as its folder belongs to another user. If you trust it: git config --global --add safe.directory "{Path(root).as_posix()}"'
-    return said if "took longer" in said else "Not inside a git repository."
+    return said if "took longer" in said or said.startswith(own_git.REFUSED) else "Not inside a git repository."
 
 
 def _why(said: str) -> str:

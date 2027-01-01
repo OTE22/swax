@@ -69,7 +69,7 @@ GROUPS: tuple[tuple[Server, ...], ...] = (
     (Server("yaml", ("yaml-language-server", "--stdio"), {".yml": "yaml", ".yaml": "yaml"}, "npm:yaml-language-server", None,
             {"yaml": {"format": {"enable": True}, "schemaStore": {"enable": False}, "validate": True}}),),
     (Server("vue", ("vue-language-server", "--stdio"), {".vue": "vue"}, "npm:@vue/language-server"),),
-    (Server("svelte", ("svelteserver", "--stdio"), {".svelte": "svelte"}, "npm:svelte-language-server"),),
+    (Server("svelte", ("svelteserver", "--stdio"), {".svelte": "svelte"}, "npm:svelte-language-server", runs_project=True),),          # svelte.config.js
     (Server("astro", ("astro-ls", "--stdio"), {".astro": "astro"}, "npm:@astrojs/language-server"),),
     (Server("bash", ("bash-language-server", "start"), {".sh": "shellscript", ".bash": "shellscript"}, "npm:bash-language-server"),),
     (Server("docker", ("docker-langserver", "--stdio"), {".dockerfile": "dockerfile"}, "npm:dockerfile-language-server-nodejs"),),
@@ -83,7 +83,7 @@ GROUPS: tuple[tuple[Server, ...], ...] = (
     (Server("ruby", ("ruby-lsp",), {".rb": "ruby"}, "gem install ruby-lsp", runs_project=True), Server("solargraph", ("solargraph", "stdio"), {".rb": "ruby"}, "gem install solargraph")),
     (Server("lua", ("lua-language-server",), {".lua": "lua"}, "https://luals.github.io"),),
     (Server("swift", ("sourcekit-lsp",), {".swift": "swift"}, "it comes with Swift", runs_project=True),),
-    (Server("dart", ("dart", "language-server"), {".dart": "dart"}, "it comes with Dart"),),
+    (Server("dart", ("dart", "language-server"), {".dart": "dart"}, "it comes with Dart", runs_project=True),),          # plugins named in analysis_options.yaml
     (Server("zig", ("zls",), {".zig": "zig"}, "https://github.com/zigtools/zls", runs_project=True),),
     (Server("elixir", ("elixir-ls",), {".ex": "elixir", ".exs": "elixir"}, "https://github.com/elixir-lsp/elixir-ls", runs_project=True),),
     (Server("haskell", ("haskell-language-server-wrapper", "--lsp"), {".hs": "haskell"}, "ghcup install hls", runs_project=True),),

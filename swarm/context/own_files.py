@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 from swarm.context import own_data
+from swarm.security import own_git
 
 PAPERS = frozenset(""".txt .md .rst .rtf .csv .tsv .xls .xlsx .xlsm .ods .doc .docx .odt .ppt .pptx .odp .pdf .epub .png .jpg .jpeg .gif .webp .heic .svg .psd .ai .fig .sketch .drawio
 .mp3 .wav .m4a .ogg .mp4 .mov .mkv .zip .7z .rar .gz .bak .sql .dump .json .jsonl .xml .yaml .yml .ini .toml .cfg .conf .ipynb .parquet .eml .msg .ics .vcf .kdbx""".split())
@@ -49,7 +50,7 @@ def _find(root: Path) -> dict[Path, int]:
 def _in_git(root: Path) -> tuple[str, set[Path]]:
     """The last commit, and the files it has exactly as they are now."""
     def ask(*args: str) -> list[str]:
-        r = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=root, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
+        r = subprocess.run(own_git.argv(root, "-c", "core.fsmonitor=false", *args), cwd=root, capture_output=True, timeout=10, stdin=subprocess.DEVNULL,
                            check=True, **({"creationflags": 0x08000000} if os.name == "nt" else {}))
         return [x for x in r.stdout.decode("utf-8", "replace").split("\0") if x]
     try:

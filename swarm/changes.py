@@ -22,6 +22,7 @@ from typing import Any
 
 from swarm import shared_files
 from swarm.security import commands as _sec_commands
+from swarm.security import own_git
 
 DEFAULT_CONTEXT = 3
 MAX_HUNK_LINES_PREVIEW = 80
@@ -293,7 +294,7 @@ def _git_head_bytes(root: Path, rel: str) -> tuple[bool, bytes | None]:
         if check.returncode != 0:
             return False, None
         proc = subprocess.run(
-            ["git", "show", f"HEAD:./{rel}"],
+            own_git.argv(root, "show", f"HEAD:./{rel}"),
             cwd=str(root), capture_output=True, timeout=8, stdin=subprocess.DEVNULL,
         )
         if proc.returncode != 0:
@@ -309,7 +310,7 @@ def git_changed_files(root: Path) -> list[dict[str, Any]]:
         ask = {"cwd": str(root), "capture_output": True, "timeout": 10, "stdin": subprocess.DEVNULL}
         # git names every file from the top of the repository, which may be above this folder
         top = subprocess.run(["git", "rev-parse", "--show-prefix"], **ask)
-        proc = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain", "-z", "-uall", "--", "."], **ask)
+        proc = subprocess.run(own_git.argv(root, "--no-optional-locks", "status", "--porcelain", "-z", "-uall", "--", "."), **ask)
         if proc.returncode != 0 or top.returncode != 0:
             return []
     except Exception:

@@ -41,6 +41,7 @@ DEFAULT_WEB_PORT = 8787
 MAX_HEADER_LINES = 100
 MAX_BODY_BYTES = 1024 * 1024
 MAX_CLIENTS = 100
+_NUMBER = re.compile(r"[0-9]{1,9}")          # "²" is a digit for Python too
 REQUEST_SECONDS = 10.0          # for a whole request to arrive
 RATE_WINDOW_SECONDS = 60.0
 DEFAULT_RATE_LIMIT = 300
@@ -530,7 +531,7 @@ class WebCockpit:
                         parsed_peek = json.loads(body_bytes) if body_bytes else {}
                         if isinstance(parsed_peek, dict) and str(parsed_peek.get("kind") or "").strip().lower() == "stop":
                             is_control = True
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         pass
 
             rem_rl = self.rate_limit
@@ -561,7 +562,7 @@ class WebCockpit:
                     await self._send_http(writer, 404, "text/plain; charset=utf-8", b"Artifact not found")
                     return
                 v_param = qs.get("v", [""])[0]
-                ver_num = int(v_param) if v_param.isdigit() else rec.current_version
+                ver_num = int(v_param) if _NUMBER.fullmatch(v_param) else rec.current_version
                 try:
                     rec.version_info(ver_num)
                 except KeyError:
@@ -577,7 +578,7 @@ class WebCockpit:
             if method == "GET" and (m_frame := re.fullmatch(r"/artifacts/([a-z0-9_-]+)/frame", path)):
                 aid = m_frame.group(1)
                 v_param = qs.get("v", [""])[0]
-                ver_arg = int(v_param) if v_param.isdigit() else None
+                ver_arg = int(v_param) if _NUMBER.fullmatch(v_param) else None
                 try:
                     rec, ver, content = self.hub.artifacts.read_content(aid, version=ver_arg)
                 except (LookupError, KeyError):
@@ -617,7 +618,7 @@ class WebCockpit:
             if method == "GET" and (m_exp := re.fullmatch(r"/api/artifacts/([a-z0-9_-]+)/export", path)):
                 aid = m_exp.group(1)
                 v_param = qs.get("v", [""])[0]
-                ver_arg = int(v_param) if v_param.isdigit() else None
+                ver_arg = int(v_param) if _NUMBER.fullmatch(v_param) else None
                 try:
                     rec, ver, content = self.hub.artifacts.read_content(aid, version=ver_arg)
                 except (LookupError, KeyError):
@@ -664,7 +665,7 @@ class WebCockpit:
             if method == "POST" and path.startswith("/api/"):
                 try:
                     payload = json.loads(body_bytes) if body_bytes else {}
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     raise _Refused(400, "this is not JSON") from exc
                 if not isinstance(payload, dict):
                     raise _Refused(400, "send one JSON object")
@@ -770,7 +771,7 @@ class WebCockpit:
                 raise _Refused(400, "version integer is required")
             try:
                 ver = int(raw_ver)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise _Refused(400, "version must be a positive integer") from exc
             if ver < 1:
                 raise _Refused(400, "version must be >= 1")

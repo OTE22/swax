@@ -375,7 +375,7 @@ class CrossSessionBridge:
                 return
             try:
                 msg = json.loads(raw.decode("utf-8"))
-            except ValueError:
+            except (ValueError, RecursionError):
                 await self._reply(writer, {"ok": False, "error": "invalid JSON"})
                 return
             if not isinstance(msg, dict):

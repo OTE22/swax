@@ -180,3 +180,57 @@ def test_channels_api_rate_limiting_smuggling_oversize_and_error_hygiene(tmp_pat
             await hub.close()
 
     asyncio.run(_run())
+
+
+def _served(tmp_path: Path, work):
+    async def _run():
+        hub = Hub()
+        hub.artifacts.root = tmp_path
+        wc = WebCockpit(hub, host="127.0.0.1", port=0)
+        await wc.start()
+        head = {"Host": f"127.0.0.1:{wc.port}", "X-Swax-Key": wc._key, "Content-Type": "application/json"}
+
+        async def ask(method, path, body=b""):
+            return await asyncio.to_thread(_raw, wc.port, method, path, head, body)
+        try:
+            await work(hub, ask)
+        finally:
+            await wc.close()
+            await hub.close()
+    asyncio.run(_run())
+
+
+def test_half_an_emoji_does_not_take_the_page_away(tmp_path: Path):
+    """A model that is cut off, or a file name on Linux, can leave half a character. One such title made /api/state fail for good."""
+    async def work(hub, ask):
+        st, _, body = await ask("POST", "/api/board", json.dumps({"action": "add_task", "title": "a \ud83d b"}).encode())
+        assert st == 200 and json.loads(body)["task"]["title"] == "a \ufffd b"
+        hub.board.add_task("by a model \udcff", "", created_by="helper")
+        hub.events.publish("main", "tool_result", {"\ud800": "x \ud800", "cost": float("nan"), "most": float("inf")})
+        await asyncio.sleep(0.05)
+        st, _, body = await ask("GET", "/api/state")
+        assert st == 200 and "NaN" not in body and "Infinity" not in body       # a browser can't read those
+        assert json.loads(body)["recent_events"][-1]["data"] == {"\ufffd": "x \ufffd", "cost": None, "most": None}
+    _served(tmp_path, work)
+
+
+@pytest.mark.parametrize("body", [b"[" * 200_000, b'{"a":' * 50_000])
+def test_json_that_is_nested_without_end_is_a_bad_request(tmp_path: Path, body):
+    async def work(hub, ask):
+        for path in ("/api/prompt", "/api/board"):
+            assert (await ask("POST", path, body))[0] == 400
+        for kind, path in (("fakechat", "/send"), ("webhook", "/event")):
+            ch = await hub.channels.start_channel(kind, port=0)
+            head = {"Host": "127.0.0.1", "Content-Type": "application/json", "X-Swax-Channel-Secret": ch.secret}
+            assert (await asyncio.to_thread(_raw, ch.port, "POST", path, head, body))[0] == 400
+    _served(tmp_path, work)
+
+
+def test_a_version_that_is_no_number(tmp_path: Path):
+    async def work(hub, ask):
+        hub.artifacts.publish(title="t", content="<p>x</p>", kind="html", artifact_id="demo", author="t")
+        for version in ("%C2%B2", "%D9%A3", "9" * 5000, "-1", "x"):
+            for path in ("/artifacts/demo", "/artifacts/demo/frame", "/api/artifacts/demo/export"):
+                assert (await ask("GET", f"{path}?v={version}"))[0] in (200, 404), (path, version[:9])
+        assert (await ask("POST", "/api/artifacts/demo/rollback", b'{"version": Infinity}'))[0] == 400
+    _served(tmp_path, work)

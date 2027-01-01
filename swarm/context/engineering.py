@@ -69,6 +69,7 @@ from swarm.context import learned_memory as _learned_memory
 from swarm.context import scratch, skills
 from swarm.context import own_data, own_files
 from swarm.context.edits import Edits
+from swarm.bus import whole
 from swarm.changes import ChangeTracker
 from swarm.security.sandbox import extra_reach
 from swarm.context.proof import Proof
@@ -491,9 +492,12 @@ class Freshness:
 
     def _git(self, *args: str) -> str | None:
         import subprocess
+
+        from swarm.security import own_git
         try:
-            r = subprocess.run(["git", *args], capture_output=True, timeout=GIT_TIMEOUT,
-                               stdin=subprocess.DEVNULL, cwd=self.root or workspace.current().root)
+            root = self.root or workspace.current().root
+            r = subprocess.run(own_git.argv(root, *args), capture_output=True, timeout=GIT_TIMEOUT,
+                               stdin=subprocess.DEVNULL, cwd=root)
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
@@ -1130,6 +1134,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 self.freshness.note_new(path)
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
+        result = whole(result)              # no provider takes half an emoji, and the whole turn would be lost
         if self.edits is not None and isinstance(result, str) and not result.startswith(("[", *FAILED)):
             with shared_files.edits_by(_Edit(self, workspace.current().root)):
                 result = await self.edits.look(call.tool_name, args, result, workspace.current().root)

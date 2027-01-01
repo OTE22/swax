@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from swarm import paths as _paths
+from swarm.bus import whole_text
 
 # 64 bits of the key's hash. Short enough to paste, long enough that nobody can search for
 # another key with the same address (4 hex characters took about 3 seconds to match).
@@ -280,11 +281,6 @@ _SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
      re.compile(r"(?i)(?:[A-Z]:\\Users\\[^\\\s\"']+\\|/Users/[^/\s\"']+/|/home/[^/\s\"']+/)"),
      "~/"),
 ]
-
-
-def whole_text(text: str) -> str:
-    """Text that can be encoded: half of an emoji (a lone surrogate, from a cut string) becomes \ufffd."""
-    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def sanitize_outbound(text: str) -> tuple[str, list[str]]:

@@ -160,3 +160,11 @@ def test_who_asks_to_refresh_still_waits_for_the_new_one(tmp_path, monkeypatch):
     old_list(tmp_path, monkeypatch, 30)
     monkeypatch.setattr(catalog, "_get_json", lambda *a, **k: {"data": [{"id": "a/new", "name": "New", "pricing": {}}]})
     assert [e.label for e in catalog.openrouter_models(refresh=True, wait=False)[0]] == ["New"]
+
+
+@pytest.mark.parametrize("suffix", [".svelte", ".dart", ".rs", ".go"])
+def test_a_server_that_runs_code_of_the_project_waits_until_that_is_allowed(monkeypatch, tmp_path, suffix):
+    """svelteserver loads svelte.config.js of the project as soon as it opens a file."""
+    monkeypatch.setattr(lsp, "find", lambda program: program)
+    assert lsp.Local(tmp_path, lambda: False)._servers(suffix) == []
+    assert len(lsp.Local(tmp_path, lambda: True)._servers(suffix)) == 1

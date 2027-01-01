@@ -22,6 +22,7 @@ import concurrent.futures
 import dataclasses
 import itertools
 import json
+import math
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -58,21 +59,46 @@ class Command:
     def __post_init__(self):
         if self.kind not in COMMANDS:
             raise ValueError(f"unknown command {self.kind!r}; one of {', '.join(sorted(COMMANDS))}")
+        object.__setattr__(self, "text", whole_text(self.text))
+
+
+def whole_text(text: str) -> str:
+    """Text that can be encoded: half of an emoji (a lone surrogate, from a cut string or a file name on Linux) becomes \ufffd."""
+    if text.isascii():
+        return text
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def whole(value: Any) -> Any:
+    """The same for every text in lists and dicts."""
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, dict):
+        return {whole(k): whole(v) for k, v in value.items()}
+    return [whole(v) for v in value] if isinstance(value, list) else value
 
 
 def _plain(value: Any) -> Any:
     """Event data as JSON-safe values: dataclasses (usage) become dicts, exceptions become text."""
     if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in value.items()}
+        return {whole_text(str(k)): _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     if isinstance(value, BaseException):
-        return f"{type(value).__name__}: {value}"
+        return whole_text(f"{type(value).__name__}: {value}")
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _plain({f.name: getattr(value, f.name) for f in dataclasses.fields(value)})
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None                     # NaN and Infinity are no JSON: a browser can't read a line with them
+    if value is None or isinstance(value, (int, float, bool)):
         return value
-    return str(value)
+    return whole_text(str(value))
 
 
 # ------------------------------------------------------------------ events ---

@@ -1,11 +1,12 @@
 """Which folders may bring their own programs and settings.
 
-A project can hold files that make swax start programs or ask less: hooks, MCP servers, permission rules, guardrails, a `.env` with
-another server's address, sandbox programs. In a folder that somebody else wrote, that would be their program on this computer as soon
+A project can hold files that make swax start programs or ask less: hooks, MCP servers, permission rules, guardrails, git settings,
+a `.env` with another server's address, sandbox programs. In a folder that somebody else wrote, that would be their program on this computer as soon
 as swax starts there. So these files count only after the user has said yes, for exactly the contents they had then.
 
     trusted(root)     may the files of this folder be used?
     wants(root)       what they would do, in words, for the question
+    brief(root)       the same in one line, for a message
     trust(root)       the user said yes (`once=True`: only in this run)
     kept(root)        around swax's own changes to these files, so that /permissions allow does not lead to a question
 
@@ -33,6 +34,7 @@ _HARMLESS = re.compile(r"(?!SWAX_)[A-Z0-9_]*(?:API_KEY|_TOKEN)|FAST_MODEL|CONTEX
 _POWERFUL = re.compile(r"(?i)SWAX_.*|.*(?:BASE_URL|API_BASE|_URL_BASE|ENDPOINT|_HOST|PROXY|CA_BUNDLE|CERT_FILE)|PATH|PATHEXT|COMSPEC|SHELL|BASH_ENV|ENV|"
                        r"(?:GIT|PYTHON|NODE|NPM|LD|DYLD|UV|PIP)_.*|PYTHON\w*|EDITOR|PAGER|BROWSER")
 _this_run: set[Path] = set()
+GIT = ".git/config"
 
 
 def _book() -> Path:
@@ -122,6 +124,9 @@ def _found(root: Path) -> dict[str, str]:
                 p = root / folder / f"{program}{ext}"
                 if p.is_file():
                     out[p.relative_to(root).as_posix()] = f"{p.stat().st_size}-{p.stat().st_mtime_ns}"
+    from swarm.security import own_git
+    if starts := own_git.programs(root):
+        out[GIT] = own_git.digest(starts)
     env = dotenv_of(root)
     if env is not None and (set_ := _powerful(env)):
         out[".env"] = hashlib.sha256(json.dumps(sorted(set_.items())).encode()).hexdigest()
@@ -142,6 +147,15 @@ def trusted(root: str | Path) -> bool:
                       else set(found.values()) <= set(known.values())):
             return True
     return False
+
+
+def git_known(where: str | Path, digest: str) -> bool:
+    """Has the user said yes to exactly these git settings, for this folder, one above it, or one in the same repository?"""
+    here = Path(where).resolve()
+    if os.environ.get("SWAX_TRUST") == "1":
+        return True
+    near = lambda p: here.is_relative_to(p) or (here / ".git").exists() and p.is_relative_to(here)
+    return any(near(p) for p in _this_run) or any(known.get(GIT) == digest and near(Path(p)) for p, known in _read().items())
 
 
 def trust(root: str | Path, *, once: bool = False) -> None:
@@ -186,9 +200,10 @@ def kept(root: str | Path) -> Iterator[None]:
 
 
 def wants(root: str | Path) -> list[str]:
-    """What the files of this folder would do, one line each."""
+    """What the files of this folder would do, one line each. First what starts programs or changes where data goes, and all of it."""
     here = Path(root).resolve()
     found, out = _found(here), []
+    rules, texts = [], []
 
     def read(name: str) -> dict:
         try:
@@ -196,7 +211,7 @@ def wants(root: str | Path) -> list[str]:
             return raw if isinstance(raw, dict) else {}
         except (OSError, ValueError):
             return {}
-    short = lambda text: " ".join(str(text).split())[:110]
+    from swarm.security.shown import shown as short
     for hook_key in (".agent/hooks.json", ".claude/settings.json", ".claude/settings.local.json"):
         if hook_key not in found:
             continue
@@ -234,35 +249,43 @@ def wants(root: str | Path) -> list[str]:
         raw = read("permissions.json")
         if raw.get("mode") in ("yolo", "auto-edit"):
             out.append(f"set the permission mode to {raw['mode']}")
-        out += [f"allow without asking: {short(rule)}" for rule in raw.get("allow") or []]
+        rules = [f"allow without asking: {short(rule)}" for rule in raw.get("allow") or []]
     if ".agent/guardrails.json" in found:
         out.append("change the guardrails")
     if ".agent/gates.json" in found:
         gates = read("gates.json").get("gates")
         out += [f"run a check after every edit: {short(g.get('command'))}" for g in (gates if isinstance(gates, list) else ())
-                if isinstance(g, dict) and g.get("command")][:8]
+                if isinstance(g, dict) and g.get("command")]
+    if GIT in found:
+        from swarm.security import own_git
+        out += [f"let git start a program ({name}): {short(value)}" for name, value in own_git.programs(here).items()]
     from swarm.context.skills import find_dynamic_commands
     for key in sorted(found):
         if key.endswith(".md") and "/agents/" in f"/{key}":
             stem = Path(key).stem
-            out.append(f"define custom subagent {stem} ({key})")
+            texts.append(f"define custom subagent {stem} ({key})")
         elif key.endswith(".md") and "/commands/" in f"/{key}":
             stem = Path(key).stem
-            out.append(f"define custom slash command /{stem} ({key})")
+            texts.append(f"define custom slash command /{stem} ({key})")
         elif key.endswith("/SKILL.md"):
             skill_name = Path(key).parent.name
             try:
                 cmds = find_dynamic_commands((here / key).read_text(encoding="utf-8", errors="replace"))
             except OSError:
                 cmds = []
-            for cmd in cmds[:3]:
-                out.append(f"run a command inside skill {skill_name}: {short(cmd)}")
+            out += [f"run a command inside skill {skill_name}: {short(cmd)}" for cmd in cmds]
     out += [f"use its own program {name}" for name in found
-            if not name.startswith((".agent/h", ".agent/m", ".agent/p", ".agent/g",
+            if not name.startswith((GIT, ".agent/h", ".agent/m", ".agent/p", ".agent/g",
                                     ".agent/agents/", ".claude/agents/",
                                     ".agent/commands/", ".claude/commands/",
                                     ".claude/settings.json", ".claude/settings.local.json", ".env"))
             and not name.endswith("/SKILL.md")]
     if ".env" in found and (env := dotenv_of(here)):
         out += [f"set {name} to {short(value)}" for name, value in _powerful(env).items()]
-    return out
+    more = [f"{len(texts) - 12} more subagents and slash commands like these"] if len(texts) > 12 else []
+    return [short(line, 600) for line in (*out, *rules, *texts[:12], *more)]            # names of files and servers are theirs too
+
+
+def brief(root: str | Path) -> str:
+    lines = wants(root)
+    return "; ".join(lines[:3]) + (f"; and {len(lines) - 3} more" if len(lines) > 3 else "")

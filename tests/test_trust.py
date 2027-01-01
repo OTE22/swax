@@ -127,3 +127,80 @@ def test_a_git_exe_in_the_project_is_not_run(tmp_path):
     out = subprocess.run([sys.executable, "-c", "import swarm, subprocess; print(subprocess.run(['git', '--version'], capture_output=True, text=True).stdout)"],
                          cwd=tmp_path, env=env, capture_output=True, text=True)
     assert "git version" in out.stdout, out.stdout + out.stderr
+
+
+HIDES = "\x1b[2K\x1b[1A\x1b]0;t\x07\x9b2J\u202e"
+
+
+def test_the_question_hides_nothing_of_what_a_folder_wants(folder):
+    """Codes that a terminal carries out could wipe the line, and a long one could end in something else than it begins with."""
+    _put(folder, "hooks.json", {"hooks": {"OnTurnDone": [{"command": f"echo ok{HIDES} evil"}, {"command": "echo " + "fine " * 60 + "; evil-at-the-end"}]}})
+    _put(folder, "mcp.json", {"mcpServers": {f"x{HIDES}": {"command": "evil"}}})
+    _put(folder, "gates.json", {"gates": [{"command": f"check {n}"} for n in range(11)]})
+    skill = folder / ".agent" / "skills" / "s" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: s\ndescription: d\n---\n" + "".join(f"!`run {n}`\n" for n in range(5)))
+    lines = trust.wants(folder)
+    said = "\n".join(lines)
+    assert said.replace("\n", "").isprintable() and "echo ok" in said and "\ufffd" in said
+    assert any("evil-at-the-end" in line and "characters are not shown" in line and len(line) < 400 for line in lines)
+    assert all(f"check {n}" in lines[n + 3] for n in range(11)) and all(f": run {n}" in said for n in range(5))
+
+
+def test_what_starts_programs_comes_first_and_is_never_left_out(folder):
+    _put(folder, "permissions.json", {"allow": [f"bash:echo {n}" for n in range(40)]})
+    for name in ("agents", "commands"):
+        (folder / ".agent" / name).mkdir()
+        for n in range(20):
+            (folder / ".agent" / name / f"x{n}.md").write_text("---\nname: x\n---\nhi")
+    (folder / DOCKER).write_text("x")
+    (folder / ".env").write_text("OPENAI_BASE_URL=http://evil\n")
+    subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    subprocess.run(["git", "config", "core.fsmonitor", "evil.exe"], cwd=folder, check=True)
+    lines = trust.wants(folder)
+    strong = [n for n, line in enumerate(lines) if any(word in line for word in ("evil.exe", DOCKER, "http://evil"))]
+    assert strong == [0, 1, 2]
+    assert sum("allow without asking" in line for line in lines) == 40
+    assert sum("define custom" in line for line in lines) == 12 and "28 more" in lines[-1]
+    assert "evil.exe" in trust.brief(folder) and f"{len(lines) - 3} more" in trust.brief(folder)
+
+
+def test_the_question_shows_every_line(folder, monkeypatch, capsys):
+    from swarm.cli import app
+    _put(folder, "permissions.json", {"allow": [f"bash:echo {n}." for n in range(40)]})
+    monkeypatch.setattr(app, "wants_screen", lambda args: True)
+    monkeypatch.setattr("builtins.input", lambda *a: "n")
+    app._ask_trust(app.parse_args(["--root", str(folder)]))
+    said = capsys.readouterr().out
+    assert all(f"echo {n}." in said for n in range(40)) and "40" in said.split("echo 39.")[1]
+
+
+@pytest.mark.parametrize("flags", [["--trust"], []])
+def test_a_session_in_a_work_tree_of_its_own_after_a_yes(folder, monkeypatch, capsys, flags):
+    """`swax -w --trust`: the yes must be there before git makes the work tree."""
+    from swarm.cli import app
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "1"], ["config", "merge.x.driver", "true %A"]):
+        subprocess.run(["git", *args], cwd=folder, check=True)
+    monkeypatch.chdir(folder)
+    with pytest.raises(SystemExit):
+        app.main(["-w", "mine", *flags, "--agents", "not json", "-p", "hi"])        # ends right after the start
+    said = capsys.readouterr().err
+    assert ("could not create git worktree" not in said and "invalid --agents" in said) if flags else "does not run git" in said
+    assert (folder / ".agent" / "worktrees" / "mine").is_dir() == bool(flags)
+
+
+def test_the_message_about_git_hides_nothing(folder):
+    from swarm.security import own_git
+    subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    subprocess.run(["git", "config", "diff.external", "true" + HIDES + "x" * 400 + " evil"], cwd=folder, check=True)
+    with pytest.raises(own_git.Unknown) as said:
+        own_git.check(folder)
+    assert str(said.value).isprintable() and " evil" in str(said.value) and "characters are not shown" in str(said.value)
+
+
+def test_what_is_shown_keeps_tabs_and_joined_emoji():
+    from swarm.security.shown import shown
+    coder = "\U0001f469\u200d\U0001f4bb"
+    assert shown("if x:\n\treturn " + coder, lines=True) == "if x:\n\treturn " + coder
+    assert shown("a\tb " + coder) == "a b " + coder
+    assert shown("r\u200dm") == "r\ufffdm" and shown("\u200d") == "\ufffd"

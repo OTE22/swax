@@ -34,6 +34,7 @@ def key_store(monkeypatch):
     monkeypatch.setattr(vault, "_store", store)
     monkeypatch.setattr(auth, "_read", {})
     monkeypatch.setattr(auth, "_new_here", set())
+    monkeypatch.setattr(auth, "_kept", [])          # a note about a damaged file that a test before this one made
     return store
 
 

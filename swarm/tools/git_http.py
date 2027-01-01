@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from urllib.parse import urlparse
 
 from swarm import workspace
+from swarm.security import own_git
 from swarm.security.guardrails import safe_urlopen
 
 GIT_TIMEOUT = 15
@@ -26,7 +27,7 @@ def _git(*args: str) -> tuple[int, str, str]:
     ws = workspace.current()
     try:
         r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", *args], cwd=ws.root, capture_output=True, stdin=subprocess.DEVNULL,
+            own_git.argv(ws.root, "-c", "core.quotepath=false", *args), cwd=ws.root, capture_output=True, stdin=subprocess.DEVNULL,
             timeout=GIT_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:

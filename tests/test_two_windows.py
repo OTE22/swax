@@ -390,8 +390,9 @@ def test_the_formatter_does_not_write_over_the_other(here, other):
 
 
 def test_the_lock_costs_nothing_to_speak_of(here):
-    began = time.perf_counter()
+    """The work of it. Not the pause in which one that takes the same file again at once lets others go first: a busy computer makes that longer."""
+    began = time.process_time()
     for _ in range(100):
         with shared_files.hold(here / "app.py"):
             pass
-    assert time.perf_counter() - began < 2
+    assert time.process_time() - began < 1

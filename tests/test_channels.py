@@ -364,3 +364,18 @@ def test_cli_channels_flag_and_slash_commands(tmp_path: Path, monkeypatch: pytes
     assert "998877" in buf.getvalue()
     app.handle_command("/channels revoke telegram 998877")
     assert not hub.channels.allowlist.is_allowed("telegram", "998877")
+
+
+def test_who_allows_a_command_from_a_phone_sees_how_it_ends(tmp_path: Path):
+    async def _run():
+        hub = Hub()
+        try:
+            ch = await hub.channels.start_channel("fakechat", port=0, permission_relay=True)
+            hub.channels.allowlist.add("fakechat", "alice")
+            await ch.relay_permission_request("r1", "bash", "echo " + "fine " * 2000 + "\x1b[2K\u202e; rm -rf everything", "why")
+            said = ch.messages[-1]["text"]
+            assert "rm -rf everything" in said and "characters are not shown" in said and len(said) < 3500
+            assert said.replace("\n", "").isprintable()
+        finally:
+            await hub.close()
+    asyncio.run(_run())

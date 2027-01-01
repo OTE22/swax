@@ -963,7 +963,7 @@ class ACPServer:
             trust.trust(cwd, once=True)
             _paths.load_env()
         elif not trust.trusted(cwd):
-            print(f"swax: this folder brings settings of its own ({'; '.join(trust.wants(cwd)[:3])}). They are not used. "
+            print(f"swax: this folder brings settings of its own ({trust.brief(cwd)}). They are not used. "
                   "Start `swax` there once to allow them.", file=sys.stderr)
         if isinstance(self.model, str) and not _auth.has_credentials_for(self.model):
             raise ProtocolError(AUTH_REQUIRED, f"No API key for {self.model}. {_repair_hint() or 'Run `swax --setup` in a terminal to add one.'}")

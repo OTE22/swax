@@ -32,6 +32,7 @@ from pydantic_ai import ModelRetry
 from pydantic_ai.toolsets import FunctionToolset
 
 from swarm.context import agents_def as _agents_def
+from swarm.security import own_git
 from swarm.tools.toolbox import LOCAL_TOOLS, Toolbox
 from swarm.workspace import Workspace
 
@@ -236,7 +237,7 @@ def _is_remade(rel: str) -> bool:
 def ignored_work(wt_path: Path) -> list[str]:
     """Files and folders in a worktree that git ignores and nobody can make again. They go with the folder, without a trace.
     Raises when git can't tell."""
-    st = subprocess.run(["git", "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"], cwd=wt_path,
+    st = subprocess.run(own_git.argv(wt_path, "status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"), cwd=wt_path,
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True)
     found: list[str] = []
     for entry in st.stdout.split("\0"):
@@ -258,7 +259,7 @@ def _worktree_has_changes(wt_path: Path, base_head: str) -> bool:
     """True if the worktree has uncommitted edits/untracked files, ignored files that can't be made again, new commits
     beyond base_head, or if git inspection fails (fail-safe: never treat git failure as 'clean')."""
     try:
-        st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=wt_path,
+        st = subprocess.run(own_git.argv(wt_path, "status", "--porcelain", "--untracked-files=normal"), cwd=wt_path,
                             capture_output=True, text=True, timeout=10)
         if st.returncode != 0:
             return True
@@ -313,7 +314,7 @@ def _cleanup_worktree(repo_root: Path, wt_path: Path, branch: str, *, delete_bra
     """Remove an unused clean worktree and (only if created in this run AND having no unique commits) its branch."""
     try:
         subprocess.run(
-            ["git", "worktree", "remove", "--force", str(wt_path)],
+            own_git.argv(repo_root, "worktree", "remove", "--force", str(wt_path)),
             cwd=repo_root, capture_output=True, text=True, timeout=20,
         )
     except Exception:

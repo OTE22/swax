@@ -622,8 +622,10 @@ def make_worktree_info(root: str | Path, name: str) -> tuple[Path, bool, bool]:
     """
     import subprocess
 
+    from swarm.security import own_git
+
     def git(*args, cwd):
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        r = subprocess.run(own_git.argv(cwd, *args), cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                            timeout=60)
         if r.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
@@ -667,6 +669,8 @@ def _identity_args(cwd: str | Path) -> list[str]:
 
 
 def _run_git(args: list[str], cwd: str | Path, *, check: bool = True) -> subprocess.CompletedProcess:
+    from swarm.security import own_git
+    own_git.check(cwd)              # hooks run: a merge or a commit is what the user asked for
     r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=60, encoding="utf-8", errors="replace")
     if check and r.returncode != 0:

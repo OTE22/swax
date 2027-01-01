@@ -60,6 +60,7 @@ from swarm import gates as _gates_mod
 from swarm import catalog, costs as _costs, effort, late_model, prompt_cache
 from swarm import actions as _actions
 from swarm.actions import Journal
+from swarm.bus import whole
 from swarm import shared_files
 from swarm import workspace as _workspace
 from swarm.context import learned_memory as _learned_memory
@@ -485,6 +486,7 @@ class Harness:
     async def turn(self, prompt: str, *, by_person: bool = True) -> str | None:
         """One user turn. Follow-ups queued during it, and never delivered, run right after it.
         `by_person=False`: another agent wrote the prompt."""
+        prompt = whole(prompt)
         if not self._in_turn:
             self.expect_turn()
         lead = self.leader

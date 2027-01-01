@@ -1739,7 +1739,7 @@ class SwaxNode:
             if v not in VALID_VERDICTS:
                 raise ValueError(f"no verdict in {raw[:80]!r}")
             return v, str(parsed.get("notes", "")), str(parsed.get("correction", "")), float(parsed.get("confidence", 0.85))
-        except (ValueError, TypeError, AttributeError) as exc:
+        except (ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise ValueError(f"the verifier model gave no usable verdict: {exc}") from exc
 
     async def _draft_with_consultant(self, req_id: str, offer: InboundOffer, files_read: list[str] | None = None) -> str:

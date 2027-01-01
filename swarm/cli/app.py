@@ -2561,7 +2561,7 @@ def cmd_pr(arg):
         ui.warn(f"/pr takes at most one base branch, not {ui.escape(' '.join(words[1:])[:60])}. Usage: /pr [base branch]")
         return
     if _pc._git(root, "rev-parse", "--is-inside-work-tree", timeout=5)[0] != 0:
-        ui.warn("Not inside a git repository. `/pr` needs a git repo to compare branches.")
+        ui.warn(f"{ui.escape(_pc._no_work_tree(root) or 'Not inside a git repository.')} `/pr` needs a git repo to compare branches.")
         return
     wf = _wf.get_workflow("pr", root)
     if wf is None:
@@ -5163,6 +5163,7 @@ def _pick_change(files, ref, root, listed=None):
 def cmd_changes(arg):
     """/changes [list | show <file|#> | revert <file|#> [hunk#] [--force] | keep <file|#|all>] [--git]"""
     from swarm import changes as _changes
+    from swarm.cli import power_cmds as _pc
 
     usage = "Usage: /changes [list | show <file|#> | revert <file|#> [hunk#] [--force] | keep <file|#|all>] [--git]"
     words = _split(arg)
@@ -5177,6 +5178,9 @@ def cmd_changes(arg):
         ui.warn(usage)
         return
     files = tracker.describe(root, include_git_fallback=git, looking=verb == "show")
+    if git and not files and (why := _pc._no_work_tree(root)):
+        ui.warn(ui.escape(why))
+        return
     if verb == "list":
         if not files and not git:
             ui.info("swax has changed no file in this chat yet. /changes --git looks at everything git sees as changed.")
@@ -6360,15 +6364,15 @@ def _ask_trust(args) -> None:
     elif trust.trusted(root):
         return
     elif not wants_screen(args):
-        print(f"swax: this folder brings settings of its own ({'; '.join(trust.wants(root)[:3])}). They are not used. "
+        print(f"swax: this folder brings settings of its own ({trust.brief(root)}). They are not used. "
               "Start `swax` here once to allow them, or add --trust.", file=sys.stderr)
         return
     else:
         ui.console.print("\n[bold yellow]Do you trust this folder?[/bold yellow]  It wants to:")
-        for line in (lines := trust.wants(root))[:12]:
+        for line in (lines := trust.wants(root)):
             ui.console.print("  • " + line, markup=False, highlight=False)
         if len(lines) > 12:
-            ui.console.print(f"  … and {len(lines) - 12} more, in {root / '.agent'}", markup=False)
+            ui.console.print(f"  These are {len(lines)} things. The first ones matter most: scroll up to see them.", markup=False)
         ui.console.print("Say yes only if you, or somebody you trust, wrote this project. Without it swax works, but leaves these out.")
         try:
             answer = input("Use them? [y]es, always / [o]nce / [N]o: ").strip().lower()
@@ -6417,13 +6421,17 @@ def main(argv=None):
     if hint := _updater.repair_hint():
         print(f"swax: {hint}", file=sys.stderr)
     # Optional isolated session git worktree (`swax -w [name]`)
-    wt_cleanup_info = None
+    wt_cleanup_info, ask_again = None, True
     if args.session_worktree is not None and not args.relay and not args.agents_view and not args.bg_prompt:
         import uuid as _uuid
         from pathlib import Path
         from swarm.hub import make_worktree_info
         from swarm.tools.subagent import _git_head
+        from swarm.security import trust as _trust
+        if not args.acp:                            # git does not run in an unknown folder whose settings start programs
+            _ask_trust(args)
         orig_root = Path(args.root).resolve() if getattr(args, "root", None) else Path.cwd().resolve()
+        ask_again = _trust.trusted(orig_root)       # a no is for the work tree too
         wt_name = (args.session_worktree or "").strip() or f"wt-{_uuid.uuid4().hex[:6]}"
         try:
             wt_path, created_wt, created_branch = make_worktree_info(orig_root, wt_name)
@@ -6437,7 +6445,7 @@ def main(argv=None):
             print(f"swax -w: could not create git worktree: {exc}", file=sys.stderr)
             sys.exit(1)
 
-    if not args.acp:                                # an editor says by itself what it trusts
+    if not args.acp and ask_again:                  # an editor says by itself what it trusts
         _ask_trust(args)
     from swarm.context import agents_def as _agents_def
     if args.agents:

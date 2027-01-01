@@ -608,6 +608,11 @@ def test_diff_is_not_changed_by_the_settings_of_git(repo):
     for name, value in (("color.ui", "always"), ("color.diff", "always"), ("diff.external", "echo OUTSIDE"), ("diff.noprefix", "true")):
         repo.git("config", name, value)
     repo.write("app.py", "x = 2\n")
+    for line in ("/diff app.py", "/pr", "/doctor", "/changes --git", "/changes show 1 --git", "/status"):             # a folder of somebody else: why, and not that there is no git
+        said = " ".join(repo.say(line).split())
+        assert "does not run git" in said and "ot inside a git" not in said and "ot a git repo" not in said, said
+    from swarm.security import trust
+    trust.trust(repo.folder)
     said = repo.say("/diff app.py")
     assert "+x = 2" in said and "\x1b" not in said and "OUTSIDE" not in said
 
@@ -3582,6 +3587,9 @@ def test_review_with_odd_git_settings(repo):
         repo.git("config", key, value)
     repo.write("سطر.txt", "n1\n")
     repo.write("nn.py", "1\n")
+    assert not asked(repo, "/review") and "does not run git" in " ".join(repo.seen().split())        # a folder of somebody else
+    from swarm.security import trust
+    trust.trust(repo.folder)
     text = asked(repo, "/review")
     assert "+++ b/سطر.txt" in text and "+n1" in text and "- nn.py" in text
 

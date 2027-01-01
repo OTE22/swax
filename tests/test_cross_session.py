@@ -197,3 +197,25 @@ def test_auto_deduplicate_same_folder_name_and_cli_flag(tmp_path):
             await h2.close()
 
     asyncio.run(run())
+
+
+def test_what_a_stranger_sends_to_a_window_only_gets_an_answer(tmp_path):
+    """Any program of this computer can open the port. Without the token it learns nothing and stops nothing."""
+    async def run():
+        hub = Hub()
+        try:
+            await hub.spawn("main", scripted_model([ModelResponse(parts=[TextPart("x")])]), root=tmp_path, toolbox=Toolbox(local=True, mcp_config=None, enable_mcp=False))
+            bridge = await hub.enable_cross_session(name="w", root=tmp_path)
+            for raw in (b"[" * 60_000, b'{"a":' * 10_000, b"{", b"null", b"\xff", b'{"token": null}', b'{"token": "\\ud800"}', b'{"token": ["' + bridge.token.encode() + b'"]}', b"x" * 200_000, b"GET / HTTP/1.1\r\nHost: x\r\n\r"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", bridge.port)
+                writer.write(raw + b"\n")
+                try:
+                    said = await asyncio.wait_for(reader.read(), 8)
+                except ConnectionError:         # refused before all of it was read
+                    continue
+                finally:
+                    writer.close()
+                assert json.loads(said)["error"] in ("invalid JSON", "payload must be a JSON object", "unauthorized", "empty or oversized message"), (raw[:20], said)
+        finally:
+            await hub.close()
+    asyncio.run(run())

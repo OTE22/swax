@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 MOST_TEXT = 400_000             # characters: larger files are made by programs
+SOON = 1.5                      # seconds an edit waits for a server that is still starting; what it finds later is told later
 START = 12.0                    # seconds a server has to start
 IDLE = 15 * 60                  # seconds without an edit: then a server is stopped
 # A warning that is about code that can't work, not about its style (the same as vscode/src/problems.js)
@@ -152,7 +153,7 @@ def find(program: str) -> str | None:
 
 
 def servers_for(suffix: str) -> list[Server]:
-    return [next(s for s in group if find(s.command[0])) for group in GROUPS if suffix in group[0].kinds and any(find(s.command[0]) for s in group)]
+    return [s for group in GROUPS if suffix in group[0].kinds and (s := next((s for s in group if find(s.command[0])), None))]
 
 
 # ------------------------------------------------------------------ one server ---
@@ -450,6 +451,13 @@ def _client(server: Server, root: Path, limit: float) -> Client | None:
         return c
 
 
+def running(server: Server, root: Path) -> bool:
+    """Is it there, so that it answers soon? One that does not work here is not waited for either."""
+    with _guard:
+        c = _running.get((server.name, Path(root)))
+        return c is not None and not c.dead or _failed.get((server.name, Path(root)), 0) >= 2
+
+
 @atexit.register
 def stop_all() -> None:
     with _guard:
@@ -622,6 +630,12 @@ def told(before: str, after: str, who: str) -> str:
     return f"\n[swax laid out the file with {who}, {lines} line{'s' if lines != 1 else ''} changed:\n{shown}{more}]"
 
 
+def once(found: list[Problem]) -> list[Problem]:
+    """Two servers often find the same."""
+    seen: set[tuple[int, str]] = set()
+    return [p for p in found if not (key := (p.line, re.sub(r"\W", "", p.text.lower())[:18])) in seen and not seen.add(key)]
+
+
 # ------------------------------------------------------------- without an editor ---
 
 
@@ -665,7 +679,15 @@ class Local:
                 return r.stdout.replace("\r\n", "\n"), name
         return None
 
-    def problems(self, file: Path, text: str) -> list[Problem]:
+    def warm(self, suffix: str) -> None:
+        """Start the servers for such files in the background: the next edit then does not wait for them."""
+        def start() -> None:
+            for server in self._servers(suffix):
+                threading.Thread(target=contextvars.copy_context().run, args=(_client, server, self.root, START), name=f"lsp-start-{server.name}", daemon=True).start()
+        threading.Thread(target=contextvars.copy_context().run, args=(start,), name="lsp-warm", daemon=True).start()
+
+    def problems(self, file: Path, text: str, only: Server | None = None) -> list[Problem]:
+        """`only`: what this one server finds."""
         suffix = file.suffix.lower()
 
         def ask(server: Server) -> list[Problem] | None:
@@ -676,14 +698,14 @@ class Local:
                     return c.problems(file, text, 5.0)
             except (Gone, *_NONSENSE):
                 return None
-        servers = self._servers(suffix)
+        servers = self._servers(suffix) if only is None else [only]
         answers = []
         if servers:
             with ThreadPoolExecutor(len(servers)) as pool:
                 jobs = [pool.submit(contextvars.copy_context().run, ask, s) for s in servers]       # each knows which project is open: see find()
                 answers = [a for a in (j.result() for j in jobs) if a is not None]
         found = [p for a in answers for p in a]
-        if not answers and (command := _READERS.get(suffix)) and (exe := _reader(command[0])):
+        if not answers and only is None and (command := _READERS.get(suffix)) and (exe := _reader(command[0])):
             r = _call([exe, *command[1:], str(file)], None)
             said = (r.stderr + "\n" + r.stdout) if r is not None and r.returncode else ""
             if said and (m := re.search(r"(?::|\bline )(\d+)", said)):
@@ -691,8 +713,7 @@ class Local:
                 words = re.sub(r"^.*?" + re.escape(file.name) + r"[:\s]*(?:line )?[\d:]*\s*|^error: ", "", words)
                 if words and not _MISSING.search(words):              # where the headers are is known to the build of the project, not here
                     found.append(Problem(int(m[1]), words[:240], True, command[0]))
-        seen: set[tuple[int, str]] = set()                  # two servers often find the same
-        return [p for p in found if not (key := (p.line, re.sub(r"\W", "", p.text.lower())[:18])) in seen and not seen.add(key)]
+        return once(found)
 
 
 def _reader(name: str) -> str | None:
@@ -724,9 +745,12 @@ class State:
     get: str                                                # how to have one
 
 
-def state() -> list[State]:
+def state(only: str = "") -> list[State]:
+    """Of every language, or only of the one with this file ending: looking for all programs takes a second."""
     out = []
     for group in GROUPS:
+        if only and only not in group[0].kinds:
+            continue
         suffixes = tuple(group[0].kinds)
         there = next((s for s in group if find(s.command[0])), None)
         programs = [c[0] for x in suffixes for c in _FORMATTERS.get(x, ()) if find(c[0])] + [c[0] for x in suffixes if (c := _READERS.get(x)) and _reader(c[0])]
@@ -739,7 +763,7 @@ def state() -> list[State]:
 
 def to_get(suffix: str) -> str:
     """The server one could install for a file nothing here can lay out, or ""."""
-    row = next((s for s in state() if suffix in s.suffixes), None)
+    row = next((s for s in state(suffix) if suffix in s.suffixes), None)
     return row.get if row and not row.server and not row.programs and row.get.startswith("/lsp install") else ""
 
 

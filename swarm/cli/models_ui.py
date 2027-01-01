@@ -89,7 +89,7 @@ def model_choices(entries: list[catalog.Entry], recent: list[str], active: str |
 def choose_model(*, active: str | None = None, tab: str = "all", provider: str | None = None,
                  console=None, input=None, output=None, live: bool = True, find: str = "") -> str | None:
     """The /list picker. Returns the chosen spec (its key is set up), or None."""
-    entries, status = catalog.all_models(live=live)
+    entries, status = catalog.all_models(live=live, wait=False)
     if provider:
         entries = [e for e in entries if e.provider == provider]
         if live and not entries and not adapters.ready(provider):

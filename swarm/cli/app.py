@@ -6686,6 +6686,7 @@ def main(argv=None):
         if ui.INTERACTIVE:
             from swarm import late_model
             late_model.warm_up(runner.harness.own_model)
+            late_model.get_ready(runner.harness.workspace.root, runner.sandbox)
             offer_search()
             main_interactive()
         else:

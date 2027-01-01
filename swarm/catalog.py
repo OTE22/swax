@@ -16,6 +16,7 @@ Lists are fetched only when needed, and one that fails (offline, Ollama not runn
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -81,8 +82,30 @@ def _fresh(fetched_at: float) -> bool:
 _openrouter_mem: tuple[tuple[str, int, int], float, list[Entry]] | None = None
 
 
-def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[list[Entry], str]:
-    """(models, status line). Uses the cache when it is fresh; falls back to a stale cache offline."""
+_renewing: set[str] = set()
+_renew_lock = threading.Lock()
+
+
+def _renew(provider: str, fetch) -> None:
+    """Get a list again in the background, one at a time for each provider."""
+    with _renew_lock:
+        if provider in _renewing:
+            return
+        _renewing.add(provider)
+
+    def run() -> None:
+        try:
+            fetch()
+        except Exception:
+            pass                                            # the old list stays, and the next look tries again
+        finally:
+            with _renew_lock:
+                _renewing.discard(provider)
+    threading.Thread(target=run, name=f"models-{provider}", daemon=True).start()
+
+
+def openrouter_models(*, refresh: bool = False, timeout: float = 4.0, wait: bool = True) -> tuple[list[Entry], str]:
+    """(models, status line). `wait=False`: a list older than a day is given at once and renewed in the background. Uses the cache when it is fresh; falls back to a stale cache offline."""
     global _openrouter_mem
     path = _cache_file()
     fetched_at, old = 0.0, []
@@ -111,6 +134,9 @@ def openrouter_models(*, refresh: bool = False, timeout: float = 4.0) -> tuple[l
         if key is not None:
             _openrouter_mem = (key, fetched_at, list(models))
         return models, f"OpenRouter: {len(models)} models (cached {int(age // 3600)}h ago)"
+    if old and not refresh and not wait:
+        _renew("openrouter", lambda: openrouter_models(refresh=True, timeout=timeout))
+        return old, f"OpenRouter: {len(old)} models (from {int(age // 3600)}h ago, being renewed)"
     try:
         data = _get_json(OPENROUTER_MODELS_URL, timeout)
         now = time.time()
@@ -174,7 +200,7 @@ def cached_models(provider: str) -> tuple[list[Model], float]:
         return [], 0.0
 
 
-def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model], str]:
+def provider_models(provider: str, *, refresh: bool = False, wait: bool = True) -> tuple[list[Model], str]:
     """(models, what went wrong). From the provider itself, or the kept list if that is less than a day old. If the
     provider does not answer, the old list with its age."""
     if provider == "openrouter":
@@ -187,6 +213,9 @@ def provider_models(provider: str, *, refresh: bool = False) -> tuple[list[Model
     if models and not refresh and _fresh(when):
         return models, ""
     adapter = adapters.ADAPTERS[provider]
+    if models and not refresh and not wait and not adapter.local:
+        _renew(provider, lambda: provider_models(provider, refresh=True))
+        return models, ""
     try:
         fresh = adapter.models()
     except adapters.Refusal as exc:
@@ -461,7 +490,7 @@ def cache_write_prices() -> dict[str, tuple[float, float]]:
     return _writes if openrouter_prices() else {}
 
 
-def all_models(*, live: bool = True, refresh: bool = False) -> tuple[list[Entry], str]:
+def all_models(*, live: bool = True, refresh: bool = False, wait: bool = True) -> tuple[list[Entry], str]:
     """Curated first, then live/local models not already listed. Returns (entries, status line)."""
     status = ""
     entries: list[Entry] = []
@@ -470,9 +499,9 @@ def all_models(*, live: bool = True, refresh: bool = False) -> tuple[list[Entry]
     if live:
         mine = [p for p in adapters.ADAPTERS if p not in ("openrouter", "ollama", "compat") and adapters.ready(p)]
         with ThreadPoolExecutor(8) as pool:
-            first = pool.submit(openrouter_models, refresh=refresh)
+            first = pool.submit(openrouter_models, refresh=refresh, **({} if wait else {"wait": False}))
             local = pool.submit(ollama_models, refresh=refresh) if ollama_models is _ORIG_OLLAMA_MODELS else pool.submit(ollama_models)
-            others = list(pool.map(lambda p: provider_models(p, refresh=refresh), mine))
+            others = list(pool.map(lambda p: provider_models(p, refresh=refresh, **({} if wait else {"wait": False})), mine))
             extra, status = first.result()
             extra = extra + local.result()
         for found, problem in others:

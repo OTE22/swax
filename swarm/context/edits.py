@@ -12,9 +12,12 @@ In VS Code the editor does the first two (cli/acp.py), else the servers and form
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import re
+import threading
+import time
 from collections.abc import Callable
-from concurrent.futures import TimeoutError as NotInTime
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -53,8 +56,59 @@ class Edits:
     broken: dict[Path, tuple[float, list[lsp.Problem]]] = field(default_factory=dict)       # with these the program can't run; and the time of the file
     held: set[frozenset] = field(default_factory=set)       # the faults for which a run was held back already
     tell: Callable[[str], None] | None = None               # the user, not the model
+    late: list[tuple[Path, float, Future]] = field(default_factory=list)      # a check that was not done in time: the file, its time then, what comes of it
+    _warm: set[str] = field(default_factory=set)
     _was: tuple[Path, str | None] | None = None
     _told: set[str] = field(default_factory=set)
+
+    def warm(self, tool: str, args: dict[str, Any], root: Path) -> None:
+        """The model reads a file: it may change it soon, so what checks such files starts now."""
+        suffix = Path(str(args.get("file_path") or args.get("path") or "")).suffix.lower()
+        if tool == "read_file" and suffix and suffix not in self._warm and lsp.on():
+            self._warm.add(suffix)
+            lsp.Local(root, lambda: self.ran and self.may_run()).warm(suffix)
+
+    async def _problems(self, local: lsp.Local, file: Path, text: str) -> list[lsp.Problem]:
+        """What the servers find, if they say it soon. Else it is kept for the next edit or run."""
+        when, suffix = await asyncio.to_thread(_time, file), file.suffix.lower()
+        servers = await asyncio.to_thread(local._servers, suffix)
+
+        def start(only: lsp.Server | None) -> Future:
+            job: Future = Future()
+
+            def check() -> None:
+                try:
+                    job.set_result(local.problems(file, text, only))
+                except BaseException as exc:
+                    job.set_exception(exc)
+            threading.Thread(target=contextvars.copy_context().run, args=(check,), name="lsp-check", daemon=True).start()
+            return job
+        there = [s for s in servers if lsp.running(s, local.root)]
+        jobs = {start(s): s in there for s in servers}      # each for itself: a quick one is heard although another still starts
+        mine, end = {job: asyncio.ensure_future(asyncio.wrap_future(job)) for job in jobs}, time.monotonic() + lsp.SOON
+        if now := [mine[j] for j, ready in jobs.items() if ready]:
+            await asyncio.wait(now)
+        if later := [mine[j] for j, ready in jobs.items() if not ready]:
+            await asyncio.wait(later, timeout=max(0.0, end - time.monotonic()))
+        late = [j for j in jobs if not j.done()]
+        for job in late:
+            mine[job].add_done_callback(lambda t: t.cancelled() or t.exception())
+        self.late = [x for x in self.late if x[0] != file] + [(file, when, j) for j in late]
+        answers = [j.result() for j in jobs if j.done() and j.exception() is None]
+        found = [p for a in answers for p in a]
+        if not late and not await asyncio.to_thread(lambda: any(lsp.running(s, local.root) for s in servers)):      # no server, or none that works: a compiler or the like may say it
+            return await asyncio.to_thread(local.problems, file, text) if not found else found
+        return lsp.once(found)
+
+    def _came_late(self) -> list[tuple[Path, list[lsp.Problem]]]:
+        """The checks that are done by now, of files that are still as they were."""
+        done = [x for x in self.late if x[2].done()]
+        self.late = [x for x in self.late if not x[2].done()]
+        out = [(file, job.result()) for file, when, job in done if job.exception() is None and _time(file) == when]
+        for file, found in out:
+            if found:
+                self._note(file, found, "")
+        return [(file, found) for file, found in out if found]
 
     def keep(self, tool: str, args: dict[str, Any], root: Path) -> None:
         """Before an edit: the text as it is."""
@@ -76,6 +130,8 @@ class Edits:
             return result
         if before is None:
             self.own.add(file)
+        earlier = "".join(f"\n⚠ Found meanwhile in {f.name}, which you changed before:\n" + "\n".join(f"- {p}" for p in found[:MOST])
+                          for f, found in self._came_late() if f != file)
         if self.tell is not None and self.editor is None and (suffix := file.suffix.lower()) not in self._told:
             self._told.add(suffix)
             if get := await asyncio.to_thread(lsp.to_get, suffix):
@@ -98,13 +154,13 @@ class Edits:
         if said is not None:
             (found, more), where = said, "The editor"
         if not found:
-            found = await asyncio.to_thread(local.problems, file, text)
+            found = await self._problems(local, file, text)
             where = "The language server"
             found, more = found[:MOST], max(0, len(found) - MOST)
         if found:
             result += f"\n⚠ {where} finds this in the file now. Fix what your edit caused:\n" + "\n".join([f"- {p}" for p in found] + ([f"- ... and {more} more"] if more else []))
         self._note(file, found, words)
-        return result
+        return result + earlier
 
     def _note(self, file: Path, found: list[lsp.Problem], words: str) -> None:
         suffix = file.suffix.lower()
@@ -137,6 +193,7 @@ class Edits:
         if tool not in RUNS:
             return ""
         command = str(args.get("script") or args.get("command") or "")
+        self._came_late()
         self.broken = {f: b for f, b in self.broken.items() if _time(f) == b[0]}            # changed by something else, or gone: unknown
         faults = {f: b[1] for f, b in self.broken.items() if tool == "run_tests" or _needs(command, f)}
         key = frozenset((str(f), p.text) for f, found in faults.items() for p in found)

@@ -53,6 +53,20 @@ def load(model: Any) -> None:
         model.wrapped
 
 
+def get_ready(root: Any, sandbox: Any) -> threading.Thread:
+    """What the first question needs besides the model, done while the user still writes it: the list of skills, and whether Docker runs."""
+    def run() -> None:
+        from swarm.context import skills
+        for job in (lambda: skills.catalog(root), lambda: sandbox is not None and sandbox._ensure_docker_probed()):
+            try:
+                job()
+            except Exception:
+                pass                            # the turn does it again, and tells what is wrong
+    thread = threading.Thread(target=run, name="get-ready", daemon=True)
+    thread.start()
+    return thread
+
+
 def warm_up(model: Any) -> threading.Thread | None:
     """Build the model in the background. An error is left for the first turn to report."""
     if not isinstance(model, LateModel):

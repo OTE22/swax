@@ -1010,6 +1010,8 @@ class ACPServer:
         perms.prompter = ACPPermissionPrompter(self.conn, chat)
         self.chats[chat.id] = chat
         self._by_hub_name[session.name] = chat
+        from swarm import late_model
+        late_model.get_ready(cwd, sb)
         session.harness.ce.search_elsewhere = elsewhere
         if self.checks and session.harness.ce.edits is not None:
             session.harness.ce.edits.editor = EditorCare(self.conn, chat_id, self.tidies)
@@ -1191,7 +1193,7 @@ class ACPServer:
 
     async def models(self, params: dict[str, Any]) -> dict[str, Any]:
         """Everything /list shows in the terminal."""
-        entries, status = await asyncio.to_thread(_catalog.all_models)
+        entries, status = await asyncio.to_thread(_catalog.all_models, wait=False)
         names = {p.id: p.name for p in _auth.PROVIDERS}
         from swarm import adapters
         from swarm.cli.models_ui import abilities, price

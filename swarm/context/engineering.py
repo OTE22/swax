@@ -1095,6 +1095,7 @@ class ContextEngineering(AbstractCapability[Any]):
             self.review.keep(call.tool_name, args, workspace.current().root)
             if self.edits is not None:
                 self.edits.keep(call.tool_name, args, workspace.current().root)
+                self.edits.warm(call.tool_name, args, workspace.current().root)
             touched: list[str] = []
             if call.tool_name in CHANGE_ARGS and not self.sandboxed and isinstance(args, dict):
                 touched = [name for key in CHANGE_ARGS[call.tool_name] if isinstance(name := args.get(key), str) and name]

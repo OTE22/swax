@@ -6,6 +6,7 @@
     pytest_room()         pytest's own temp folder is locked: another one for it
     suggest_image()       a container image that suits the project
     start_docker()        start Docker; only ever called after the user said yes
+    offer_more()          a command needs more than the Windows sandbox gives: ask the user for this one command
     offer_docker()        the agent needs the Docker sandbox and Docker is off: ask the user, start it, wait
 """
 
@@ -322,6 +323,59 @@ def wait_for_docker(seconds: float = START_SECONDS, *, state=None, pause: float 
 
 
 WARNING = "Containers set to restart by themselves start too, with everything they publish. Docker also uses a lot of memory."
+
+
+_SIGNED_IN = re.compile(r"(?:^|[;&|(\n]\s*)(?:git\b[^;&|\n]*?\s(?:push|pull|fetch|clone|ls-remote|submodule\s+update)\b|gh\s+\w)")
+_DOWNLOADS = re.compile(r"(?i)(?:^|[;&|(\n]\s*)(?:\S*[\\/])?(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:i|install|ci|add|up|update|upgrade|create|init|exec|dlx|audit|view|outdated|publish)\b|yarn\s*(?:$|[;&|\n])|npx\b"
+                        r"|(?:\S*python\S*\s+-m\s+)?pip3?(?:\.exe)?\s+(?:install|download)\b|uvx\b|uv\s+(?:sync|add|lock|tool|pip\s+(?:install|sync|compile))\b|poetry\s+(?:install|add|update|lock)\b"
+                        r"|cargo\s+(?:add|install|fetch|update)\b|go\s+(?:get|install|mod\s+(?:download|tidy))\b|dotnet\s+(?:restore|add)\b|composer\s+(?:install|require|update)\b)")
+_ASKS_A_SITE = re.compile(r"(?i)\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^;|\n]*?https?://(?!localhost|127\.|\[::1\])")
+
+
+def needs_more(tool: str, command: str, shell: str = "auto") -> tuple[str, str]:
+    """What a command needs that the Windows sandbox (mxc) does not give: ("outside" | "net" | "", why)."""
+    if tool == "bash" and shell == "bash":
+        return "outside", "Git Bash can't start in the Windows sandbox"
+    code = _QUOTED.sub("''", command)
+    if _SIGNED_IN.search(code):
+        return "outside", "it needs your sign-in, which the Windows sandbox hides from commands"
+    if _DOWNLOADS.search(code) or _ASKS_A_SITE.search(command):
+        return "net", "it needs the network, which the Windows sandbox blocks"
+    return "", ""
+
+
+async def offer_more(tool: str, args: dict, sandbox, permissions, emit: Callable[[str, dict], None]) -> str:
+    """A command in the Windows sandbox that needs more than it gives: ask for this one command. With full access it is not asked,
+    but shown. Returns why nothing may run, or "". What was allowed stands in `sandbox.extra_reach` for this task."""
+    from swarm.security.sandbox import extra_reach
+    extra_reach.set("")
+    if sandbox is None or sandbox.mode != "mxc" or permissions is None:
+        return ""
+    command = str(args.get("script") or args.get("command") or "")
+    kind, why = needs_more(tool, command, str(args.get("shell") or "auto"))
+    if not kind or kind == "net" and sandbox.allow_network:
+        return ""
+    does = "outside the sandbox" if kind == "outside" else "with the network, still in the sandbox"
+    if permissions.mode == "yolo" or kind in sandbox.may:
+        emit("went_on", {"text": f"This command runs {does}: {why}."})
+    else:
+        if permissions.prompter is None:
+            return f"Error: nothing was run. {why[0].upper()}{why[1:]}, and nobody is here to allow it."
+        from swarm.security.permissions import PermissionRequest, ToolAssessment
+        answer = await permissions.prompter.ask_permission(PermissionRequest(
+            req_id=uuid.uuid4().hex[:10], tool="leave_sandbox" if kind == "outside" else "sandbox_network", args={"command": command},
+            assessment=ToolAssessment("leave_sandbox" if kind == "outside" else "sandbox_network", "exec", command,
+                                      kind, "commands that need the network, in this chat", once=kind == "outside", question=f"Run this {does}?",
+                                      note=f"{why[0].upper()}{why[1:]}.",
+                                      dangerous_reason="it can then reach all your files and the network" if kind == "outside" else ""),
+            reason=f"{why[0].upper()}{why[1:]}."))
+        if answer.action not in ("allow_once", "allow_session", "allow_always", "always_ask"):
+            return (f"Error: nothing was run. The user said no to running it {does}. Don't try it another way: go on without it, or ask the user."
+                    + (f" They said: {answer.reason}" if answer.reason else ""))
+        if kind == "net" and answer.action in ("allow_session", "allow_always"):
+            sandbox.may.add(kind)
+    extra_reach.set(kind)
+    return ""
 
 
 async def offer_docker(sandbox, permissions, emit: Callable[[str, dict], None]) -> None:

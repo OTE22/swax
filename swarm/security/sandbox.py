@@ -9,6 +9,7 @@ Selectable modes (`--sandbox` or `/sandbox`):
     microvm     Hardware-virtualized microVM (Kata Containers, Firecracker, Cloud Hypervisor, Lima, Multipass, WSL2)
     docker      Hardened ephemeral Docker container (--read-only, --cap-drop ALL, --network none)
     bubblewrap  Linux Bubblewrap (`bwrap`) user/mount/network namespace sandbox (alias: `bwrap`)
+    mxc         Windows 11 process container from Microsoft: only the project, no Docker (downloaded after a yes, see mxc.py)
     seatbelt    macOS Apple Seatbelt (`sandbox-exec`) SBPL profile (alias: `sandbox-exec`)
     os          Host OS default native sandbox (Seatbelt on macOS, Bubblewrap/Firejail/Unshare on Linux, Win32 Job on Windows)
     workspace   Workspace cwd + scrubbed secret env + process-tree termination
@@ -20,6 +21,7 @@ AND global PC dirs (`~/.swax/bin`, `~/.agent/bin`) AND system `PATH`, reporting 
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import os
@@ -38,9 +40,9 @@ from typing import Any, Literal
 
 from swarm import paths as _paths
 
-SandboxMode = Literal["auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off"]
-VALID_SANDBOX_MODES = ("auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "os", "workspace", "off")
-BY_NAME = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm", "bubblewrap": "bwrap", "seatbelt": "sandbox-exec"}   # mode -> its backend
+SandboxMode = Literal["auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "mxc", "os", "workspace", "off"]
+VALID_SANDBOX_MODES = ("auto", "gvisor", "microvm", "docker", "bubblewrap", "seatbelt", "mxc", "os", "workspace", "off")
+BY_NAME = {"docker": "docker", "gvisor": "gvisor", "microvm": "microvm", "bubblewrap": "bwrap", "seatbelt": "sandbox-exec", "mxc": "mxc"}   # mode -> its backend
 _MODE_ALIASES = {"bwrap": "bubblewrap", "sandbox-exec": "seatbelt", "runsc": "gvisor", "vm": "microvm"}
 
 DEFAULT_DOCKER_IMAGE = os.environ.get("SWAX_DOCKER_IMAGE", "").strip() or "python:3.12-slim"
@@ -418,6 +420,9 @@ def detect_backends(
             "available": bool(wsl_path), "kind": "os-vm",
             "source": wsl_src, "path": wsl_path or "", "detail": wsl_path or "not installed",
         }
+        from swarm.security import mxc
+        ok, detail = mxc.state()
+        backends["mxc"] = {"available": ok, "kind": "os-native", "source": "home" if ok else "", "path": detail if ok else "", "detail": detail}
         native_default = "win-job"
     else:
         native_default = "workspace"
@@ -479,6 +484,10 @@ def no_nul_file(command: str) -> str:
                   lambda m: m[1] or m[2] + "/dev/null", command, flags=re.IGNORECASE)
 
 
+# mxc: what the user allowed for the one command that runs now: "net", "outside" or ""
+extra_reach: contextvars.ContextVar[str] = contextvars.ContextVar("extra_reach", default="")
+
+
 class SandboxUnavailable(RuntimeError):
     """The isolation the user chose by name can't be used, so nothing may run."""
 
@@ -499,6 +508,7 @@ class PreparedCommand:
     cwd: Path
     env: dict[str, str] | None
     backend: str
+    holds: Any = None                           # mxc: keep it as long as the command runs
 
 
 @dataclass
@@ -516,6 +526,8 @@ class Sandbox:
     _docker_checked: bool = field(default=False, repr=False)
     docker_refused: bool = False                 # the user said no to starting Docker
     docker_lock: Any = field(default=None, repr=False)
+    folders: dict[str, bool] = field(default_factory=dict)      # mxc: what the user allowed besides the project, {path: may it be changed?}
+    may: set[str] = field(default_factory=set)   # mxc: "net" and "outside", when the user said yes for the whole chat
 
     def __post_init__(self) -> None:
         m = _MODE_ALIASES.get(str(self.mode).strip().lower(), str(self.mode).strip().lower())
@@ -593,6 +605,8 @@ class Sandbox:
             return "bwrap" if b.get("bwrap", {}).get("available") else self._probe["native_default"]
         if self.mode == "seatbelt":
             return "sandbox-exec" if b.get("sandbox-exec", {}).get("available") else self._probe["native_default"]
+        if self.mode == "mxc":
+            return "mxc" if b.get("mxc", {}).get("available") else self._probe["native_default"]
         if self.mode == "os":
             return self._probe["native_default"]
         # mode == "auto": a container only when the user set it up for their project
@@ -621,7 +635,8 @@ class Sandbox:
         if self.active_backend != wanted:
             why = self._probe["backends"].get(wanted, {}).get("detail", "not available")
             raise SandboxUnavailable(f"the {self.mode} sandbox is not available ({why}), so the command was not run. "
-                                     "Ask the user to start it (for Docker: /docker start), or to choose another with /sandbox auto.")
+                                     + ("Ask the user to run /sandbox mxc, which downloads it, or /sandbox auto." if self.mode == "mxc" else
+                                        "Ask the user to start it (for Docker: /docker start), or to choose another with /sandbox auto."))
 
     @property
     def in_container(self) -> bool:
@@ -635,7 +650,7 @@ class Sandbox:
         """"allowed" | "blocked" | "not blocked": the last when this backend has no way to block it."""
         if self.allow_network:
             return "allowed"
-        if self.in_container or self.active_backend in ("bwrap", "sandbox-exec", "firejail", "unshare"):
+        if self.in_container or self.active_backend in ("bwrap", "sandbox-exec", "firejail", "unshare", "mxc"):
             return "blocked"
         return "not blocked"
 
@@ -674,6 +689,10 @@ class Sandbox:
             if not b.get("sandbox-exec", {}).get("available"):
                 detail = b.get("sandbox-exec", {}).get("detail", "unavailable")
                 raise RuntimeError(f"Apple Seatbelt (sandbox-exec) unavailable ({detail}).")
+        elif m == "mxc" and not b.get("mxc", {}).get("available"):
+            self.refresh(force=True)
+            if not (info := self._probe["backends"].get("mxc", {})).get("available"):
+                raise RuntimeError(f"The Windows sandbox (mxc) is unavailable ({info.get('detail', 'it is for Windows 11 only')}).")
         elif m == "os" and not self._docker_checked:
             self.refresh(check_docker=False)
         self.mode = m  # type: ignore[assignment]
@@ -696,20 +715,26 @@ class Sandbox:
     def view(self, root: Path | str, *, look: bool = False) -> dict[str, Any]:
         """Where commands run, for a person. `look`: ask Docker again now."""
         from swarm import machine
+        from swarm.security import mxc
 
         self.refresh(force=True) if look else self._look_everywhere()
         docker = self._probe["backends"].get("docker", {})
         image, why = machine.suggest_image(root)
+        possible = self.os == "windows" and not mxc.supported()
         return {
             "mode": self.mode, "active": self.active_backend, "container": self.in_container, "wants_docker": self.mode == "docker" or self.in_container,
             "network": self.network, "allow_network": self.allow_network, "image": self.docker_image, "suggested": image, "why": why,
             "docker": {"installed": self.docker_installed, "ready": self.docker_ready, "detail": str(docker.get("detail", ""))},
+            "mxc": {"ready": possible and mxc.find() is not None, "possible": possible, "megabytes": mxc.SIZE // 1_000_000, **mxc.progress()},
         }
 
     def choose(self, where: str, root: Path | str) -> None:
-        """"docker" or "auto", chosen in a menu. Docker may be off: the first command then asks to start it, and never runs outside of it."""
-        if where not in ("docker", "auto"):
-            raise ValueError("choose docker or auto")
+        """"docker", "mxc" or "auto", chosen in a menu. Docker may be off: the first command then asks to start it, and never runs outside of it."""
+        if where not in ("docker", "auto", "mxc"):
+            raise ValueError("choose docker, mxc or auto")
+        if where == "mxc":
+            self.use_mxc()
+            return
         if where == "docker":
             from swarm import machine
             self._look_everywhere()
@@ -721,6 +746,23 @@ class Sandbox:
         else:
             self.mode, self.image_chosen = "auto", False
         self.docker_refused = False
+
+    def use_mxc(self) -> bool:
+        """Switch to the Windows sandbox. False: it is being downloaded now, and is switched on when it is there, unless the user
+        chose something else meanwhile. Only after the user has read what is downloaded (`mxc.ABOUT`)."""
+        from swarm.security import mxc
+        if why := mxc.supported():
+            raise ValueError(f"The Windows sandbox can't be used on this computer: {why}.")
+        if mxc.find() is not None:
+            self.set_mode("mxc")
+            return True
+        before = self.mode
+
+        def ready() -> None:
+            if self.mode == before:
+                self.set_mode("mxc")
+        mxc.start_install(ready)
+        return False
 
     def _docker_container_args(
         self, command: str, resolved_root: Path, *, kind: Literal["bash", "powershell"],
@@ -759,8 +801,11 @@ class Sandbox:
         return docker_args
 
     def prepare(self, command: str, root: Path, *, kind: Literal["bash", "powershell"] = "bash",
-                ps_exe: str | None = None, ports: tuple[int, ...] = ()) -> PreparedCommand:
-        """Wrap a shell command for the active sandbox backend. `ports`: of a server that this computer should reach."""
+                ps_exe: str | None = None, ports: tuple[int, ...] = (), server: bool = False,
+                argv: list[str] | None = None, extra_env: dict[str, str] | None = None) -> PreparedCommand:
+        """Wrap a shell command for the active sandbox backend. `ports`: of a server that this computer should reach.
+
+        Only for mxc: `server`, it may be one and names no port; `argv`, a program and its arguments instead of `command`; `extra_env`."""
         self._ensure_docker_probed()
         self._require_chosen_backend()
         backend = self.active_backend
@@ -774,6 +819,11 @@ class Sandbox:
 
         clean_env = scrub_env()
         backends = self._probe.get("backends", {})
+
+        if backend == "mxc" and extra_reach.get() == "outside":      # the user said yes to this one command
+            backend = "win-job"
+        if backend == "mxc":
+            return self._prepare_mxc(command, resolved_root, {**clean_env, **(extra_env or {})}, kind, ps_exe, bool(ports) or server, argv)
 
         if backend == "gvisor":
             rt = backends.get("gvisor", {}).get("runtime") or "runsc"
@@ -871,6 +921,27 @@ class Sandbox:
             return PreparedCommand(args=self._ps_argv(command, ps_exe), shell=False,
                                    cwd=resolved_root, env=clean_env, backend=backend)
         return PreparedCommand(args=command, shell=True, cwd=resolved_root, env=clean_env, backend=backend)
+
+    def _prepare_mxc(self, command: str, root: Path, env: dict[str, str], kind: str, ps_exe: str | None, server: bool,
+                     argv: list[str] | None) -> PreparedCommand:
+        from swarm.security import mxc
+        exe = mxc.find()
+        if exe is None:
+            raise SandboxUnavailable("the program of the Windows sandbox is gone or was changed, so the command was not run. Ask the user to run /sandbox mxc.")
+        if argv is not None:
+            argv = [shutil.which(argv[0]) or argv[0], *argv[1:]]
+            line = subprocess.list2cmdline(argv)
+            line = mxc.command_line(line) if argv[0].lower().endswith((".cmd", ".bat")) else line
+        elif kind == "powershell":
+            line = subprocess.list2cmdline(self._ps_argv(command, ps_exe))
+        else:
+            line = mxc.command_line(command)
+        try:
+            config = mxc.policy(line, root, env, network=self.allow_network or extra_reach.get() == "net", server=server, folders=self.folders)
+            args, env = mxc.launch(exe, config, env)
+        except mxc.MxcError as exc:
+            raise SandboxUnavailable(f"{exc}, so the command was not run.") from None
+        return PreparedCommand(args=args, shell=False, cwd=root, env=env, backend="mxc", holds=mxc.Hold([p for p in mxc.git_places(root) if p.name != "config"]))
 
     @staticmethod
     def _ps_argv(script: str, ps_exe: str | None) -> list[str]:

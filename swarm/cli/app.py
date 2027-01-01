@@ -3437,8 +3437,74 @@ def _tip_image(sb) -> None:
         ui.info(f"For this project {image} fits better ({why}): /sandbox image {image}. The first use downloads it, often over 1 GB.")
 
 
+def _sandbox_mxc(sb) -> None:
+    """/sandbox mxc: download it after a yes, then switch to it."""
+    from swarm.security import mxc
+    if why := mxc.supported():
+        ui.warn(f"The Windows sandbox can't be used on this computer: {ui.escape(why)}. The sandbox stays {ui.escape(str(sb.mode))}.")
+        return
+    try:
+        if mxc.find() is None:
+            if not ui.INTERACTIVE:              # an editor: the command itself is the yes, as its list says what is downloaded
+                going = mxc.progress()
+                sb.use_mxc()
+                ui.info(f"Downloading the Windows sandbox: {going['percent']}%." if going["running"] else f"Downloading the Windows sandbox. {mxc.ABOUT}")
+                ui.info("It is switched on when it is there. Until then commands run as before.")
+                return
+            from swarm.cli.picker import Choice, pick
+            if not pick("Download the Windows sandbox now?", [Choice(True, f"Yes, download {mxc.SIZE // 1_000_000} MB", mxc.ABOUT), Choice(False, "No")]):
+                ui.info(f"The sandbox stays {ui.escape(str(sb.mode))}.")
+                return
+            shown = [-1]
+
+            def tell(have: int) -> None:
+                if (now := have * 100 // mxc.SIZE) != shown[0]:
+                    shown[0] = now
+                    ui.set_status(f"Downloading the Windows sandbox… {now}% (Ctrl+C stops, the next try goes on from there)")
+            try:
+                mxc.install(tell)
+            except KeyboardInterrupt:
+                ui.info(f"Stopped. The sandbox stays {ui.escape(str(sb.mode))}.")
+                return
+            finally:
+                ui.set_status(None)
+        sb.set_mode("mxc")
+    except (mxc.MxcError, ValueError, RuntimeError) as exc:
+        ui.error(ui.escape(_exc_text(exc)))
+        return
+    ui.ok("Commands and tests now run in the Windows sandbox. They can change only this project, and read only it and your programs.")
+    ui.info(f"Network for them: {ui.escape(sb.network)}. A command that needs more is asked about; with full access it runs, and swax says so. "
+            "Git Bash can't start in there, so swax writes for PowerShell. /sandbox auto turns it off.")
+
+
+def _sandbox_folder(sb, rest: str) -> None:
+    """/sandbox folder: what the Windows sandbox may reach besides the project, in this chat."""
+    from swarm.security import mxc
+    if not rest:
+        ui.info("\n".join(f"{ui.escape(p)} ({'read and write' if change else 'read only'})" for p, change in sb.folders.items())
+                or "No other folder is allowed. Allow one with /sandbox folder <path>, or <path> write to let commands change it.")
+        return
+    change = rest.lower().endswith(" write")
+    place = Path((rest[:-6] if change else rest).strip().strip('"')).expanduser()
+    try:
+        real = place.resolve()
+        if not place.is_absolute() or not real.exists():
+            ui.warn(f"{ui.escape(str(place))} is not there. Write the whole path, as in /sandbox folder D:\\data")
+            return
+    except OSError as exc:
+        ui.warn(ui.escape(_exc_text(exc)))
+        return
+    if mxc._too_much(real):
+        ui.warn(f"{ui.escape(str(real))} holds all your files or a whole drive, so the sandbox would protect nothing. Choose a smaller folder.")
+        return
+    sb.folders[str(real)] = change
+    ui.ok(f"Commands in the Windows sandbox may now {'read and change' if change else 'read'} {ui.escape(str(real))}, in this chat.")
+    if sb.mode != "mxc":
+        ui.info(f"It counts only for the Windows sandbox, and the sandbox is {ui.escape(str(sb.mode))}. /sandbox mxc switches to it.")
+
+
 def cmd_sandbox(arg):
-    usage = "Usage: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off | net [on|off] | image [name] | refresh]"
+    usage = "Usage: /sandbox [auto|mxc|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off | net [on|off] | folder [path] [write] | image [name] | refresh]"
     words = arg.split()
     sb = runner.sandbox
     if not words:
@@ -3490,8 +3556,11 @@ def cmd_sandbox(arg):
         ui.ok(f"Sandbox Docker/gVisor/Kata image set to: {ui.escape(str(sb.docker_image))}")
         if sb.mode == "auto":
             ui.info("In auto mode, commands now run in this image whenever Docker is running. /sandbox os runs them on this PC.")
-        elif sb.mode in ("os", "workspace", "off", "bubblewrap", "seatbelt"):
+        elif sb.mode in ("os", "workspace", "off", "bubblewrap", "seatbelt", "mxc"):
             ui.info(f"Commands still run on this PC, as the sandbox is {ui.escape(str(sb.mode))}. /sandbox docker runs them in the image.")
+        return
+    if sub == "folder":
+        _sandbox_folder(sb, arg.split(None, 1)[1].strip() if len(words) > 1 else "")
         return
     if sub == "refresh":
         if len(words) > 1:
@@ -3502,11 +3571,14 @@ def cmd_sandbox(arg):
         return
     from swarm.security.sandbox import _MODE_ALIASES, VALID_SANDBOX_MODES
     if sub not in _MODE_ALIASES and sub not in VALID_SANDBOX_MODES:
-        near = difflib.get_close_matches(sub, [*VALID_SANDBOX_MODES, *_MODE_ALIASES, "net", "image", "refresh"], n=1)
+        near = difflib.get_close_matches(sub, [*VALID_SANDBOX_MODES, *_MODE_ALIASES, "net", "folder", "image", "refresh"], n=1)
         ui.warn(f"/sandbox does not know {ui.escape(words[0][:60])}. " + (f"Did you mean /sandbox {near[0]}? " if near else "") + usage)
         return
     if len(words) > 1:
         ui.warn(f"/sandbox {ui.escape(words[0])} does not know {ui.escape(words[1])}. {usage}")
+        return
+    if sub == "mxc":
+        _sandbox_mxc(sb)
         return
     if sub == "docker" and ui.INTERACTIVE:
         from swarm import machine
@@ -5891,7 +5963,7 @@ COMMANDS = {
     "/borrow":   (cmd_borrow,   "Out of tokens? Use a friend's: /borrow @friend [200k] | status | stop | approve | limit | revoke", ANY),
     "/chat":         (cmd_chat,        "Talk to a friend by just typing: /chat @name, /chat off to leave", ANY),
     "/net":          (cmd_net,         "Swax Network: /net host | invite | join | on <handle> | peers | ask | off", ANY),
-    "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|image]", ANY),
+    "/sandbox":      (cmd_sandbox,     "Sandbox: /sandbox [auto|mxc|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off|net|folder|image]", ANY),
     "/docker":       (cmd_docker,      "Docker: is it running? /docker start starts it and waits", ANY),
     "/permissions":  (cmd_permissions, "Tool permissions: /permissions default|auto-edit|plan|yolo | allow|deny", ANY),
     "/apps":         (cmd_apps,        "Authorized apps by role: /apps [list | suggest | wizard | scan | add | policy | mode | check | remove]", ANY),
@@ -6171,7 +6243,7 @@ def parse_args(argv):
                         help="Swax Network visibility (default: private unless --discoverable is set)")
     parser.add_argument("--sandbox", default="auto",
                         choices=("auto", "gvisor", "microvm", "docker", "bubblewrap", "bwrap",
-                                 "seatbelt", "sandbox-exec", "os", "workspace", "off"),
+                                 "seatbelt", "sandbox-exec", "mxc", "os", "workspace", "off"),
                         help="execution sandbox mode (default: auto -> gVisor/microVM/Docker/OS native)")
     parser.add_argument("-c", "--continue", dest="continue_last", action="store_true",
                         help="resume the most recent saved session for the current folder (works with -p too)")

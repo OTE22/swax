@@ -94,7 +94,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | [`/permissions`](#permissions) | Tool permissions: /permissions default\|auto-edit\|plan\|yolo \| allow\|deny |
 | [`/apps`](#apps) | Authorized apps by role: /apps [list \| suggest \| wizard \| scan \| add \| policy \| mode \| check \| remove] |
 | [`/guardrails`](#guardrails) | 6-layer AI Guardrails: /guardrails [relaxed\|standard\|strict\|off \| audit \| test \| clear-taint] |
-| [`/sandbox`](#sandbox) | Sandbox: /sandbox [auto\|gvisor\|microvm\|docker\|bubblewrap\|seatbelt\|os\|workspace\|off\|net\|image] |
+| [`/sandbox`](#sandbox) | Sandbox: /sandbox [auto\|mxc\|gvisor\|microvm\|docker\|bubblewrap\|seatbelt\|os\|workspace\|off\|net\|folder\|image] |
 | [`/docker`](#docker) | Docker: is it running? /docker start starts it and waits |
 | `/mask` | Hide personal data from the model *(only in VS Code)* |
 | `/computer` | Let swax use your apps *(only in VS Code)* |
@@ -1290,26 +1290,30 @@ Examples:
 Inspect or switch the execution sandbox wrapping shell commands (`bash`, `powershell`, `bash_background`) and subagents. Probes workspace-local binaries, `~/.swax/bin`, and system `PATH`.
 
 ```text
-/sandbox [auto|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off | net on|off | image <img|name> | refresh]
+/sandbox [auto|mxc|gvisor|microvm|docker|bubblewrap|seatbelt|os|workspace|off | net on|off | folder <path> [write] | image <img|name> | refresh]
 ```
 
 | Part | Meaning |
 |---|---|
 | `(no args)` | Show OS kind, active backend, network isolation, and all probed backends + their source. |
+| `mxc` | Windows 11: commands and tests can change only the project, and read only it and your programs. Made by Microsoft, needs no Docker. The first time it downloads 43 MB, after you say yes. It sends Microsoft basic diagnostics, which can't be turned off. |
+| `folder <path> [write]` | Let commands in the `mxc` sandbox also read a folder, or change it with `write`. For this chat. |
 | `auto \| gvisor \| microvm \| docker \| bubblewrap \| seatbelt \| os \| workspace \| off` | Switch sandbox engine live. `auto` runs commands on this PC, and in Docker once you have chosen an image. |
-| `net on \| off` | Allow or block the network inside sandboxed commands (off by default). Containers, Bubblewrap, Firejail and Seatbelt can block it; the Windows and `workspace` sandboxes can't. |
+| `net on \| off` | Allow or block the network inside sandboxed commands (off by default). Containers, Bubblewrap, Firejail and Seatbelt can block it; `mxc` too, where `on` also opens the servers of this PC. The normal Windows and `workspace` sandboxes can't. |
 | `image <docker-image>` | Set container image for Docker / gVisor / Kata microVM runs (default `python:3.12-slim`, which has no git or node). Commands then see only the programs in the image. |
 | `refresh` | Re-probe Docker, gVisor, microVM, and OS-native sandbox binaries. |
 
 Examples:
 
 - `/sandbox`: Inspect detected backends (gVisor, microVM, Docker, Bubblewrap, Seatbelt, Win32 Job).
+- `/sandbox mxc`: Keep commands inside the project, on Windows 11.
+- `/sandbox folder D:\data`: Let them read one more folder.
 - `/sandbox gvisor`: Force gVisor (`docker --runtime=runsc`) isolation.
 - `/sandbox microvm`: Force hardware microVM isolation (Kata, Firecracker, Lima, Multipass, or WSL2).
 - `/sandbox net on`: Temporarily allow network access for `pip`/`npm` installs inside the sandbox.
 - `/sandbox image node:22-slim`: Use Node 22 image for container sandbox runs.
 
-*Good to know:* Alias: `/sb`. Secret env vars (`..._KEY`, `TOKEN`, `PASSWORD`, `..._PAT`, etc.) are automatically scrubbed in every sandbox mode except `off`. An address that holds a password, such as `DATABASE_URL`, stays, as programs need it. Also: `/sb`.
+*Good to know:* Alias: `/sb`. In `mxc`, a command that needs the network or your git sign-in is asked about; with full access it runs, and swax says so. Git Bash can't start in there. Secret env vars (`..._KEY`, `TOKEN`, `PASSWORD`, `..._PAT`, etc.) are automatically scrubbed in every sandbox mode except `off`. An address that holds a password, such as `DATABASE_URL`, stays, as programs need it. Also: `/sb`.
 
 ### /docker
 

@@ -217,3 +217,15 @@ test('splitStableMarkdown freezes only complete top-level blocks with exact AST 
   assert.deepEqual(finalCombined, L.markdown(sample));
   assert.ok(frozen > sample.length / 2, 'should freeze completed blocks before the end');
 });
+
+test('the Windows sandbox is offered where it can be used, and says what it downloads', () => {
+  const v = { active: 'win-job', network: 'not blocked', allow_network: false, docker: { installed: false }, mxc: { possible: true, ready: false, running: false, percent: 0, problem: '', megabytes: 43 } };
+  const item = L.sandboxItems(v)[1];
+  assert.deepEqual(item.change, { where: 'mxc' }); assert.match(item.note, /43 MB.*diagnostics/); assert.ok(!item.current);
+  assert.equal(L.sandboxItems({ ...v, mxc: { ...v.mxc, possible: false } }).length, 1);
+  assert.match(L.sandboxSay({ ...v, mxc: { ...v.mxc, running: true, percent: 34 } }), /34%/);
+  assert.match(L.sandboxSay({ ...v, mxc: { ...v.mxc, problem: 'The download failed.' } }), /failed.*as before/);
+  const on = { ...v, active: 'mxc', network: 'blocked', mxc: { ...v.mxc, ready: true } };
+  assert.match(L.sandboxSay(on), /Windows sandbox, without the network/);
+  assert.deepEqual(L.sandboxItems(on).map((x) => [x.current, x.change]), [[false, { where: 'auto' }], [true, { where: 'mxc' }], [false, { network: true }]]);
+});

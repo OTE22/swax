@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from swarm import machine, workspace
-from swarm.security.sandbox import SandboxUnavailable, no_nul_file
+from swarm.security.sandbox import SandboxUnavailable, extra_reach, no_nul_file
 from swarm.tools import processes
 from swarm.tools.search import SKIP_DIRS
 
@@ -406,10 +406,51 @@ def _explain(sandbox, ran: str, output: str) -> str:
     """Say it when a command failed only because of where it ran."""
     if sandbox is not None and sandbox.in_container:
         return _container_hint(sandbox, output)
+    if sandbox is not None and sandbox.active_backend == "mxc":
+        if extra_reach.get() == "outside":
+            return _add_note(output, "This command ran outside the sandbox.")
+        if hint := _mxc_hint(sandbox, output):
+            return _add_note(output, hint)
     if "[exit code " not in output[-40:] and ran != "powershell":     # PowerShell can fail and still exit 0
         return output
     hint = machine.wrong_shell_hint(ran, output[-4000:])
     return _add_note(output, hint) if hint else output
+
+
+NO_UNIX = ("Git Bash can't start in the Windows sandbox. Write this for the powershell tool (or for cmd). Only if it can't be done there: "
+           "the bash tool with shell=\"bash\", and the user is asked to let this one command run outside the sandbox.")
+
+
+def _keep(ws, prep) -> None:
+    """A command that took too long goes on in the background: what it holds goes with it."""
+    for task in ws.bg_tasks.values() if prep.holds is not None else ():
+        if task.proc.args is prep.args and task.running:
+            task.holds = prep.holds
+
+
+def _only_bash(command: str) -> bool:
+    """Can cmd.exe really not run it? `python -c "import x; print('y')"` looks like Unix, but what stands in "quotes" goes to the program."""
+    return _goes_on(command) or bool(re.search(r"\$[A-Za-z_({]", command)) or _wants_git_bash(re.sub(r'"[^"\n]*"', '""', command))
+
+
+def _mxc_hint(sandbox, output: str) -> str:
+    """The Windows sandbox looks like a broken PC to a program. Say what it was."""
+    end = output[-4000:]
+    if "[exit code " not in output[-40:] and not re.search(r"PermissionDenied|UnauthorizedAccess|Access is denied|Access to the path", end):
+        return ""
+    if re.search(r"3221225794|-1073741502|STATUS_DLL_INIT_FAILED|cannot spawn", end):
+        return f"A program could not start in the Windows sandbox; Git's Unix programs (sh, grep, sed, and git hooks) never can. {NO_UNIX}"
+    if re.search(r"error code 623\b|cannot execute the specified program", end):
+        return ("Windows starts this program in no sandbox: it is an old kind of .exe, as Anaconda's Scripts folder has them. "
+                "For a Python tool write `python -m <tool>` instead.")
+    if re.search(r"(?i)access is denied|access to the path|permission denied|PermissionError|EPERM|EACCES|WinError 5\b|unauthorizedaccess", end):
+        return ("This ran in the Windows sandbox, which lets a command change only this project, without .git/hooks and .git/config, and read only it and the programs of this PC. "
+                "If it needs another folder, ask the user to run /sandbox folder <path> (or <path> write).")
+    if not sandbox.allow_network and re.search(
+            r"(?i)getaddrinfo|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|could not resolve|name or service|Max retries exceeded|WinError 10013|WinError 10060|WinError 11001"
+            r"|unable to connect|remote name could not be resolved|failed to connect|no such host|dns error|error sending request", end):
+        return "This ran in the Windows sandbox without the network, and without servers of this PC that were not started here. The user can allow both with /sandbox net on."
+    return ""
 
 
 def _add_note(output: str, note: str) -> str:
@@ -450,6 +491,13 @@ def _bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str
         return refused
     unix = unix or os.name == "nt" and _goes_on(command) and _find_git_bash() is not None
     line, no = command, ""
+    boxed = ws.sandbox is not None and ws.sandbox.active_backend == "mxc" and extra_reach.get() != "outside"
+    if boxed and unix and not _only_bash(command):
+        unix = False
+    if boxed and unix:
+        if re.fullmatch(r"(?:pwd|ls|cat)(?:\s+[\w./\\][\w./\\-]*)?", command.strip()):      # the same in PowerShell
+            return powershell(command.strip(), timeout=timeout)
+        return f"Error: nothing was run. {NO_UNIX}"
     if os.name == "nt" and not (ws.sandbox is not None and ws.sandbox.in_container):
         line, no = _for_cmd(command)
         if no and not unix:
@@ -470,8 +518,9 @@ def _bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str
                 return _explain(ws.sandbox, "bash", res)
         if no:
             return no
-        return _explain(ws.sandbox, native, _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command,
-                                                            env=prep.env))
+        output = _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=command, env=prep.env)
+        _keep(ws, prep)
+        return _explain(ws.sandbox, native, output)
     if unix:
         res = _run_posix_on_windows(command, timeout=timeout)
         if res is not None:
@@ -501,8 +550,9 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
             prep = ws.sandbox.prepare(body, ws.root, kind="powershell", ps_exe=exe)
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
-        return _explain(ws.sandbox, "powershell", _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label,
-                                                                  env=prep.env))
+        output = _run_foreground(prep.args, shell=prep.shell, timeout=timeout, label=label, env=prep.env)
+        _keep(ws, prep)
+        return _explain(ws.sandbox, "powershell", output)
     wrapped = (
         "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$ErrorActionPreference = 'Continue'; "
@@ -532,6 +582,7 @@ class BackgroundTask:
     partial: list[str] = field(default_factory=lambda: [""])      # the unfinished last line, e.g. a prompt
     told: tuple | None = None                 # what the model saw last
     spreads: bool = False                     # started something with `&`, which goes on after its shell
+    holds: Any = None                         # what has to stay open while it runs (security/mxc.py)
     taken: dict[int, set[str]] | None = None  # ports that others listened on before it started
 
     @property
@@ -559,6 +610,7 @@ class BackgroundTask:
         except Exception:
             pass
         job = self.take_job()
+        self.holds = None
         self.finished_at = self.finished_at or time.time()
         if job:
             processes.release(self.proc, job)
@@ -597,6 +649,10 @@ def bash_background(command: str, name: str = "") -> str:
     if refused := _ends_others(command, ws):
         return refused
     line = command
+    boxed = ws.sandbox is not None and ws.sandbox.active_backend == "mxc" and extra_reach.get() != "outside"
+    if boxed and _only_bash(command):
+        return ("Error: nothing was run. Git Bash can't start in the Windows sandbox. Write it for cmd, in one line "
+                "(powershell -Command \"...\" works too), or ask the user to run /sandbox auto.")
     if os.name == "nt" and not (ws.sandbox is not None and ws.sandbox.in_container) and not ((_wants_git_bash(command) or _goes_on(command)) and _find_git_bash()):
         line, no = _for_cmd(command)
         if no:
@@ -607,16 +663,16 @@ def bash_background(command: str, name: str = "") -> str:
     task_id = f"bg-{ws.bg_counter}" + (f"-{slug}" if slug else "")
     if ws.sandbox is not None:
         try:
-            prep = ws.sandbox.prepare(line, ws.root, kind="bash", ports=(ports := _ports(command)))
+            prep = ws.sandbox.prepare(line, ws.root, kind="bash", ports=(ports := _ports(command)), **({"server": True} if boxed else {}))
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
-        popen_args, use_shell, env = prep.args, prep.shell, prep.env
+        popen_args, use_shell, env, holds = prep.args, prep.shell, prep.env, prep.holds
         if ports and ws.sandbox.in_container:
             note = ("\nIt runs in a container without a network, so nothing on this computer can reach its port. The user can allow it with /sandbox net on."
                     if not ws.sandbox.allow_network else
                     "\nIt runs in a container: the server must listen on 0.0.0.0 there. On this computer it is " + ", ".join(f"http://127.0.0.1:{p}" for p in ports))
     else:
-        popen_args, use_shell, env = line, True, None
+        popen_args, use_shell, env, holds = line, True, None, None
     if use_shell and (_wants_git_bash(command) or os.name == "nt" and _goes_on(command)) and (git_bash := _find_git_bash()):
         popen_args, use_shell = [git_bash, "-c", _bash_paths(command)], False
     if re.search(r"\|\s*(?:tail|head)\b[^|;&]*$", command):
@@ -632,7 +688,7 @@ def bash_background(command: str, name: str = "") -> str:
     )
     proc.swax_spreads = spreads
     task = BackgroundTask(task_id=task_id, name=slug or task_id, command=command,
-                          proc=proc, started=time.time(), job=job, spreads=spreads, taken=taken)
+                          proc=proc, started=time.time(), job=job, spreads=spreads, taken=taken, holds=holds)
     ws.bg_tasks[task_id] = task
 
     def pump():

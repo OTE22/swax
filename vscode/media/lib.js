@@ -523,15 +523,20 @@
     const net = v.network === 'blocked' ? 'without the network' : 'with the network';
     if (v.container) return `Commands run in Docker, in the image ${v.image}, ${net}. They see only this project, not your other files.`;
     if (v.wants_docker) return `You chose Docker (${v.image}), but Docker does not answer. swax asks to start it at the next command, and runs nothing outside of it.`;
+    if (v.active === 'mxc') return `Commands run in the Windows sandbox, ${net}. They can change only this project, and read only it and your programs.`;
+    if (v.mxc && v.mxc.running) return `Downloading the Windows sandbox: ${v.mxc.percent}%. It is switched on when it is there. Until then commands run as before.`;
+    if (v.mxc && v.mxc.problem) return `${v.mxc.problem} Commands run as before.`;
     if (v.active === 'off') return 'Commands run on this computer without any sandbox.';
     if (['win-job', 'workspace'].includes(v.active)) return 'Commands run on this computer. swax hides your keys from them and can stop all they start, but they can reach your files and the network.';
     return `Commands run on this computer in the sandbox ${v.active}, ${net}.`;
   }
   function sandboxItems(v) {
     const where = 'Where commands of this chat run', docker = v.container || v.wants_docker, image = docker ? v.image : v.suggested || v.image;
-    const items = [{ group: where, title: 'On this computer', note: 'With the programs you have here', icon: 'computer', current: !docker, change: { where: 'auto' } }];
+    const items = [{ group: where, title: 'On this computer', note: 'With the programs you have here', icon: 'computer', current: !docker && v.active !== 'mxc', change: { where: 'auto' } }];
+    if (v.mxc && v.mxc.possible) items.push({ group: where, title: 'In the Windows sandbox', note: v.mxc.ready ? 'Commands can change only this project. It sends Microsoft basic diagnostics, which can\'t be turned off'
+      : v.mxc.running ? `Downloading: ${v.mxc.percent}%. Click to look again` : `Commands can change only this project. Click to download it from Microsoft once (${v.mxc.megabytes} MB). It sends Microsoft basic diagnostics, which can't be turned off`, icon: 'shield', current: v.active === 'mxc', change: { where: 'mxc' } });
     if (v.docker.installed) items.push({ group: where, title: `In Docker: ${image}`, note: `${v.docker.ready ? 'Docker is running' : 'Docker does not answer now'}. Your programs and packages are not in it: swax installs them there, which needs the network. The first use may download over 1 GB`, icon: 'shield', current: docker, change: { where: 'docker' } });
-    if (docker) items.push({ group: 'Network for these commands', title: v.allow_network ? 'On' : 'Off', note: v.allow_network ? 'Click to turn it off' : 'Click to turn it on. A web app in Docker needs it, so that a browser can open it', icon: 'net', current: v.allow_network, change: { network: !v.allow_network } });
+    if (docker || v.active === 'mxc') items.push({ group: 'Network for these commands', title: v.allow_network ? 'On' : 'Off', note: v.allow_network ? 'Click to turn it off' : docker ? 'Click to turn it on. A web app in Docker needs it, so that a browser can open it' : 'Click to turn it on. swax asks by itself when one command needs it', icon: 'net', current: v.allow_network, change: { network: !v.allow_network } });
     return items;
   }
 

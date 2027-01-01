@@ -126,7 +126,8 @@ class Questions:
         a = req.assessment
         danger = bool(a.dangerous_reason or a.outside_workspace or a.sensitive_file)
         does = {"exec": "run this", "write": "change this", "read": "read this"}.get(a.category, "do this")
-        titles = {"more_files": "swax wants to go on editing", "start_docker": "swax wants to start Docker"}
+        titles = {"more_files": "swax wants to go on editing", "start_docker": "swax wants to start Docker",
+                  "leave_sandbox": "swax wants to run one command outside the sandbox", "sandbox_network": "swax wants the network for a command in the sandbox"}
         words = {"y": ("allow once", f"/permissions allow-once {req.req_id}")}
         if not danger and not a.once:
             words["a"] = ("allow until swax closes", f"/permissions allow-session {req.req_id}")

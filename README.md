@@ -19,7 +19,7 @@ swax --continue                                         # (-c) resume latest act
 swax --resume <id>                                      # (-r) resume a saved session by index (1, 2...), ID, or title
 swax --resume <id> --fork                               # branch a saved session into a new independent chat without editing the original
 swax --session <name>                                   # resume a named session if it exists, or start a new one with that ID
-swax --sandbox gvisor                                   # auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
+swax --sandbox gvisor                                   # auto | mxc | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off
 swax --permissions auto-edit                            # default | auto-edit | plan | yolo (or --yolo)
 swax --guardrails strict                                # 6-layer AI guardrails: relaxed | standard | strict | off
 swax --eval --offline --suite evals                     # run Eval Harness regressions + guardrail red-team CI gate
@@ -358,7 +358,8 @@ docs/                          getting-started.md (walk-through), commands.md (e
 - **Sandbox backends (`--sandbox` / `/sandbox`):**
   Probes workspace-local binaries (`<root>/.agent/bin`, `<root>/bin`, `<root>/tools`, `<root>`), `~/.swax/bin`, and system `PATH`:
   - `auto` (default): `gvisor` or `microvm` (Kata / `SWAX_MICROVM_CMD`) if you set one up → `docker` if you chose an image (`SWAX_DOCKER_IMAGE` or `/sandbox image`) → OS native (`seatbelt` on macOS, `bubblewrap` → `firejail` → `unshare` on Linux, `win-job` on Windows) → `workspace`.
-  - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `os`, `workspace`, `off`.
+  - Explicit modes: `gvisor`, `microvm` (Kata, Lima, Multipass, Firecracker, Cloud Hypervisor, WSL2), `docker`, `bubblewrap` (`bwrap`), `seatbelt` (`sandbox-exec`), `mxc`, `os`, `workspace`, `off`.
+  - `mxc` (Windows 11, not the default): Windows keeps commands and tests inside the project, without Docker or administrator rights. They can change only the project and read only it and your programs; the network is off. `/sandbox mxc` downloads it from Microsoft once (43 MB, its checksum is fixed in swax). A command that needs the network or your git sign-in is asked about; with full access it runs, and swax says so. `/sandbox folder <path> [write]` allows one more folder. Limits: Git Bash can't start in it, `.git/hooks` and `.git/config` can't be changed, and Microsoft gets basic diagnostics that can't be turned off.
   - Your own microVM: `SWAX_MICROVM_CMD="my-vm --share {root} -- sh -c {cmd}"`. `{cmd}` is the whole command as one argument, so a shell inside must read it.
   - Scrubs secret env vars (`API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE_KEY`, etc.) and blocks the network by default where the backend can (containers, `bubblewrap`, `firejail`, `unshare`, `seatbelt`; not `win-job` or `workspace`) (`/sandbox net on|off`, `/sandbox image <name>`).
   - A server started in a container with `/sandbox net on` can be reached at `127.0.0.1` on the ports its command names, only from this computer.

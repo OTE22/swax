@@ -1171,7 +1171,7 @@
     ['/clear', 'Start again with an empty chat', 'delete', () => send('new')],
     ['/mode', 'Choose what swax may do without asking', 'shield', () => modesMenu()], ['/usage', 'Show context and tokens', 'circle', () => usageMenu()], ['/compact', 'Summarize older messages to make room', 'fold', () => send('compact')],
     ['/effort', 'Choose how hard the model thinks', 'effort', () => effortMenu()],
-    ['/sandbox', 'Choose where commands run: on this computer or in Docker', 'shield', () => sandboxMenu()],
+    ['/sandbox', 'Choose where commands run: on this computer, in the Windows sandbox or in Docker', 'shield', () => sandboxMenu()],
     ['/cache', 'Choose how long the provider keeps the prompt', 'clock', () => cacheMenu()],
     ['/add', 'Add files, pictures, voice or video', 'plus', () => send('add')], ['/voice', 'Speak a message instead of typing it', 'mic', () => send('voice', { what: 'start' })], ['/find', 'Search everything by meaning', 'search', () => send('find')],
     ['/help', 'Show all commands', 'search', () => showCommands()], ['/restart', 'Restart swax', 'undo', () => send('retry')], ['/mask', 'Hide personal data from the model, and see what it gets', 'masked', () => maskMenu()], ['/computer', 'Let swax use your Windows apps, or stop it', 'computer', () => send('computer')], ['/net', 'Open the Swax Network', 'net', () => window.SwaxUI.network()], ['/settings', 'Open the settings', 'list', () => send('settings')],

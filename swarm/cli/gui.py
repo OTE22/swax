@@ -2671,8 +2671,8 @@ def show_sandbox(info):
         ("   ·   network: ", "dim"), (info["network"], "green" if info["network"] == "blocked" else "yellow"),
     )
     tip = Text(
-        "Switch: /sandbox auto | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off\n"
-        "Options: /sandbox net on|off  ·  /sandbox image <docker-image>  ·  /sandbox refresh",
+        "Switch: /sandbox auto | mxc | gvisor | microvm | docker | bubblewrap | seatbelt | os | workspace | off\n"
+        "Options: /sandbox net on|off  ·  /sandbox folder <path> [write]  ·  /sandbox image <docker-image>  ·  /sandbox refresh",
         style="dim",
     )
     console.print(Panel(Group(header, table, tip), title="[bold green] 🛡 Execution Sandbox [/]",

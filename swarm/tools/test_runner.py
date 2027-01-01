@@ -209,7 +209,7 @@ def _where(sandbox) -> tuple[bool, bool]:
         return False, False
     sandbox._ensure_docker_probed()
     elsewhere = sandbox.in_container or sandbox.mode in ("docker", "gvisor", "microvm")
-    return elsewhere or sandbox.mode in ("bubblewrap", "seatbelt"), elsewhere
+    return elsewhere or sandbox.mode in ("bubblewrap", "seatbelt", "mxc"), elsewhere
 
 
 def run_tests(
@@ -254,21 +254,26 @@ def run_tests(
     if kind == "pytest" and not elsewhere:      # as `python -m pytest` does it: the tests find the project's own packages
         extra["PYTHONPATH"] = os.pathsep.join(filter(None, [".", os.environ.get("PYTHONPATH")]))
     args: Any = cmd
-    if os.name == "nt" and not boxed and (found := shutil.which(cmd[0])) and found.lower().endswith((".cmd", ".bat")):      # npm is npm.cmd, which only its full name starts
+    windows_box = boxed and ws.sandbox.mode == "mxc"
+    if windows_box and kind == "pytest" and cmd[0] == "pytest" and (found := shutil.which("pytest")) and (
+            python := Path(found).parent.parent / "python.exe").is_file():     # Anaconda's pytest.exe is of a kind that Windows starts in no sandbox
+        args = cmd = [str(python), "-m", *cmd]
+        cmd_str = " ".join(cmd)
+    if os.name == "nt" and (windows_box or not boxed) and (found := shutil.which(cmd[0])) and found.lower().endswith((".cmd", ".bat")):      # npm is npm.cmd, which only its full name starts
         if any(c in arg for arg in cmd[1:] for c in '&|<>^%!"\r\n'):
             return "Error: this target has a character that cmd.exe reads as a command. Use bash for it."
         args = [found, *cmd[1:]]
     env = dict(os.environ) | extra
     if boxed:
         try:
-            prep = ws.sandbox.prepare(shlex.join(["env", *(f"{k}={v}" for k, v in extra.items()), *cmd]), ws.root)
+            prep = ws.sandbox.prepare("", ws.root, argv=args, extra_env=extra) if windows_box else ws.sandbox.prepare(shlex.join(["env", *(f"{k}={v}" for k, v in extra.items()), *cmd]), ws.root)
         except SandboxUnavailable as exc:
             return f"Error: {exc}"
         args, env = prep.args, prep.env
     elif ws.sandbox is not None:
         env = scrub_env(env)
     note = ""
-    if not elsewhere:
+    if not elsewhere and not windows_box:       # that one has a temp folder of its own
         env, note = _local._with_pytest_room(env)
 
     ws.killed = False

@@ -377,7 +377,7 @@ def _sandbox_state(sb) -> dict[str, str]:
         status, fix = "warn", "Run `/sandbox auto` to re-enable sandboxing"
     elif sb.missing:
         status, detail = "fail", f"{sb.mode} was chosen and is not there ({sb.missing}). No command is run until it is"
-        fix = f"{'/docker start, or ' if sb.mode == 'docker' else ''}/sandbox auto"
+        fix = f"{'/docker start, or ' if sb.mode == 'docker' else '/sandbox mxc, or ' if sb.mode == 'mxc' else ''}/sandbox auto"
     return {"check": "Execution sandbox", "status": status, "detail": detail, "fix": fix}
 
 

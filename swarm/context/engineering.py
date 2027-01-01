@@ -69,6 +69,7 @@ from swarm.context import scratch, skills
 from swarm.context import own_data, own_files
 from swarm.context.edits import Edits
 from swarm.changes import ChangeTracker
+from swarm.security.sandbox import extra_reach
 from swarm.context.proof import Proof
 from swarm.context.review import Review
 from swarm.context.todos import Todo, TodoList
@@ -797,7 +798,9 @@ class ContextEngineering(AbstractCapability[Any]):
         env_bits: list[str] = []
         if ws.sandbox is not None:
             inside = f", commands run in Linux container {ws.sandbox.docker_image} at /workspace (use relative paths, never host C:\\... paths) and see only its programs" \
-                if ws.sandbox.in_container else ""
+                if ws.sandbox.in_container else \
+                ", commands see only this project and the programs of this PC; write them for PowerShell or cmd, as Git Bash can't start in there" \
+                if ws.sandbox.active_backend == "mxc" else ""
             env_bits.append(f"sandbox={ws.sandbox.active_backend} (net={ws.sandbox.network}{inside})")
         if self.permissions is not None:
             mode = self.permissions.mode
@@ -1274,6 +1277,8 @@ class ContextEngineering(AbstractCapability[Any]):
             box = workspace.current().sandbox
             elsewhere = "" if box is not None and box.mode in ("docker", "gvisor", "microvm") else machine.right_terminal(
                 call.tool_name, str(args.get("script") or args.get("command") or ""), str(args.get("shell") or "auto"))
+            if elsewhere and box is not None and box.mode == "mxc" and call.tool_name == "powershell":      # there is no Git Bash in there
+                elsewhere = re.sub(r" Send this to the `bash` tool, or write it in PowerShell\.$", " Write it in PowerShell.", elsewhere)
             if elsewhere:                       # before the user is asked about a command that can't work
                 self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
                 return f"Error: nothing was run. {elsewhere}"
@@ -1350,6 +1355,9 @@ class ContextEngineering(AbstractCapability[Any]):
                         return f"[Guardrail blocked ({dec.layer}): {dec.reason}]"
         if call.tool_name in ("bash", "powershell", "bash_background", "run_tests"):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
+            if refused := await machine.offer_more(call.tool_name, args, workspace.current().sandbox, self.permissions, self._emit):
+                self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+                return refused
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
         if call.tool_name not in ("bash", "powershell", "run_tests"):
             around = await asyncio.to_thread(self.freshness.folders, args) if call.tool_name in WRITE_TOOLS else []
@@ -1359,6 +1367,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 with leaving_out(no_words_of):
                     result = await run_tool(args)
             finally:
+                extra_reach.set("")
                 self.freshness.note_folders(around)
             if call.tool_name == "web_search" and self.search_elsewhere is not None and str(result).startswith(REFUSED_START):
                 said = await self.search_elsewhere(str(args.get("query") or ""), ctx.run_id, call.tool_call_id or "")
@@ -1368,6 +1377,7 @@ class ContextEngineering(AbstractCapability[Any]):
         try:
             return await run_tool(args)
         finally:
+            extra_reach.set("")                 # a yes to leave the sandbox was for this command only
             await asyncio.to_thread(self.freshness.absorb, before)
             cmd_text = str(args.get("command") or args.get("script") or "")
             for path in command_paths(cmd_text):

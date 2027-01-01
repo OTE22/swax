@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from ctypes import wintypes as W
+from pathlib import Path
 from typing import Any
 
 from swarm.tools import screens
@@ -85,7 +86,8 @@ _user = _library(
 _kernel = _library(
     "kernel32", OpenProcess=(W.HANDLE, W.DWORD, W.BOOL, W.DWORD), CloseHandle=(W.BOOL, W.HANDLE), GetCurrentThreadId=(W.DWORD,),
     QueryFullProcessImageNameW=(W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)), CreateToolhelp32Snapshot=(W.HANDLE, W.DWORD, W.DWORD),
-    Process32FirstW=(W.BOOL, W.HANDLE, C.POINTER(_Process)), Process32NextW=(W.BOOL, W.HANDLE, C.POINTER(_Process)), GetCurrentProcessId=(W.DWORD,), GetTickCount=(W.DWORD,))
+    Process32FirstW=(W.BOOL, W.HANDLE, C.POINTER(_Process)), Process32NextW=(W.BOOL, W.HANDLE, C.POINTER(_Process)), GetCurrentProcessId=(W.DWORD,), GetTickCount=(W.DWORD,),
+    CreateMutexW=(W.HANDLE, C.c_void_p, W.BOOL, W.LPCWSTR), WaitForSingleObject=(W.DWORD, W.HANDLE, W.DWORD), ReleaseMutex=(W.BOOL, W.HANDLE))
 _dwm = _library("dwmapi", DwmGetWindowAttribute=(C.c_long, W.HWND, W.DWORD, C.c_void_p, W.DWORD))
 _version = _library(
     "version", GetFileVersionInfoSizeW=(W.DWORD, W.LPCWSTR, C.POINTER(W.DWORD)), GetFileVersionInfoW=(W.BOOL, W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p),
@@ -95,6 +97,45 @@ _version = _library(
 def escape_down() -> bool:
     """Whether Esc is down, or was since the last call. In any window, except those of programs that run as administrator."""
     return bool(_user.GetAsyncKeyState(VK["escape"]) & 0x8001)
+
+
+_MADE = ("UIAutomationClient.py", "stdole.py", "_944DE083_*.py", "_00020430_*.py")        # the files that comtypes writes for it
+
+
+def automation() -> Any:
+    """Windows' accessibility system, as Python. comtypes writes it to files on first use, straight to their place, so one program at a time:
+    another swax would read a half-written file. Files that were left half written are made again, in memory if the folder can't be written."""
+    import comtypes.client
+    import comtypes.gen
+    turn = _kernel.CreateMutexW(None, False, "Local\\swax-comtypes")         # Windows gives it back when a program ends, also by a crash
+    mine = bool(turn) and _kernel.WaitForSingleObject(turn, 30_000) in (0, 0x80)
+    folder = comtypes.client.gen_dir
+    try:
+        for attempt in range(3):
+            try:
+                api = comtypes.client.GetModule("UIAutomationCore.dll")
+                if all(hasattr(api, name) for name in ("CUIAutomation8", "IUIAutomation2", "__all__")):        # __all__ is its last line
+                    return api
+                raise ImportError("Windows' accessibility system was read only in part")
+            except Exception:                   # a half-written file can fail in any way: SyntaxError, NameError, ImportError, …
+                if attempt == 2:
+                    raise
+            for name in [n for n in sys.modules if n.startswith("comtypes.gen.")]:
+                del sys.modules[name]
+            for place in {*comtypes.gen.__path__, *([folder] if folder else [])}:
+                for file in (f for pattern in _MADE for f in Path(place).glob(pattern)):
+                    try:
+                        file.unlink()
+                    except OSError:
+                        pass
+            if attempt == 1:
+                comtypes.client.gen_dir = None
+    finally:
+        comtypes.client.gen_dir = folder
+        if mine:
+            _kernel.ReleaseMutex(turn)
+        if turn:
+            _kernel.CloseHandle(turn)
 
 
 class Screen(screens.Screen):
@@ -121,7 +162,7 @@ class _Work(screens.Work):
         import comtypes.client
         comtypes.CoInitializeEx(0)
         self.com, self.GONE = comtypes, (comtypes.COMError,)
-        self.api = api = comtypes.client.GetModule("UIAutomationCore.dll")
+        self.api = api = automation()
         self.uia = comtypes.client.CreateObject(api.CUIAutomation8, interface=api.IUIAutomation2)
         self.uia.ConnectionTimeout, self.uia.TransactionTimeout = 3_000, 10_000
         self.uia.AutoSetFocus = False           # else each step takes the keyboard from the user, and waits 2 s for it

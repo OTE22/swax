@@ -128,6 +128,7 @@ swarm/
   workspace.py                 Per-session root folder, scratch dir, sandbox, foreground/background procs
   paths.py                     Global system-PC home (~/.swax, ~/.agent, ~/.skills) usable from any folder
   sessions.py                  Persistent cross-folder sessions (~/.swax/sessions/) with ModelMessage + Todo replay
+  shared_files.py              Several swax windows in one folder: one writes at a time, and who changed what
   checkpoints.py               Time-travel filesystem + history snapshots (~/.swax/checkpoints/) & /rewind
   hooks.py                     Lifecycle hooks engine (.agent/hooks.json & ~/.swax/hooks.json)
   costs.py                     Live USD spend & prompt-cache savings estimator for /cost
@@ -424,6 +425,7 @@ docs/                          getting-started.md (walk-through), commands.md (e
 - **Persistent sessions:** Auto-saved after every turn under `~/.swax/sessions/<project>/`.
   - Startup: `swax --continue` (`-c`) or `swax --resume [id]` (`-r`).
   - In-app: `/sessions [--all]`, `/resume [id|latest]`, `/sessions save [title]`, `/sessions delete <id>`, `/sessions paths`.
+- **Several swax in one folder:** one swax at a time writes a file, none writes over what another one did without having seen it, and `/rewind` leaves the other windows' files as they are (`/rewind <id> --all` takes them too). A shell command can't be held back: what it changed is noticed afterwards.
 - **Time-travel checkpoints (`/rewind`):** Auto-captured before every turn (works in git & non-git folders). Run `/rewind`, `/rewind diff <id>`, `/rewind save [label]`, or `/rewind <id>` to restore both files and conversation history.
 - **Project & Auto-Learned Memory (`SWAX.md` / `AGENTS.md` / `CLAUDE.md` + `/memory`):**
   - Durable rules are injected into system prompts for all sessions and subagents (`/memory add [--global] <rule>`, shortcut `/remember <rule>`, `/memory forget <idx|text>`).

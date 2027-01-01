@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from swarm import paths as _paths
+from swarm import shared_files
 
 PROJECT_DOC_NAMES = ("SWAX.md", "AGENTS.md", "CLAUDE.md")
 MAX_DOC_CHARS = 8_000
@@ -79,13 +80,14 @@ def remember(root: str | Path, rule: str, *, global_scope: bool = False) -> Path
     target.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     line = f"- [{stamp}] {clean}\n"
-    if not target.is_file():
-        header = "# Global Swax Memory\n\n" if global_scope else f"# Project Memory ({Path(root).resolve().name})\n\n"
-        target.write_text(header + line, encoding="utf-8")
-    else:
-        glue = "" if target.read_bytes()[-1:] in (b"", b"\n") else "\n"           # the last line was written by hand
-        with open(target, "a", encoding="utf-8") as f:
-            f.write(glue + line)
+    with shared_files.hold(target):
+        if not target.is_file():
+            header = "# Global Swax Memory\n\n" if global_scope else f"# Project Memory ({Path(root).resolve().name})\n\n"
+            target.write_text(header + line, encoding="utf-8")
+        else:
+            glue = "" if target.read_bytes()[-1:] in (b"", b"\n") else "\n"           # the last line was written by hand
+            with open(target, "a", encoding="utf-8") as f:
+                f.write(glue + line)
     return target
 
 
@@ -109,6 +111,11 @@ def list_memories(root: str | Path) -> dict[str, list[str]]:
 def forget_memory(root: str | Path, query: str, *, global_scope: bool = False) -> bool:
     """Remove a memory entry by 1-based index or substring match."""
     target = global_memory_path() if global_scope else project_memory_path(root)
+    with shared_files.hold(target):
+        return _forget(target, query)
+
+
+def _forget(target: Path, query: str) -> bool:
     if not target.is_file():
         return False
     lines = _text(target).splitlines(keepends=True)

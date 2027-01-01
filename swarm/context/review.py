@@ -83,6 +83,34 @@ def _only_renamed(line: str, now: list[str]) -> bool:
     return any(s == shape and all(a == b or a not in still for a, b in zip(names, others, strict=True)) for s, others in map(split, now) if len(others) == len(names))
 
 
+def _with_theirs(was: str, old: str, new: str) -> tuple[str, bool]:
+    """`was`, with what somebody else did in it (from `old` to `new`), and whether that was missing there. So their lines don't
+    look like the agent's. What they changed in lines that are not in `was` can't be put in."""
+    before, after, lines = old.splitlines(), new.splitlines(), was.splitlines()
+    place = {a + k: b + k for a, b, size in difflib.SequenceMatcher(None, before, lines, autojunk=False).get_matching_blocks() for k in range(size)}
+    edits, missing = [], False
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        there = [place.get(i) for i in range(i1, i2)]
+        if i1 == i2:
+            start = end = place[i1 - 1] + 1 if i1 - 1 in place else place.get(i1, len(lines) if not before else None)
+            if start is not None and lines[start:start + j2 - j1] == after[j1:j2]:
+                continue                            # it was there already when the agent began
+        elif None not in there and there[-1] - there[0] == i2 - i1 - 1:
+            start, end = there[0], there[-1] + 1
+        else:
+            start = end = None
+            if any(lines[k:k + j2 - j1] == after[j1:j2] for k in range(len(lines))) and j2 > j1:
+                continue
+        missing = True
+        if start is not None:
+            edits.append((start, end, after[j1:j2]))
+    for start, end, text in sorted(edits, key=lambda e: e[:2], reverse=True):
+        lines[start:end] = text
+    return ("\n".join(lines) + ("\n" if was.endswith("\n") or not was else "") if edits else was), missing
+
+
 class Review:
     """The files of a turn as they were before it, and one look at what became of them."""
 
@@ -93,7 +121,9 @@ class Review:
 
     def new_turn(self) -> None:
         self.before: dict[Path, str | None] = {}
+        self.theirs: list[tuple[str, str, str]] = []            # (file, before, after): what the user or another swax window did meanwhile
         self.done = self.told = False
+        self.told_theirs = ""
         self.report = ""
 
     def asked(self, text: str, *, new: bool) -> None:
@@ -115,6 +145,26 @@ class Review:
     def made(self) -> list[Path]:
         """The files that were not there before."""
         return [file for file, was in self.before.items() if was is None and file.is_file()]
+
+    def _take_out_theirs(self, root: Path) -> str:
+        """From here on `before` has what somebody else did in these files. In words for the one who reads the change; "" for nothing."""
+        told: list[str] = []
+        for name, old, new in self.theirs:
+            file = Path(name)
+            if file not in self.before:
+                continue
+            was = self.before[file]
+            merged, missing = _with_theirs(was or "", old, new)
+            if was is not None:
+                self.before[file] = merged
+            if missing:
+                shown = list(difflib.unified_diff(old.splitlines(), new.splitlines(), "before", file.relative_to(root).as_posix() if file.is_relative_to(root) else name, lineterm="", n=1))
+                told.append("\n".join(shown[:60] + (["(cut here)"] if len(shown) > 60 else [])))
+        self.theirs = []
+        if told:
+            self.told_theirs = ("\n\nAt the same time somebody else, the user or another swax window, worked on these files too. What they did is not the agent's change. "
+                                "It must stay, so never report that it is there:\n\n" + "\n\n".join(told))
+        return self.told_theirs
 
     def files(self) -> tuple[str, str]:
         """The text of the changed files, before and now, without tests."""
@@ -210,6 +260,7 @@ class Review:
         """Once a turn: what older tests expected before, and don't any more. Most often the user wants it so; now and then the test was right."""
         if self.told:
             return ""
+        self._take_out_theirs(root)
         gone = []
         for file, was in self.before.items():
             name = file.relative_to(root).as_posix() if file.is_relative_to(root) else file.name
@@ -234,12 +285,13 @@ class Review:
         if self.done or self.reader is None or not self.before or os.environ.get("SWAX_REVIEW", "").strip().lower() in ("0", "off", "no"):
             return ""
         self.done = True
+        theirs = self._take_out_theirs(root)
         diff, lines = self.diff(root)
         try:
             min_lines = int(os.environ.get("SWAX_REVIEW_MIN_LINES", "").strip() or SMALL)
         except ValueError:
             min_lines = SMALL
-        return diff + self.around(root) if lines > max(0, min_lines) else ""
+        return diff + theirs + self.around(root) if lines > max(0, min_lines) else ""
 
     @staticmethod
     def _points(report: str) -> tuple[str, bool]:
@@ -265,6 +317,7 @@ class Review:
         self.report = report
         if not found:
             return ""
-        return ("Somebody who did not write your change has read it and tried it, and reports:\n\n" + found[:5000] +
+        keep = "\n\nWhat somebody else wrote in these files meanwhile is not your change: leave it, whatever the report says." if self.told_theirs else ""
+        return ("Somebody who did not write your change has read it and tried it, and reports:\n\n" + found[:5000] + keep +
                 "\n\nThey can be wrong too. Look at each point in the code or try it. Where they are right, repair it, look for the same mistake elsewhere, and run the tests again. "
                 "Where they are wrong, or it goes against what the user asked for, leave it as it is. Then give your whole answer to the user again: they have not seen this report, so don't speak of it.")

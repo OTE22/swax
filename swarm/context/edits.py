@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from swarm import shared_files
 from swarm.tools import lsp
 
 EDITS = {"write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
@@ -141,10 +142,10 @@ class Edits:
         if new and _text(file)[0] == raw:                   # and nobody else has written it meanwhile
             old_words, words = _post_edit_syntax_check(file, text), ""
             bom = "\ufeff" if raw.startswith("\ufeff") else ""
-            await asyncio.to_thread(file.write_bytes, (bom + _with_line_endings(raw.removeprefix("\ufeff"), new)).encode("utf-8"))
-            words = _post_edit_syntax_check(file, new)
-            result = (result.replace(old_words, "") if old_words else result) + words + lsp.told(text, new, who)
-            text = new
+            if await asyncio.to_thread(_put, file, raw, (bom + _with_line_endings(raw.removeprefix("\ufeff"), new)).encode("utf-8")):
+                words = _post_edit_syntax_check(file, new)
+                result = (result.replace(old_words, "") if old_words else result) + words + lsp.told(text, new, who)
+                text = new
         elif syntax := re.search(r"⚠ (?:\w+ )?SYNTAX ERROR.*", result):
             words = syntax[0]
         else:
@@ -204,6 +205,19 @@ class Edits:
         rows = "\n".join(f"- {f.name}, {p}" for f, found in faults.items() for p in found[:4])
         return (f"Error: nothing was run, it could only fail: a file you changed has faults that are known already.\n{rows}\n"
                 "Repair them first, then run it. If you are sure that this is no fault, call it once more and it runs.")
+
+
+def _put(file: Path, was: str, now: bytes) -> bool:
+    """Write it, unless somebody else has written it meanwhile."""
+    try:
+        with shared_files.hold(file):
+            if _text(file)[0] != was:
+                return False
+            file.write_bytes(now)
+            shared_files.editor().wrote(file)
+            return True
+    except shared_files.Busy:
+        return False
 
 
 def _needs(command: str, file: Path) -> bool:

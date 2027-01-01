@@ -14,10 +14,13 @@ import hashlib
 import re
 import subprocess
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from swarm import shared_files
 from swarm.security import commands as _sec_commands
 
 DEFAULT_CONTEXT = 3
@@ -367,6 +370,7 @@ class ChangeTracker:
     """Thread-safe per-session tracker recording pre-edit baselines for selective file & hunk review."""
 
     def __init__(self) -> None:
+        self.window: shared_files.Window | None = None
         self._lock = threading.Lock()
         self._files: dict[str, TrackedFile] = {}   # normalized rel -> TrackedFile
         self._turn_files: set[str] = set()         # rels touched in the current turn (for Verification Gates)
@@ -381,8 +385,9 @@ class ChangeTracker:
         with self._lock:
             return sorted(self._turn_files)
 
-    def record_before_edit(self, root: Path, raw_path: str) -> None:
-        """Snapshot original disk contents the FIRST time a file is edited in this session."""
+    def record_before_edit(self, root: Path, raw_path: str, *, now: bool = False) -> None:
+        """Snapshot original disk contents the FIRST time a file is edited in this session. `now`: the edit follows at once.
+        What was there when the user was asked may be another text."""
         try:
             resolved, rel = _safe_workspace_file(root, raw_path)
         except ChangeError:
@@ -393,6 +398,8 @@ class ChangeTracker:
             self._turn_files.add(rel)
             raw = _bytes_of(resolved)
             if (known := self._files.get(rel)) is not None and raw != known.raw:
+                if now and known.written is None:   # swax has not written it yet, only asked whether it may
+                    known.raw = raw
                 known.others = known.others or (known.written is not None and known.written != _mark(raw))
                 return
             self._files[rel] = TrackedFile(path=resolved, rel=rel, raw=raw)
@@ -525,15 +532,16 @@ class ChangeTracker:
         """Revert an entire file back to its pre-edit baseline (deletes newly created files). `force`: also when somebody
         else has written in it since."""
         resolved, rel, before, tf = self._baseline_for(root, file_ref, allow_git_fallback=allow_git_fallback)
-        if not force:
-            self._only_by_swax(tf, _bytes_of(resolved), rel)
-        if before is None:
-            if resolved.is_file():
-                resolved.unlink()
-            action = "deleted newly created file"
-        else:
-            _write_bytes(resolved, before)
-            action = "restored original file"
+        with self._held(resolved):
+            if not force:
+                self._only_by_swax(tf, _bytes_of(resolved), rel)
+            if before is None:
+                if resolved.is_file():
+                    resolved.unlink()
+                action = "deleted newly created file"
+            else:
+                _write_bytes(resolved, before)
+                action = "restored original file"
         with self._lock:
             self._files.pop(rel, None)
             self._looked.pop(rel, None)
@@ -541,6 +549,22 @@ class ChangeTracker:
 
     def revert_hunk(self, root: Path, file_ref: str, hunk_index: int, *, allow_git_fallback: bool = True) -> dict[str, Any]:
         """Surgically revert ONLY 1-based `hunk_index` in `file_ref`, preserving all other edits in the file."""
+        resolved = self._baseline_for(root, file_ref, allow_git_fallback=allow_git_fallback)[0]
+        with self._held(resolved):
+            return self._revert_hunk(root, file_ref, hunk_index, allow_git_fallback)
+
+    @contextmanager
+    def _held(self, file: Path) -> Iterator[None]:
+        """No other swax writes it meanwhile, and the others learn who did."""
+        try:
+            with shared_files.hold(file):
+                yield
+                if self.window is not None:
+                    self.window.wrote(file)
+        except shared_files.Busy as exc:
+            raise ChangeError(str(exc)) from None
+
+    def _revert_hunk(self, root: Path, file_ref: str, hunk_index: int, allow_git_fallback: bool) -> dict[str, Any]:
         resolved, rel, before, tf = self._baseline_for(root, file_ref, allow_git_fallback=allow_git_fallback)
         now = _bytes_of(resolved)
         looked = self._looked.get(rel)

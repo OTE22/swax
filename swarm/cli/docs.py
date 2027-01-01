@@ -549,12 +549,13 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/rewind": {
         "summary": "Time-travel checkpoints: list, save, diff, or rewind BOTH your workspace files AND conversation history + todos back to an earlier snapshot (works in both git and non-git folders).",
-        "usage": "/rewind [cp_id | list | diff <cp_id> | save [label]]",
+        "usage": "/rewind [cp_id [--all] | list | diff <cp_id> | save [label]]",
         "options": [
             ("(no args) / list", "List recent checkpoints for this folder (`~/.swax/checkpoints/`)."),
             ("save [label]", "Manually capture a checkpoint right now with an optional label."),
             ("diff [cp_id|latest]", "Show files added, modified, or deleted since that checkpoint."),
-            ("<cp_id|latest>", "Restore modified/deleted files, remove files added after the checkpoint, and rewind history + todos."),
+            ("<cp_id|latest>", "Restore modified/deleted files, remove files added after the checkpoint, and rewind history + todos. Files that another open swax window also changed stay as they are, and are listed."),
+            ("<cp_id|latest> --all", "The same, and the files of the other windows too."),
         ],
         "examples": [
             ("/rewind", "List all saved checkpoints for this project."),
@@ -562,7 +563,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("/rewind diff latest", "See which files changed since the last turn."),
             ("/rewind cp-131502-a1b2c3", "Rewind both code and chat history to that exact checkpoint."),
         ],
-        "tips": "A checkpoint is automatically captured before every prompt turn and every `/autopilot` run.",
+        "tips": "A checkpoint is automatically captured before every prompt turn and every `/autopilot` run. A rewind first saves how things are, and tells how to take it back.",
     },
     "/memory": {
         "summary": "Add, list, accept, locate, or forget durable project/global rules and auto-learned episodic error fixes. Rules are injected into future prompts; episodic error fixes inject ONLY when a matching error recurs (0 tokens on normal turns).",

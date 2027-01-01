@@ -14,6 +14,7 @@ of which that copy has one, and leaves alone what a checkpoint could not hold (t
 from __future__ import annotations
 
 import errno
+import gc
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from swarm import paths as _paths
+from swarm import shared_files
 from swarm.context.todos import Todo
 
 if TYPE_CHECKING:
@@ -253,10 +255,24 @@ class CheckpointManager:
             raise ValueError(f"The checkpoint {rec.cp_id} is damaged.")
         return rec, raw
 
-    def diff(self, query: str = "latest") -> dict[str, Any]:
-        """Compare current workspace files against a checkpoint."""
+    def diff(self, query: str = "latest", harness: "Harness | None" = None) -> dict[str, Any]:
+        """Compare current workspace files against a checkpoint. With a `harness`, what other windows did stands in `others`."""
         rec, raw = self._resolve(query)
-        return self._compare(rec, raw)
+        return self._without_others(self._compare(rec, raw), raw, harness)
+
+    def _without_others(self, d: dict[str, Any], raw: dict[str, Any], harness: "Harness | None") -> dict[str, Any]:
+        """Files that another swax window wrote since then are not this one's to put back."""
+        d["others"] = []
+        if harness is None:
+            return d
+        gc.collect()                        # a chat that was closed in this program is no window any more
+        theirs = harness.ce.window.by_others(int(raw.get("order") or 0))
+        if theirs:
+            for kind in ("added_since", "modified_since", "deleted_since"):
+                left = [rel for rel in d[kind] if shared_files.touches(shared_files.key(self.root / rel), theirs)]
+                d["others"] += left
+                d[kind] = [rel for rel in d[kind] if rel not in left]
+        return d
 
     def _compare(self, rec: CheckpointRecord, raw: dict[str, Any]) -> dict[str, Any]:
         saved: dict[str, str] = raw["manifest"]
@@ -291,8 +307,10 @@ class CheckpointManager:
         *,
         restore_files: bool = True,
         restore_history: bool = True,
+        everything: bool = False,
     ) -> dict[str, Any]:
-        """Rewind workspace files and/or Harness history+todos back to the checkpoint."""
+        """Rewind workspace files and/or Harness history+todos back to the checkpoint. `everything`: also what other swax
+        windows that are open wrote since then, which is left as it is otherwise."""
         rec, raw = self._resolve(query)
         msgs, todos = [], []
         if restore_history and harness is not None:     # read before a file is touched: both go back, or none
@@ -309,27 +327,32 @@ class CheckpointManager:
         restored = removed = 0
         kept: list[str] = []
         failed: list[str] = []
+        others: list[str] = []
         undo = ""
         if restore_files:
-            d = self._compare(rec, raw)
+            d = self._without_others(self._compare(rec, raw), raw, None if everything else harness)
+            others = d["others"]
             try:
                 now = self.create(harness, label=f"before /rewind to {rec.label}", undo=True, also=d["added_since"])
             except OSError as exc:
                 raise OSError(f"Nothing was changed: what is there now could not be saved first ({exc.strerror or exc}).") from None
             undo = now.cp_id
             copied = json.loads((Path(now.path) / "meta.json").read_text(encoding="utf-8"))["manifest"]
+            changed: list[Path] = []
             for rel in d["added_since"]:
                 if rel not in copied:               # too large, a link, in use: it could not be brought back
                     kept.append(rel)
                     continue
                 try:
-                    (self.root / rel).unlink(missing_ok=True)
+                    with shared_files.hold(self.root / rel):
+                        (self.root / rel).unlink(missing_ok=True)
                     removed += 1
+                    changed.append(self.root / rel)
                     for folder in (self.root / rel).parents:        # a folder that is empty now was new too
                         if folder == self.root or any(folder.iterdir()):
                             break
                         folder.rmdir()
-                except OSError:
+                except (OSError, shared_files.Busy):
                     failed.append(rel)
             files_dir = Path(rec.path) / "files"
             for rel in (*d["modified_since"], *d["deleted_since"]):
@@ -342,10 +365,14 @@ class CheckpointManager:
                         raise OSError("a folder stands in its place")
                     if dest.is_symlink():           # the file it points to is not ours
                         dest.unlink()
-                    shutil.copy2(files_dir / rel, dest)
+                    with shared_files.hold(dest):
+                        shutil.copy2(files_dir / rel, dest)
                     restored += 1
-                except OSError:
+                    changed.append(dest)
+                except (OSError, shared_files.Busy):
                     failed.append(rel)
+            if harness is not None:
+                harness.ce.window.wrote(*changed)
 
         history_restored = False
         if restore_history and harness is not None:
@@ -364,6 +391,7 @@ class CheckpointManager:
             "files_removed": removed,
             "kept": kept,
             "failed": failed,
+            "others": others,
             "undo": undo,
             "history_restored": history_restored,
             "message_count": rec.message_count,

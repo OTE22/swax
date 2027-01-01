@@ -60,6 +60,7 @@ from swarm import gates as _gates_mod
 from swarm import catalog, costs as _costs, effort, late_model, prompt_cache
 from swarm import actions as _actions
 from swarm.actions import Journal
+from swarm import shared_files
 from swarm import workspace as _workspace
 from swarm.context import learned_memory as _learned_memory
 from swarm.context import size
@@ -305,6 +306,7 @@ class Harness:
         self._active_model_name: str = self.model_name
         self.live_turn_usd: float = 0.0
         self.journal = None if sandboxed else Journal(self.workspace.root, self._emit)      # actions that must not be done twice
+        self.ce.changes.window = self.ce.window
         self.ce.journal, self.ce.for_helper = self.journal, self.is_helper
         self.leader: Harness | None = None              # who started this helper: they share the limits of one message
         self.message_spend = _budget_mod.MessageSpend()
@@ -616,6 +618,10 @@ class Harness:
         return _gates_mod.format_gate_failures(results) if retry else ""
 
     async def _run(self, prompt: str, by_person: bool = True, *, stop_hook_active: bool = False):
+        lead = self
+        while lead.leader is not None:
+            lead = lead.leader
+        shared_files.window_now.set(lead.ce.window)    # what this turn changes is this chat's, also by its helpers
         with _workspace.use(self.workspace):          # tools and hooks see this session's folder
             return await self._run_in_workspace(prompt, by_person, stop_hook_active=stop_hook_active)
 

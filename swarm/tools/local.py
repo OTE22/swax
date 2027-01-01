@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from swarm import machine, workspace
+from swarm import machine, shared_files, workspace
 from swarm.security.sandbox import SandboxUnavailable, extra_reach, no_nul_file
 from swarm.tools import processes
 from swarm.tools.search import SKIP_DIRS
@@ -1005,8 +1005,10 @@ def read_file(file_path: str, offset: int | None = None, limit: int | None = Non
     if made:
         text = made
     else:
-        with open(target, "r", encoding="utf-16" if utf16 else "utf-8", errors="replace") as file:
-            text = file.read()
+        with shared_files.hold(target):             # not while another swax has written half of it
+            with open(target, "r", encoding="utf-16" if utf16 else "utf-8", errors="replace") as file:
+                text = file.read()
+            shared_files.editor().saw(target)
     lines = text.splitlines()
     start = max(1, int(offset or 1))
     if start > max(len(lines), 1):
@@ -1266,12 +1268,17 @@ def write_file(file_path: str, content: str) -> str:
     if target.is_dir():
         return f"Error: {file_path or 'the path'!r} is a folder."
     target.parent.mkdir(parents=True, exist_ok=True)
-    out = content
-    if "\r" not in content and target.is_file():       # keep a Windows file's line endings
-        was = target.read_bytes()
-        if b"\r\n" in was and was.count(b"\r\n") == was.count(b"\n"):
-            out = content.replace("\n", "\r\n")
-    target.write_bytes(out.encode("utf-8"))
+    with shared_files.hold(target):
+        if others := shared_files.editor().unseen(target, whole=True):
+            return (f"Error: {file_path} was not written: your text would undo what somebody else did there.\n{others}\n"
+                    "Keep their change and add yours: use str_replace, or write the file again with both in it.")
+        out = content
+        if "\r" not in content and target.is_file():       # keep a Windows file's line endings
+            was = target.read_bytes()
+            if b"\r\n" in was and was.count(b"\r\n") == was.count(b"\n"):
+                out = content.replace("\n", "\r\n")
+        target.write_bytes(out.encode("utf-8"))
+        shared_files.editor().wrote(target)
     warn = _post_edit_syntax_check(target, content)
     return f"Wrote {len(content)} characters to {file_path}{warn}"
 
@@ -1280,9 +1287,20 @@ def _clip_old(text: str) -> str:
     return text if len(text) <= 300 else text[:200] + f" … ({len(text)} characters)"
 
 
+def _edit_held(target: Path, edit: Any) -> str:
+    """One edit from reading to writing, with nobody between. What somebody else did to the file is told with it."""
+    with shared_files.hold(target):
+        others = shared_files.editor().unseen(target)
+        return edit() + (f"\n[Somebody else changed this file since you last saw it. That is still in it, keep it:\n{others}]" if others else "")
+
+
 def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -> str:
     """Swap text in a file (CRLF-safe, unique trailing-whitespace fallback, instant syntax check)."""
     target = workspace.current().path(path)
+    return _edit_held(target, lambda: _str_replace(target, path, old, new, allow_multi_edit))
+
+
+def _str_replace(target: Path, path: str, old: str, new: str, allow_multi_edit: bool) -> str:
     if not old:
         return "Error: `old` is empty. Give the text to replace, or use write_file for a whole file."
     raw = _read_for_edit(target, path)
@@ -1311,6 +1329,7 @@ def str_replace(path: str, old: str, new: str, allow_multi_edit: bool = False) -
 
     out_bytes = _with_line_endings(raw, content).encode("utf-8")
     target.write_bytes(out_bytes)
+    shared_files.editor().wrote(target)
     warn = _post_edit_syntax_check(target, content)
     note = " (matched although the spaces at the start or end of the lines were different; the file's own indentation was kept)" if used_fuzzy else ""
     if len(old) <= 80 and len(new) <= 80:
@@ -1324,6 +1343,10 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
     if not edits:
         return "Error: edits list is empty."
     target = workspace.current().path(path)
+    return _edit_held(target, lambda: _multi_edit(target, path, edits))
+
+
+def _multi_edit(target: Path, path: str, edits: list[dict[str, Any]]) -> str:
     raw = _read_for_edit(target, path)
     original = raw.replace("\r\n", "\n")
 
@@ -1355,6 +1378,7 @@ def multi_edit(path: str, edits: list[dict[str, Any]]) -> str:
         return "Error: no edits applied:\n" + "\n".join(f"- {e}" for e in errors)
     out_bytes = _with_line_endings(raw, updated).encode("utf-8")
     target.write_bytes(out_bytes)
+    shared_files.editor().wrote(target)
     warn = _post_edit_syntax_check(target, updated)
     return f"Applied {len(edits)} atomic edit(s) to {path}.{warn}"
 
@@ -1405,6 +1429,11 @@ def move_path(src: str, dst: str) -> str:
     ws = workspace.current()
     source = ws.path(src)
     dest = ws.path(dst)
+    with shared_files.hold(source, dest, dest / source.name):
+        return _move_path(ws, source, dest, src)
+
+
+def _move_path(ws, source: Path, dest: Path, src: str) -> str:
     if not source.exists():
         return f"Error: source not found: {src}"
     if not _inside_workspace(source, ws) or not _inside_workspace(dest, ws):
@@ -1416,7 +1445,11 @@ def move_path(src: str, dst: str) -> str:
     if os.path.lexists(dest) and not (dest.exists() and dest.samefile(source)):
         return f"Error: {ws.rel(dest)} already exists. Delete it first if you want to replace it."
     dest.parent.mkdir(parents=True, exist_ok=True)
+    others = shared_files.editor().unseen(source)
     shutil.move(str(source), str(dest))
+    shared_files.editor().wrote(source, dest)
+    if others:
+        return f"Moved {ws.rel(source)} -> {ws.rel(dest)}\n[Somebody else changed this file since you last saw it:\n{others}]"
     return f"Moved {ws.rel(source)} -> {ws.rel(dest)}"
 
 
@@ -1424,6 +1457,14 @@ def delete_path(path: str, recursive: bool = False) -> str:
     """Safely delete a file or folder strictly inside the session's workspace root."""
     ws = workspace.current()
     target = ws.path(path)
+    with shared_files.hold(target):
+        said = _delete_path(ws, target, path, recursive)
+        if said.startswith("Deleted"):
+            shared_files.editor().wrote(target)
+        return said
+
+
+def _delete_path(ws, target: Path, path: str, recursive: bool) -> str:
     try:
         is_link = bool(os.readlink(target))                 # also a Windows junction, on every Python version
     except (OSError, ValueError):
@@ -1455,7 +1496,11 @@ def delete_path(path: str, recursive: bool = False) -> str:
             except OSError:
                 return f"Error: folder {path} is not empty. Pass recursive=True to delete its contents."
             return f"Deleted empty folder {ws.rel(resolved)}"
+        if others := shared_files.editor().unseen(resolved, whole=True):
+            return f"Error: {path} was not deleted: somebody else works in it.\n{others}\nLook at it first, and ask the user if you are not sure."
         shutil.rmtree(resolved)
         return f"Deleted folder {ws.rel(resolved)} recursively."
+    if others := shared_files.editor().unseen(resolved, whole=True):
+        return f"Error: {path} was not deleted: somebody else changed it since you last saw it.\n{others}\nIf it must still go, delete it again."
     resolved.unlink()
     return f"Deleted file {ws.rel(resolved)}"

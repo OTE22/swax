@@ -229,5 +229,6 @@ def test_a_chat_with_a_million_tokens_is_measured_fast(tmp_path, monkeypatch):
         assert trim(messages, 3)[1] > steps - 100
         assert cut_index(messages, h.ce.meter, keep_steps=3, keep_tokens=h.ce.keep_tokens, force=False)
         return time.process_time() - began
-    half, whole = seconds(350, 450_000), seconds(700, 900_000)
+    # the best of three: one can meet the clean-up of all the tests before it, or a busy computer
+    half, whole = (min(seconds(*size) for _ in range(3)) for size in ((350, 450_000), (700, 900_000)))
     assert whole < 0.5 or whole < 3.2 * half, "twice as long a chat may take twice as long, on a slow computer too"

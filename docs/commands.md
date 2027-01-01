@@ -22,7 +22,7 @@ New here? [Build an app with swax](getting-started.md) uses most of these comman
 | [`/sessions`](#sessions) | Saved sessions (~/.swax): /sessions [--all\|--archived\|--pinned\|--tag] \| search \| fork \| pin \| archive \| tag \| save \| delete |
 | [`/rename`](#rename) | Rename this session for cross-session messaging: /rename <name> |
 | [`/export`](#export) | Export chat transcript: /export [--json] [--force] [filename] |
-| [`/rewind`](#rewind) | Time-travel checkpoints: /rewind [id \| list \| diff <id> \| save [label]] |
+| [`/rewind`](#rewind) | Time-travel checkpoints: /rewind [id [--all] \| list \| diff <id> \| save [label]] |
 | [`/compact`](#compact) | Shrink the history now: /compact [what to focus on] |
 | [`/context`](#context) | What fills the context window. /context 200k: use less of it |
 | [`/cost`](#cost) | Tokens, USD spend, cache savings and model rates (also /usage) |
@@ -284,7 +284,7 @@ Examples:
 Time-travel checkpoints: list, save, diff, or rewind BOTH your workspace files AND conversation history + todos back to an earlier snapshot (works in both git and non-git folders).
 
 ```text
-/rewind [cp_id | list | diff <cp_id> | save [label]]
+/rewind [cp_id [--all] | list | diff <cp_id> | save [label]]
 ```
 
 | Part | Meaning |
@@ -292,7 +292,8 @@ Time-travel checkpoints: list, save, diff, or rewind BOTH your workspace files A
 | `(no args) / list` | List recent checkpoints for this folder (`~/.swax/checkpoints/`). |
 | `save [label]` | Manually capture a checkpoint right now with an optional label. |
 | `diff [cp_id\|latest]` | Show files added, modified, or deleted since that checkpoint. |
-| `<cp_id\|latest>` | Restore modified/deleted files, remove files added after the checkpoint, and rewind history + todos. |
+| `<cp_id\|latest>` | Restore modified/deleted files, remove files added after the checkpoint, and rewind history + todos. Files that another open swax window also changed stay as they are, and are listed. |
+| `<cp_id\|latest> --all` | The same, and the files of the other windows too. |
 
 Examples:
 
@@ -301,7 +302,7 @@ Examples:
 - `/rewind diff latest`: See which files changed since the last turn.
 - `/rewind cp-131502-a1b2c3`: Rewind both code and chat history to that exact checkpoint.
 
-*Good to know:* A checkpoint is automatically captured before every prompt turn and every `/autopilot` run. Works when swax is not busy.
+*Good to know:* A checkpoint is automatically captured before every prompt turn and every `/autopilot` run. A rewind first saves how things are, and tells how to take it back. Works when swax is not busy.
 
 ### /compact
 

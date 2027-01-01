@@ -1573,9 +1573,9 @@ def cmd_board(arg):
 
 
 def cmd_rewind(arg):
-    """Time-travel checkpoints: /rewind [id | list | diff [id] | save [label]]"""
+    """Time-travel checkpoints: /rewind [id [--all] | list | diff [id] | save [label]]"""
     from swarm.sessions import local_time
-    usage = "Usage: /rewind [id | list | diff [id] | save [label]]"
+    usage = "Usage: /rewind [id [--all] | list | diff [id] | save [label]]"
     cp = runner.checkpoints
     words = _split(arg)
     if not words or words[0].strip().lower() in ("", "list"):
@@ -1607,26 +1607,30 @@ def cmd_rewind(arg):
             ui.warn(f"/rewind diff does not know {ui.escape(bad)}. {usage}")
             return
         try:
-            d = cp.diff(words[1] if len(words) == 2 else "latest")
+            d = cp.diff(words[1] if len(words) == 2 else "latest", runner.harness)
         except (FileNotFoundError, OSError, ValueError) as exc:
             ui.warn(ui.escape(_exc_text(exc)))
             return
         ui.show_checkpoint_diff(d)
         return
-    if len(words) > 1:
+    everything = words[1:] == ["--all"]
+    if len(words) > 1 and not everything:
         ui.warn(f"/rewind does not know extra argument {ui.escape(words[1])}. {usage}")
         return
     if runner.busy:
         ui.warn("Wait for the current turn to finish (or /stop) before rewinding.")
         return
     try:
-        res = cp.rewind(words[0], runner.harness)
+        res = cp.rewind(words[0], runner.harness, everything=everything)
         ui.ok(f"Rewound to {ui.escape(res['cp_id'])} ({ui.escape(str(res['label']))}): "
               f"restored {res['files_restored']} file(s), removed {res['files_removed']} new file(s), "
               f"history={res['message_count']} msgs.")
         for names, what in ((res["kept"], "new, but too large or a link, so it was left where it is"), (res["failed"], "could not be changed")):
             if names:
                 ui.warn(f"{len(names)} file(s) {what}: {ui.escape(', '.join(names[:8]))}{', …' if len(names) > 8 else ''}")
+        if left := res["others"]:
+            ui.warn(f"{len(left)} file(s) were also changed by another swax window that is or was open beside this one, so they were left as they are: "
+                    f"{ui.escape(', '.join(left[:8]))}{', …' if len(left) > 8 else ''}. To put these back too: /rewind {ui.escape(res['cp_id'])} --all")
         ui.info(f"To take this back: /rewind {res['undo']}")
     except (FileNotFoundError, OSError, ValueError) as exc:
         ui.warn(ui.escape(_exc_text(exc)))
@@ -5945,7 +5949,7 @@ COMMANDS = {
     "/team":         (cmd_team,        "Agent Teams: /team [create|spawn|task|broadcast|mail|delegate|approve|reject|shutdown|cleanup]", ANY),
     "/merge":        (cmd_merge,       "Preview or merge a worker worktree: /merge <agent> [--diff|--squash|--keep]", IDLE),
     "/board":        (cmd_board,       "Shared Swarm Blackboard: /board [add <title> | post <topic> <note> | clear]", ANY),
-    "/rewind":       (cmd_rewind,      "Time-travel checkpoints: /rewind [id | list | diff <id> | save [label]]", IDLE),
+    "/rewind":       (cmd_rewind,      "Time-travel checkpoints: /rewind [id [--all] | list | diff <id> | save [label]]", IDLE),
     "/memory":       (cmd_memory,      "Saved rules & learned error fixes: /memory [list | add | accept | episodes | forget | path]", ANY),
     "/hooks":        (cmd_hooks,       "Lifecycle hooks (.agent/hooks.json): /hooks [list | reload]", ANY),
     "/web":          (cmd_web,         "Live Web Mission Control Cockpit: /web [start [port] | stop | status]", ANY),

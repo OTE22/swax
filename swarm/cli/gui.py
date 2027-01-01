@@ -1732,7 +1732,8 @@ def show_checkpoint_diff(diff_info):
     added = list(diff_info.get("added_since") or [])
     modified = list(diff_info.get("modified_since") or [])
     deleted = list(diff_info.get("deleted_since") or [])
-    if not (added or modified or deleted):
+    others = list(diff_info.get("others") or [])
+    if not (added or modified or deleted or others):
         blocks.append(Text("No workspace file changes since this checkpoint.", style="dim"))
     else:
         table = Table(show_header=False, box=None, pad_edge=False)
@@ -1741,6 +1742,8 @@ def show_checkpoint_diff(diff_info):
         table.add_row("[green]Added since[/]", escape(", ".join(added)) if added else "[dim](none)[/]")
         table.add_row("[yellow]Modified since[/]", escape(", ".join(modified)) if modified else "[dim](none)[/]")
         table.add_row("[red]Deleted since[/]", escape(", ".join(deleted)) if deleted else "[dim](none)[/]")
+        if others:
+            table.add_row("[magenta]By another window[/]", escape(", ".join(others)) + " [dim](stays, unless you add --all)[/]")
         blocks.append(table)
     blocks.append(Text())
     blocks.append(Text(f"Restore with `/rewind {diff_info.get('cp_id', 'latest')}`.", style="dim"))

@@ -30,6 +30,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -63,7 +64,7 @@ from pydantic_ai.usage import RequestUsage
 
 from pydantic_graph import End
 
-from swarm import machine, workspace
+from swarm import machine, shared_files, workspace
 from swarm.context import learned_memory as _learned_memory
 from swarm.context import scratch, skills
 from swarm.context import own_data, own_files
@@ -102,6 +103,7 @@ SUBAGENT_PRESSURE_AT = 0.45
 SUBAGENT_STREAK_AT = 3
 MAX_PATH_CHARS = 260        # longer strings are content, not a path
 MAX_COMMAND_WORDS = 60      # a shell command is checked for file names up to this many words
+UNKNOWN = -1.0              # in Freshness.seen: somebody else changed the file, and the agent was not shown all of it
 MAX_COPY_BYTES = 200_000    # files the agent sees are kept as text up to this size, to diff later
 DIFF_LINES_PER_FILE = 40    # outside-change diffs are cut at this many lines per file
 DIFF_LINES_TOTAL = 120      # ... and this many in one notice
@@ -348,7 +350,42 @@ class Freshness:
     head: str = ""
     root: str | None = None                           # git top level; "" = not a repo
     reported: dict[str, float | None] = field(default_factory=dict)   # path -> mtime already reported
+    outside: Callable[[str, str, str], None] | None = None            # is told (file, before, after) of each outside change
+    told: set[str] = field(default_factory=set)       # noted by the tool itself, while nobody else could write: not again after it
     _branch: tuple[float, str] = (0.0, "")
+
+    def unseen(self, full: Path, others: Callable[[], bool], whole: bool) -> str:
+        """What somebody else did to this file that the agent has not seen: as a diff, after which it has."""
+        path = str(full)
+        if path not in self.seen:
+            return f"{scratch.rel(path)}: another swax window wrote it, and you have not read it. Read it first." if whole and full.is_file() and others() else ""
+        now = _mtime(path)
+        if now == self.seen[path] and (path not in self.copies or _read_copy(full, full.stat().st_size) in (None, self.copies[path])):
+            return ""
+        said = self._describe(path, "", [DIFF_LINES_TOTAL])
+        self.reported[path] = now
+        if now is not None and self.seen.get(path) != now:
+            self.seen[path] = UNKNOWN               # not all of it was shown: until it is read again
+        return said
+
+    def saw(self, full: Path) -> None:
+        self.seen.pop(str(full), None)
+        self.note(str(full))
+        self.told.add(str(full))
+
+    def wrote(self, full: Path) -> None:
+        path = str(full)
+        self.told.add(path)
+        if self.seen.get(path) == UNKNOWN:
+            return
+        self.seen.pop(path, None)
+        self.copies.pop(path, None)
+        if full.is_file():
+            self.note(path)
+        elif not full.exists():                     # a folder went with all that was in it
+            for gone in [p for p in self.seen if p.startswith(path + os.sep)]:
+                self.seen.pop(gone)
+                self.copies.pop(gone, None)
 
     def note(self, path: str) -> None:
         """The agent now knows this file as it is: remember its modification time and text."""
@@ -399,16 +436,20 @@ class Freshness:
         """Modification times of the tracked files right now (None = missing)."""
         return {path: _mtime(path) for path in self.seen}
 
-    def absorb(self, before: dict[str, float | None]) -> None:
-        """After a bash command: files it changed were changed by the agent, so they are not stale.
+    def absorb(self, before: dict[str, float | None], others: dict[str, int] | None = None, began: float = 0.0) -> list[str]:
+        """After a bash command: files it changed were changed by the agent, so they are not stale. Returns them.
+        Not those that another swax window wrote while it ran (`others`): these are an outside change.
 
         A file that was already stale before the command stays stale. One the command deleted is dropped.
         New dirty git files the command made are taken in silently, so they aren't reported as outside edits.
         """
+        mine: list[str] = []
+        theirs = others or {}
         for path, old in before.items():
             now = _mtime(path)
-            if now == old:
+            if now == old or theirs and shared_files.touches(shared_files.key(path), theirs):
                 continue
+            mine.append(path)
             if now is None:
                 self.seen.pop(path, None)
                 self.copies.pop(path, None)
@@ -421,9 +462,20 @@ class Freshness:
             entries, head = self._git_state()
             if entries is not None:
                 for path in entries:
-                    if path not in self.seen:
-                        self.known[path] = _mtime(path)
+                    if path in self.seen:
+                        continue
+                    now = _mtime(path)
+                    if Path(path).is_dir():             # a new folder is one entry: whose are the files in it?
+                        new = [str(f) for f in itertools.islice(Path(path).rglob("*"), 2_000) if (_mtime(str(f)) or 0) >= began and f.is_file()] if began else []
+                        mine += [f for f in new if f not in self.seen and not (theirs and shared_files.touches(shared_files.key(f), theirs))]
+                    elif now != self.known.get(path, "unset"):
+                        if theirs and shared_files.touches(shared_files.key(path), theirs):
+                            continue
+                        if now is None or now >= began:
+                            mine.append(path)
+                    self.known[path] = now
                 self.head = head or self.head
+        return mine
 
     def stale(self) -> list[str]:
         out = []
@@ -564,6 +616,8 @@ class Freshness:
                 diff = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1))[2:]
                 added = sum(1 for d in diff if d.startswith("+"))
                 removed = sum(1 for d in diff if d.startswith("-"))
+                if diff and self.outside is not None and self.seen.get(path) != UNKNOWN:
+                    self.outside(path, old, new)
                 if not diff:
                     self.seen[path] = now                 # touched, same text
                     return ""
@@ -602,6 +656,35 @@ class Freshness:
         branch = (self._git("branch", "--show-current") or "").strip()
         self._branch = (time.monotonic(), branch or ("(detached)" if self._git("rev-parse", "HEAD") else ""))
         return self._branch[1]
+
+
+class _Edit:
+    """What an edit tool asks and tells while it holds the file (shared_files.hold), so that nobody can write in between."""
+
+    def __init__(self, ce: "ContextEngineering", root: Path) -> None:
+        self.ce, self.root = ce, root
+
+    def unseen(self, file: Path, *, whole: bool = False) -> str:
+        ce, full = self.ce, file.resolve()
+        ce.freshness.outside = ce.heard
+        ce.changes.record_before_edit(self.root, str(file), now=True)         # as it is now: the user may have thought about the question for minutes
+        if full.is_dir():
+            if not whole:
+                return ""
+            theirs = ce.own_window.by_others()
+            inside = [Path(p) for p in theirs if Path(p).is_relative_to(shared_files.key(full)) and Path(p).is_file()]
+            new = [f for f in inside if {shared_files.key(s): m for s, m in ce.freshness.seen.items()}.get(str(f)) != _mtime(str(f))]
+            return "\n".join(f"{scratch.rel(f)}: written by another swax window, and you have not read it" for f in new[:20])
+        return ce.freshness.unseen(full, lambda: ce.own_window.other_wrote(full), whole)
+
+    def saw(self, file: Path) -> None:
+        self.ce.freshness.saw(file.resolve())
+
+    def wrote(self, *files: Path) -> None:
+        for file in files:
+            self.ce.freshness.wrote(file.resolve())
+            self.ce.changes.record_after_edit(self.root, str(file))
+        self.ce.own_window.wrote(*files)
 
 
 def _read_copy(path: Path, size: int) -> str | None:
@@ -682,6 +765,7 @@ class ContextEngineering(AbstractCapability[Any]):
     own_files: own_files.OwnFiles = field(default_factory=own_files.OwnFiles)       # papers and notes of the user, which must not get lost
     episodes: _learned_memory.EpisodeTracker = field(default_factory=_learned_memory.EpisodeTracker)
     changes: ChangeTracker = field(default_factory=ChangeTracker)       # the file edits of this chat, to look at and take back by hunk
+    window: shared_files.Window = field(default_factory=shared_files.Window)       # this chat among the other swax windows
     can_use: frozenset[str] = frozenset()     # the built-in tools of this agent; none: it is never asked to try
     _cut: tuple[int, int] = (0, 0)            # (step, how many in a row) of answers that were all thinking
     _explore_streak: int = 0
@@ -768,7 +852,7 @@ class ContextEngineering(AbstractCapability[Any]):
             "- Keep actionable steps in `write_todos` and durable notes/decisions/key facts in `plan.md` — both are re-injected in `<live_context>` every request and survive context compaction.",
             "## Live Steering, Outside Edits & Skills\n"
             "- A `<live_context>` block is refreshed before every model request: trust it over older messages.\n"
-            "- `[Changed outside the agent]` notes show exact diffs of files edited by the user or git outside your tools; re-read stale files before editing them.\n"
+            "- `[Changed outside the agent]` notes show exact diffs of files edited by the user or git outside your tools; re-read stale files before editing them. Those edits are somebody's work (the user, or another swax window): keep them, and never take them out because your task did not ask for them.\n"
             "- If the user sends a `/steer` message mid-turn, previously queued tools are skipped — follow the new direction immediately and adjust your todos.\n"
             "- Before using any skill, call `read_skill` with its exact name and follow its instructions. If none of the project skills listed below fits, call `search_skills` with keywords first.",
             scratch.prompt_text(),
@@ -900,6 +984,7 @@ class ContextEngineering(AbstractCapability[Any]):
         self._mark_delivered(request_context.messages)
         if not self.sandboxed:
             # git status and file reads block: run them off the loop that other sessions share.
+            self.freshness.outside = self.heard
             if notice := await asyncio.to_thread(self.freshness.check):
                 self.proof.invalidate_tests()
                 ctx.enqueue(OutsideChangesPart(content=plain_tags(notice), source=OperatorSource()))
@@ -993,6 +1078,15 @@ class ContextEngineering(AbstractCapability[Any]):
         self._emit("offloaded", {"tool": name, **info})
         return content
 
+    def heard(self, file: str, before: str, after: str) -> None:
+        if len(self.review.theirs) < 200:
+            self.review.theirs.append((file, before, after))
+
+    @property
+    def own_window(self) -> shared_files.Window:
+        """Of the chat; a helper works for the one that started it."""
+        return shared_files.window_now.get() or self.window
+
     def track_files(self, name: str, args: dict, result: Any) -> None:
         """Remember every file the agent has now seen, so a later outside change shows in the live block.
 
@@ -1004,6 +1098,11 @@ class ContextEngineering(AbstractCapability[Any]):
         """
         if name.startswith("computer_") or isinstance(result, str) and result.startswith("Error"):
             return
+        if name in FILE_TOOLS or name in ("move_path", "delete_path"):
+            named = str(workspace.current().path(str(args.get(FILE_TOOLS.get(name) or ("src" if name == "move_path" else "path"), ""))).resolve())
+            if named in self.freshness.told:            # by the tool, when nobody else could write it. What came after that is not ours
+                self.freshness.told.discard(named)
+                return
         if name in FILE_TOOLS:
             self.freshness.note(str(args.get(FILE_TOOLS[name], "")))
             return
@@ -1032,7 +1131,8 @@ class ContextEngineering(AbstractCapability[Any]):
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
         if self.edits is not None and isinstance(result, str) and not result.startswith(("[", *FAILED)):
-            result = await self.edits.look(call.tool_name, args, result, workspace.current().root)
+            with shared_files.edits_by(_Edit(self, workspace.current().root)):
+                result = await self.edits.look(call.tool_name, args, result, workspace.current().root)
         if self.guardrails is not None:
             pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
             result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
@@ -1090,7 +1190,8 @@ class ContextEngineering(AbstractCapability[Any]):
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
         """Checkpoint 2: read-only tools run in parallel; mutating/unknown tools serialize so /steer skips cleanly."""
         if call.tool_name in PARALLEL_SAFE_TOOLS:
-            return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+            with shared_files.edits_by(_Edit(self, workspace.current().root)):
+                return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
         async with self._serial_lock():
             self.review.keep(call.tool_name, args, workspace.current().root)
             if self.edits is not None:
@@ -1106,11 +1207,8 @@ class ContextEngineering(AbstractCapability[Any]):
             if self.can_use and call.tool_name in own_data.STARTS:
                 await asyncio.to_thread(self.own_data.keep, workspace.current().root, Path(scratch.session_dir()))
             root = workspace.current().root
-            try:
+            with shared_files.edits_by(_Edit(self, root)):
                 return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
-            finally:
-                for name in touched:
-                    self.changes.record_after_edit(root, name)
 
     @staticmethod
     def _reaches_out(tool: str, args: Any, tool_def: Any, assessment: Any) -> str:
@@ -1374,15 +1472,21 @@ class ContextEngineering(AbstractCapability[Any]):
                 said = await self.search_elsewhere(str(args.get("query") or ""), ctx.run_id, call.tool_call_id or "")
                 return said if said.startswith(_computer.ELSEWHERE) else f"{result} {said}".rstrip()
             return result
+        began = time.time_ns()
         before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
         try:
             return await run_tool(args)
         finally:
             extra_reach.set("")                 # a yes to leave the sandbox was for this command only
-            await asyncio.to_thread(self.freshness.absorb, before)
+            await asyncio.to_thread(self._take_in, before, began)
             cmd_text = str(args.get("command") or args.get("script") or "")
             for path in command_paths(cmd_text):
                 self.freshness.note_new(path)    # type a.py, python run.py > out.txt ...
+
+    def _take_in(self, before: dict[str, float | None], began: int) -> None:
+        window = self.own_window
+        mine = self.freshness.absorb(before, window.by_others(began), began / 1e9 - 0.05)       # some disks keep coarse times
+        window.wrote(*mine)
 
     def _user_spoke(self) -> None:
         if self.permissions is not None:

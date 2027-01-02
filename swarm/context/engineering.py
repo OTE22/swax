@@ -1049,7 +1049,10 @@ class ContextEngineering(AbstractCapability[Any]):
         tokens = self.meter.tokens(request_context.messages)
         self._last_tokens = tokens
         self._long_thoughts = long_thoughts(request_context.messages)
-        request_context = replace(request_context, model_request_parameters=self._own_rules_only(request_context.model_request_parameters)) if self.small else request_context
+        if self.small:
+            # A paragraph about tags ahead of everything, from the first reminder on: a program on this computer then reads the whole chat again.
+            request_context = replace(request_context, model_request_parameters=self._own_rules_only(request_context.model_request_parameters),
+                                      model_settings={**(request_context.model_settings or {}), "framing_announcement": "never"})
         if self.include_todos and not self.sandboxed and not self.small:
             self._fitting = await asyncio.to_thread(skills.suggest, last_words_of_user(request_context.messages))
         if facts := self.small_facts() if self.small and not self.sandboxed else self.live_block(self.usage_line(tokens)):

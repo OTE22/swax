@@ -235,6 +235,22 @@ async def test_a_small_model_keeps_the_tools_that_a_program_gave_it(tmp_path, mo
     assert h.ce.small == "talk" and not h.ce.sends(names)
 
 
+async def test_what_was_read_once_is_not_read_again(serve, monkeypatch, tmp_path):  # noqa: F811
+    """A reminder ("nothing was run") put a paragraph before everything else, and Ollama read the whole chat again: up to a minute without a word."""
+    def calls(name, **args):
+        return lines({"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]}, "done": False},
+                     {"message": {"content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 2})
+    s = serve(talks("m", calls("write_file", file_path="calc.py", content="x = 1\n"), SAYS, SAYS, SAYS))
+    at(monkeypatch, "ollama", s)
+    h = Harness("ollama:m", workspace=Workspace(tmp_path))
+    await h.turn("write calc.py")
+    sent = [b["messages"] for p, b in s.asked if p == "/api/chat"]
+    assert h.ce.small == "few" and len(sent) >= 3 and "nothing was run" in sent[-1][-1]["content"]
+    for before, after in zip(sent, sent[1:]):
+        assert after[:len(before)] == before
+    assert "automated feedback" in sent[0][0]["content"]                # its short rules say what such a message is
+
+
 async def test_what_a_small_model_has_to_know_is_still_told(tmp_path, monkeypatch):
     from swarm.security.permissions import PermissionPolicy
     seen, _, _ = await ask(tmp_path, monkeypatch, 8192, permissions=PermissionPolicy(mode="plan"))

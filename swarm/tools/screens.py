@@ -14,6 +14,7 @@ begins to type, it ends at once.
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 import webbrowser
@@ -22,9 +23,10 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as TooSlow
 from contextlib import nullcontext
+from datetime import date
 from typing import Any
 
-from swarm.tools.computer import EVERY_STEP, FIELDS, App, ComputerError, Item, Window, click_risk, writes
+from swarm.tools.computer import EVERY_STEP, FIELDS, OTHER, PRESSED, App, ComputerError, Item, Window, click_risk, writes
 
 MAX_ITEMS = 4_000
 MAX_TREE_DEPTH = 60
@@ -36,6 +38,7 @@ QUIET, QUIET_WAIT = 0.8, 10.0   # so long the user must not have typed, and so l
 ARRIVES = 1.0                   # how long a field may take to show what was typed
 ACTS = {"click", "type", "press", "scroll", "open_app", "open_link"}
 SAME_PLACE = 2                  # pixels
+LOOKS = {"day": "2027-01-31", "week": "2027-W05", "month": "2027-01"}          # how to write what such a field takes
 
 
 class Screen:
@@ -97,6 +100,63 @@ def page_in(items: list[Item]) -> bool:
 
 def plain(text: str | None) -> str:
     return (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u2029", "\n").replace("\xa0", " ").strip("\n")
+
+
+def alike(shown: str, typed: str) -> bool:
+    """Many fields write it their own way: 02 for 2, 1234 5678 for 12345678. But 1234 for the postcode 01234 is a loss."""
+    a, b = ("".join(t.split()).casefold() for t in (shown, typed))
+    number = re.compile(r"-?\d+(\.\d+)?", re.A)
+    return a == b or bool(number.fullmatch(a) and number.fullmatch(b)) and float(a) == float(b) and not re.match(r"0\d\d", b)
+
+
+def kinds_of(ranges: list[tuple[float, float]]) -> list[str]:
+    """What the parts of a date or time field are, by the numbers that each one takes: their names are in the user's language.
+    Empty when it is no such field, or not sure."""
+    kinds, clock = [""] * len(ranges), [n for n, r in enumerate(ranges) if r == (0, 59)]
+    if clock:
+        at = clock[0]
+        if not at or ranges[at - 1] not in ((1, 12), (0, 23), (1, 24), (0, 11)) or len(clock) > 2:
+            return []
+        kinds[at - 1] = "hour"
+        for n, kind in zip(clock, ("minute", "second")):
+            kinds[n] = kind
+    for n, (low, high) in enumerate(ranges):
+        kinds[n] = kinds[n] or ("half" if clock and high - low == 1 else "month" if (low, high) == (1, 12) else "day" if low == 1 and 28 <= high <= 31
+                                else "week" if low == 1 and high in (52, 53) else "year" if high >= 9999 else "")
+    known = set(kinds)
+    days = known - {"hour", "minute", "second", "half"}
+    return kinds if len(known) == len(kinds) > 1 and "" not in known and days in (set(), {"day", "month", "year"}, {"month", "year"}, {"week", "year"}) else []
+
+
+def parts_of(text: str, kinds: list[str]) -> list[int] | None:
+    """The number for each part. A date is written as 2027-01-31, or in the order of the field itself. None when it doesn't fit."""
+    text, got = text.strip(), {}
+    if clock := re.search(r"(?:^|[\sT,])(\d{1,2}):(\d\d)(?::(\d\d))?\s*([ap])?\.?(?:m\.?)?$", text, re.I):
+        hour, minute, second, half = int(clock[1]), int(clock[2]), int(clock[3] or 0), (clock[4] or "").lower()
+        if hour > 23 or minute > 59 or second > 59 or half and not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + 12 * (half == "p") if half else hour
+        got = {"hour": hour, "minute": minute, "second": second}
+        if "half" in kinds:
+            got.update(hour=hour % 12 or 12, half=1 + (hour >= 12))
+        text = text[:clock.start()].strip(" ,")
+    days = [k for k in kinds if k in ("day", "month", "year", "week")]
+    if iso := re.fullmatch(r"(\d{4})-(W?)(\d\d?)(?:-(\d\d?))?", text, re.I):
+        got.update({"year": int(iso[1]), "week" if iso[2] else "month": int(iso[3])} | ({"day": int(iso[4])} if iso[4] else {}))
+    elif text:
+        numbers = re.fullmatch(r"\d+(?:\s*[./ -]\s*\d+)*\.?", text) and re.findall(r"\d+", text)
+        if not numbers or len(numbers) != len(days) or len(numbers[days.index("year")] if "year" in days else "") != 4:
+            return None
+        got.update(zip(days, map(int, numbers)))
+    if {k for k in got if k in ("day", "month", "year", "week")} != set(days) or ("hour" in kinds) != ("hour" in got):
+        return None
+    if not 1 <= got.get("week", 1) <= 53 or not 1 <= got.get("month", 1) <= 12:
+        return None
+    try:
+        date(got.get("year", 2000), got.get("month", 1), got.get("day", 1))
+    except ValueError:
+        return None
+    return [got[k] for k in kinds]
 
 
 def _who(item: Item) -> tuple:
@@ -191,9 +251,14 @@ class Work:
         now = self._checked(item, acts=True)
         if now.password:
             raise ComputerError("This is a password field. Ask the user to fill it in")
-        if now.read_only or item.role not in FIELDS and "value" not in item.can and not item.focusable:
+        if now.read_only or item.role in PRESSED or item.role not in FIELDS and "value" not in item.can and not item.focusable:
             raise ComputerError(f"{item.ref} is not a field that text can be typed into")
-        replace = replace or self.only_choices(item)
+        if self._fill_parts(item, text):
+            if enter:
+                self._ready(item.window)
+                self._keys(item.window, frozenset(), "enter")
+            return ""
+        replace = replace or item.role == "spinner" or self.only_choices(item)         # more digits make another number, never the one that is meant
         note, goal = "", text if replace else now.value + text
         there = self._set(item, now, goal, replace)
         if there != "done":
@@ -217,6 +282,39 @@ class Work:
             self._ready(item.window)
             self._keys(item.window, frozenset(), "enter")
         return note
+
+    def _fill_parts(self, item: Item, text: str) -> bool:
+        """A date or time on a web page is made of parts, and takes only keys, each part its own. A whole date typed in one go lands in
+        the wrong parts: 2027-01-02 became the year 70102."""
+        parts = self._parts(item)
+        if not (kinds := kinds_of([(low, high) for _, low, high in parts])):
+            return False
+        goals = parts_of(text, kinds) if text.strip() else [0] * len(kinds)
+        if goals is None:
+            how = " ".join(filter(None, [next((LOOKS[k] for k in ("day", "week", "month") if k in kinds), ""), "21:30" if "hour" in kinds else ""]))
+            raise ComputerError(f"Nothing was typed: this field takes {'a time' if how == '21:30' else 'a date'}. Write it like {how}")
+        for (part, _, high), kind, goal in zip(parts, kinds, goals):
+            self._focus(part, keyboard=True)
+            self._ready(item.window)
+            if not text.strip():
+                self._keys(item.window, frozenset(), "delete")
+            elif kind == "half":                                        # its letters are in the user's language
+                for _ in range(3):
+                    if self._part_value(part) == goal:
+                        break
+                    self._keys(item.window, frozenset(), "up")
+                    self._shows(part, goal, 0.3)
+            else:
+                self._write(part, f"{goal:0{4 if kind == 'year' else len(f'{high:g}')}d}", False)
+        if text.strip() and not all(self._shows(part, goal, ARRIVES) for (part, _, _), goal in zip(parts, goals)):
+            raise ComputerError(f"The keys were pressed, but {item.ref} doesn't show the date or time that was typed. Look at what it shows now")
+        return True
+
+    def _shows(self, part: Item, goal: int, seconds: float) -> bool:
+        until = time.monotonic() + seconds
+        while (there := self._part_value(part) == goal) is False and time.monotonic() < until and not self.stop.is_set():
+            time.sleep(0.03)
+        return there
 
     def press(self, window: Window, item: Item | None, expected: Item | None, mods: frozenset[str], key: str, times: int) -> None:
         self._same_window(window)
@@ -281,7 +379,18 @@ class Work:
             self._raise(window, attempt)
             time.sleep(0.12)
         if not self._in_front(window):
-            raise ComputerError(f"{self.SYSTEM} did not let {window.app} come to the front. Ask the user to click on its window, then try again")
+            ask = self._in_the_way(window) or "Ask the user to click on its window, then try again"
+            raise ComputerError(f"{self.SYSTEM} did not let {window.app} come to the front. {ask}")
+
+    def _in_the_way(self, window: Window) -> str:
+        """What is in front, and who can change that. "" when it is not known."""
+        name, system = self._blocker() or ("", False)
+        if system and name:
+            return (f"“{name}” is in front and keeps it: a question of {self.SYSTEM} itself, such as a sign-in or the firewall. Only the user can answer or close it, you can't do that. "
+                    "Ask them to, and don't try this step again before")
+        if system:
+            return f"{self.SYSTEM} shows a screen of its own: the computer is locked, or it asks for administrator rights. Only the user can answer that. Ask them to, and don't try this step again before"
+        return f"{f'Another window of {name}' if name == window.app else name} is in front. Ask the user to click on the window of {window.app}, then try again" if name else ""
 
     def _has_focus(self, item: Item, seconds: float) -> bool:
         until = time.monotonic() + seconds              # apps need a moment for it
@@ -309,7 +418,7 @@ class Work:
             if self.stop.is_set():
                 raise ComputerError(f"The user pressed Stop{done}")
             if not self._in_front(window):
-                raise ComputerError(f"Stopped{done}: another window has come to the front")
+                raise ComputerError(f"Stopped{done}: {self._in_the_way(window) or 'another window has come to the front'}")
             if not self._held():
                 return
             time.sleep(0.05)
@@ -352,7 +461,7 @@ class Work:
                 now = self._text(item)
             except self.GONE:
                 return ""                               # the app drew it anew: the next look shows what is there
-            if now is None or (plain(now) == want if whole else want in plain(now) and plain(now) != was) or not want:
+            if now is None or (alike(plain(now), want) if whole else want in plain(now) and plain(now) != was) or not want:
                 return ""
             if time.monotonic() > until:
                 break
@@ -361,7 +470,7 @@ class Work:
             return ""
         if plain(now) == was and not (whole and was == want):
             raise ComputerError(f"The keys were pressed, but nothing has arrived in {item.ref}. Click into it first, or ask the user to")
-        return "The field shows something else than what was typed. Look whether it is right."
+        return OTHER
 
     def _mouse(self, item: Item, button: str, double: bool) -> None:
         if item.offscreen:
@@ -401,6 +510,13 @@ class Work:
     def only_choices(self, item: Item) -> bool:
         """A drop-down list that takes one of its entries and no text of one's own: there is nothing to add to."""
         return False
+
+    def _parts(self, item: Item) -> list[tuple[Item, float, float]]:
+        """The number fields that this field is made of, each with its lowest and highest number."""
+        return []
+
+    def _part_value(self, part: Item) -> float | None:
+        return None
 
     def _same_window(self, window: Window) -> None:
         """Raises a ComputerError when the window is closed."""
@@ -443,6 +559,10 @@ class Work:
 
     def _in_front(self, window: Window) -> bool:
         raise NotImplementedError
+
+    def _blocker(self) -> tuple[str, bool] | None:
+        """What is in front now: its name, and whether it belongs to the system itself. Never the title of an app's window: that may be private."""
+        return None
 
     def _raise(self, window: Window, attempt: int) -> None:
         raise NotImplementedError

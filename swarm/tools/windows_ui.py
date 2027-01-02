@@ -5,6 +5,7 @@ How a step goes is in screens.py; this is what only Windows can do."""
 from __future__ import annotations
 
 import ctypes as C
+import os
 import subprocess
 import sys
 import threading
@@ -59,6 +60,7 @@ class _LastInput(C.Structure):
     _fields_ = [("size", W.UINT), ("time", W.DWORD)]
 
 
+SYSTEM_QUESTIONS = {"Shell_SystemDialog", "Credential Dialog Xaml Host"}       # passkeys, passwords
 EACH_WINDOW = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 
 
@@ -171,7 +173,7 @@ class _Work(screens.Work):
             "HelpText", "IsPassword", "NativeWindowHandle", "IsOffscreen", "ToggleToggleState", "SelectionItemIsSelected", "ValueValue", "ValueIsReadOnly",
             "RangeValueValue", "ExpandCollapseExpandCollapseState", "ScrollVerticallyScrollable", "ScrollHorizontallyScrollable", "IsInvokePatternAvailable",
             "IsTogglePatternAvailable", "IsSelectionItemPatternAvailable", "IsExpandCollapsePatternAvailable", "IsValuePatternAvailable",
-            "IsScrollPatternAvailable", "IsRangeValuePatternAvailable")}
+            "IsScrollPatternAvailable", "IsRangeValuePatternAvailable", "IsTextEditPatternAvailable", "AriaProperties")}
         self.whole, self.visible, self.brief = self._request(True), self._request(True), self._request(False)
         self.visible.TreeFilter = self.uia.CreateAndCondition(
             self.uia.ControlViewCondition, self.uia.CreatePropertyCondition(self.P["IsOffscreen"], False))
@@ -368,6 +370,9 @@ class _Work(screens.Work):
             value = f"{get('RangeValueValue'):g}"
         if get("IsScrollPatternAvailable") and (get("ScrollVerticallyScrollable") or get("ScrollHorizontallyScrollable")):
             can.add("scroll")
+        if role in ("group", "custom", "pane") and not read_only and e.CachedIsKeyboardFocusable and get("IsTextEditPatternAvailable") \
+                and "readonly=true" not in str(get("AriaProperties") or ""):
+            role = "edit"                                               # an area of a web page that is written into, as in Outlook's "To"
         r = e.CachedBoundingRectangle
         return Item(
             role=role, name="" if password and not e.CachedName else clean(e.CachedName), window=window, depth=depth, value=value,
@@ -462,6 +467,24 @@ class _Work(screens.Work):
                     return True                                         # that it opened waits for the user. Never click twice
         return False
 
+    def _parts(self, item: Item) -> list[tuple[Item, float, float]]:
+        if item.role not in ("edit", "group", "custom") or "value" not in item.can or self._pattern(item, "Text"):
+            return []
+        found = item.element.FindAllBuildCache(self.api.TreeScope_Children | self.api.TreeScope_Descendants, self.uia.CreatePropertyCondition(
+            self.P["ControlType"], self.api.UIA_SpinnerControlTypeId), self.brief)
+        out = []
+        for n in range(min(found.Length, 10) if found else 0):
+            part = self._item(found.GetElement(n), item.window)
+            if not (numbers := self._pattern(part, "RangeValue")):
+                return []
+            part.ref = item.ref
+            out.append((part, numbers.CurrentMinimum, numbers.CurrentMaximum))
+        return out
+
+    def _part_value(self, part: Item) -> float | None:
+        numbers = self._pattern(part, "RangeValue")
+        return numbers.CurrentValue if numbers else None
+
     def only_choices(self, item: Item) -> bool:
         handle = item.element.CachedNativeWindowHandle if item.role == "combo box" else 0
         return bool(handle) and "combobox" in self._string(_user.GetClassNameW, handle).lower() and _user.GetWindowLongW(handle, -16) & 3 == 3
@@ -513,6 +536,15 @@ class _Work(screens.Work):
     def _in_front(self, window: Window) -> bool:
         front = _user.GetForegroundWindow()
         return bool(front) and (front == window.handle or _user.GetAncestor(front, 3) == _user.GetAncestor(window.handle, 3))
+
+    def _blocker(self) -> tuple[str, bool] | None:
+        if not (front := _user.GetForegroundWindow()):
+            return "", True                                             # the lock screen, or the question for administrator rights
+        path = self._path(self._real_pid(front))
+        home = os.environ.get("SystemRoot", r"C:\Windows").rstrip("\\").lower() + "\\system32\\"
+        if path.lower().startswith(home) and self._string(_user.GetClassNameW, front) in SYSTEM_QUESTIONS:
+            return clean(self._string(_user.GetWindowTextW, front))[:60] or "A question of Windows", True
+        return self._app_name(path) if path else "Another program", False
 
     def _raise(self, window: Window, attempt: int) -> None:
         if _user.IsIconic(window.handle):

@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>Swax form</title>
+<form onsubmit="return false">
+<label>Day <input type="date" id="day"></label> <label>When <input type="datetime-local" id="when"></label> <label>Clock <input type="time" id="clock"></label>
+<label>Period <input type="month" id="period"></label> <label>Week <input type="week" id="week"></label>
+<label>Amount <input type="number" id="amount" value="2450"></label> <label>Note <input id="note" value="old"></label>
+<select aria-label="Category" id="category"><option>food<option>travel<option>tools</select>
+<button type="button" onclick="document.title='Address book'">To</button><div role="group" aria-label="To"><div contenteditable id="to" style="border:1px solid;width:300px;min-height:20px"></div></div>
+<button type="button" onclick="document.title='Address book'">Cc</button><div contenteditable aria-label="Cc" id="cc" style="border:1px solid;width:300px;min-height:20px"></div>
+<p id="all">-</p></form>
+<script>
+const show = () => { all.textContent = 'Now ; ' + [...document.querySelectorAll('input, select, [contenteditable]')].map(i => i.id + '=' + (i.value ?? i.textContent)).join(' ; ') }
+addEventListener('input', show); addEventListener('change', show); show()
+</script>

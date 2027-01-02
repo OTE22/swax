@@ -34,6 +34,7 @@ import urllib.parse
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -130,6 +131,8 @@ class App:
 CONTROLS = {"button", "check box", "combo box", "edit", "link", "list item", "menu item", "radio button", "slider", "spinner",
             "tab", "tree item", "data item", "document", "split button", "column header"}
 FIELDS = {"edit", "document", "combo box", "spinner"}
+OTHER = "The field shows something else than what was typed. Look whether it is right."
+PRESSED = {"button", "split button", "link", "menu item", "check box", "radio button", "tab"}         # nothing to type into, also when they take the keyboard
 PLAIN = {"pane", "group", "custom", "window", "image", "tool bar", "menu bar", "status bar", "table", "list", "tree", "header", "tabs", "menu",
          "data grid", "app bar"}
 
@@ -1088,9 +1091,20 @@ def _named(window: Window, wish: str, what: str) -> list[Item]:
         if ref:
             return [i for i in items if i.ref == ref]
     hits = [i for i in items if _label(i.name or i.help) == _label(name or wish) and role in (None, i.role)]
-    if what == "type" and (fields := [i for i in hits if i.role in FIELDS]):
-        hits = fields
+    if what == "type":                          # a button "To" stands beside the field "To", which may be a group with the real field in it
+        hits = [i for i in hits if i.role in FIELDS] or _inside(window, _label(name or wish)) or hits
     return [hits[-1]] if len(hits) > 1 and _one_in_the_other(window, hits) else hits
+
+
+def _inside(window: Window, label: str) -> list[Item]:
+    """The only field of the one group that is called so, when it has no name of its own."""
+    near = desk.near.get(window.id, [])
+    groups = [i for i in near if i.role in ("group", "pane", "custom") and label and _label(i.name) == label]
+    if len(groups) != 1:
+        return []
+    after = near[next(n for n, i in enumerate(near) if i is groups[0]) + 1:]
+    fields = [i for i in takewhile(lambda i: i.depth > groups[0].depth, after) if i.role in FIELDS]
+    return fields if len(fields) == 1 and fields[0].ref and not fields[0].name else []
 
 
 def _one_in_the_other(window: Window, hits: list[Item]) -> bool:
@@ -1185,6 +1199,9 @@ class _Row:
         lines, handles = self.lines, {w.handle for w in self.now}
         note = _act(what, self.window, item, args)
         self.done.append(f"{a.step.text}. {note}".rstrip(" ."))
+        if note == OTHER and not last:
+            self._read()
+            raise _Halt("the field before it shows something else than what was typed. Read it first")
         # a click can bring a message that changes what comes next, and has to get the time for it. After the others the next step reads the window anyway
         if not (last or args.get("enter") or what == "press" or what == "click" and item is not None and item.role not in ("check box", "radio button", *FIELDS)):
             return
@@ -1487,7 +1504,7 @@ def toolset(allowed: Callable[[str], bool], judge: Judge | None = None) -> Abstr
 
         Args:
             target: The ref of the field from the newest look, such as "e12".
-            text: The text to type. It is added at the end of what is there.
+            text: The text to type. It is added at the end of what is there, but a number or a date takes the place of the old one. Write a date as 2027-01-31, a time as 21:30.
             replace: Replace what is in the field instead.
             enter: Press Enter afterwards.
             window: Not needed, the ref says it.

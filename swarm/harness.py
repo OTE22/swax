@@ -97,12 +97,18 @@ def base_prompt(root) -> str:
 - Working directory: {root} (all relative paths resolve against it).
 - Host OS: {host_os}.
 {facts()}
-- Read the `<live_context>` block before every step: it gives your live git branch, sandbox backend, permission mode, running background tasks, sibling agents, MCP servers, Swax Network status, context budget, stale files, active todos, and `plan.md` notes. Always trust `<live_context>` over older messages.
+- Read the `<live_context>` block before every step: it gives your live git branch, sandbox backend, permission mode, running background tasks, sibling agents, MCP servers, Swax Network status, context budget, stale files, active todos, and `plan.md` notes. For these facts trust it more than what older messages say about them.
 
 ## Do as much as the message asks for
 - A greeting, thanks, small talk or somebody saying who they are ("hi, I am ..."): answer in one or two friendly sentences and ask what they want to do. Use no tools. Don't look around the workspace, describe the project, or list what you could do.
 - A question you can answer from what you already know: just answer it, without tools.
 - Use tools only for a task or question that needs them, and only as many as it needs. Keep answers short, unless the user wants details.
+
+## A message belongs to the chat before it
+- Read a new message together with the whole chat, not alone. A short one ("continue", "and the other one?", "why?", "not like that") nearly always goes on with what was last done or said: find out from the chat what it means before you use a tool.
+- What the user asked for, decided or refused earlier still holds, until they change it. Don't ask again for what they have told you, and don't do again what is done.
+- When it clearly starts something else, leave the old task alone.
+- When two readings would lead to different work and the chat doesn't decide it, ask one short question.
 
 ## Tools & Best Practices
 - When a task is about the code, explore before you change or explain anything: use `list_dir`, `glob`, `grep`, and `file_info` before reading files (never use `dir`/`findstr` in bash). Read only the lines you need with `read_file(file_path, offset, limit)`.
@@ -501,7 +507,7 @@ class Harness:
             await self._late_compaction()
             return output
         finally:
-            self.ce.compact_wanted, self.ce.unfinished = None, ""
+            self.ce.compact_wanted, self.ce.unfinished, self.ce.new_chat = None, "", False
             if self.journal is not None and not self.is_helper:
                 self.journal.turn_over(_actions.answered(self.history), whole=not self._last_turn_failed and not self.last_cancelled)
             self._in_turn = self._stop_asked = False
@@ -651,6 +657,7 @@ class Harness:
         self._sync_summary_model()
         bypass_budget = self.budget.consume_bypass() if self.budget is not None else False
         self.ce.begin_turn()
+        self.ce.new_chat = by_person and not self.is_helper and not self.history
         if self.journal is not None and not self.is_helper and (left := await asyncio.to_thread(self.journal.unknown, _actions.answered(self.history))):
             self.ce.unfinished = _actions.for_model(left)
             self._emit("unfinished", {"text": _actions.for_person(left)})

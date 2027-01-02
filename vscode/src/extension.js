@@ -17,6 +17,7 @@ const { inEditorWords, draftOf, kindOf, promptBlocks, relative, titleOf } = requ
 const { rank, revertHunkText, withLineEnds } = require('../media/lib.js');
 
 const NO_KEY = -32000;
+const GOES_ON = 12 * 3600e3;            // so long after its last message a chat is opened again with the window
 const SKIP = '**/{node_modules,.git,.venv,venv,__pycache__,.pytest_cache,dist,build,.next,target}/**';
 const config = (name) => vscode.workspace.getConfiguration('swax').get(name);
 
@@ -260,6 +261,22 @@ class Swax {
         this.problem = { kind: 'failed', text: `${e.message}\n${client.complaints}`.trim() };
         return;
       }
+    }
+    await this.firstChat();
+  }
+
+  /** After a reload of the window the chat that was open goes on, when it was used in the last hours. */
+  async firstChat() {
+    const id = this.old ? '' : this.context.workspaceState.get('lastChat');
+    if (id) {
+      try {
+        const saved = ((await this.client.request('session/list', { cwd: this.folder })).sessions || []).find((r) => r.sessionId === id);
+        if (saved && Date.now() - Date.parse(saved.updatedAt) < GOES_ON) {
+          await this.open(id);
+          this.active.add({ k: 'note', text: 'This is your last chat, and swax remembers it. For something else, press New Chat.' });
+          return;
+        }
+      } catch (e) { this.log.appendLine(`The last chat could not be opened: ${e.message}`); }
     }
     await this.newChat();
   }
@@ -510,6 +527,7 @@ class Swax {
   activate(s) {
     this.active = s;
     s.unread = false;
+    if (this.context && s.id) this.context.workspaceState.update('lastChat', s.id);
     this.post({ t: 'log', log: s.log });
     this.refresh(); this.askEffort(s); this.refreshBudget();
   }

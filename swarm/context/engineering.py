@@ -786,6 +786,7 @@ class ContextEngineering(AbstractCapability[Any]):
     journal: Any = None                       # swarm.actions.Journal: what reaches out of this folder is written down before it is done
     for_helper: bool = False
     unfinished: str = ""                      # what an earlier run had begun when it was interrupted
+    new_chat: bool = False                    # the first message of a person in an empty chat
     circles: Circles | None = None            # only where a person can be asked
     search_elsewhere: _computer.Elsewhere | None = None     # asks the user to let a refused search go on in their browser
     _old_year_told: tuple[Any, Any] | None = None           # the run and the step in which a search with an old year was sent back
@@ -859,7 +860,7 @@ class ContextEngineering(AbstractCapability[Any]):
             "- Before finishing your final answer, ensure every task is `done` (or clearly state what remains blocked).\n"
             "- Keep actionable steps in `write_todos` and durable notes/decisions/key facts in `plan.md` — both are re-injected in `<live_context>` every request and survive context compaction.",
             "## Live Steering, Outside Edits & Skills\n"
-            "- A `<live_context>` block is refreshed before every model request: trust it over older messages.\n"
+            "- A `<live_context>` block is refreshed before every model request: for the facts it gives, trust it more than older messages.\n"
             "- `[Changed outside the agent]` notes show exact diffs of files edited by the user or git outside your tools; re-read stale files before editing them. Those edits are somebody's work (the user, or another swax window): keep them, and never take them out because your task did not ask for them.\n"
             "- If the user sends a `/steer` message mid-turn, previously queued tools are skipped — follow the new direction immediately and adjust your todos.\n"
             "- Before using any skill, call `read_skill` with its exact name and follow its instructions. If none of the project skills listed below fits, call `search_skills` with keywords first.",
@@ -944,6 +945,10 @@ class ContextEngineering(AbstractCapability[Any]):
             path_skills = [s for s in skills.for_paths(list(self.freshness.seen.keys())) if s not in self._fitting]
             if path_skills:
                 lines.append("path-scoped skills matching active files (read_skill first if relevant): " + ", ".join(path_skills[:6]))
+        if self.new_chat:
+            lines.append("this chat is new: this is its first message, and you see nothing of earlier chats. If it only makes sense as the next step of something (\"continue\", "
+                         "\"the second one\"), don't guess and don't look around the project for it: say that this is a new chat, that an earlier one can be opened from the "
+                         "list of chats or with /resume, and ask what they mean.")
         if self.unfinished:
             lines.append(self.unfinished)
         if self._hook_context:

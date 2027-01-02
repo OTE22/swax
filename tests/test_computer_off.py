@@ -247,6 +247,8 @@ def test_a_refused_search_can_go_on_in_the_users_browser(home, pretend, refused)
     assert URL in told[1] and "ask_user" in told[1] and "Error" not in told[1].split("DuckDuckGo refused")[1][:200]
     assert offered[1] == set(computer.TOOLS)
     assert ("open_link", URL) in pretend.done and not c.sent("session/request_permission")     # the click was the yes to opening it
+    cards = [u for u in c.updates("tool_call_update") if u["toolCallId"] in ("s1", "s2") and u.get("status")]
+    assert [u["status"] for u in cards] == ["completed"] * 2 and "in their browser" in str(cards[0]["content"])      # it was "failed", and then went on
 
 
 @pytest.mark.parametrize("answer", ["Not now", "", "maybe later"])

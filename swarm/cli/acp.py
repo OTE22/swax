@@ -55,6 +55,7 @@ from swarm.security.permissions import PermissionDecision, PermissionPolicy, Per
 from swarm.security.sandbox import Sandbox
 from swarm.pace import tool_failed
 from swarm.tools import computer as _computer
+from swarm.tools.web_tools import for_person
 from swarm.updater import package_version
 from swarm import workspace as _workspace
 from swarm.within import within
@@ -728,7 +729,7 @@ class ACPServer:
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": call_id,
                 "status": "failed" if tool_failed(result) else "completed",
-                "content": [*self._edited(chat, call_id, failed), text_content(shorten(result))],
+                "content": [*self._edited(chat, call_id, failed), text_content(shorten(for_person(result)))],
                 **({} if self.swax_client else {"rawOutput": shorten(result)}),      # the same text again
             })
         elif kind == "tool_output":
@@ -1964,7 +1965,7 @@ class ACPServer:
                             "status": "failed" if tool_failed(result) else "completed",
                             "rawInput": args,
                             "content": [*([] if tool_failed(result) else replayed_diffs(cwd, name, args)),
-                                        text_content(shorten(result))],
+                                        text_content(shorten(for_person(result)))],
                             "_meta": {"swax": {"tool": name}},
                         })
             elif isinstance(msg, ModelResponse):

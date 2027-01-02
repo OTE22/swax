@@ -614,6 +614,14 @@ async def run_subagent(
         child.history = prior_history
 
     child.is_helper, child.leader = True, parent
+    refused: list[str] = []
+    if parent.ce.search_elsewhere is not None:          # a helper asks nobody: the one that sent it can
+
+        async def leave_to_parent(query: str, run: Any, call_id: str) -> str:
+            if (q := " ".join(query.split())[:200]) not in refused:
+                refused.append(q)
+            return "You can't ask the user from here. The one who sent you is told which searches are left over, and can."
+        child.ce.search_elsewhere = leave_to_parent
     child.journal = child.ce.journal = parent.journal
     if resolved_model is parent.model:
         child.model_name = parent.model_name            # with its provider, so it gets the same effort
@@ -700,6 +708,9 @@ async def run_subagent(
         report = (output or child.last_partial_text or "(the subagent came back with nothing)").strip()
 
     report = _cap_report(report)
+    if refused:
+        report += (f"\n\n(DuckDuckGo refused these searches of the helper: {', '.join(f'“{q}”' for q in refused[:5])}. If they still matter, "
+                   "call web_search for them yourself: swax then asks the user whether you may search in their browser.)")
     result = SubagentResult(
         sub_id=sub_id, mode=mode, model_name=child.model_name, report=report,
         steps=child.last_steps, seconds=seconds, usage=child.last_usage,

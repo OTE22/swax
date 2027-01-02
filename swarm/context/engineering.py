@@ -78,7 +78,7 @@ from swarm.context.todos import Todo, TodoList
 from swarm.context.tries import LEAVE
 from swarm.security.permissions import WRITE_TOOLS
 from swarm.tools import browser, computer as _computer
-from swarm.tools.web_tools import REFUSED_START
+from swarm.tools.web_tools import OLD_YEAR_START, REFUSED_START, old_year, searched_for
 from swarm.tools.ask import FAILED, SAID, TOO_MANY, TOOL as ASK_USER, Circles
 
 FILE_TOOLS = {"read_file": "file_path", "write_file": "file_path", "str_replace": "path", "multi_edit": "path"}
@@ -788,6 +788,7 @@ class ContextEngineering(AbstractCapability[Any]):
     unfinished: str = ""                      # what an earlier run had begun when it was interrupted
     circles: Circles | None = None            # only where a person can be asked
     search_elsewhere: _computer.Elsewhere | None = None     # asks the user to let a refused search go on in their browser
+    _old_year_told: tuple[Any, Any] | None = None           # the run and the step in which a search with an old year was sent back
     edits: Edits | None = None                # each file it writes is laid out and checked before anything is run
     _serial_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
@@ -878,7 +879,8 @@ class ContextEngineering(AbstractCapability[Any]):
 
     def live_block(self, context_line: str = "") -> str:
         """Fresh facts for this request only. Never in the system prompt, so the prefix stays cached."""
-        lines = [f"time: {datetime.now():%Y-%m-%d %H:%M}"]
+        now = datetime.now()
+        lines = [f"time: {now:%Y-%m-%d %H:%M} (so it is {now.year}: what you learned is older, also about what is newest or best)"]
         if self.sandboxed:
             if context_line:
                 lines.append(f"context: {context_line}")
@@ -1067,6 +1069,15 @@ class ContextEngineering(AbstractCapability[Any]):
 
     # ========================================================== 3. FILTER ===
 
+    def _old_year(self, ctx: Any, query: str) -> str:
+        """Once a turn, for all the searches of that step: who means the old year gets it with the next one."""
+        step = (ctx.run_id, ctx.run_step)
+        if self._old_year_told not in (None, step) and self._old_year_told[0] == ctx.run_id:
+            return ""
+        if why := old_year(query, said_to_model(ctx.messages), datetime.now().year):
+            self._old_year_told = step
+        return why
+
     def process_tool_result(self, name: str, args: dict, result: Any, call_id: str = "") -> Any:
         """What of a tool result enters the history. Works the same for local and MCP tools."""
         if name in EXPLORE_STREAK_TOOLS:
@@ -1140,12 +1151,17 @@ class ContextEngineering(AbstractCapability[Any]):
 
     async def after_tool_execute(self, ctx, *, call, tool_def, args, result):
         result = whole(result)              # no provider takes half an emoji, and the whole turn would be lost
+        refused = call.tool_name == "web_search" and str(result).startswith(REFUSED_START)
+        if refused and self.search_elsewhere is not None:       # before anyone sees the result: with a yes it is no failure
+            said = await self.search_elsewhere(str(args.get("query") or ""), ctx.run_id, call.tool_call_id or "")
+            result = said if said.startswith(_computer.ELSEWHERE) else f"{result} {said}".rstrip()
         if self.edits is not None and isinstance(result, str) and not result.startswith(("[", *FAILED)):
             with shared_files.edits_by(_Edit(self, workspace.current().root)):
                 result = await self.edits.look(call.tool_name, args, result, workspace.current().root)
         if self.guardrails is not None:
             pre_warn = self._guardrail_warnings.pop(call.tool_call_id, [])
-            result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
+            if not refused:                                     # nothing came from the web: these are swax's own words
+                result = self.guardrails.filter_post_tool(call.tool_name, result, pre_warnings=pre_warn)
         if (left_out := self._left_out.pop(call.tool_call_id, "")) and isinstance(result, str):
             result += f"\n[{left_out}]"
         self.proof.saw(call.tool_name, args, result, workspace.current().root)
@@ -1478,8 +1494,12 @@ class ContextEngineering(AbstractCapability[Any]):
             await machine.offer_docker(workspace.current().sandbox, self.permissions, self._emit)
             if refused := await machine.offer_more(call.tool_name, args, workspace.current().sandbox, self.permissions, self._emit):
                 self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+                self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": refused, "id": call.tool_call_id})
                 return refused
         self._emit("tool_start", {"tool": call.tool_name, "args": _plain_args(args), "id": call.tool_call_id})
+        if (words := searched_for(call.tool_name, args)) and (why := self._old_year(ctx, words)):
+            self._emit("tool_result", {"tool": call.tool_name, "args": _plain_args(args), "result": why, "id": call.tool_call_id})
+            return why
         if call.tool_name not in ("bash", "powershell", "run_tests"):
             around = await asyncio.to_thread(self.freshness.folders, args) if call.tool_name in WRITE_TOOLS else []
             from swarm.tools.git_http import leaving_out
@@ -1490,9 +1510,6 @@ class ContextEngineering(AbstractCapability[Any]):
             finally:
                 extra_reach.set("")
                 self.freshness.note_folders(around)
-            if call.tool_name == "web_search" and self.search_elsewhere is not None and str(result).startswith(REFUSED_START):
-                said = await self.search_elsewhere(str(args.get("query") or ""), ctx.run_id, call.tool_call_id or "")
-                return said if said.startswith(_computer.ELSEWHERE) else f"{result} {said}".rstrip()
             return result
         began = time.time_ns()
         before = self.freshness.snapshot()       # what bash/powershell itself changes is not an outside change
@@ -1944,6 +1961,12 @@ def _cut_off(args: Any) -> bool:
             return True
         return False
     return not args
+
+
+def said_to_model(messages) -> str:
+    """What the user wrote and what tools have read, without swax's own notes and without the model's words."""
+    return "\n".join(str(part.content) for m in messages if isinstance(m, ModelRequest) for part in m.parts
+                     if type(part) in (UserPromptPart, ToolReturnPart) and not str(part.content).startswith(OLD_YEAR_START))
 
 
 def last_words_of_user(messages) -> str:

@@ -337,7 +337,7 @@ def web_search(query: str, max_results: int = 5) -> str:
     """Search the web for documentation, APIs, or error solutions (Tavily/Brave/Exa if key set, else DuckDuckGo).
 
     Args:
-        query: Concise search query.
+        query: Concise search query. For what is newest or best, leave the year out or take it from `time:`, never from memory.
         max_results: Number of results to return (1-10, default 5).
     """
     return _web_tools.web_search(query, max_results)

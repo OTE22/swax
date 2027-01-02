@@ -192,6 +192,56 @@ REFUSED = (REFUSED_START + " it asks for a check that only a person can do. This
            "Tell the user once how to make searching reliable: a free key of Tavily, Brave or Exa, saved as TAVILY_API_KEY, BRAVE_API_KEY or EXA_API_KEY in {env}.")
 
 
+REFUSED_CARD = ("DuckDuckGo wants a check that only a person can do, so it gave swax no results. Nothing is broken.\n"
+                "A free key of Tavily, Brave or Exa makes searching reliable: save it as TAVILY_API_KEY, BRAVE_API_KEY or EXA_API_KEY in {env}")
+
+
+def for_person(result: str) -> str:
+    """What the card of a tool shows. The model gets more: where it can still look."""
+    if not result.startswith(REFUSED_START):
+        return result
+    from swarm import paths
+    return REFUSED_CARD.format(env=paths.swax_home() / ".env")
+
+
+_WEB = r"web|internet|online|google|bing|brave|tavily|exa|duckduckgo|ddg|serp|perplexity|searx|kagi"
+_SEARCHES = re.compile(rf"(?:^|[_\W])(?:{_WEB})[a-z]*[_\W]*search|search[a-z]*[_\W]+(?:the[_\W]+)?(?:{_WEB})", re.I)
+
+
+def searched_for(tool: str, args: dict[str, Any]) -> str:
+    """The words of a search of the web, whichever way it goes: swax's own, that of an MCP server, or the address of a search page."""
+    if _SEARCHES.search(tool):
+        return next((str(args[k]) for k in ("query", "q", "search_query", "search_term", "keywords", "objective") if isinstance(args.get(k), str)), "")
+    address = str(args.get({"web_fetch": "url", "computer_open": "name", "http_request": "url"}.get(tool, "")) or "")
+    try:
+        at = urllib.parse.urlsplit(address)
+        asked = urllib.parse.parse_qs(at.query)
+    except ValueError:
+        return ""
+    if at.scheme not in ("http", "https") or not re.search(rf"search|results|{_WEB}|yahoo|ecosia|startpage|qwant|yandex|baidu", at.netloc + at.path, re.I):
+        return ""
+    return next((asked[k][0] for k in ("q", "query", "search_query", "p", "text", "wd") if k in asked), "")
+
+
+OLD_YEAR_START = "Not searched yet:"
+
+
+def _years(text: str) -> set[int]:
+    return {int(y) for y in re.findall(r"(?<![\w.-])\d{4}(?![\w-])", text) if 1990 <= int(y) <= 2100}
+
+
+def old_year(query: str, known: str, year: int) -> str:
+    """What to tell a model that searches with a year from its training; "" when the search is fine. `known`: what the user wrote and what
+    was read, where such a year may come from. It looks at no words, so it is the same in every language and for every model.
+    Nemotron 3 Ultra did so in 21 of 21 searches, although the date stood in front of it."""
+    years = _years(query)
+    if not years or max(years) >= year - 1 or years & _years(known):
+        return ""
+    return (f"{OLD_YEAR_START} it is {year} now, and this asks for {' and '.join(map(str, sorted(years)))}, which nobody mentioned. What you remember as the newest is old. "
+            f"If this is about how things are now, search again without a year or with {year}, and without names of products from your memory. "
+            "If you do mean the old year, send the same search again.")
+
+
 def _search_ddg(query: str, max_results: int) -> list[dict[str, str]]:
     qs = urllib.parse.urlencode({"q": query})
     req = urllib.request.Request(

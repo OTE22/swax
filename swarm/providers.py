@@ -54,20 +54,21 @@ _NATIVE = {
 # GPT-5.4 and later: OpenAI refuses tools together with thinking over its older API
 OPENAI_URL = "https://api.openai.com"
 ONLY_RESPONSES = "openai_chat_function_tools_require_reasoning_off"
-_BY_ADDRESS = ("nvidia", "siliconflow", "lmstudio", "vllm")     # they talk like OpenAI, at the address in swarm/adapters.py
+_BY_ADDRESS = ("nvidia", "siliconflow", "lmstudio", "vllm", "llamacpp", "jan", "koboldcpp", "gpt4all")     # they talk like OpenAI, at the address in swarm/adapters.py
 _OWN_CLIENT = ("groq", "mistral")               # their libraries only take a client of their own kind
 _PREFIX = re.compile(r"^([a-z][a-z0-9-]*):(.+)$")
-OLLAMA_URL = "http://localhost:11434/v1"
 try:
     import h2.config                                # not just any folder named h2
     _HAS_HTTP2 = True
 except ImportError:
     _HAS_HTTP2 = False
 _POOL_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = weakref.WeakKeyDictionary()
+_OLLAMA_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, object]" = weakref.WeakKeyDictionary()
 
 
-def pooled_http_client():
-    """Return a warm keep-alive (and HTTP/2 when `h2` is installed) AsyncClient per event loop, or None."""
+def pooled_http_client(*, ollama: bool = False):
+    """Return a warm keep-alive (and HTTP/2 when `h2` is installed) AsyncClient per event loop, or None.
+    `ollama`: one that talks to it in its own language, see swarm/ollama_native.py."""
     try:
         import httpx2 as httpx              # what the installed openai and pydantic-ai use
     except ImportError:
@@ -78,14 +79,20 @@ def pooled_http_client():
 
     limits = httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0)
     timeout = httpx.Timeout(600.0, connect=10.0)      # like openai's own: a big model can think for minutes
+
+    def new():
+        if not ollama:
+            return httpx.AsyncClient(http2=_HAS_HTTP2, limits=limits, timeout=timeout)
+        from swarm.ollama_native import transport
+        return httpx.AsyncClient(transport=transport(limits=limits), timeout=timeout)
+    kept = _OLLAMA_BY_LOOP if ollama else _POOL_BY_LOOP
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return httpx.AsyncClient(http2=_HAS_HTTP2, limits=limits, timeout=timeout)
-    client = _POOL_BY_LOOP.get(loop)
+        return new()
+    client = kept.get(loop)
     if client is None or getattr(client, "is_closed", True):
-        client = httpx.AsyncClient(http2=_HAS_HTTP2, limits=limits, timeout=timeout)
-        _POOL_BY_LOOP[loop] = client
+        client = kept[loop] = new()
     return client
 
 
@@ -161,7 +168,7 @@ def make_model(spec: str):
     elif provider == "openai":
         options = {"api_key": _key(provider, "OPENAI_API_KEY"), "base_url": os.environ.get("OPENAI_BASE_URL")}
     elif provider == "ollama":
-        options = {"base_url": os.environ.get("OLLAMA_BASE_URL", OLLAMA_URL)}
+        options = {"base_url": adapters.ADAPTERS[provider].address()}
     elif provider in _BY_ADDRESS:
         a = adapters.ADAPTERS[provider]
         options = {"base_url": a.address(), "api_key": _key(provider, a.entry.env_var) if a.entry.env_var else "none"}
@@ -186,7 +193,10 @@ def make_model(spec: str):
             return infer_model(f"{provider}:{model}")
         except ImportError as exc:
             raise ValueError(f"provider {provider!r} needs its extra: uv add 'pydantic-ai-slim[{provider}]'") from exc
-    client = pooled_http_client()               # now, as it belongs to the running event loop
+    if provider in adapters.ADAPTERS and adapters.ADAPTERS[provider].local:
+        from swarm import local_ai
+        local_ai.runs[model] = provider
+    client = pooled_http_client(ollama=provider == "ollama")        # now, as it belongs to the running event loop
     if client is not None and provider not in _OWN_CLIENT:
         options["http_client"] = client
 

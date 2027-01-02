@@ -13,7 +13,7 @@ const vscode = {
 };
 const load = Module._load;
 Module._load = (name, ...rest) => (name === 'vscode' ? vscode : load(name, ...rest));
-const { Providers, actions } = require('../src/provider.js');
+const { Providers, actions, badAddress } = require('../src/provider.js');
 
 const P = { id: 'groq', name: 'Groq', about: '', state: 'not configured', detail: '', ready: false, needsKey: true, hasKey: false, keyUrl: 'https://x', address: null, saved: false };
 function make(p, replies) {
@@ -82,4 +82,23 @@ test('what can be done fits the state', () => {
   assert.deepEqual(names({}), ['connect']);
   assert.deepEqual(names({ state: 'disabled' }), ['enable', 'disconnect']);
   assert.deepEqual(names({ state: 'authentication failed', saved: true }), ['test', 'refresh', 'usage', 'connect', 'disable', 'disconnect']);
+});
+
+test('an Ollama that is installed but not running can be started', async () => {
+  const stopped = { id: 'ollama', name: 'Ollama (Local)', needsKey: false, address: 'http://localhost:11434/v1', canStart: true, ready: true, state: 'not tested' };
+  assert.deepEqual(actions(stopped).map((a) => a[0]), ['start', 'connect', 'disable']);
+  const t = make(stopped, [{ started: true, said: 'Ollama is running, with 2 models.', providers: [] }]);
+  await t.it.act('start', 'ollama');
+  assert.deepEqual(t.asked.at(-1), { do: 'start', id: 'ollama' });
+  const no = make(stopped, [{ started: false, said: 'It ended at once.', providers: [] }]);
+  await no.it.act('start', 'ollama');
+  assert.equal(no.asked.at(-1).do, 'start');
+});
+
+test('the address of another computer may be typed the way people write it', () => {
+  const mine = { address: 'http://localhost:11434/v1', needsKey: false }, other = { address: 'https://api.example.com/v1', needsKey: true };
+  for (const good of ['192.168.1.50', '192.168.1.50:11434', 'gpu-box', ' gpu-box.local:11434/v1 ', '[fd00::5]:11434', 'http://gpu-box', 'https://ai.example.com/v1']) assert.equal(badAddress(mine, good), '', good);
+  for (const bad of ['', '   ', 'two words', 'http://', 'file:///etc/passwd', 'box:port', '$(x)']) assert.notEqual(badAddress(mine, bad), '', bad);
+  assert.equal(badAddress(other, 'https://x.example.com'), '');
+  assert.notEqual(badAddress(other, 'x.example.com'), '');
 });

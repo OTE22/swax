@@ -716,18 +716,19 @@ def detect_pool_candidates(existing_pool: list[PoolEntry] | None = None, *, limi
     # 1. Running local models (Ollama, LM Studio, vLLM) — skip non-chat embedding/audio/image-gen models
     try:
         for e in catalog.ollama_models(timeout=0.5):
-            if _NON_CHAT_MODEL_RE.search(str(e.spec or "")):
-                continue
+            if _NON_CHAT_MODEL_RE.search(str(e.spec or "")) or getattr(getattr(e, "info", None), "tools", None) is False:
+                continue                            # the pool works for the agent, which needs tools
             lbl, vis, ctx, price = _entry_meta(e)
             _add(e.spec, lbl, "ollama", tier_hint=adapters.LOCAL, price=price, vision=vis, ctx=ctx)
     except Exception:
         pass
+    adapters.look_around()
     for pid, ad in adapters.ADAPTERS.items():
         if not ad.local or pid == "ollama":
             continue
         if _probe_local_adapter(pid, timeout=0.4):
             try:
-                mods, _ = catalog.cached_models(pid)
+                mods, _ = catalog.provider_models(pid)
                 for m in mods[:8]:
                     if _NON_CHAT_MODEL_RE.search(str(m.id or "")):
                         continue
@@ -1164,8 +1165,11 @@ def _eligible_pool(
     has_images: bool = False,
     require_tools: bool = True,
     context_tokens: int = 0,
+    small_tokens: int | None = None,
 ) -> list[PoolEntry]:
-    """Filter user's registered pool by enabled, availability/reachability, capabilities, and context fit."""
+    """Filter user's registered pool by enabled, availability/reachability, capabilities, and context fit.
+    `small_tokens`: the same chat with the short rules that a model with little room gets (swarm/context/small.py)."""
+    from swarm.context.small import ROOMY
     needed_ctx = int(context_tokens * 1.15) + 4096 if context_tokens > 0 else 0
     eligible: list[PoolEntry] = []
     for entry in pool:
@@ -1177,7 +1181,8 @@ def _eligible_pool(
             continue
         if needed_ctx > 0:
             ctx = entry.effective_context()
-            if ctx is not None and ctx < needed_ctx:
+            needs = needed_ctx if ctx is None or ctx >= ROOMY or small_tokens is None else int(small_tokens * 1.15) + min(4096, ctx // 4)
+            if ctx is not None and ctx < needs:
                 continue
         if not is_model_available(entry.spec):
             continue
@@ -1258,6 +1263,7 @@ def choose_turn_route(
     prev_failed: bool = False,
     allow_routing: bool = True,
     context_tokens: int = 0,
+    small_tokens: int | None = None,
     warm_cache_tokens: int = 0,
     warm_cache_model: str = "",
     require_tools: bool = True,
@@ -1306,6 +1312,7 @@ def choose_turn_route(
             has_images=has_images,
             require_tools=require_tools,
             context_tokens=context_tokens,
+            small_tokens=small_tokens,
         )
         # Honor user's own pool billing tag on the primary model (e.g. subscribed flagship = $0 marginal!)
         primary_pool_entry = next((e for e in policy.pool if _same_spec(e.spec, strong)), None)

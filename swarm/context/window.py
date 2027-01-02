@@ -32,12 +32,12 @@ async def _sent(h: Harness) -> tuple[dict[str, int], int]:
     tools: dict[str, int] = {}
     rules = 0
     for toolset in filter(None, sets):
-        for name, tool in (await toolset.get_tools(ctx)).items():
-            tools[name] = tool_chars(tool.tool_def)
+        has = await toolset.get_tools(ctx)
+        tools |= {name: tool_chars(has[name].tool_def) for name in has if name in h.ce.sends(has)}
         said = await toolset.get_instructions(ctx)
         for part in said if isinstance(said, (list, tuple)) else [said]:
             rules += len(getattr(part, "content", part) or "")
-    return tools, rules
+    return tools, 0 if h.ce.small else rules
 
 
 async def view(h: Harness) -> dict[str, Any]:

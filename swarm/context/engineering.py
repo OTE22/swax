@@ -31,7 +31,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +67,7 @@ from pydantic_graph import End
 from swarm import machine, shared_files, workspace
 from swarm.context import learned_memory as _learned_memory
 from swarm.context import scratch, skills
+from swarm.context import small as _small
 from swarm.context import own_data, own_files
 from swarm.context.edits import Edits
 from swarm.bus import whole
@@ -784,6 +785,8 @@ class ContextEngineering(AbstractCapability[Any]):
     _planned: bool = False                                         # Plan Mode was on earlier in this chat
     _hook_context: list[str] = field(default_factory=list)         # additionalContext injected by lifecycle hooks
     journal: Any = None                       # swarm.actions.Journal: what reaches out of this folder is written down before it is done
+    added_tools: Callable[[], set[str]] = set      # tools that a program gave to swax itself: a small model keeps them
+    small: str = ""                           # a model with little room: short rules and few tools, see small.py
     for_helper: bool = False
     unfinished: str = ""                      # what an earlier run had begun when it was interrupted
     new_chat: bool = False                    # the first message of a person in an empty chat
@@ -832,6 +835,8 @@ class ContextEngineering(AbstractCapability[Any]):
             return self.base_prompt.strip()
         root = workspace.current().root
         mem_block = "" if self.omit_memory else _memory.load_memory_prompt(root)
+        if self.small and self.include_todos:
+            return _small.system_prompt(root, self.small, mem_block)
         if not self.include_todos:
             # Ephemeral subagent: compact focused prompt + optional project memory + skills only
             return "\n\n".join(filter(None, [
@@ -878,6 +883,44 @@ class ContextEngineering(AbstractCapability[Any]):
             return self._instructions
         return current
 
+    def fit_model(self, small: str) -> None:
+        """Short rules and few tools ("few", "talk"), or everything ("")."""
+        if small != self.small:
+            self.small, self._instructions = small, None
+
+    def sends(self, tools: Iterable[str]) -> set[str]:
+        """Those of the tools that the model is told about."""
+        if not self.small or self.sandboxed:
+            return set(tools)
+        added = self.added_tools() if self.small != "talk" else set()
+        return {t for t in tools if t in added or _small.keeps(self.small, t)}
+
+    async def prepare_tools(self, ctx, tool_defs):
+        sent = self.sends(t.name for t in tool_defs)
+        return [t for t in tool_defs if t.name in sent]
+
+    def _own_rules_only(self, params: Any) -> Any:
+        """The tools that are left out, and the question tool, bring rules of their own: too long for a small model."""
+        if not self.small or self.sandboxed or not self.include_todos or not getattr(params, "instruction_parts", None):
+            return params
+        return replace(params, instruction_parts=[p for p in params.instruction_parts if p.content == self._instructions])
+
+    def small_facts(self) -> str:
+        """What a small model has to know now, mostly nothing: it takes the last thing it reads for the question. The date is in its rules."""
+        lines = []
+        if self.permissions is not None and self.permissions.mode == "plan":
+            self._planned = True
+            lines.append("Plan Mode is on: only read and plan, change nothing.")
+        elif self._planned:
+            lines.append("Plan Mode is over: you can change files again.")
+        if stale := self.freshness.stale():
+            lines.append("These files changed since you read them, read them again before you edit them: " + ", ".join(stale))
+        if self.unfinished:
+            lines.append(self.unfinished)
+        if self._hook_context:
+            lines.append("\n".join(self._hook_context))
+        return plain_tags("\n".join([*lines, "This is only for you to know. Go on with what the user asked."])) if lines else ""
+
     def live_block(self, context_line: str = "") -> str:
         """Fresh facts for this request only. Never in the system prompt, so the prefix stays cached."""
         now = datetime.now()
@@ -921,7 +964,7 @@ class ContextEngineering(AbstractCapability[Any]):
                 pass
         if context_line:
             lines.append(f"context: {context_line}")
-        if self.include_todos:
+        if self.include_todos and not self.small:
             pct = (self._last_tokens / self.budget) if self.budget else 0.0
             if pct >= SUBAGENT_PRESSURE_AT:
                 lines.append(
@@ -939,9 +982,9 @@ class ContextEngineering(AbstractCapability[Any]):
                          f"contradict each other (the task and an old test, for example), {ask}. Otherwise do the next small step now: one edit, or one test that shows what is true.")
         if stale := self.freshness.stale():
             lines.append("changed since you last read them (read again before editing): " + ", ".join(stale))
-        if self._fitting:
+        if self._fitting and not self.small:
             lines.append("skills that may fit this task (read_skill first if one does): " + ", ".join(self._fitting))
-        if self.include_skills_tool and self.freshness.seen:
+        if self.include_skills_tool and self.freshness.seen and not self.small:
             path_skills = [s for s in skills.for_paths(list(self.freshness.seen.keys())) if s not in self._fitting]
             if path_skills:
                 lines.append("path-scoped skills matching active files (read_skill first if relevant): " + ", ".join(path_skills[:6]))
@@ -1006,10 +1049,11 @@ class ContextEngineering(AbstractCapability[Any]):
         tokens = self.meter.tokens(request_context.messages)
         self._last_tokens = tokens
         self._long_thoughts = long_thoughts(request_context.messages)
-        if self.include_todos and not self.sandboxed:
+        request_context = replace(request_context, model_request_parameters=self._own_rules_only(request_context.model_request_parameters)) if self.small else request_context
+        if self.include_todos and not self.sandboxed and not self.small:
             self._fitting = await asyncio.to_thread(skills.suggest, last_words_of_user(request_context.messages))
-        ctx.enqueue(LiveContextPart(content=self.live_block(self.usage_line(tokens)),
-                                    source=OperatorSource(), scope="request"))
+        if facts := self.small_facts() if self.small and not self.sandboxed else self.live_block(self.usage_line(tokens)):
+            ctx.enqueue(LiveContextPart(content=facts, source=OperatorSource(), scope="request"))
         self._emit("usage", {"tokens": tokens, "budget": self.budget})
         return request_context
 
@@ -1330,7 +1374,7 @@ class ContextEngineering(AbstractCapability[Any]):
             say = "Not finished yet: the tables of a database were changed. swax tries that on a copy with the old data."
         if not text and self.can_use and (text := await asyncio.to_thread(self.own_data.only_here, workspace.current().root, self.review.made())):
             say = "Not finished yet: a rule is only in the database file, the program does not make it. swax puts that right."
-        if not text and (change := await asyncio.to_thread(self.review.wanted, workspace.current().root)):
+        if not text and not self.small and (change := await asyncio.to_thread(self.review.wanted, workspace.current().root)):
             self._emit("went_on", {"text": "swax reads its change again with fresh eyes before it answers."})
             text = await self.review.look(change)
             self._emit("second_look", {"text": self.review.report or "(it said nothing)"})
@@ -1745,7 +1789,7 @@ class ContextEngineering(AbstractCapability[Any]):
         return out
 
     def _measure_fixed(self, ctx: RunContext[Any]) -> None:
-        params = getattr(ctx, "model_request_parameters", None)
+        params = self._own_rules_only(getattr(ctx, "model_request_parameters", None))
         from swarm.context.window import tool_chars as size
 
         tool_chars = sum(size(tool) for tool in getattr(params, "function_tools", None) or [])

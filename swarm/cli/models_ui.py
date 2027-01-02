@@ -125,7 +125,10 @@ def connect_provider(prov: auth.ProviderEntry, *, console=None, input=None, outp
     base_url = None
     if prov.base_url_env:
         current = (auth.load_auth().get(prov.id) or {}).get("base_url") or prov.default_base_url
-        base_url = ask_text(f"{prov.name} base URL", current, input=input, output=output)
+        own = adapters.ADAPTERS[prov.id].local
+        if own:
+            say("  On another computer? Its name or IP is enough, for example 192.168.1.50. Use plain http only in a network you trust.")
+        base_url = ask_text(f"{prov.name} address" if own else f"{prov.name} base URL", current, input=input, output=output)
         if base_url is None:
             return False
     key = None

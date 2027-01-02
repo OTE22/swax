@@ -11,6 +11,7 @@ Names, prices and limits are what the provider says. What it does not say stays 
 from __future__ import annotations
 
 import json
+import os
 import math
 import re
 import select
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -255,6 +257,33 @@ def fetch(url: str, headers: dict[str, str] | None = None, body: Any = None, tim
         raise Refusal(FAILED, "no answer in time" if isinstance(reason, TimeoutError) else type(reason).__name__) from None
 
 
+# A model that turns text into numbers, sound or pictures. For programs that list those beside the others without saying what they are.
+_NO_CHAT = re.compile(r"(?i)(?:embed|rerank|whisper|stable[-_]?diffusion|sdxl|kokoro|\bbge-|\be5-)")
+
+
+def neat_address(id: str, typed: str) -> str:
+    """The address as requests need it, from what a person typed for a program of their own: "192.168.1.50", "gpu-box:11434"
+    and "http://gpu-box" all do. Another provider's address stays as it is."""
+    typed = typed.strip().rstrip("/")
+    adapter = ADAPTERS.get(id)
+    if not typed or adapter is None or not adapter.local:
+        return typed
+    usual = auth.PROVIDER_BY_ID[id].default_base_url
+    try:
+        parts = urllib.parse.urlsplit(typed if "://" in typed else f"http://{typed}")
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        return typed
+    if not host or parts.scheme not in ("http", "https"):
+        return typed
+    if host == "0.0.0.0":                               # where it listens, not where it is asked
+        host = "localhost"
+    if port is None and parts.scheme == "http":
+        port = urllib.parse.urlsplit(usual).port
+    path = parts.path.rstrip("/")
+    return f"{parts.scheme}://{f'[{host}]' if ':' in host else host}{f':{port}' if port else ''}" + (path if path not in ("", "/api") else "/v1")
+
+
 class Adapter:
     """A service that talks like OpenAI: GET {address}/models with a bearer key."""
 
@@ -276,12 +305,12 @@ class Adapter:
         return auth.key_for(self.id, e.env_var, *e.alt_env_vars) if e.env_var else ""
 
     def address(self) -> str:
-        return (auth.address_of(self.id) or self.default).rstrip("/")
+        return neat_address(self.id, auth.address_of(self.id) or self.default)
 
     def is_set_up(self) -> bool:
         if self.entry.env_var and not self.key():
             return False
-        return bool(self.address()) if self.id == "compat" else not self.local or self.id == "ollama" or bool(auth.address_of(self.id))
+        return bool(self.address()) if self.id == "compat" else not self.local or self.id == "ollama" or self.id in _here or bool(auth.address_of(self.id))
 
     def headers(self) -> dict[str, str]:
         key = self.key()
@@ -296,7 +325,7 @@ class Adapter:
 
     def model(self, m: dict[str, Any]) -> Model | None:
         id = str(m.get("id") or "").strip()
-        if not id or m.get("type") in ("embedding", "image", "audio", "moderation", "rerank", "transcribe", "video"):
+        if not id or m.get("type") in ("embedding", "embeddings", "image", "audio", "moderation", "rerank", "transcribe", "video"):
             return None
         name = str(m.get("display_name") or m.get("name") or "").strip()
         return Model(id, self.id, "" if name == id else name, LOCAL if self.local else self.tier,
@@ -478,41 +507,185 @@ class DeepSeek(Adapter):
         return [("Balance", f"{b.get('total_balance')} {b.get('currency')}") for b in d.get("balance_infos") or [] if isinstance(b, dict)] or None
 
 
+TIGHT_ROOM = 8_192                                          # still enough for the short rules, a few files and an answer
+USUAL_ROOM = 16_384                                         # Ollama's own 4,096 are less than the rules and a few files
+
+
 class Ollama(Adapter):
     local = True
-    _windows: dict[str, tuple[int | None, float]] = {}      # model -> (its window, when asked): it stays known when Ollama unloads it
+    _facts: dict[str, dict[str, Any]] = {}                  # what a model can do, by the digest of its file
+    _learning = threading.Lock()
+    _windows: dict[str, tuple[int | None, float]] = {}      # model -> (the room it runs with, when asked)
+    _held: dict[str, int] = {}                              # the most room the memory was enough for, where it was not enough for more
+    _usual: dict[str, int] = {}                             # what is asked for when nobody chose
+    _silent: dict[str, float] = {}                          # when it did not say what a model can do
 
     def raw(self):
         data = fetch(self.address().removesuffix("/v1") + "/api/tags", timeout=2).get("models")
-        return [{"id": m.get("name") or m.get("model"), "name": m.get("name") or m.get("model")} for m in data or [] if isinstance(m, dict)]
+        return self.described(data)
 
-    def loaded_window(self, id):
-        """Ollama cuts what does not fit without a word, so the size the model was loaded with counts, not what it could take."""
+    def described(self, listed: Any) -> list[dict[str, Any]]:
+        """The entries of /api/tags, with what each model can do. The ones that can't chat are left out."""
+        found = [m for m in listed if isinstance(m, dict) and (m.get("name") or m.get("model"))] if isinstance(listed, list) else []
+        with ThreadPoolExecutor(6) as pool:
+            facts = list(pool.map(lambda m: self.facts(str(m.get("name") or m.get("model")), str(m.get("digest") or "")), found))
+        return [{"id": m.get("name") or m.get("model"), "name": m.get("name") or m.get("model"), **f}
+                for m, f in zip(found, facts) if f.get("chats", not _NO_CHAT.search(str(m.get("name") or m.get("model"))))]
+
+    def facts(self, id: str, digest: str = "") -> dict[str, Any]:
+        """{chats, tools, vision, reasoning, context_length, room}, as far as Ollama says it; {} if it doesn't."""
+        key = digest or id
+        if key in self._facts:
+            return self._facts[key]
+        if time.monotonic() - self._silent.get(key, -99.0) < 20:
+            return {}
+        try:
+            told = fetch(self.address().removesuffix("/v1") + "/api/show", body={"model": id}, timeout=3)
+            info, can = told.get("model_info") or {}, told.get("capabilities")
+            facts: dict[str, Any] = {"context_length": next((_count(v) for k, v in info.items() if k.endswith(".context_length")), None)}
+            if isinstance(can, list):
+                # one that says "completion" but has neither a build nor a size is no language model (a whisper file, for example)
+                facts |= {"chats": "completion" in can and bool(info.get("general.architecture") or facts["context_length"] or told.get("remote_host")),
+                          "tools": "tools" in can, "vision": "vision" in can, "reasoning": "thinking" in can}
+            if room := re.search(r"(?m)^num_ctx\s+(\d+)", str(told.get("parameters") or "")):
+                facts["room"] = int(room[1])
+        except (Refusal, AttributeError, TypeError):
+            self._silent[key] = time.monotonic()
+            return {}
+        with self._learning:
+            self._facts[key] = self._facts[id] = facts
+        return facts
+
+    def check(self, model=""):
+        try:
+            return super().check(model)
+        except Refusal as exc:
+            from swarm import local_ai
+            if exc.status.state == FAILED and not local_ai.on_this_computer():
+                raise Refusal(FAILED, local_ai.no_answer_there()) from None
+            raise
+
+    def elsewhere(self, id: str) -> bool:
+        """A model that runs in Ollama's own cloud."""
+        host = (urllib.parse.urlsplit(self.address()).hostname or "").lower()
+        return host == "ollama.com" or host.endswith(".ollama.com") or id.endswith(("-cloud", ":cloud"))
+
+    def _running_with(self, id: str) -> int | None:
+        """The room the model has right now, if it is loaded."""
         kept, at = self._windows.get(id, (None, 0.0))
-        if time.monotonic() - at > 20:
+        if not at or time.monotonic() - at > 20:
+            kept = None
             try:
                 running = fetch(self.address().removesuffix("/v1") + "/api/ps", timeout=1).get("models") or []
-                kept = next((_count(m.get("context_length")) for m in running if id in (m.get("name"), m.get("model"), str(m.get("name")).removesuffix(":latest"))), kept)
+                kept = next((_count(m.get("context_length")) for m in running if id in (m.get("name"), m.get("model"), str(m.get("name")).removesuffix(":latest"))), None)
             except (Refusal, AttributeError, TypeError):
                 pass
             self._windows[id] = kept, time.monotonic()
         return kept
 
+    def room(self, id: str) -> int:
+        """How much swax asks Ollama for, question and answer together. What the person chose with /context; else USUAL_ROOM
+        (TIGHT_ROOM with little free memory), or what the model runs with now, or more if Ollama is set up for more. Never more than the model takes or the memory held."""
+        from swarm.context import size
+        facts = self.facts(id)
+        try:
+            set_up = int(os.environ.get("OLLAMA_CONTEXT_LENGTH") or 0)
+        except ValueError:
+            set_up = 0
+        asked = size.chosen(f"ollama:{id}") or max(self._usual_room(id), set_up, facts.get("room") or 0)
+        return min(filter(None, (asked, facts.get("context_length"), self._held.get(id))))
+
+    def _usual_room(self, id: str) -> int:
+        """Decided once for a model: another number in the middle of a chat makes Ollama load it anew."""
+        if id not in self._usual:
+            from swarm import local_ai
+            now = self._running_with(id) or 0
+            free = local_ai.free_memory() if local_ai.on_this_computer() else None
+            self._usual[id] = now if now >= TIGHT_ROOM else TIGHT_ROOM if free is not None and free < 6 else USUAL_ROOM
+        return self._usual[id]
+
+    def less_room(self, id: str, room: int) -> int:
+        """The memory of that computer was not enough for more."""
+        self._held[id] = room
+        self._windows.pop(id, None)
+        return room
+
+    def loaded_window(self, id):
+        return self.facts(id).get("context_length") if self.elsewhere(id) else self.room(id)
+
     def model(self, m):
         found = super().model(m)
         if found:
             found.name = found.id                           # its tag is the name it has
+            found.tools, found.vision, found.reasoning = m.get("tools"), m.get("vision"), m.get("reasoning")
+            if found.tools is False:
+                found.note = NO_TOOLS
         return found
+
+
+NO_TOOLS = "no tools: it can talk, but not read or change files"
 
 
 class Local(Adapter):
+    """A program that runs models and talks like OpenAI, on this computer or on another one."""
+
     local = True
+
+    def __init__(self, *a: Any, **k: Any):
+        super().__init__(*a, **k)
+        self._rooms: dict[str, tuple[int | None, float]] = {}
+
+    def room_now(self, id: str) -> int | None:
+        """What the running program says about the room this model has, where it says so."""
+        return None
+
+    def loaded_window(self, id):
+        kept, at = self._rooms.get(id, (None, 0.0))
+        if time.monotonic() - at > 20 or not at:
+            try:
+                kept = self.room_now(id) or kept
+            except (Refusal, AttributeError, TypeError):
+                pass
+            self._rooms[id] = kept, time.monotonic()
+        return kept
 
     def model(self, m):
         found = super().model(m)
+        if found and not m.get("type") and _NO_CHAT.search(found.id):
+            return None
         if found:
             found.name = found.name or found.id             # whoever runs the server gave it this name
         return found
+
+
+class LMStudio(Local):
+    def _more(self, timeout: float = 3) -> list[dict[str, Any]]:
+        """Its own list, which also says what each model is and how it was loaded."""
+        data = fetch(self.address().removesuffix("/v1") + "/api/v0/models", timeout=timeout).get("data")
+        return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+
+    def raw(self):
+        try:
+            if more := self._more():
+                return more
+        except (Refusal, AttributeError, TypeError):
+            pass                                            # an older one
+        return super().raw()
+
+    def model(self, m):
+        found = super().model(m)
+        if found and m.get("type"):
+            found.vision = m["type"] == "vlm"
+            found.tools = True if "tool_use" in (m.get("capabilities") or []) else None     # without it, it still tries
+        return found
+
+    def room_now(self, id):
+        return next((_count(m.get("loaded_context_length")) for m in self._more(1) if m.get("id") == id), None)
+
+
+class LlamaCpp(Local):
+    def room_now(self, id):
+        return _count(fetch(self.address().removesuffix("/v1") + "/props", timeout=1)["default_generation_settings"]["n_ctx"])
 
 
 MAYBE_FREE = "may have a free tier"
@@ -542,11 +715,63 @@ for _a in (
     Adapter("fireworks", "https://api.fireworks.ai/inference/v1"),
     Adapter("siliconflow", "https://api.siliconflow.com/v1"),
     Ollama("ollama", "http://localhost:11434/v1"),
-    Local("lmstudio", "http://localhost:1234/v1"),
+    LMStudio("lmstudio", "http://localhost:1234/v1"),
     Local("vllm", "http://localhost:8000/v1"),
+    LlamaCpp("llamacpp", "http://localhost:8080/v1"),
+    Local("jan", "http://localhost:1337/v1"),
+    Local("koboldcpp", "http://localhost:5001/v1"),
+    Local("gpt4all", "http://localhost:4891/v1"),
     Adapter("compat"),
 ):
     register(_a)
+
+
+# ------------------------------------------- programs on this computer ---
+
+_here: set[str] = set()                                     # found running, without having been connected
+_looked = 0.0
+_looking = threading.Lock()
+
+
+def look_around(*, refresh: bool = False) -> list[str]:
+    """Which programs that run models are running on this computer. Nobody has to connect those: they need no key.
+    Only what answers with a list of models counts, as another program may use the port. Never another computer:
+    that one is used when its address was given. SWAX_FIND_LOCAL=0 switches it off."""
+    global _looked
+    with _looking:
+        if os.environ.get("SWAX_FIND_LOCAL", "1").strip().lower() in ("0", "off", "false", "no"):
+            _here.clear()
+            return []
+        if not refresh and _looked and time.monotonic() - _looked < _LOCAL_DOWN_TTL:
+            return sorted(_here)
+        off = _switched_off()
+        ask = [a for a in ADAPTERS.values() if a.local and a.id not in ("ollama", *off) and not auth.address_of(a.id)]
+
+        def runs(a: Adapter) -> bool:
+            try:
+                if resolve_fast_loopback(a.address(), refresh=refresh)[1] == "down":
+                    return False
+                return bool(a.models())
+            except Exception:                               # whatever listens there may answer anything
+                return False
+        with ThreadPoolExecutor(max(1, len(ask))) as pool:
+            found = {a.id for a, yes in zip(ask, pool.map(runs, ask)) if yes}
+        _here.clear()
+        _here.update(found)
+        _looked = time.monotonic()
+        return sorted(found)
+
+
+def forget_local() -> None:
+    """Look anew next time."""
+    global _looked
+    with _looking:
+        _here.clear()
+        _looked = 0.0
+    Ollama._facts.clear()
+    for kept in (Ollama._windows, Ollama._held, Ollama._usual, Ollama._silent):
+        kept.clear()
+    reset_local_probe_cache()
 
 
 # ---------------------------------------------------- what was found out ---
@@ -627,13 +852,14 @@ def ready(id: str) -> bool:
 def connect(id: str, *, api_key: str | None = None, base_url: str | None = None) -> None:
     """Save the settings of a provider. Raises vault.VaultError or ValueError; says nothing about whether they work: test() does."""
     if base_url:
+        base_url = neat_address(id, base_url)
         from swarm.security.guardrails import SSRFGuard
         ok, why = SSRFGuard.check_url(base_url)
         if not ok:
             raise ValueError(why)
     auth.save_provider_credentials(id, api_key=api_key, base_url=base_url)
     remember(id, None)                              # what we knew was about the old key
-    reset_local_probe_cache()
+    forget_local()
     if disabled(id):
         set_enabled(id, True)
 

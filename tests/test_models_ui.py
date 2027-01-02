@@ -23,6 +23,7 @@ def home(tmp_path, monkeypatch):
     # never touch the network: no live OpenRouter list, no local Ollama
     monkeypatch.setattr(catalog, "openrouter_models", lambda **_: ([], "offline (test)"))
     monkeypatch.setattr(catalog, "ollama_models", lambda **_: [])
+    monkeypatch.setattr("swarm.local_ai.state", lambda *a: "absent")          # whether this computer has an Ollama must not matter
     return tmp_path
 
 

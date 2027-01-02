@@ -1066,7 +1066,8 @@
     if (!pop || pop.kind !== 'models') return;
     const c = chat(), item = (x, group) => ({ group, title: x.name, note: [x.id, x.price, x.note, x.can].filter(Boolean).join(' · '), ready: x.ready, tier: x.tier || (x.free ? 'free' : ''), current: x.id === c.model, side: el('small' + (x.free ? '.free' : ''), null, x.ready ? TIER[x.tier || (x.free && 'free')] || '' : 'Needs a key'), run: () => send('model', { id: x.id }) });
     const seen = m.recent.map((id) => m.models.find((x) => x.id === id) || { id, name: shortModel(id), ready: true, free: /:free$/.test(id) });
-    pop.items = [...seen.map((x) => item(x, 'Recent')), ...m.models.filter((x) => !m.recent.includes(x.id)).map((x) => item(x, x.provider))]; pop.draw();
+    const start = m.ollama === 'stopped' ? [{ group: 'On this computer', title: 'Start Ollama', note: 'It is installed, but not running. Its models are shown when it runs', icon: 'circle', ready: true, tier: 'local', run: () => runCommand('/provider start ollama') }] : [];
+    pop.items = [...start, ...seen.map((x) => item(x, 'Recent')), ...m.models.filter((x) => !m.recent.includes(x.id)).map((x) => item(x, x.provider))]; pop.draw();
   }
   function historyMenu() {
     const p = openPop({ kind: 'history', find: 'Search chats', empty: 'No saved chats in this folder yet' });

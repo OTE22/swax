@@ -41,7 +41,7 @@ function route(line) {
     case '/connect': case '/login': case '/setup': case '/auth': case '/key': return !rest ? { do: 'providers' } : { do: 'provider', act: 'connect', id: first, more };
     case '/provider': case '/providers':
       if (!rest || (first === 'connect' && !more)) return { do: 'providers' };
-      return ['connect', 'test', 'disconnect'].includes(first) && more ? { do: 'provider', act: first, id: rest.split(/\s+/)[1].toLowerCase(), more: rest.split(/\s+/).length > 2 } : swax;
+      return ['connect', 'test', 'disconnect', 'start'].includes(first) && more ? { do: 'provider', act: first, id: rest.split(/\s+/)[1].toLowerCase(), more: rest.split(/\s+/).length > 2 } : swax;
     case '/mode': return more ? { do: 'about', text: OWN[word] } : rest ? { do: 'mode', id: first } : { do: 'show', what: 'modes' };
     case '/permissions': case '/perm': return first === 'yolo' && !more ? { do: 'yolo' } : swax;
     case '/compact': return { do: 'compact', text: rest };

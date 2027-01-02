@@ -554,6 +554,9 @@ class ACPChat:
 # -------------------------------------------------------------- ACP Server ---
 
 
+OLLAMA_IS = {"stopped": "installed, but not running", "absent": "not found on this computer; it can be on another one"}
+
+
 class ACPServer:
     """Drives one `Hub` over JSON-RPC 2.0 according to the Agent Client Protocol v1 spec."""
 
@@ -1148,7 +1151,7 @@ class ACPServer:
     async def provider(self, params: dict[str, Any]) -> dict[str, Any]:
         """/provider for the editor: list, connect, test, refresh, usage, enable, disable, disconnect. A key only comes in,
         with `connect`; none is ever sent back. Every answer has the list of providers as it is now."""
-        from swarm import adapters, vault
+        from swarm import adapters, local_ai, vault
         from swarm.cli import models_ui
         what, pid = str(params.get("do") or "list"), str(params.get("id") or "")
         if what != "list" and pid not in adapters.ADAPTERS:
@@ -1170,6 +1173,8 @@ class ACPServer:
                 answer.update(count=len(models), problem=problem)
             elif what == "usage":
                 answer["usage"] = adapters.ADAPTERS[pid].used()
+            elif what == "start" and pid == "ollama":
+                answer["started"], answer["said"] = local_ai.start()
             elif what in ("enable", "disable"):
                 adapters.set_enabled(pid, what == "enable")
             elif what == "disconnect":
@@ -1186,11 +1191,15 @@ class ACPServer:
             if what not in ("enable", "disable", "connect", "disconnect"):
                 raise
             raise ProtocolError(INTERNAL_ERROR, f"The settings could not be saved: {exc.strerror or exc}") from None
+        await asyncio.to_thread(adapters.look_around)
+        ollama = await asyncio.to_thread(local_ai.state) if not adapters.disabled("ollama") else ""
         answer["providers"] = []
         for p, a in adapters.ADAPTERS.items():
             st, e = adapters.status(p), a.entry
             answer["providers"].append({
-                "id": p, "name": e.name, "about": e.summary, "state": st.state, "detail": "; ".join(filter(None, [st.detail, _auth.two_keys(p)])), "ready": adapters.ready(p),
+                "id": p, "name": e.name, "about": e.summary, "state": st.state,
+                "detail": "; ".join(filter(None, [OLLAMA_IS.get(ollama, "") if p == "ollama" else "", st.detail, _auth.two_keys(p)])),
+                "canStart": p == "ollama" and ollama == "stopped" and not local_ai.as_a_service(), "ready": adapters.ready(p),
                 "needsKey": bool(e.env_var), "hasKey": bool(e.env_var and a.key()), "keyUrl": e.key_url, "variable": e.env_var,
                 "address": (a.address() or e.default_base_url) if e.base_url_env else None, "saved": p in _auth.load_auth()})
         return answer
@@ -1199,11 +1208,12 @@ class ACPServer:
         """Everything /list shows in the terminal."""
         entries, status = await asyncio.to_thread(_catalog.all_models, wait=False)
         names = {p.id: p.name for p in _auth.PROVIDERS}
-        from swarm import adapters
+        from swarm import adapters, local_ai
         from swarm.cli.models_ui import abilities, price
         ready = {pid: adapters.ready(pid) for pid in names}
         return {
             "status": status,
+            "ollama": "" if adapters.disabled("ollama") else await asyncio.to_thread(local_ai.state),
             "recent": _catalog.recent_models(),
             "models": [{"id": e.spec, "name": e.label, "provider": names.get(e.provider, e.provider),
                         "free": e.tier == "free", "tier": e.tier, "price": price(e.info), "can": abilities(e.info), "note": e.note, "ready": ready.get(e.provider, False)}

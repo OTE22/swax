@@ -174,6 +174,9 @@ def explain(exc: BaseException) -> str:
             return f"You have used up a limit of this provider. It opens again at {at}. Or choose another model with /model."
         return f"{name} is getting too many requests. Try again in a minute, or choose another model with /model."
     if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
+        from swarm import local_ai
+        if said := local_ai.why_no_answer(name):
+            return f"{said} The work so far is kept: say \"continue\" to go on."
         return f"{name} did not answer, also not when asked again. Check your internet connection, or choose another model with /model. " \
                "The work so far is kept: say \"continue\" to go on."
     if is_down(exc):

@@ -161,10 +161,11 @@ def ollama_models(timeout: float = 1.0, *, refresh: bool = False) -> list[Entry]
     try:
         url = adapters.ADAPTERS["ollama"].address().removesuffix("/v1") + "/api/tags"
         data = _get_json(url, timeout, refresh=refresh) if _get_json is _ORIG_GET_JSON else _get_json(url, timeout)
-        names = [str(m.get("name") or m.get("model") or "").strip() for m in data.get("models") or []]
+        ollama = adapters.ADAPTERS["ollama"]
+        found = [ollama.read(m) for m in ollama.described(data.get("models") or [])]
     except Exception:
         return []
-    return [entry(Model(n, "ollama", n, adapters.LOCAL), "local") for n in names if n]
+    return [entry(m, "local") for m in found if m is not None]
 
 
 _ORIG_GET_JSON = _get_json
@@ -200,6 +201,11 @@ def cached_models(provider: str) -> tuple[list[Model], float]:
         return [], 0.0
 
 
+def _no_ollama() -> str:
+    from swarm import local_ai
+    return local_ai.hint() or "Ollama has no model that can chat. Get one in a terminal, for example: ollama pull qwen3:4b"
+
+
 def provider_models(provider: str, *, refresh: bool = False, wait: bool = True) -> tuple[list[Model], str]:
     """(models, what went wrong). From the provider itself, or the kept list if that is less than a day old. If the
     provider does not answer, the old list with its age."""
@@ -208,9 +214,9 @@ def provider_models(provider: str, *, refresh: bool = False, wait: bool = True) 
         return [e.info for e in found if e.info], "" if found and "old list" not in status else status
     if provider == "ollama":
         found = ollama_models(refresh=refresh)
-        return [e.info for e in found if e.info], "" if found else "Ollama is not running, or has no models"
+        return [e.info for e in found if e.info], "" if found else _no_ollama()
     models, when = cached_models(provider)
-    if models and not refresh and _fresh(when):
+    if models and not refresh and (0 <= time.time() - when < 20 if adapters.ADAPTERS[provider].local else _fresh(when)):
         return models, ""
     adapter = adapters.ADAPTERS[provider]
     if models and not refresh and not wait and not adapter.local:
@@ -382,6 +388,7 @@ def _near(word: str, specs: list[str]) -> str:
 
 
 def _local_specs() -> list[str]:
+    adapters.look_around(refresh=True)
     here = [p for p, a in adapters.ADAPTERS.items() if a.local and adapters.ready(p)]
     return [f"{p}:{m.id}" for p in here for m in provider_models(p, refresh=True)[0]]
 
@@ -389,7 +396,8 @@ def _local_specs() -> list[str]:
 def _local(name: str) -> str:
     specs = _local_specs()
     if not specs:
-        raise Unknown("No local model was found. Start Ollama, or connect LM Studio or vLLM with /provider connect.")
+        from swarm import local_ai
+        raise Unknown(f"No local model was found. {local_ai.hint() or 'Ollama has none that can chat'}. Programs like LM Studio are found by themselves while their server runs.")
     ids = [(s, s.partition(":")[2]) for s in specs]
     for fits in (lambda i: i == name, lambda i: i.removesuffix(":latest") == name, lambda i: i.rpartition("/")[2].startswith(name)):
         found = [s for s, i in ids if name and fits(i)]
@@ -497,13 +505,19 @@ def all_models(*, live: bool = True, refresh: bool = False, wait: bool = True) -
     extra: list[Entry] = []
     from swarm.providers import resolve
     if live:
+        adapters.look_around(refresh=refresh)
         mine = [p for p in adapters.ADAPTERS if p not in ("openrouter", "ollama", "compat") and adapters.ready(p)]
         with ThreadPoolExecutor(8) as pool:
             first = pool.submit(openrouter_models, refresh=refresh, **({} if wait else {"wait": False}))
             local = pool.submit(ollama_models, refresh=refresh) if ollama_models is _ORIG_OLLAMA_MODELS else pool.submit(ollama_models)
             others = list(pool.map(lambda p: provider_models(p, refresh=refresh, **({} if wait else {"wait": False})), mine))
             extra, status = first.result()
-            extra = extra + local.result()
+            here = local.result()
+            extra = extra + here
+        if not here and not adapters.disabled("ollama"):
+            from swarm import local_ai
+            if (now := local_ai.state()) in ("stopped", "unreachable"):        # not for everybody who has no Ollama
+                status = " · ".join(filter(None, [status, local_ai.hint(now)]))
         for found, problem in others:
             extra += [entry(m, "local" if m.tier == adapters.LOCAL else "live") for m in found]
             status = " · ".join(filter(None, [status, problem]))

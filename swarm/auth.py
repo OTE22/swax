@@ -160,6 +160,14 @@ PROVIDERS: tuple[ProviderEntry, ...] = (
                   key_url="https://lmstudio.ai", summary="Models on this computer, no key"),
     ProviderEntry("vllm", "vLLM (Local)", "", base_url_env="VLLM_BASE_URL", default_base_url="http://localhost:8000/v1",
                   key_url="https://docs.vllm.ai", summary="Your own vLLM server, no key"),
+    ProviderEntry("llamacpp", "llama.cpp (Local)", "", base_url_env="LLAMACPP_BASE_URL", default_base_url="http://localhost:8080/v1",
+                  key_url="https://github.com/ggml-org/llama.cpp", summary="llama-server, LocalAI or MLX on this computer, no key"),
+    ProviderEntry("jan", "Jan (Local)", "", base_url_env="JAN_BASE_URL", default_base_url="http://localhost:1337/v1",
+                  key_url="https://jan.ai", summary="Models on this computer, no key"),
+    ProviderEntry("koboldcpp", "KoboldCpp (Local)", "", base_url_env="KOBOLDCPP_BASE_URL", default_base_url="http://localhost:5001/v1",
+                  key_url="https://github.com/LostRuins/koboldcpp", summary="Models on this computer, no key"),
+    ProviderEntry("gpt4all", "GPT4All (Local)", "", base_url_env="GPT4ALL_BASE_URL", default_base_url="http://localhost:4891/v1",
+                  key_url="https://www.nomic.ai/gpt4all", summary="Models on this computer, no key"),
 )
 
 PROVIDER_BY_ID: dict[str, ProviderEntry] = {p.id: p for p in PROVIDERS}

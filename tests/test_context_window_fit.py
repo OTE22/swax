@@ -163,14 +163,19 @@ def test_a_refused_turn_goes_on_with_the_size_the_provider_named(tmp_path, monke
     assert h.ce.budget == 32_768 - 8_192
 
 
-def test_ollama_says_the_size_it_really_runs_with(monkeypatch):
-    from swarm import adapters
-    ollama = adapters.ADAPTERS["ollama"]
-    monkeypatch.setattr(ollama, "_windows", {})
+def test_ollama_is_asked_for_room_and_keeps_more_if_it_has_more(monkeypatch):
+    """swax asks for the room with each request now (swarm/ollama_native.py), so what an earlier program loaded it with is no limit."""
+    from swarm import adapters, local_ai
+    monkeypatch.setattr(local_ai, "free_memory", lambda: None)
+    adapters.forget_local()
     monkeypatch.setattr(adapters, "fetch", lambda url, *a, **k: {"models": [{"name": "qwen3:latest", "model": "qwen3:latest", "context_length": 4096}]})
-    assert catalog.window("ollama:qwen3") == 4096
-    monkeypatch.setattr(adapters, "fetch", lambda url, *a, **k: {"models": []})      # unloaded: still known
-    assert catalog.window("ollama:qwen3") == 4096
+    assert catalog.window("ollama:qwen3") == adapters.USUAL_ROOM
+    adapters.forget_local()
+    monkeypatch.setattr(adapters, "fetch", lambda url, *a, **k: {"models": [{"name": "qwen3:latest", "model": "qwen3:latest", "context_length": 65536}]})
+    assert catalog.window("ollama:qwen3") == 65536
+    monkeypatch.setattr(adapters, "fetch", lambda url, *a, **k: {"models": []})
+    assert catalog.window("ollama:qwen3") == 65536          # known for a moment
+    adapters.forget_local()
 
 
 def test_a_provider_never_asked_is_asked_once(tmp_path, monkeypatch):

@@ -7,11 +7,17 @@ const OLD_SWAX = -32601;                // the installed swax does not know _swa
 const ICONS = { connected: 'pass-filled', 'not tested': 'circle-outline', 'not configured': 'add', disabled: 'circle-slash', 'rate limited': 'watch' };
 const words = (state) => state[0].toUpperCase() + state.slice(1);
 
+/** A program that runs models for its owner (Ollama, LM Studio, ...): it has an address and needs no key. */
+const own = (p) => p.address !== null && !p.needsKey;
+/** What is wrong with an address, "" if nothing. swax adds http://, the port and /v1 itself where they are missing, for programs of one's own. */
+const badAddress = (p, v) => (/^https?:\/\/[^\s/]\S*$/i.test(v.trim()) || (own(p) && /^[\w.-]+(:\d+)?(\/\S*)?$|^\[[\da-f:]+\](:\d+)?(\/\S*)?$/i.test(v.trim())) ? '' : own(p) ? 'For example: 192.168.1.50 or http://localhost:11434' : 'An address starts with http:// or https://');
+
 /** What can be done with a provider, best first: [action, label, detail]. */
 function actions(p) {
+  if (p.canStart) return [['start', '$(play) Start it', 'It is installed on this computer, but not running'], ['connect', '$(edit) Use one on another computer', 'Give its address'], ['disable', '$(circle-slash) Turn off', '']];
   if (p.state === 'disabled') return [['enable', '$(play) Turn on', ''], ['disconnect', '$(trash) Remove', '']];
   if (!p.ready && p.state === 'not configured') return [['connect', '$(key) Connect', '']];
-  return [
+  return [        // its programs run where the address says: on this computer or on another one
     p.ready && ['models', '$(list-unordered) Choose a model', ''], ['test', '$(beaker) Test the connection', ''], ['refresh', '$(refresh) Get the list of models again', ''],
     ['usage', '$(graph) Show credits or balance', ''],
     p.needsKey ? ['connect', '$(key) Replace the API key', ''] : p.address !== null && ['connect', '$(edit) Change the address', ''],
@@ -68,7 +74,7 @@ class Providers {
   async connect(p) {
     let address, key;
     if (p.address !== null) {
-      address = await vscode.window.showInputBox({ title: `${p.name}: address`, value: p.address, ignoreFocusOut: true, validateInput: (v) => (/^https?:\/\/\S+$/i.test(v.trim()) ? '' : 'An address starts with http:// or https://') });
+      address = await vscode.window.showInputBox({ title: `${p.name}: address`, value: p.address, ignoreFocusOut: true, prompt: own(p) ? 'For one on another computer its name or IP is enough, for example 192.168.1.50. Use plain http only in a network you trust.' : '', validateInput: (v) => badAddress(p, v) });
       if (address === undefined) return;
     }
     if (p.needsKey) {
@@ -94,6 +100,11 @@ class Providers {
       }
     }
     const now = r.providers.find((x) => x.id === p.id);
+    if (params.do === 'start') {
+      if (!r.started) { vscode.window.showWarningMessage(r.said); return; }
+      if (await vscode.window.showInformationMessage(r.said, 'Choose a Model')) this.host.chooseModel(p.name);
+      return;
+    }
     if (params.do === 'usage') { vscode.window.showInformationMessage(r.usage ? `${p.name}: ${r.usage.map(([k, v]) => `${k} ${v}`).join(', ')}` : `${p.name} does not tell its usage to programs.`); return; }
     if (params.do === 'refresh') { (r.problem ? vscode.window.showWarningMessage : vscode.window.showInformationMessage)(r.problem || `${p.name}: ${r.count} models.`); return; }
     if (params.do === 'disconnect') { vscode.window.showInformationMessage(now.hasKey ? `${p.name} was removed. A key from the environment or .env still applies.` : `${p.name} was removed.`); return; }
@@ -103,4 +114,4 @@ class Providers {
   }
 }
 
-module.exports = { Providers, actions };
+module.exports = { Providers, actions, badAddress };

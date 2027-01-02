@@ -64,7 +64,7 @@ from swarm.bus import whole
 from swarm import shared_files
 from swarm import workspace as _workspace
 from swarm.context import learned_memory as _learned_memory
-from swarm.context import size
+from swarm.context import size, small
 from swarm.context.edits import Edits
 from swarm.context.engineering import ContextEngineering
 from swarm.context.vision import parse_prompt_with_images
@@ -245,6 +245,8 @@ class Harness:
         """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
         self._asking: PatientModel | None = None        # asks the model in the turn that runs now
         self._picks = 0                         # how often the person chose a model
+        self._window: int | None = None         # of the model that answers now
+        self._told_small: set[str] = set()
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
@@ -276,6 +278,7 @@ class Harness:
                                      status_provider=status_provider)
         # A number asked for stays the most there is; without one the budget follows the model, see _fit.
         # Not for a stranger's question: a full window of a paid model is for the owner only.
+        self.ce.added_tools = self.toolbox.added
         self._budget = self.ce.budget if budget or os.environ.get("CONTEXT_BUDGET") or sandboxed else None
         if (own := self.toolbox.sources.get("local")) is not None and not sandboxed:
             self.ce.can_use = frozenset(own.tool_names)
@@ -475,11 +478,18 @@ class Harness:
         if window:
             room = min(room, max(1024, window // 4))
         target = model_name or self.model_name
+        self.ce.fit_model("" if self.sandboxed else small.reach(target, window))
+        self._window = window
         most = self._budget or size.chosen(target)
         fits = max(1024, window - room) if window else None
         self.ce.budget = min(filter(None, (most, fits)), default=size.UNKNOWN)
         self.ce.summary_window = catalog.window(self._summary_spec) if self._summary_spec else None
         return room
+
+    def _tell_if_small(self, name: str) -> None:
+        if self.ce.small and not self.is_helper and name not in self._told_small:
+            self._told_small.add(name)
+            self._emit("went_on", {"text": small.note(name, self.ce.small, self._window)})
 
     def _too_big(self, refusal: str) -> None:
         """The provider refused a request for its size. What follows (a summary, and every later turn) goes by the number it named."""
@@ -761,6 +771,7 @@ class Harness:
                     prev_failed=self._last_turn_failed,
                     allow_routing=True,
                     context_tokens=self.ce.tokens(self.history),
+                    small_tokens=self.ce.meter.tokens(self.history, with_fixed=False) + small.FIXED,
                     warm_cache_tokens=warm_tok,
                     warm_cache_model=warm_model,
                     pin_single=self.budget.pin_single,
@@ -827,6 +838,7 @@ class Harness:
             model = PatientModel(active_model, self._emit, stand_ins=use_stand_ins, own_settings=thinks,
                                  too_big=self._too_big, newly_chosen=_newly_chosen)
             self._asking = model
+            self._tell_if_small(active_name)
             if picks != self._picks:            # chosen while this turn was getting ready
                 model.chosen_anew()
             self.ce.more_room = None if fixed else lambda: self._more_room(model, thinks.get("max_tokens") or max_out)

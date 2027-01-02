@@ -275,7 +275,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("(no args)", "Show the model in use and its provider."),
             ("default", "Go back to your saved default model."),
             ("<provider>/<model id>", "Switch, for example `openai/gpt-4.1` or `openrouter/openai/gpt-4.1`. `provider:id` works too, and so do the short names `super-vl` and `ultra`."),
-            ("local/<name>", "A model of Ollama, LM Studio or vLLM on this computer. The beginning of the name is enough if only one fits."),
+            ("local/<name>", "A model of Ollama, LM Studio, vLLM or a similar program of yours. The beginning of the name is enough if only one fits."),
         ],
         "examples": [
             ("/model", "Current Model: ... and Provider: ..."),
@@ -323,7 +323,7 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
     },
     "/provider": {
         "summary": "The services that run the models: connect one with its API key, test it, renew its list of models, see its usage, switch it off or remove it. Keys are kept in the computer's own key store (Windows Credential Manager, Mac Keychain, Linux Secret Service), not in a file, and are never shown.",
-        "usage": "/provider [list | connect | status | test | refresh | usage | enable | disable | disconnect] [<provider>]",
+        "usage": "/provider [list | connect | status | test | refresh | usage | enable | disable | disconnect | start] [<provider>]",
         "options": [
             ("list", "Every provider and its status (also without a word)."),
             ("connect [<provider>]", "Paste an API key (masked) or an address, test it, then choose a model. Also replaces a key."),
@@ -334,14 +334,16 @@ COMMAND_DOCS: dict[str, dict[str, Any]] = {
             ("disable <provider>", "Don't use it, but keep the key."),
             ("enable <provider>", "Use it again."),
             ("disconnect <provider> [--yes]", "Delete the saved key and address, after asking."),
+            ("start ollama", "Start the Ollama that is installed on this computer. It goes on running when swax ends."),
         ],
         "examples": [
             ("/provider connect groq", "Asks for the key, tests it and shows Groq's models."),
+            ("/provider connect ollama", "Use an Ollama on another computer: its name or IP is enough, e.g. 192.168.1.50. There it must run with OLLAMA_HOST=0.0.0.0. Only in a network you trust: Ollama has no password."),
             ("/provider test", "Test every connected provider that can be tested for free."),
             ("/provider disconnect openai", "Delete the saved OpenAI key."),
             ("swax --setup", "Connect a provider straight from your shell, e.g. on a new PC."),
         ],
-        "tips": "`/connect`, `/login`, `/setup` and `/auth` are `/provider connect`. A provider is only shown as connected after a real test. Keys set in `.env` are used as they are, and disconnecting never edits `.env`.",
+        "tips": "Programs that run models on this computer (Ollama, LM Studio, vLLM, llama.cpp, Jan, KoboldCpp, GPT4All) are found by themselves while their server runs; `SWAX_FIND_LOCAL=0` switches that off. swax never searches the network. `/connect`, `/login`, `/setup` and `/auth` are `/provider connect`. A provider is only shown as connected after a real test. Keys set in `.env` are used as they are, and disconnecting never edits `.env`.",
     },
     "/lsp": {
         "summary": "Show what lays out and checks each file swax writes, before anything is run: language servers (LSP), formatters and syntax checks of this computer. In VS Code the editor's own servers and formatters come first.",

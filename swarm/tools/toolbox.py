@@ -28,8 +28,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import sys
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -375,6 +377,20 @@ def run_tests(target: str = "", failed_only: bool = False, fail_fast: bool = Fal
     )
 
 
+def _where_it_is(exc: Exception) -> str:
+    """For a file that is not there: the files of that name that are, as models get the folder wrong more often than the name."""
+    if not isinstance(exc, FileNotFoundError) or not exc.filename:
+        return ""
+    from swarm import workspace
+    name, root, found, until = Path(str(exc.filename)).name.lower(), workspace.current().root, [], time.monotonic() + 0.5
+    for folder, folders, files in os.walk(root):
+        folders[:] = sorted(f for f in folders if f not in search.SKIP_DIRS and not f.startswith("."))
+        found += [(Path(folder) / f).relative_to(root).as_posix() for f in files if f.lower() == name]
+        if len(found) > 3 or time.monotonic() > until:
+            break
+    return f". Use one that exists in this project: {', '.join(found[:3])}" if found else ""
+
+
 def _safe(fn):
     """A failing local tool returns "Error: ..." for the model to read, instead of ending the run."""
     import inspect
@@ -384,7 +400,7 @@ def _safe(fn):
             try:
                 return await fn(*args, **kwargs)
             except Exception as exc:
-                return f"Error: {type(exc).__name__}: {exc}"
+                return f"Error: {type(exc).__name__}: {exc}{await asyncio.to_thread(_where_it_is, exc)}"
         return arun
 
     @functools.wraps(fn)
@@ -392,7 +408,7 @@ def _safe(fn):
         try:
             return fn(*args, **kwargs)
         except Exception as exc:
-            return f"Error: {type(exc).__name__}: {exc}"
+            return f"Error: {type(exc).__name__}: {exc}{_where_it_is(exc)}"
     return run
 
 
@@ -413,6 +429,11 @@ class ToolSource:
     target: str                      # what it runs or where it connects
     toolset: AbstractToolset
     tool_names: list[str] = field(default_factory=list)   # filled for local; MCP lists on connect
+
+
+# the sets that swax adds itself (hub, teams, subagent, the terminal, VS Code, the network)
+SWAX_SETS = frozenset({"ask", "computer", "computer-off", "agents", "team_lead", "teammate", "messaging", "subagent", "meaning", "swarm_board",
+                       "artifacts", "channels", "shared_skills", "project_view"})
 
 
 class Toolbox:
@@ -494,6 +515,11 @@ class Toolbox:
         source = ToolSource(name, "local", "built-in", toolset, list(tool_names))
         self.sources[name] = source
         return source
+
+    def added(self) -> set[str]:
+        """The tools that a program gave to swax itself. A model with little room keeps them, see swarm/context/small.py."""
+        own = {f.__name__ for f in LOCAL_TOOLS}
+        return {t for s in self.sources.values() if s.name not in SWAX_SETS for t in s.tool_names if t not in own}
 
     # -- what the agent gets ------------------------------------------------
 

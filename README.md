@@ -72,7 +72,7 @@ Both run as searchable inline pickers: type to filter, `↑/↓` to move, `Enter
 - **`/list`** (alias `/models`): the models of your providers as they list them themselves, every OpenRouter model, and those on this computer, with class (free, paid, plan, local), price, context and abilities as far as the provider says so. `Tab` switches between **All · Free · Paid · Plan · Local · Connected**. `/list free` or `/list groq` opens a part of it. You can also type a model id that isn't listed and press Enter.
 - **`/model`** shows the full name of the model in use and its provider. `/model openrouter/openai/gpt-4.1`, `/model local/qwen`, `/model ultra` or `/model default` switches.
 - **`/provider`** shows every provider and its status. `/provider connect` (also `/connect`, `/login`, `/setup`, `/auth`, and `swax --setup` from the shell) asks for the key, tests it, and lets you choose a model. `test`, `refresh`, `usage`, `disable`, `enable` and `disconnect` do what they say. A provider is shown as connected only after a real test.
-- Providers: OpenRouter, OpenAI, Anthropic, Google Gemini, Groq, Mistral, DeepSeek, Z.ai, OpenCode Zen and Go, NVIDIA NIM, Cerebras, Together, Fireworks, SiliconFlow, Ollama, LM Studio, vLLM, and any other server that talks like OpenAI.
+- Providers: OpenRouter, OpenAI, Anthropic, Google Gemini, Groq, Mistral, DeepSeek, Z.ai, OpenCode Zen and Go, NVIDIA NIM, Cerebras, Together, Fireworks, SiliconFlow, Ollama, LM Studio, vLLM, llama.cpp, Jan, KoboldCpp, GPT4All, and any other server that talks like OpenAI.
 - If a model you choose has no key yet, swax asks for one first. On a fresh install, it asks at the start.
 - Keys are kept in the computer's own key store (Windows Credential Manager, Mac Keychain, Linux Secret Service), not in a file, and are never shown. Keys that an older swax wrote into `~/.swax/auth.json` are moved there. Your chosen model becomes the default in `~/.swax/config.json`, so `swax` works from every folder without a `.env` file.
 
@@ -85,7 +85,7 @@ You can also use environment variables or `.env` files. Real environment variabl
 |---|---|---|
 | `super-vl`, `ultra`, `nvidia/...` | OpenRouter | `API_KEY` or `OPENROUTER_API_KEY` |
 | `openai:<model>` | OpenAI | `OPENAI_API_KEY` (`OPENAI_BASE_URL` optional) |
-| `ollama:<model>` | Local Ollama | `OLLAMA_BASE_URL` (default `http://localhost:11434`) |
+| `ollama:<model>` | Ollama on this computer, or on another one with `/provider connect ollama` | `OLLAMA_BASE_URL` (default `http://localhost:11434`) |
 | `compat:<model>` | OpenAI-compatible | `BASE_URL` and `API_KEY` |
 | `anthropic:`, `google:`, `groq:`, `mistral:`, `deepseek:`, `zai:`, `cerebras:`, `together:`, `fireworks:`, `siliconflow:`, `nvidia:` | The provider itself | Its key, for example `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY` |
 | `opencode:<model>`, `opencode-go:<model>` | OpenCode Zen, OpenCode Go | `OPENCODE_API_KEY` |

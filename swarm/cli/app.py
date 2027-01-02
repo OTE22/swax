@@ -386,7 +386,7 @@ def _print_models(tab, provider, find=""):
             price = models_ui.price(m) or ("free" if e.tier == "free" else "unknown" if e.tier != "local" else "")
             prov_name = _auth.PROVIDER_BY_ID[e.provider].name if e.provider in _auth.PROVIDER_BY_ID else e.provider
             rows.append((e.label, prov_name, e.tier, price,
-                         catalog.size(m.context if m else None), models_ui.abilities(m), e.spec))
+                         catalog.size(m.context if m else None), models_ui.abilities(m) + (" (no tools)" if m is not None and m.tools is False else ""), e.spec))
     subtitle = (_auth.PROVIDER_BY_ID[provider].name if provider in _auth.PROVIDER_BY_ID else provider) if provider else (tab.capitalize() if tab != "all" else "All")
     subtitle += f" · {find[:40]}" if find else ""
     ui.show_model_list(rows, subtitle=subtitle, status=status)
@@ -396,6 +396,7 @@ def _print_models(tab, provider, find=""):
 def _print_providers():
     from swarm import adapters
 
+    adapters.look_around()
     colour = {adapters.CONNECTED: "green", adapters.REFUSED: "red", adapters.FAILED: "red", adapters.EXHAUSTED: "yellow", adapters.LIMITED: "yellow"}
     rows = []
     ready_count = 0
@@ -421,7 +422,7 @@ def _still_used(provider, name):
         ui.warn(f"This chat still uses a model of {name}. /model or /list chooses another one.")
 
 
-PROVIDER_WORDS = ("connect", "list", "status", "test", "refresh", "disconnect", "usage", "enable", "disable")
+PROVIDER_WORDS = ("connect", "list", "status", "test", "refresh", "disconnect", "usage", "enable", "disable", "start")
 
 
 def cmd_provider(arg):
@@ -459,6 +460,18 @@ def cmd_provider(arg):
     extra = rest[1:]
     if what in ("status", "refresh", "usage") and extra:
         ui.warn(f"/provider {what} does not know {ui.escape(' '.join(extra)[:60])}. Usage: /provider {what} [<provider>]")
+        return
+    if what == "start":
+        from swarm import local_ai
+        if pid not in (None, "ollama") or extra:
+            ui.warn("swax can start Ollama only: /provider start ollama. Other programs are found by themselves once their server runs.")
+            return
+        ui.set_status("Starting Ollama…")
+        try:
+            ok, said = local_ai.start()
+        finally:
+            ui.set_status(None)
+        (ui.ok if ok else ui.warn)(ui.escape(said))
         return
     if what in ("enable", "disable") and extra:
         ui.warn(f"/provider {what} does not know {ui.escape(' '.join(extra)[:60])}. Usage: /provider {what} <provider>")
@@ -499,7 +512,11 @@ def cmd_provider(arg):
     for p in chosen:
         name = adapters.ADAPTERS[p].entry.name
         if what == "status":
-            ui.info(ui.escape(models_ui.status_line(p, adapters.status(p))))
+            said = models_ui.status_line(p, adapters.status(p))
+            if p == "ollama" and not adapters.disabled(p):
+                from swarm import local_ai
+                said = f"{said}. {local_ai.hint()}" if local_ai.hint() else said
+            ui.info(ui.escape(said))
         elif what == "test":
             agreed = "--yes" in extra
             model = next((w for w in extra if w != "--yes"), "").removeprefix(f"{p}/").removeprefix(f"{p}:")

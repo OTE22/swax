@@ -280,7 +280,8 @@ class Client:
     def tell(self, method: str, params: dict) -> None:
         self._send({"method": method, "params": params})
 
-    def ask(self, method: str, params: dict, limit: float) -> Any:
+    def ask(self, method: str, params: dict, limit: float, nothing: Any = None) -> Any:
+        """Its answer. None: it reports an error. `nothing`: what an empty answer without an error stands for."""
         with self.news:
             self.n += 1
             mine = self.n
@@ -288,7 +289,9 @@ class Client:
         if not self._until(lambda: mine in self.answers, limit):
             raise Gone(f"{self.server.name}: {method}")
         answer = self.answers.pop(mine)
-        return None if "error" in answer else answer.get("result")
+        if "error" in answer:
+            return None
+        return nothing if (result := answer.get("result")) is None else result
 
     def _until(self, good: Callable[[], bool], limit: float) -> bool:
         end = time.monotonic() + limit
@@ -325,7 +328,7 @@ class Client:
             return None
         uri = self.show(file, text)
         if lines is None:
-            edits = self.ask("textDocument/formatting", {"textDocument": {"uri": uri}, "options": options}, limit)
+            edits = self.ask("textDocument/formatting", {"textDocument": {"uri": uri}, "options": options}, limit, nothing=[])        # ruff says null when all is well
             return None if edits is None else apply(text, edits)
         for a, b in sorted(lines, reverse=True):            # from below, so that the numbers above stay right
             rows = text.split("\n")

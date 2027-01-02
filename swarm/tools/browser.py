@@ -32,7 +32,7 @@ from swarm.within import within
 MOST_SECONDS, MOST_STEPS, MOST_TEXT = 75, 40, 3_500
 APPEARS_WITHIN = 3.0            # seconds a button, a field or a text may take to appear
 LOCAL = {"localhost", "127.0.0.1", "::1"}
-_STEP = re.compile(r"""^\s*(click|type|press|wait|expect|goto)\b\s*(.*)$""", re.I | re.S)
+_STEP = re.compile(r"""^\s*(click|type|press|wait|expect|goto|select|choose|fill)\b\s*(.*)$""", re.I | re.S)
 _KEYS = {"enter": ("Enter", 13, "\r"), "escape": ("Escape", 27, ""), "tab": ("Tab", 9, "")}
 
 # Runs in the page. `find`: by #id or another selector, else by what a person reads: the label, the text, the placeholder.
@@ -41,17 +41,27 @@ const seen = (e) => { if (!e.isConnected) return false; const r = e.getBoundingC
 const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
 const FIELD = 'input:not([type=hidden]),select,textarea,[contenteditable=""],[contenteditable=true]', PRESS = 'button,a[href],[role=button],[role=tab],[role=menuitem],[role=option],[role=link],summary,input[type=submit],input[type=button],input[type=checkbox],input[type=radio]';
 const label = (e) => norm(e.getAttribute('aria-label') || (e.labels && [...e.labels].map((l) => l.innerText).join(' ')) || (/^(submit|button)$/.test(e.type) && e.tagName === 'INPUT' ? e.value : '') || (e.matches(FIELD) ? e.placeholder || e.name || e.id : e.innerText) || e.title || e.id);
+const over = (e) => { const r = e.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return top && !e.contains(top) && !top.contains(e) && !(e.labels && [...e.labels].some((l) => l.contains(top))) ? (top.id ? '#' + top.id : top.tagName.toLowerCase()) + (top.closest('[hidden]') ? ' (it has the attribute hidden, but a CSS rule with display shows it all the same: add [hidden] { display: none !important })' : '') : ''; };
+const free = (e) => { e.scrollIntoView({ block: 'center', inline: 'center' }); return !over(e); };
 const find = (what, field) => {
   const all = (sel) => [...document.querySelectorAll(sel)].filter(seen), low = norm(what).toLowerCase();
   if (/^[#.\[]/.test(what)) { try { return all(what)[0] || null; } catch { return null; } }
   const named = /^[\w-]+$/.test(what) && document.getElementById(what); if (named && seen(named)) return named;
-  const best = (list) => list.find((e) => label(e).toLowerCase() === low) || list.find((e) => label(e).toLowerCase().startsWith(low)) || list.find((e) => label(e).toLowerCase().includes(low));
-  return best(all(field ? FIELD : PRESS)) || (field ? null : best(all(FIELD)) || all('*').filter((e) => norm(e.innerText).toLowerCase().includes(low)).pop()) || null; };
-window.__swax = { find, label,
+  const one = (same) => same.length < 2 ? same[0] : same.find(free) || same[0];       // two "Member": the one in the open dialog, not the one behind it
+  const best = (list) => { const named = list.map((e) => [e, label(e).toLowerCase()]), by = (ok) => one(named.filter(([, n]) => ok(n)).map(([e]) => e));
+    return by((n) => n === low || n.replace(/[\s*:]+$/, '') === low) || by((n) => n.startsWith(low)) || by((n) => n.includes(low)); };
+  const beside = () => { for (const l of all('label')) if (!l.control && norm(l.innerText).toLowerCase().startsWith(low)) { const f = l.parentElement.querySelectorAll(FIELD); if (f.length === 1 && seen(f[0])) return f[0]; } return null; };
+  return best(all(field ? FIELD : PRESS)) || (field ? beside() : best(all(FIELD)) || all('*').filter((e) => norm(e.innerText).toLowerCase().includes(low)).pop()) || null; };
+const refused = [];
+window.addEventListener('invalid', (e) => refused.push(`"${label(e.target).slice(0, 60)}" has ${e.target.type === 'password' ? 'a value it does not take' : JSON.stringify(String(e.target.value || '').slice(0, 40))}: ${e.target.validationMessage}`), true);
+window.__swax = { find, label, refused,
+  choice: (what) => { const low = norm(what).toLowerCase(), e = [...document.querySelectorAll('select')].filter(seen).find((e) => [...e.options].some((o) => norm(o.text).toLowerCase() === low)); return e ? label(e) : ''; },
   state: () => norm(document.body && document.body.innerText).length + '|' + [...document.querySelectorAll('*')].filter(seen).length + '|' + location.href + '|' + (document.body ? document.body.innerText : '') + '|' + [...document.querySelectorAll(FIELD)].map((e) => (e.value || '') + e.checked).join(),
-  spot: (what) => { const e = find(what); if (!e) return null; e.scrollIntoView({ block: 'center', inline: 'center' }); const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, top = document.elementFromPoint(x, y);
+  spot: (what) => { const e = find(what); if (!e) return null; e.scrollIntoView({ block: 'center', inline: 'center' }); const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
     const b = e.closest('button'), other = b && b.form && !b.hasAttribute('type') && [...b.form.querySelectorAll('button[type=submit],input[type=submit]')].some((o) => o !== b);
-    return { x, y, name: label(e).slice(0, 80), off: Boolean(e.disabled), sends: Boolean(other), under: top && !e.contains(top) && !top.contains(e) && !(e.labels && [...e.labels].some((l) => l.contains(top))) ? (top.id ? '#' + top.id : top.tagName.toLowerCase()) : '' }; },
+    const inside = e.tagName === 'SELECT' && !/^[#.\[]/.test(what) && e.id !== what && !label(e).toLowerCase().includes(norm(what).toLowerCase());
+    return { x, y, inside, name: label(e).slice(0, 80), off: Boolean(e.disabled), sends: Boolean(other), under: over(e), chosen: e.matches('[aria-selected=true],[aria-pressed=true],[aria-current]:not([aria-current=false]),.active,.selected,.current') }; },
   put: (what, value) => { const e = find(what, true); if (!e) return null; e.scrollIntoView({ block: 'center' }); e.focus(); let v = value;
     if (e.disabled || e.readOnly) return { bad: 'it can not be changed' };
     if (e.type === 'checkbox' || e.type === 'radio') return { bad: 'it is ticked with click' };
@@ -147,6 +157,32 @@ def no_use(url: str, tool: str = "open_page") -> str:
     return ""
 
 
+def misread(text: str) -> str:
+    """UTF-8 as a browser shows it when it takes it for Windows-1252."""
+    def one(b: int) -> str:
+        try:
+            return bytes([b]).decode("cp1252")
+        except UnicodeDecodeError:
+            return chr(b)
+    return "".join(map(one, text.encode("utf-8", "replace")))
+
+
+_AS_BYTE = {misread_as: b for b in range(0x80, 0x100) for misread_as in [bytes([b]).decode("cp1252", "ignore") or chr(b)]}
+
+
+def garbled(text: str) -> str:
+    """What is on the page because its encoding is not named, and what it should be. "" when all letters are whole."""
+    found: dict[str, str] = {}
+    for run in re.findall("[" + re.escape("".join(_AS_BYTE)) + "]{2,}", text):
+        try:
+            meant = bytes(_AS_BYTE[c] for c in run).decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        found[run] = meant
+    return ", ".join(f'"{a}" should be "{b}"' for a, b in list(found.items())[:4])
+
+
+_ALERT = re.compile(r"(?i)^\s*(?:an?\s+|the\s+)?(?:\w+\s+)?(?:alert|dialog|popup)(?:\s+(?:message|box|dialog))?(?:\s+(?:is\s+)?(?:shown|visible|appears?))?\s*$")
 _QUOTED = re.compile(r"""(?<!\w)(["'])(.+?)\1(?!\w)""", re.S)
 _ABSENT = re.compile(r"\b(?:not|no|gone|hidden|missing|absent|invisible|disappear\w*)\b|n't\b", re.I)
 _SHOWN = re.compile(r"\s+(?:(?:is|are|to be|being)\s+)?(?:visible|shown|displayed|present|there|on the page)\s*$", re.I)
@@ -154,7 +190,7 @@ _SHOWN = re.compile(r"\s+(?:(?:is|are|to be|being)\s+)?(?:visible|shown|displaye
 
 def _pair(text: str) -> tuple[str, str]:
     """`"Username" = admin` and `"admin" into "Username"` -> (Username, admin)"""
-    if m := re.match(r"""\s*(["'])(.*?)\1\s+(?:in|into)\s+(?:the\s+)?([^=]+)$""", text, re.S):
+    if m := re.match(r"""\s*(["'])(.*?)\1\s+(?:in|into|from)\s+(?:the\s+)?([^=]+)$""", text, re.S):
         return _name(m[3]), m[2]
     m = re.match(r"""\s*(?:the\s+)?(?:"([^"]*)"|'([^']*)')[^=]*=\s*(.*)$""", text, re.S) or re.match(r"\s*([^=]+?)()\s*=\s*(.*)$", text, re.S)
     if not m:
@@ -181,6 +217,8 @@ def _wanted(text: str) -> tuple[list[str], bool]:
     quoted = [m[2] for m in _QUOTED.finditer(text)]
     if quoted:
         return quoted, not _ABSENT.search(_QUOTED.sub(" ", text))
+    if m := re.match(r"\s*not\s+(?=[A-Z\d-])(.+)$", text, re.S):          # `not Error`, but `not found` may be what the page says
+        return [_SHOWN.sub("", m[1].strip())], False
     return [_SHOWN.sub("", bare(text))], True
 
 
@@ -310,15 +348,22 @@ class _Page:
         if not m:
             raise ValueError("a step is one of: click \"Text\" | type \"Field\" = value | press Enter | wait 500 | expect \"Text\" | goto /path")
         do, rest = m[1].lower(), m[2]
+        do = "type" if do in ("select", "choose", "fill") else do
+        if do == "click" and (of := re.match(r"""\s*(["']).+?\1\s+(?:in|from)\s+(?:the\s+)?([^=]+)$""", rest, re.S)) and await self.js(f"__swax.find({json.dumps(_name(of[2]))}, true)?.tagName === 'SELECT'"):
+            do = "type"                                 # a choice of a list is not on the page to be clicked
         if do == "wait":
             await asyncio.sleep(min(float(re.sub(r"[^\d.]", "", rest) or 500) / 1000, 5))
             return "ok"
         if do == "expect":
             await self.calm()
+            if _ALERT.match(rest) and self.dialogs:
+                return f"ok: {self.dialogs[-1]}"
             names, there = _wanted(rest)
             want = {n: " ".join(n.split()).lower() for n in names}
-            shown = await self.seen("((document.body || document.documentElement)?.innerText || (document.documentElement?.textContent || '')).replace(/\\s+/g, ' ').toLowerCase()", lambda shown: all((w in shown) is there for w in want.values()))
-            wrong = [n for n, w in want.items() if (w in shown) is not there]
+            def has(shown: str, w: str) -> bool:            # an alert was on the screen too, and has been answered since
+                return w in shown or there and any(w in " ".join(d.split()).lower() for d in self.dialogs)
+            shown = await self.seen("((document.body || document.documentElement)?.innerText || (document.documentElement?.textContent || '')).replace(/\\s+/g, ' ').toLowerCase()", lambda shown: all(has(shown, w) is there for w in want.values()))
+            wrong = [n for n, w in want.items() if has(shown, w) is not there]
             if not wrong:
                 return "ok" if there else "ok, the page does not show it"
             which = " and ".join(f'"{n}"' for n in wrong)
@@ -339,6 +384,10 @@ class _Page:
             return "ok"
         if do == "click":                               # before the page is looked at: what comes while waiting is not the work of the click
             spot = await self.seen(f"__swax.spot({json.dumps(_name(rest))})", lambda x: x is not None and not x["off"] and not x["under"])
+            if spot is None and (wrong := misread(_name(rest))) != _name(rest):     # the page shows it garbled: that is said below
+                spot = await self.js(f"__swax.spot({json.dumps(wrong)})")
+            if (spot is None or spot["inside"]) and (where := await self.js(f"__swax.choice({json.dumps(_name(rest))})")):
+                raise ValueError(f'it is a choice in the list "{where}". Choose it with: type "{where}" = {_name(rest)}')
             if spot is None:
                 raise ValueError(f"nothing to click has this name (see 'To click' below)")
             if spot["off"]:
@@ -346,10 +395,12 @@ class _Page:
             if spot["under"]:
                 raise ValueError(f"it is there, but {spot['under']} lies over it, so a person can't click it")
         before, errors, sent, loads = await self.js("__swax.state()"), len(self.errors), len(self.sent), self.loads
-        shown, was = set(await self.js(_LINES)), await self.js("location.href")
+        shown, was = set(await self.js(_LINES)), await self.js("(__swax.refused.length = 0, location.href)")
         if do == "type":
             field, value = _pair(rest)
             got = await self.seen(f"__swax.put({json.dumps(field)}, {json.dumps(value)})", lambda x: x is not None)
+            if got is None and value.strip() and (got := await self.js(f"__swax.put({json.dumps(value)}, {json.dumps(field)})")) is not None and not got.get("bad"):
+                return f'ok, into the field "{value}" (write it as: type "{value}" = {field[:60]})'
             if got is None:
                 raise ValueError(f"no field has this name (see 'Fields' below)")
             if got.get("bad"):
@@ -368,6 +419,8 @@ class _Page:
         await self.calm()
         if len(self.errors) > errors:
             return f"⚠ this caused an error in the page: {self.errors[errors].splitlines()[0]}"
+        if refused := await self.js("__swax.refused"):
+            return f"the form was not sent, the browser refuses it: {' | '.join(refused[:5])}"
         now = await self.js("location.href")
         if self.loads > loads and urlparse(now).query and urlparse(now).query != urlparse(was).query and "=" in urlparse(now).query and urlparse(now).path == urlparse(was).path:
             return (f"⚠ the browser itself sent the form and loaded the page again: its fields are now in the address ({now[:160]}). No script handled it (its submit handler is not "
@@ -380,6 +433,8 @@ class _Page:
                 *(["new on the page: " + " | ".join(new)[:240]] if new else [])]
         if told:
             return "ok, " + "; ".join(told)
+        if do == "click" and spot["chosen"] and await self.js("__swax.state()") == before:
+            return "ok, it was chosen already"
         return "ok" if do == "press" or await self.js("__swax.state()") != before or self.dialogs else "⚠ nothing on the page changed"
 
 
@@ -421,6 +476,9 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
         await page.calm()
         done, stopped = [], False
         for n, text in enumerate(steps[:MOST_STEPS], 1):
+            if stopped and not re.match(r"\s*expect\b", text, re.I):       # a check changes nothing: those that follow are still made
+                done.append(f"(the other {len(steps) - n + 1} steps were not done)")
+                break
             try:
                 said = await page.step(text)
             except (ValueError, RuntimeError, TimeoutError) as exc:
@@ -428,7 +486,7 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
                 if n == 1 and "has this name" in said:
                     said += ". Each call starts with a fresh browser: if you must log in first, do it in the same call"
             done.append(f"{n}. {text.strip()[:120]} -> {said}")
-            if stopped:
+            if stopped and not re.match(r"\s*expect\b", text, re.I):
                 done += [f"(the other {len(steps) - n} steps were not done)"] if len(steps) > n else []
                 break
         shot = await page.cdp("Page.captureScreenshot", format="jpeg", quality=80)
@@ -448,6 +506,8 @@ async def _look(url: str, steps: list[str], width: int, picture: Path, profile: 
             out.append(f"The page wanted to leave this computer for {page.away}. That was not done.")
         if see["wide"] > 2:
             out.append(f"⚠ The page is {see['wide']} px wider than the window: it scrolls sideways.")
+        if broken := garbled(see["text"]):
+            out.append(f"⚠ Letters come out wrong: {broken}. The browser was not told that the page is UTF-8. Send Content-Type: text/html; charset=utf-8, and put <meta charset=\"utf-8\"> first in the head.")
         out.append("It shows:\n" + (see["text"][:MOST_TEXT] + (" …" if len(see["text"]) > MOST_TEXT else "") or "⚠ nothing: the page is empty"))
         out.append(f"Fields: {' | '.join(see['fields']) or 'none'}\nTo click: {' | '.join(see['press']) or 'none'}\nPicture: {picture}")
         return "\n".join(out)

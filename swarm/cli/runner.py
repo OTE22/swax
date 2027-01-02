@@ -142,10 +142,7 @@ class Runner:
         self._future.add_done_callback(self._show_failure)
 
     def _begin(self, prompt: str) -> None:
-        try:
-            self.checkpoints.create(self.harness, label=prompt[:60])
-        except Exception:
-            pass
+        self.checkpoints.create_soon(self.harness, label=prompt[:60])
         self._future = self.hub.send(self.name, "prompt", prompt)
 
     def run(self, prompt: str) -> None:
@@ -1011,6 +1008,8 @@ class Runner:
         elif e.kind == "model_wait":
             what = "the model is overloaded" if d.get("why") == "overloaded" else "the answer broke off, asking again" if d.get("why") == "broke off" else "no answer from the model" if d.get("why") else "too many requests"
             ui.show_agent_line(name, "◌", f"{what}, going on in {max(1, round(d['seconds']))}s", dim=True)
+        elif e.kind == "model_silent":
+            ui.show_agent_line(name, "◌", f"{d['model']} has been silent for {round(d['seconds'])}s", dim=True)
         elif e.kind == "model_switched":
             ui.show_agent_line(name, "◌", f"{d['from']} is not answering, using {d['to']}", dim=True)
         elif e.kind == "closed":
@@ -1185,8 +1184,15 @@ class Runner:
                 f"{max(1, round(d['seconds']))}s (/stop to cancel).")
         ui.set_status("Waiting for the model…")
 
+    def _on_model_silent(self, d):
+        from swarm.resilience import silent
+        ui.stream_end()
+        ui.info(silent(d))
+
     def _on_model_switched(self, d):
         ui.stream_end()
+        if d.get("chosen"):
+            return ui.info(f"{ui.short_model(d['from'])} {d['why']}. {ui.short_model(d['to'])} goes on with this message.")
         ui.info(f"{ui.short_model(d['from'])} {d['why']}. This turn uses {ui.short_model(d['to'])} instead, also free. "
                 "Choose another with /model.")
 

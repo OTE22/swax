@@ -756,6 +756,9 @@ class ACPServer:
         elif kind == "model_wait":
             self._notify_swax(chat.id, "wait", model=str(d.get("model")), seconds=float(d.get("seconds") or 0),
                               why=str(d.get("why") or ""))
+        elif kind == "model_silent":
+            from swarm.resilience import silent
+            self._notify_swax(chat.id, "note", text=silent(d))
         elif kind == "model_switched":
             self._notify_swax(chat.id, "model_switched", old=str(d.get("from")), new=str(d.get("to")), why=str(d.get("why")))
         elif kind == "route_selected":
@@ -2045,10 +2048,7 @@ class ACPServer:
                     self.conn.reply(request_id, {"stopReason": "cancelled"})
                     return
                 if chat.desk is not None:               # what /rewind goes back to
-                    try:
-                        await asyncio.to_thread(chat.desk.checkpoints.create, chat.session.harness, label=text[:60])
-                    except Exception:
-                        pass
+                    await asyncio.to_thread(chat.desk.checkpoints.create_soon, chat.session.harness, label=text[:60])
                     if chat.cancelled:                  # stopped before it began
                         self.conn.reply(request_id, {"stopReason": "cancelled"})
                         return

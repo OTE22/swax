@@ -20,11 +20,14 @@ import json
 import os
 import shutil
 import stat
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -57,6 +60,13 @@ def _file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _copy(source: Path, dest: Path) -> str:
+    """Copies a file, and gives its SHA-256."""
+    digest = _file_sha256(source)
+    shutil.copy2(source, dest)
+    return digest
 
 
 def _is_link(entry: os.DirEntry) -> bool:
@@ -127,16 +137,40 @@ class CheckpointManager:
     def __init__(self, root: str | Path, *, base_dir: Path | None = None):
         self.root = Path(root).resolve()
         self._base_dir = Path(base_dir).resolve() if base_dir is not None else None
+        self._soon: threading.Thread | None = None
 
     @property
     def store_dir(self) -> Path:
         base = self._base_dir if self._base_dir is not None else (_paths.swax_home() / "checkpoints")
         return base / _paths.project_key(self.root)
 
+    def create_soon(self, harness: "Harness", *, label: str = "") -> None:
+        """`create` beside the turn that begins now: the model can think while the files are copied. The turn's first tool that may
+        change something waits for it (`wait`), and so does everything that reads checkpoints. A failure is left out, as the work matters more."""
+        self.wait()
+        then = SimpleNamespace(history=list(harness.history), ce=SimpleNamespace(todos=SimpleNamespace(
+            to_dicts=lambda said=harness.ce.todos.to_dicts(): said)))
+
+        def run() -> None:
+            try:
+                self.create(then, label=label)          # type: ignore[arg-type]
+            except Exception:
+                pass
+        self._soon = threading.Thread(target=run, name="checkpoint")
+        harness.ce.before_change = self.wait
+        self._soon.start()
+
+    def wait(self) -> None:
+        """Until the checkpoint that is being made is complete."""
+        soon = self._soon
+        if soon is not None and soon is not threading.current_thread():
+            soon.join()
+
     def create(self, harness: "Harness | None" = None, *, label: str = "", keep: bool = False, undo: bool = False,
                also: tuple[str, ...] | list[str] = ()) -> CheckpointRecord:
         """Capture workspace files + optional Harness history/todos into a new checkpoint. `keep`: the person named it.
         `undo`: made by a rewind, so it is not what "latest" means. `also`: files to hold though there are too many. OSError when the disk is full: then none is left behind."""
+        self.wait()
         self.store_dir.mkdir(parents=True, exist_ok=True)
         cp_id = f"cp-{time.strftime('%H%M%S')}-{uuid.uuid4().hex[:6]}"
         cp_dir = self.store_dir / cp_id
@@ -156,17 +190,19 @@ class CheckpointManager:
                 others.remove(rel)
                 held.append(rel)
         manifest: dict[str, str] = {}
-        for rel in held:
-            dest = files_dir / rel
-            try:
-                digest = _file_sha256(self.root / rel)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(self.root / rel, dest)
-                manifest[rel] = digest
-            except OSError as exc:
-                if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-                    raise
-                others.append(rel)                  # in use, for example: it is there, but there is no copy of it
+        for folder in {(files_dir / rel).parent for rel in held}:
+            folder.mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="checkpoint") as pool:
+            copies = [(rel, pool.submit(_copy, self.root / rel, files_dir / rel)) for rel in held]
+            for rel, copy in copies:
+                try:
+                    manifest[rel] = copy.result()
+                except OSError as exc:
+                    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                        pool.shutdown(wait=True, cancel_futures=True)
+                        raise
+                    others.append(rel)              # in use, for example: it is there, but there is no copy of it
+                    (files_dir / rel).unlink(missing_ok=True)
 
         from swarm.sessions import as_json
         messages_json: list[Any] = []
@@ -211,6 +247,7 @@ class CheckpointManager:
                 shutil.rmtree(old.path, ignore_errors=True)
 
     def list(self, *, limit: int = 20) -> list[CheckpointRecord]:
+        self.wait()
         if not self.store_dir.is_dir():
             return []
         out: list[CheckpointRecord] = []

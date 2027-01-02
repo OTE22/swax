@@ -470,10 +470,30 @@ def _container_hint(sandbox, output: str) -> str:
                      f"{better}.")
 
 
+LOCAL_ANSWER = 30               # seconds that a server of this computer gets for one answer to curl
+_TO_HERE = re.compile(r"(?i)(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+")
+_SMALL = re.compile(r"(?i)\s*(?:(?:curl|wget)\b|(?:echo|jq|head|tail|grep|cat|findstr|type)\b|python3?\s+-m\s+json\.tool\b|$)")
+
+
+def _patience(command: str, timeout: int) -> int:
+    """A plain question to an own server is answered at once or never: a server that hangs is no reason to wait for minutes."""
+    command = command or ""
+    if not re.search(r"(?i)\b(?:curl|wget)\b", command) or not _TO_HERE.search(command) or re.search(r"(?i)https?://", _TO_HERE.sub("", command)):
+        return timeout
+    bare = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "x", command)
+    if re.search(r"\s(?:-m\b|-m?\d|--max-time|--retry|--timeout|-T\b)", bare.replace("-m json.tool", "")) or not all(_SMALL.match(x) for x in re.split(r"&&|\|\||[;|\n]", bare)):
+        return timeout
+    return min(timeout, LOCAL_ANSWER)
+
+
 def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     hidden = ego.show(command)
-    output = _with_ego(command, hidden, _bash(command, timeout, shell))
+    patience, started = _patience(command, timeout), time.monotonic()
+    output = _with_ego(command, hidden, _bash(command, patience, shell))
+    if patience < timeout and time.monotonic() - started >= patience:
+        output = _add_note(output, f"The server does not answer this: {patience} s are over. Waiting longer seldom helps. Look at its log with bash_status: it may be stuck in this request (a lock it takes twice, "
+                                   "a body it reads without Content-Length, a loop). If this answer may really take longer, set --max-time.")
     asked = [int(p) for p in re.findall(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})\b", command or "")]
     return _add_note(output, note) if asked and (note := not_yours(asked)) else output
 

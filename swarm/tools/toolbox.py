@@ -326,7 +326,7 @@ def open_page(url: str, steps: Annotated[list[str] | None, BeforeValidator(_as_l
 
     Args:
         url: http://127.0.0.1:PORT/... of the running app (start it with bash_background first), or an .html file of the project.
-        steps: What to do, in order: click "Save" | type "Username" = admin | press Enter | expect "Saved" | expect not "Error" | goto /users | wait 500.
+        steps: What to do, in order: click "Save" | type "Username" = admin (also picks from a list) | press Enter | expect "Saved" | expect not "Error" | goto /users | wait 500.
             Things are named by the text or label that a person sees, or by a selector such as #save.
         width: Width of the window. 390 shows it as on a phone.
     """

@@ -237,6 +237,8 @@ class Harness:
                  is_helper: bool = False,
                  budget_controller: Any = None):
         """`stand_ins=False`: never answer with another model, e.g. when models are being compared."""
+        self._asking: PatientModel | None = None        # asks the model in the turn that runs now
+        self._picks = 0                         # how often the person chose a model
         self.listener = listener
         self.workspace = workspace or _workspace.current()
         self.sandboxed = sandboxed
@@ -417,6 +419,9 @@ class Harness:
         self._warm_cache.clear()
         self._sync_summary_model()
         self._refit()
+        self._picks += 1
+        if self._asking is not None:            # a turn is going on, maybe with a model that says nothing
+            self._asking.chosen_anew()
         return self.model_name
 
     @property
@@ -670,7 +675,7 @@ class Harness:
         run_ref, counted = None, False
         routed_fast = False
         escalated = False
-        active_model = self.model
+        picks, active_model = self._picks, self.model
         active_name = self.model_name
         active_spec = self.model_spec or self.model_name
         active_bucket = "free" if self._own is not None else self._cost_bucket_for(active_spec)
@@ -792,9 +797,31 @@ class Harness:
             if more := thinks.get("max_tokens"):
                 thinks["max_tokens"] = self._fit(more, window, model_name=active_name)
             # Pool-routed turns stay strictly within the user's pool ladder (never escape to hardcoded FREE_MODELS)
+            async def _newly_chosen() -> Callable[[list[ModelMessage]], list[ModelMessage]]:
+                """The person chose another model while this one was silent: it goes on with this turn."""
+                nonlocal active_model, active_name, active_spec, active_bucket, ladder_idx, max_out, thinks
+                before = active_spec
+                active_model, active_name, active_spec = self.model, self.model_name, self.model_spec or self.model_name
+                active_bucket, ladder_idx = self._cost_bucket_for(active_spec), len(ladder)
+                try:
+                    size = await within(aside(catalog.fetch_window, active_name), 1.5)     # the person has waited enough
+                except TimeoutError:
+                    size = None
+                max_out = self._fit(int(fixed or ROOM), size, model_name=active_name)
+                await asyncio.to_thread(late_model.load, active_model)
+                thinks = await asyncio.to_thread(effort.settings, active_model, active_name, 0 if fixed else max_out, turn_effort)
+                thinks["max_tokens"] = self._fit(thinks.get("max_tokens") or max_out, size, model_name=active_name)
+                model.rebind(active_model, own_settings=thinks)
+                self._active_model_name = active_name
+                after = active_spec
+                return lambda messages: _sanitize_history_for_provider_switch(messages, before, after)
+
             use_stand_ins = None if (self._stand_ins and not (route_decision and route_decision.source == "pool")) else list
             model = PatientModel(active_model, self._emit, stand_ins=use_stand_ins, own_settings=thinks,
-                                 too_big=self._too_big)
+                                 too_big=self._too_big, newly_chosen=_newly_chosen)
+            self._asking = model
+            if picks != self._picks:            # chosen while this turn was getting ready
+                model.chosen_anew()
             self.ce.more_room = None if fixed else lambda: self._more_room(model, thinks.get("max_tokens") or max_out)
             cache, began = prompt_cache.settings(short=self.is_helper), 0.0
             ask = prompt_payload
@@ -1045,7 +1072,7 @@ class Harness:
                     pass
             self._emit("error", {"exc": safe_exc})
         finally:
-            self.run_now = None
+            self.run_now = self._asking = None
             if run_ref is not None:
                 spend.put(spender, step_usd_total, int(run_ref.usage.input_tokens or 0) + int(run_ref.usage.output_tokens or 0))
             if run_ref is not None and not counted and run_ref.usage.requests:       # stopped, paused or failed: paid for all the same

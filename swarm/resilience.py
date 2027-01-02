@@ -3,6 +3,7 @@
     too many requests a minute   wait until the provider's own reset time, then send the same request again
     no answer, or no connection  send the same request again, once or twice
     a free model is down         carry on with another free model for this turn, and say so
+    a silent model               the person is told after 30 s; another model that they choose then takes the question over at once
     another model is overloaded  or its server has a fault: wait a little longer each time, then send the same request again
     no free model can be reached the network is off: try the chosen one again a few times, then stop and say so
     anything else                raise it, as before
@@ -42,6 +43,8 @@ PATIENCE = 30.0                 # an overloaded free model gets this long, then 
 BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
 DOWN_WAITS = (5.0, 15.0, 30.0, 60.0)    # "overloaded", "bad gateway": most often over within a minute or two
 SILENCES = (30.0, 60.0, 180.0)  # a free answer that hasn't begun by then hangs: ask again, and wait longer. A paid one gets the client's 10 minutes
+TELL_AFTER = 30.0               # so long any other model may be silent before the person is told
+FREE_ADDRESSES = ("integrate.api.nvidia.com",)      # costs nothing there, whatever the model is called
 RESEND_WAIT = 2.0
 MOST_BREAKS = 3                 # answers in a row that broke off: then it is no accident
 OFFLINE_WAITS = (10.0, 20.0, 40.0, 60.0, 60.0, 60.0)     # no model can be reached: a dropped Wi-Fi is often back by then
@@ -54,6 +57,11 @@ _begins: dict[str, float] = {}  # how long the last answer of a free model took 
 
 def is_free(model_id: str) -> bool:
     return model_id.endswith(":free") or model_id == "openrouter/free"
+
+
+def costs_nothing(model: Any) -> bool:
+    """Asking this model twice is free. Not the same as `is_free`: another model never stands in for it."""
+    return is_free(model.model_name) or httpx.URL(str(getattr(model, "base_url", None) or "")).host in FREE_ADDRESSES
 
 
 def seconds_until_reset(exc: BaseException) -> float | None:
@@ -173,6 +181,11 @@ def explain(exc: BaseException) -> str:
     return ""
 
 
+def silent(d: dict[str, Any]) -> str:
+    return (f"{d['model']} has not begun to answer for {d['seconds']:.0f} seconds. swax goes on waiting. "
+            "Choose another model with /model, and that one answers this message at once.")
+
+
 class PatientModel(WrapperModel):
     """The session's model, with waiting and a free stand-in added. Made anew for each turn."""
 
@@ -180,11 +193,15 @@ class PatientModel(WrapperModel):
     broke_off = 0                               # answers in a row that ended in the middle
 
     def __init__(self, wrapped: Any, emit: Callable[[str, dict], None], *, stand_ins: Callable[[], list] | None = None,
-                 own_settings: dict[str, Any] | None = None, too_big: Callable[[str], None] | None = None):
+                 own_settings: dict[str, Any] | None = None, too_big: Callable[[str], None] | None = None,
+                 newly_chosen: Callable[[], Any] | None = None):
         super().__init__(wrapped)
         self._for, self._own_settings = wrapped, own_settings or {}     # for this model only: a stand-in may not know them
         self._fresh()
         self._too_big = too_big                 # told what the provider said about a request that does not fit
+        self._newly_chosen = newly_chosen       # binds the model that the person chose meanwhile; gives what the history has to go through
+        self._waiting: asyncio.Timeout | None = None
+        self._take_over = False
         self._emit, self._stand_ins = emit, stand_ins or self._free_models
         if is_free(self.wrapped.model_name) and _down_until.get(self.wrapped.model_name, 0) > time.time():
             self._switch("did not answer a moment ago")
@@ -196,6 +213,26 @@ class PatientModel(WrapperModel):
         self._own_settings = own_settings or {}
         self._fresh()
         self.broke_off = 0
+
+    def chosen_anew(self) -> None:
+        """The person chose another model: it is asked from the next step on, and at once while this one is silent.
+        An answer that is being written is not cut off."""
+        if self._newly_chosen is None:
+            return
+        self._take_over = True
+        if self._waiting is not None and not self._waiting.expired():
+            self._waiting.reschedule(asyncio.get_running_loop().time())
+
+    async def _rest(self, seconds: float) -> None:
+        """Waits, but not on when the person chooses another model."""
+        try:
+            async with asyncio.timeout(None) as self._waiting:
+                await asyncio.sleep(seconds)
+        except TimeoutError:
+            if not self._take_over:
+                raise
+        finally:
+            self._waiting = None
 
     def _fresh(self) -> None:
         """A new request: nothing was tried for it yet."""
@@ -240,7 +277,7 @@ class PatientModel(WrapperModel):
             return False
         self._down += 1
         self._emit("model_wait", {"seconds": wait, "model": first.model_name, "why": "overloaded"})
-        await asyncio.sleep(wait)
+        await self._rest(wait)
         self.wrapped = first
         self._emit("model_switched", {"from": old, "to": first.model_name, "why": "is not available right now"})
         return True
@@ -253,10 +290,10 @@ class PatientModel(WrapperModel):
             return False
         if isinstance(exc, ModelConnectionError) and not isinstance(exc, ModelHTTPError):
             free = is_free(self.wrapped.model_name)
-            if self._resent < (2 if free else 1):
+            if self._resent < (2 if costs_nothing(self.wrapped) else 1):
                 self._resent += 1
                 self._emit("model_wait", {"seconds": RESEND_WAIT, "model": self.wrapped.model_name, "why": "no answer"})
-                await asyncio.sleep(RESEND_WAIT)
+                await self._rest(RESEND_WAIT)
                 return True
             return free and await self._not_reached()
         if isinstance(exc, ModelQuotaExceededError) or not isinstance(exc, ModelHTTPError):
@@ -279,7 +316,7 @@ class PatientModel(WrapperModel):
             if wait is not None and wait <= MAX_WAIT and sum(waits) + wait <= MAX_TOTAL_WAIT:
                 waits.append(wait)
                 self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name})
-                await asyncio.sleep(wait)
+                await self._rest(wait)
                 return True
             if (asked is None or only_here) and is_free(self.wrapped.model_name):
                 name = self.wrapped.model_name
@@ -301,7 +338,7 @@ class PatientModel(WrapperModel):
             return False
         self._down += 1
         self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "overloaded"})
-        await asyncio.sleep(wait)
+        await self._rest(wait)
         return True
 
     async def ask_again(self, exc: BaseException) -> bool:
@@ -326,7 +363,7 @@ class PatientModel(WrapperModel):
         self._in_the_middle = None
         wait = max(RESEND_WAIT * self.broke_off, min(seconds_until_reset(exc) or 0.0, MAX_WAIT))
         self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "broke off"})
-        await asyncio.sleep(wait)
+        await self._rest(wait)
         return True
 
     async def _not_reached(self) -> bool:
@@ -349,7 +386,7 @@ class PatientModel(WrapperModel):
         wait = OFFLINE_WAITS[self._offline]
         self._offline += 1
         self._emit("model_wait", {"seconds": wait, "model": self.wrapped.model_name, "why": "no connection"})
-        await asyncio.sleep(wait)
+        await self._rest(wait)
         return True
 
     def _with_own(self, given: Any) -> Any:
@@ -369,29 +406,45 @@ class PatientModel(WrapperModel):
 
     async def _open(self, opened):
         """Wait for the answer to begin."""
-        if not is_free(self.wrapped.model_name):
-            return await opened.__aenter__()
-        name = self.wrapped.model_name
-        patience = min(SILENCES[-1], max(SILENCES[min(self._resent, len(SILENCES) - 1)], 2 * _begins.get(name, 0.0)))
+        name, tell = self.wrapped.model_name, None
+        if costs_nothing(self.wrapped):
+            patience = min(SILENCES[-1], max(SILENCES[min(self._resent, len(SILENCES) - 1)], 2 * _begins.get(name, 0.0)))
+        else:                                   # asking twice may cost twice: only say what goes on
+            patience = None
+            tell = asyncio.get_running_loop().call_later(TELL_AFTER, self._emit, "model_silent", {"model": name, "seconds": TELL_AFTER})
         limit, asked = asyncio.timeout(patience), time.monotonic()
+        self._waiting = limit
         try:
             async with limit:
                 stream = await opened.__aenter__()
             _begins[name] = time.monotonic() - asked
             return stream
         except TimeoutError:
-            if not limit.expired():
+            if not limit.expired() or self._take_over:
                 raise
             raise ModelTimeoutError(name, f"no answer for {patience:.0f}s") from None
+        finally:
+            self._waiting = None
+            if tell is not None:
+                tell.cancel()
 
     @asynccontextmanager
     async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
         waits: list[float] = []
         self._fresh()
         while True:
+            if self._take_over:
+                old, self._take_over = self.wrapped.model_name, False
+                messages = (await self._newly_chosen())(messages)
+                waits.clear()
+                self._emit("model_switched", {"from": old, "to": self.wrapped.model_name, "why": "was changed by you", "chosen": True})
             opened = self.wrapped.request_stream(messages, self._with_own(model_settings), model_request_parameters, run_context)
             try:
                 stream = await self._open(opened)
+            except TimeoutError:
+                if not self._take_over:
+                    raise
+                continue
             except (ModelHTTPError, ModelConnectionError, ModelContextWindowExceededError) as exc:
                 if not await self._recover(exc, waits):
                     raise

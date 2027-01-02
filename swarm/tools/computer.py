@@ -57,6 +57,7 @@ STILL = 2.5                     # so long a window may go on changing before swa
 MAC = sys.platform == "darwin"
 SYSTEM = {"win32": "Windows PC", "darwin": "Mac"}.get(sys.platform, "Linux computer")
 OPEN_WAIT = 12.0
+LOADING = 8.0                   # so long a new window is tried again when it can't be read yet
 OTHER_WAIT = 3.0                # so long the app that was opened may take before a window of another app counts as its own
 LOOK_WAITS = (2.0, 5.0, 10.0)   # a second, third and fourth look at the same thing wait for a change. A fifth is refused
 APPEARS = 3.0                   # so long a step of computer_do waits for its button or field to come
@@ -1361,6 +1362,18 @@ def toolset(allowed: Callable[[str], bool], judge: Judge | None = None) -> Abstr
         w = desk.windows[w.id]
         return _screen_text(w, _fit(_look_again(w)[1], f'Use computer_look("{w.id}", find="…") for the rest.'))
 
+    def opened_text(w: Window) -> str:
+        """What is in a window that has just been opened. A page that still loads can't be read for a moment: it is open all the same."""
+        until = time.monotonic() + LOADING
+        while True:
+            try:
+                return window_text(w)
+            except ComputerError:
+                if _stop.wait(0.5):
+                    raise ComputerError("The user pressed Stop") from None
+                if time.monotonic() >= until:
+                    return f'Its window is [{w.id}] {w.app}. It can\'t be read yet, as it still loads or runs as administrator: look at it with computer_look("{w.id}").'
+
     def computer_look(ctx: RunContext[Any], window: str = "", find: str = "") -> str:
         """See the user's screen as text. Without a window: the list of open windows. With one: its texts and controls, with refs such as [e12] to use in the other computer tools.
 
@@ -1554,7 +1567,7 @@ def toolset(allowed: Callable[[str], bool], judge: Judge | None = None) -> Abstr
                     if off_limits(w.exe, w.pid, w.app) or not allowed(w.exe):
                         return f"{step.text}: done. Its window is [{w.id}] {w.app}. Look at it with computer_look(\"{w.id}\")."
                     time.sleep(SETTLE)
-                    return f"{step.text}: done.\n" + window_text(w)
+                    return f"{step.text}: done.\n" + opened_text(w)
             later = "" if is_link(name.strip()) else f' If it is not in this list, it is still starting: computer_wait("{step.app_name}")'
             return f"{step.text}: started, but no new window has appeared. It may have been open already.{later}\n" + _window_list(allowed)
         return _said(work)

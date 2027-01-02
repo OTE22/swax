@@ -597,7 +597,8 @@ class Freshness:
         if not Path(path).is_dir():
             return False
         files = [p for p in itertools.islice(Path(path).rglob("*"), 200) if p.is_file()]
-        return bool(files) and all(str(p.resolve()) in self.seen for p in files)
+        notes = Path(self.root or path) / ".agent" / "scratch"          # where swax itself keeps long outputs and pictures
+        return bool(files) and all(str(p.resolve()) in self.seen or p.is_relative_to(notes) for p in files)
 
     def _describe(self, path: str, code: str, budget: list[int]) -> str:
         import difflib
@@ -763,6 +764,7 @@ class ContextEngineering(AbstractCapability[Any]):
     todos: TodoList = field(default_factory=TodoList)
     last_report: dict = field(default_factory=dict)
     more_room: Callable[[], None] | None = None     # the next answer may be longer, if the model can
+    before_change: Callable[[], None] | None = None     # waits until the files as they were are kept (/rewind)
     proof: Proof = field(default_factory=Proof)     # what was changed and not tried yet
     own_data: own_data.OwnData = field(default_factory=own_data.OwnData)     # databases of the project, as they were before the turn
     review: Review = field(default_factory=Review)          # somebody else reads the change
@@ -850,8 +852,9 @@ class ContextEngineering(AbstractCapability[Any]):
             "If you can't, follow the user's newest words. Never drop a wish silently: name it in your answer.\n"
             "- Always pass the FULL ordered list on every `write_todos` call (it replaces the entire list).\n"
             "- Keep EXACTLY ONE item `in_progress` at a time with a clear present-continuous `activeForm` (e.g. 'Fixing auth middleware') — the user sees it live in their status bar.\n"
-            "- Mark each item `done` immediately once completed and verified, advancing the next item to `in_progress` in the same call; never batch updates at the end.\n"
-            "- If the user sends `/steer`, `/btw`, or you discover new work or blockers, update `write_todos` immediately so the plan stays accurate.\n"
+            "- Mark each item `done` once verified and the next `in_progress` in one call, never all at the end. "
+            "Send it in the same answer as the next step's own call (`write_file`, `bash`, ...): an answer with only todos makes the user wait for nothing.\n"
+            "- If the user sends `/steer`, `/btw`, or you discover new work or blockers, update the plan.\n"
             "- Before finishing your final answer, ensure every task is `done` (or clearly state what remains blocked).\n"
             "- Keep actionable steps in `write_todos` and durable notes/decisions/key facts in `plan.md` — both are re-injected in `<live_context>` every request and survive context compaction.",
             "## Live Steering, Outside Edits & Skills\n"
@@ -1197,13 +1200,14 @@ class ContextEngineering(AbstractCapability[Any]):
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
         """Checkpoint 2: read-only tools run in parallel; mutating/unknown tools serialize so /steer skips cleanly."""
         if call.tool_name in PARALLEL_SAFE_TOOLS:
+            if self.edits is not None:
+                self.edits.warm(call.tool_name, args, workspace.current().root)
             with shared_files.edits_by(_Edit(self, workspace.current().root)):
                 return await self._out_of_circles(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
         async with self._serial_lock():
             self.review.keep(call.tool_name, args, workspace.current().root)
             if self.edits is not None:
                 self.edits.keep(call.tool_name, args, workspace.current().root)
-                self.edits.warm(call.tool_name, args, workspace.current().root)
             touched: list[str] = []
             if call.tool_name in CHANGE_ARGS and not self.sandboxed and isinstance(args, dict):
                 touched = [name for key in CHANGE_ARGS[call.tool_name] if isinstance(name := args.get(key), str) and name]
@@ -1360,6 +1364,8 @@ class ContextEngineering(AbstractCapability[Any]):
 
         async def run_tool(args):
             entry = None
+            if self.before_change is not None and call.tool_name not in PARALLEL_SAFE_TOOLS:
+                await asyncio.to_thread(self.before_change)
             if self.journal is not None and (why := await asyncio.to_thread(self._reaches_out, call.tool_name, args, tool_def, assessment)):
                 entry = await asyncio.to_thread(self.journal.start, call.tool_name, args, why, call.tool_call_id or "", helper=self.for_helper)
             try:

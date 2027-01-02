@@ -215,7 +215,7 @@ def title_for(name: str, args: dict[str, Any], call_id: str = "") -> str:
     if name == _computer.TURN_ON:
         return "Ask to turn Computer on"
     if name in _computer.TOOLS:                 # a ref such as e12 says nothing to a person
-        verb = {"look": "Look at", "type": "Type into", "wait": "Wait for"}.get(name[9:], name[9:].capitalize())
+        verb = {"look": "Look at", "type": "Type into", "wait": "Wait for", "do": "Several steps in"}.get(name[9:], name[9:].capitalize())
         return _computer.shown(call_id) or f"{verb} {args.get('window') or args.get('target') or args.get('name') or 'the open windows'}"
     if name == "bash":
         return str(args.get("command") or "bash")[:120]
@@ -981,7 +981,7 @@ class ACPServer:
             tb.mcp.register(spec, replace=True)
         elsewhere = None
         if _computer.supported():               # there, but not shown to the model while the Computer button is off
-            tb.add_toolset("computer", _computer.toolset(perms.may_use), list(_computer.TOOLS))
+            tb.add_toolset("computer", _computer.toolset(perms.may_use, lambda tool, args: perms.evaluate(tool, args, cwd)), list(_computer.TOOLS))
             if self.asks and self.computer_follows:
                 told = lambda: self.conn.notify("_swax/computer", {"on": True, "sessionId": chat_id})      # noqa: E731
                 tb.add_toolset("computer-off", _computer.switch(ACPQuestions(self, chat_id), told), [_computer.TURN_ON])

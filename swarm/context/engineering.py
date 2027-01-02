@@ -1075,8 +1075,10 @@ class ContextEngineering(AbstractCapability[Any]):
             self._user_spoke()
         text = result if isinstance(result, str) else _as_text(result)
         self._emit("tool_result", {"tool": name, "args": _plain_args(args), "result": text, "id": call_id})   # the screen gets it all
+        from swarm.tools.ego import is_guide
+        whole = name in ("bash", "powershell") and isinstance(args, dict) and is_guide(str(args.get("command") or args.get("script") or ""))     # a skill, only printed by a program
         content, info = scratch.offload(
-            name, text, offload_bytes=self.offload_bytes, max_hard_chars=self.max_tool_chars)
+            "read_skill" if whole else name, text, offload_bytes=self.offload_bytes, max_hard_chars=self.max_tool_chars)
         if info is None:
             return result
         self._emit("offloaded", {"tool": name, **info})
@@ -1412,6 +1414,15 @@ class ContextEngineering(AbstractCapability[Any]):
             if dec.warnings:
                 self._guardrail_warnings[call.tool_call_id] = dec.warnings
         if self.hooks is not None:
+            from swarm.tools import computer
+            for tool, part in computer.each(call.tool_name, args):          # a hook for computer_click has to see every click
+                for hr in await self.hooks.trigger("PreToolUse", {"tool": tool, "path": "", "args": part}):
+                    if hr.additional_context:
+                        self.add_hook_context(hr.additional_context)
+                    if hr.blocked or hr.updated_input:
+                        why = hr.reason or hr.output or (f"exit {hr.exit_code}" if hr.blocked else f"a hook changes the step {tool}. Call it by itself")
+                        self._emit("hook_blocked", {"tool": tool, "command": hr.command, "output": why, **who})
+                        return f"[Blocked by PreToolUse hook: {why}]"
             path_arg = str(args.get("file_path") or args.get("path") or args.get("dst") or "")
             h_results = await self.hooks.trigger("PreToolUse", {
                 "tool": call.tool_name, "path": path_arg, "args": _plain_args(args),

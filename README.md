@@ -159,7 +159,7 @@ swarm/
     subagent.py                Ephemeral `task(description, mode="explore"|"verify")` subagents (MAX_TURNS=12, 6x parallel reads)
     agents.py                  Coordinator tools (swarm_run, merge_agent, spawn_agent, message_agent, wait_for_agents) + send_message
     computer.py                The Computer button of the VS Code extension: look, click, type, press, scroll and open in the user's
-                               apps, with a question for every new app and every risky step
+                               apps, one by one or several steps in one call, with a question for every new app and every risky step
     ask.py                     ask_user: the model asks, the user clicks an answer or writes one
     computer_apps.py           The programs it never touches, and those it asks about at every step
     screens.py                 How a step goes on every system: check the target again, type letter by letter, read back,
@@ -284,7 +284,7 @@ docs/                          getting-started.md (walk-through), commands.md (e
 
 ### 2b. It tries what it built (`open_page`)
 - `open_page(url, steps, width)` opens a page of your project in the Chrome, Edge, Chromium or Brave you already have, without a window and with an empty profile that is thrown away. It clicks and types with real input, and reports what the page shows, errors, failed requests, buttons that do nothing, buttons that something covers, and pages that scroll sideways. A picture is kept in `.agent/scratch`. Only `localhost` and `.html` files of the project; nothing is downloaded, `SWAX_BROWSER` names another browser.
-- With the `ego-browser` skill swax works in your own ego lite browser. On Windows it makes sure that there is a window you can watch before it starts: without one, ego lite would work hidden in the background.
+- With the `ego-browser` skill swax works in your own ego lite browser. On Windows it makes sure that there is a window you can watch before it starts: without one, ego lite would work hidden in the background. The model gets the whole guide of ego-browser together with the skill, and is told when a script wastes time.
 - Before swax says that it is finished, it is asked once to try what it changed: pages with `open_page`, other code with its tests or by running it. It can say that this was not possible, and then has to tell you.
 - It is also asked when its last tests still fail, when points of its plan are open, and when it changed the code behind an app with pages without opening one.
 - Then the change gets a **second look**: a fresh helper that has only your words and the change reads it, tries it, and looks for a wish that was left out, the same mistake in the function next to it, and cases nobody thought of. What it finds, swax checks and repairs before it answers. This costs some tokens and time in each turn that changes code; `SWAX_REVIEW=off` turns it off. Outside of full access the helper only reads, so it never adds questions about commands.

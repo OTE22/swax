@@ -473,11 +473,16 @@ def _container_hint(sandbox, output: str) -> str:
 def bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
     """Run a shell command in the session's root (auto-routes POSIX commands to Git Bash on Windows, auto-backgrounds on timeout)."""
     hidden = ego.show(command)
-    output = _bash(command, timeout, shell)
-    if hidden:
-        output = _add_note(output, hidden)
+    output = _with_ego(command, hidden, _bash(command, timeout, shell))
     asked = [int(p) for p in re.findall(r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})\b", command or "")]
     return _add_note(output, note) if asked and (note := not_yours(asked)) else output
+
+
+def _with_ego(command: str, hidden: str, output: str) -> str:
+    for note in (hidden, ego.advice(command, output, str(workspace.current().root))):
+        if note:
+            output = _add_note(output, note)
+    return output
 
 
 def _bash(command: str, timeout: int = BASH_TIMEOUT, shell: str = "auto") -> str:
@@ -547,9 +552,8 @@ def powershell(script: str = "", timeout: int = BASH_TIMEOUT, command: str = "")
     ws = workspace.current()
     if refused := _ends_others(body, ws):
         return refused
-    if hidden := ego.show(body):
-        return _add_note(_powershell(body, exe, timeout), hidden)
-    return _powershell(body, exe, timeout)
+    hidden = ego.show(body)
+    return _with_ego(body, hidden, _powershell(body, exe, timeout))
 
 
 def _powershell(body: str, exe: str, timeout: int) -> str:

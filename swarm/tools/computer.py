@@ -2,6 +2,7 @@
 
     computer_look    ──▶ a window as text: [e12] button "Save"
     computer_click, _type, _press, _scroll, _open ──▶ one step ──▶ what changed on the screen
+    computer_do ──▶ several of these in one call; each is judged by itself, and it ends at the first that needs the user
     computer_wait ──▶ sleeps until the window changes; looking at a window that stays the same ends after a few times
 
 What it may do is decided here and asked for in security/permissions.py, in every permission mode:
@@ -39,10 +40,12 @@ if TYPE_CHECKING:
     from pydantic_ai import RunContext
     from pydantic_ai.toolsets import AbstractToolset
 
+from typing_extensions import Required, TypedDict
+
 from swarm.tools.ask import Ask, NotPossible, Question
 from swarm.tools.computer_apps import EVERY_STEP, FAMILIES, OFF_LIMITS, OFF_LIMITS_NAMES, WRITING_APPS
 
-TOOLS = ("computer_look", "computer_click", "computer_type", "computer_press", "computer_scroll", "computer_open", "computer_wait")
+TOOLS = ("computer_look", "computer_click", "computer_type", "computer_press", "computer_scroll", "computer_open", "computer_wait", "computer_do")
 TURN_ON = "computer_turn_on"     # the only one while the button is off
 YES, NO = "Turn it on", "Not now"
 IN_BROWSER = "Search in my browser"
@@ -56,11 +59,15 @@ SYSTEM = {"win32": "Windows PC", "darwin": "Mac"}.get(sys.platform, "Linux compu
 OPEN_WAIT = 12.0
 OTHER_WAIT = 3.0                # so long the app that was opened may take before a window of another app counts as its own
 LOOK_WAITS = (2.0, 5.0, 10.0)   # a second, third and fourth look at the same thing wait for a change. A fifth is refused
+APPEARS = 3.0                   # so long a step of computer_do waits for its button or field to come
+MAX_PARTS = 12                  # of one computer_do
 PATIENCE = 60.0                 # seconds of waiting for one window that stays the same
 
 INSTRUCTIONS = f"""## The user's apps (computer_* tools)
 The user has turned the Computer button on, so you can use the apps on their {SYSTEM}.{' Shortcuts use cmd here, such as cmd+s.' if MAC else ''}
-- Look first: `computer_look()` lists the windows, `computer_look("w1")` reads one as text. What can be used has a ref such as [e12]. Every step answers with what changed, so look again only when something is missing.
+- Every call takes the user's time, so do much in one. `computer_do("Mail", steps)` does several steps in a window: fill in all the fields, choose, click. Name things as they are written on the screen ("Subject") or by a ref; names need no look before. It ends by itself where the user has to be asked or something is not as expected, and says what is on the screen then.
+- `computer_look("Mail")` reads the window of an app as text, `computer_look()` only lists the windows: use it when you don't know which app. What can be used has a ref such as [e12]. Every step answers with what changed, so look again only when something is missing.
+- On the web open the address of what you need at once (`computer_open("https://…")`, for a search with the words in the address) instead of clicking your way there.
 - Use files, commands and other tools where they can do the job; use an app when only the app can.
 - The user often says only what they want ("send an email to Rana"), not how. Choose the way yourself: first an app or a web page where they are signed in already. E-mail, chats and calendars are mostly in the browser. A bookmark or a website is in the browser too, not in an app of the same name. Look there before you ask which service they use; ask only for what the screen can't tell you, and never whether you may use an app or send: swax does that itself.
 - When two entries on the screen fit the name the user gave (two people, two orders), ask with `ask_user` which one they mean before you change, send or delete anything. Don't take the first.
@@ -438,6 +445,7 @@ class Step:
     risk: str = ""              # why the user has to allow this very step
     never: str = ""             # why nobody can allow it
     window_title: str = ""      # active window title (for web-app domain matching inside browsers)
+    parts: str = ""             # of computer_do: each step on a line, with all of its text
 
 
 def step_of(tool: str, args: dict[str, Any]) -> Step:
@@ -446,7 +454,7 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
     what = tool.removeprefix("computer_")
     if what == "open":
         return _opening(str(args.get("name") or "").strip())
-    target = str(args.get("window" if what in ("look", "wait") else "target") or "").strip()
+    target = str(args.get("window" if what in ("look", "wait", "do") else "target") or "").strip()
     if what == "look" and not target:
         return Step("List the open windows")
     window, item = find(target)
@@ -471,6 +479,10 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
         return Step(f"Wait for {window.app}", window.exe, window.app, never=never, window_title=live_title)
     if what == "look":
         return Step(f"Look at “{cut(title_for_text, 60)}”" if title_for_text else f"Look at {window.app}", window.exe, window.app, never=never, window_title=live_title)
+    if what == "do":                                    # what each of them needs is judged when it is its turn
+        said = [_in_words(p) for p in args.get("steps") or []]
+        return Step(f"{len(said)} steps {place}: {cut('; '.join(clean(s) for s in said), 200)}", window.exe, window.app, True, never=never, window_title=live_title,
+                    parts="\n".join(f"{n}. {s}" for n, s in enumerate(said, 1)))
     thing = f"“{cut(item.name, 60)}”" if item and item.name else f"the {item.role} without a name" if item else ""
     risk = ""
     if what == "click":
@@ -510,6 +522,64 @@ def step_of(tool: str, args: dict[str, Any]) -> Step:
     if window.exe in EVERY_STEP and what != "scroll" and not risk:
         risk = f"in {window.app} a step can start a program or change the computer"
     return Step(text, window.exe, window.app, True, risk, never, window_title=live_title)
+
+
+class Part(TypedDict, total=False):
+    """One step of computer_do."""
+    do: Required[Literal["click", "type", "press", "scroll", "wait"]]
+    target: str
+    text: str
+    replace: bool
+    enter: bool
+    keys: str
+    times: int
+    double: bool
+    direction: Literal["down", "up", "left", "right"]
+    pages: int
+    seconds: int
+
+
+_NEEDS = {"click": ("target",), "type": ("target", "text"), "press": ("keys",), "scroll": (), "wait": ()}
+
+
+def _in_words(part: dict[str, Any]) -> str:
+    """For the user, before anything is done. A ref says nothing to a person."""
+    target = str(part.get("target") or "")
+    item = desk.items.get(target.strip(" []"))
+    where = f"“{item.name if item and item.name else target}”" if target else "the window"
+    do, text = str(part.get("do") or ""), str(part.get("text") or "")
+    if do == "type":
+        return f"Type “{text}” into {where}{' instead of what is there' if part.get('replace') else ''}{' and press Enter' if part.get('enter') else ''}"
+    if do == "press":
+        return f"Press {part.get('keys')}{f' on {where}' if target else ''}"
+    if do == "wait":
+        return f"Wait for “{text}”" if text else "Wait for a change"
+    return f"Scroll {part.get('direction') or 'down'}" if do == "scroll" else f"{'Double-click' if part.get('double') else do.capitalize()} {where}"
+
+
+def alone(window: str, part: dict[str, Any], ref: str = "") -> tuple[str, dict[str, Any]]:
+    """The tool call that does the same as this step of computer_do, for the permissions and the hooks."""
+    do, target = str(part.get("do") or ""), ref or str(part.get("target") or "")
+    if do == "wait":
+        args: dict[str, Any] = {"window": window, "text": str(part.get("text") or ""), "seconds": int(part.get("seconds") or 20)}
+    else:
+        args = {"target": target or window}
+        if do == "click":
+            args |= {"button": "left", "double": bool(part.get("double"))}
+        elif do == "type":
+            args |= {"text": str(part.get("text") or ""), "replace": bool(part.get("replace")), "enter": bool(part.get("enter"))}
+        elif do == "press":
+            args |= {"keys": str(part.get("keys") or ""), "times": int(part.get("times") or 1)}
+        elif do == "scroll":
+            args |= {"direction": str(part.get("direction") or "down"), "pages": int(part.get("pages") or 1)}
+    return f"computer_{do}", args
+
+
+def each(tool: str, args: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The single steps of a computer_do; nothing for any other tool."""
+    if tool != "computer_do":
+        return []
+    return [alone(str(args.get("window") or ""), p) for p in args.get("steps") or [] if isinstance(p, dict)]
 
 
 SYSTEM_KEYS = {(frozenset({"alt"}), "tab"), (frozenset({"alt", "shift"}), "tab"), (frozenset({"alt"}), "escape"), (frozenset({"ctrl"}), "escape"),
@@ -810,11 +880,16 @@ def _it_said(window: Window, lines: list[str], now: list[Window]) -> str:
 
 def _after(did: str, window: Window, before: set[int]) -> str:
     """What the step changed: the new lines of the window, and new windows."""
-    out, old, still = [did], desk.lines.get(window.id, []), True
-    plain = _plain(old)
+    old = desk.lines.get(window.id, [])
+    return _changed(did, window, before, old, *_settled(did, window, before, old))
+
+
+def _settled(did: str, window: Window, before: set[int], old: list[str], tries: int = 3) -> tuple[list[Window], list[str], bool]:
+    """Waits for the app to react: the windows and the lines as they are then, and whether it has come to rest."""
+    still, plain = True, _plain(old)
     now: list[Window] = []
     lines: list[str] = old
-    for _ in range(3):                                              # slow apps get more time
+    for _ in range(tries):                                          # slow apps get more time
         if _stop.wait(SETTLE):
             raise ComputerError(f"{did} Then the user pressed Stop")
         now = _windows()
@@ -824,6 +899,11 @@ def _after(did: str, window: Window, before: set[int]) -> str:
         if _plain(lines) != plain or {w.handle for w in now} != before:
             now, lines, still = _until_still(window, now, lines)
             break
+    return now, lines, still
+
+
+def _changed(did: str, window: Window, before: set[int], old: list[str], now: list[Window], lines: list[str], still: bool) -> str:
+    out, plain = [did], _plain(old)
     new_windows = [w for w in now if w.handle not in before]
     if window.id not in desk.windows:
         out.append(f"The window [{window.id}] is closed now.{_it_said(window, old, now)}")
@@ -961,6 +1041,163 @@ def switch(ask: Ask, told: Callable[[], None]) -> AbstractToolset:
 
     tools = FunctionToolset([computer_turn_on], id="computer-off", instructions=lambda ctx: None if on() else OFF)
     return tools.filtered(lambda ctx, tool: not on())
+
+
+def _act(what: str, w: Window, item: Item | None, args: dict[str, Any]) -> str:
+    """Does one step that is allowed. Returns what the model should know about it, mostly nothing."""
+    if what == "click":
+        screen().do("click", item, args["button"], args["double"])
+    elif what == "type":
+        text = args["text"]
+        return screen().do("type", item, text, args["replace"], args["enter"], w.exe in WRITING_APPS, timeout=60 + min(len(text), 2_000) / 20) or ""
+    elif what == "press":
+        mods, key = keys_of(args["keys"])
+        if key == "escape":
+            watch.ours = time.monotonic() + 2 + args["times"] / 10
+        screen().do("press", w, item, None if item else focused(w), mods, key, max(1, min(30, args["times"])))
+    elif what == "scroll":
+        with desk.lock:
+            parts = [i for i in desk.items.values() if i.window.id == w.id and "scroll" in i.can]
+        screen().do("scroll", w, item, parts, args["direction"], max(1, min(10, args["pages"])))
+    return ""
+
+
+# ------------------------------------------------------ several steps in one call ---
+
+class _Halt(Exception):
+    """computer_do ends here. `whole`: the model needs to see the whole window to go on."""
+
+    def __init__(self, why: str, whole: bool = False):
+        super().__init__(why)
+        self.whole = whole
+
+
+def _label(text: str) -> str:
+    return clean(text).rstrip(".:*… ").casefold()
+
+
+def _named(window: Window, wish: str, what: str) -> list[Item]:
+    """The controls of the window that are called exactly this: a ref, a name, or a line of a look such as `button "Save"`.
+    Never one that is only similar: "Save" is not "Don't save"."""
+    wish = wish.strip()
+    line = re.fullmatch(r'(?:\[?(e\d+)\]?\s*)?(?:([a-z ]+?)\s*"(.*)")?', wish)
+    ref, role, name = (line[1], line[2], line[3]) if line else (None, None, wish)
+    with desk.lock:
+        items = [i for i in desk.near.get(window.id, []) if i.ref]
+        if ref:
+            return [i for i in items if i.ref == ref]
+    hits = [i for i in items if _label(i.name or i.help) == _label(name or wish) and role in (None, i.role)]
+    if what == "type" and (fields := [i for i in hits if i.role in FIELDS]):
+        hits = fields
+    return [hits[-1]] if len(hits) > 1 and _one_in_the_other(window, hits) else hits
+
+
+def _one_in_the_other(window: Window, hits: list[Item]) -> bool:
+    """An entry of a list and the link in it have the same name and are one thing to a person."""
+    near = desk.near[window.id]
+    at = [next(n for n, i in enumerate(near) if i is h) for h in hits]
+    return all(all(i.depth > near[a].depth for i in near[a + 1:b + 1]) for a, b in zip(at, at[1:]))
+
+
+Judge = Callable[[str, dict[str, Any]], tuple[str, Any, str]]       # like PermissionPolicy.evaluate: allow, ask or deny; the assessment; why
+
+
+class _Row:
+    """The steps of one computer_do. Each is judged by the same rules as a single one, on the screen as it is at that moment."""
+
+    def __init__(self, window: Window, judge: Judge, asked: bool) -> None:
+        self.window, self.judge, self.asked = window, judge, asked      # asked: the user has said yes to this very list of steps
+        self.old = desk.lines.get(window.id, [])                        # what the model has seen of it
+        self.before, self.done = _handles(), []                         # type: set[int], list[str]
+        self.now, self.lines, self.still = [], self.old, True           # type: list[Window], list[str], bool
+
+    def run(self, parts: list[dict[str, Any]]) -> str:
+        why, whole = "", False
+        try:
+            self._read()
+            for n, part in enumerate(parts, 1):
+                self._one(part, last=n == len(parts))
+        except _Halt as exc:
+            why, whole = str(exc), exc.whole
+        except ComputerError as exc:
+            why = str(exc)
+        head = f"{len(self.done)} of {len(parts)} steps done" + (":\n" + "\n".join(f"- {d}" for d in self.done) if self.done else ".")
+        if why:
+            n = len(self.done)
+        if why and n == len(parts):                                     # Stop, while the app was still reacting to the last one
+            head += f"\n{why.rstrip('.')}."
+        elif why:
+            head += f"\nStep {n + 1} ({cut(clean(_in_words(parts[n])), 120)}) was not done{', nor what comes after it' if n + 1 < len(parts) else ''}: {why.rstrip('.')}."
+        return _changed(head, self.window, self.before, [] if whole or not self.done else self.old, self.now or _windows(), self.lines, self.still)
+
+    def _read(self) -> None:
+        """The screen as it is now. What the model did not expect is for the model to see first."""
+        if _stop.is_set():
+            raise _Halt("the user pressed Stop")
+        self.now = _windows()
+        if self.window.id not in desk.windows:
+            raise _Halt("the window is closed")
+        if any(w.handle not in self.before and w.exe == self.window.exe for w in self.now):
+            raise _Halt("a new window has come. Read it first")
+        self.window = desk.windows[self.window.id]
+        self.lines = _look_again(self.window)[1]
+
+    def _find(self, wish: str, what: str) -> Item:
+        until = time.monotonic() + APPEARS
+        while True:
+            hits = _named(self.window, wish, what)
+            late = time.monotonic() >= until
+            if not hits and late:                                   # scrolled out of view, or a text that can be clicked without saying so
+                _look_again(self.window, re.sub(r'^.*?"(.*)"$', r"\1", wish))
+                hits = _named(self.window, wish, what)
+            if len(hits) == 1 and hits[0].enabled:
+                return hits[0]
+            if len(hits) > 1:
+                raise _Halt(f"{len(hits)} things here are called {wish!r}:\n" + "\n".join(describe(i) for i in hits[:10]) + "\nUse the ref of the right one. If the user "
+                            "has not said which one they mean, ask them with ask_user")
+            if late:
+                raise _Halt(f"{wish!r} is disabled" if hits else f"there is nothing called {wish!r} here. Use a name or a ref from the window below", whole=True)
+            _stop.wait(0.2)
+            self._read()
+
+    def _one(self, part: dict[str, Any], last: bool) -> None:
+        what, target = str(part.get("do") or ""), str(part.get("target") or "").strip()
+        if what not in _NEEDS:
+            raise _Halt(f"there is no step {what!r}, only {', '.join(_NEEDS)}")
+        if missing := [k for k in _NEEDS[what] if (part.get(k) is None if k == "text" else not str(part.get(k) or "").strip())]:
+            raise _Halt(f"it needs {' and '.join(missing)}")
+        if self.done:
+            self._read()
+        item = self._find(target, what) if target and what != "wait" and target.strip(" []") != self.window.id else None
+        tool, args = alone(self.window.id, part, item.ref if item else "")
+        verdict, a, reason = self.judge(tool, args)
+        if verdict == "deny" or a.step is None or a.step.never:
+            raise _Halt(f"it is not allowed: {reason}")
+        if a.step.risk or a.once or verdict != "allow" and not self.asked:      # such a step has a question, and a record, of its own
+            raise _Halt(f"the user has to allow this one by itself. Call {tool} for it now{f' with target {item.ref!r}' if item else ''}; swax asks them then")
+        if _stop.is_set():
+            raise _Halt("the user pressed Stop")
+        if what == "wait":
+            self._wait(args["text"], max(1, min(30, args["seconds"])))
+            self.done.append(a.step.text)
+            return
+        lines, handles = self.lines, {w.handle for w in self.now}
+        note = _act(what, self.window, item, args)
+        self.done.append(f"{a.step.text}. {note}".rstrip(" ."))
+        # a click can bring a message that changes what comes next, and has to get the time for it. After the others the next step reads the window anyway
+        if not (last or args.get("enter") or what == "press" or what == "click" and item is not None and item.role not in ("check box", "radio button", *FIELDS)):
+            return
+        self.now, self.lines, self.still = _settled("It was done.", self.window, handles, lines)
+        if what == "click" and _plain(self.lines) == _plain(lines) and {w.handle for w in self.now} == handles:
+            self.done[-1] += " (nothing on the screen has changed)"
+
+    def _wait(self, text: str, seconds: int) -> None:
+        until, first = time.monotonic() + seconds, _plain(self.lines)
+        while not (text.strip().lower() in "\n".join(self.lines).lower() if text.strip() else _plain(self.lines) != first):
+            if time.monotonic() >= until:
+                raise _Halt(f"{text!r} has not come in {seconds} seconds" if text.strip() else f"nothing has changed in {seconds} seconds")
+            _stop.wait(0.3)
+            self._read()
 
 
 Elsewhere = Callable[[str, Any, str], Awaitable[str]]
@@ -1109,8 +1346,9 @@ def _instructions_for_chat() -> str | None:
     return f"{INSTRUCTIONS}\n\n{manifest}"
 
 
-def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
-    """The tools of one chat. They are there only while the button is on. `allowed`: may this chat use the app?"""
+def toolset(allowed: Callable[[str], bool], judge: Judge | None = None) -> AbstractToolset:
+    """The tools of one chat. They are there only while the button is on. `allowed`: may this chat use the app?
+    `judge`: what the permissions say about one step of computer_do; without it there are no steps in a row."""
     global RunContext
     from pydantic_ai import RunContext
     from pydantic_ai.toolsets import FunctionToolset
@@ -1227,7 +1465,7 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             w, item = _target(target, said=window)
             patience.seen.clear()
             before = _handles()
-            screen().do("click", item, button, double)
+            _act("click", w, item, {"button": button, "double": double})
             return _after(f"Done: {step.text}.", w, before)
         return _said(work)
 
@@ -1246,8 +1484,8 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             w, item = _target(target, said=window)
             patience.seen.clear()
             before = _handles()
-            note = screen().do("type", item, text, replace, enter, w.exe in WRITING_APPS, timeout=60 + min(len(text), 2_000) / 20)
-            return _after(f"Done: {step.text}. {note or ''}".rstrip(), w, before)
+            note = _act("type", w, item, {"text": text, "replace": replace, "enter": enter})
+            return _after(f"Done: {step.text}. {note}".rstrip(), w, before)
         return _said(work)
 
     def computer_press(ctx: RunContext[Any], target: str, keys: str, times: int = 1, window: str = "") -> str:
@@ -1263,11 +1501,9 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             step = _checked(ctx, target=target, keys=keys)
             w, item = _target(target, item_needed=False, said=window)
             patience.seen.clear()
-            mods, key = keys_of(keys)
+            keys_of(keys)
             before = _handles()
-            if key == "escape":
-                watch.ours = time.monotonic() + 2 + times / 10
-            screen().do("press", w, item, None if item else focused(w), mods, key, max(1, min(30, times)))
+            _act("press", w, item, {"keys": keys, "times": times})
             return _after(f"Done: {step.text}.", w, before)
         return _said(work)
 
@@ -1284,10 +1520,8 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             step = _checked(ctx, target=target, direction=direction)
             w, item = _target(target, item_needed=False, said=window)
             patience.seen.clear()
-            with desk.lock:
-                parts = [i for i in desk.items.values() if i.window.id == w.id and "scroll" in i.can]
             before = _handles()
-            screen().do("scroll", w, item, parts, direction, max(1, min(10, pages)))
+            _act("scroll", w, item, {"direction": direction, "pages": pages})
             return _after(f"Done: {step.text}.", w, before)
         return _said(work)
 
@@ -1325,6 +1559,33 @@ def toolset(allowed: Callable[[str], bool]) -> AbstractToolset:
             return f"{step.text}: started, but no new window has appeared. It may have been open already.{later}\n" + _window_list(allowed)
         return _said(work)
 
-    tools = FunctionToolset([computer_look, computer_wait, computer_click, computer_type, computer_press, computer_scroll, computer_open], id="computer",
+    def computer_do(ctx: RunContext[Any], window: str, steps: list[Part]) -> str:
+        """Do several steps in one window with one call, for example fill in a whole form. Much faster than one call for each step. No look is needed before: things are found by the name that is written on them.
+
+        It ends at the first step that fails, that is not clear, that opens a new window or that the user has to allow (sending, deleting, paying), and says what was done and what is on the screen.
+
+        Args:
+            window: A window id such as "w1", or the name of the app.
+            steps: In order, at most 12. Each has `do` and what it needs:
+                {"do": "click", "target": "Bold"} ("double": true for a double-click),
+                {"do": "type", "target": "Subject", "text": "Hello"} ("replace": true to replace what is there, "enter": true to press Enter after it),
+                {"do": "press", "keys": "ctrl+a"} ("target", "times"), {"do": "scroll", "direction": "down"} ("target", "pages"),
+                {"do": "wait", "text": "Results"} until this text is there ("seconds", at most 30).
+                `target` is the exact name on the screen, or a ref such as "e12".
+        """
+        def work() -> str:
+            _checked(ctx, window=window, steps=steps)
+            if judge is None:
+                raise ComputerError("Steps in a row are not possible here. Do them one by one")
+            if not 0 < len(steps) <= MAX_PARTS:
+                raise ComputerError(f"Nothing was done: give 1 to {MAX_PARTS} steps")
+            w, _ = _target(window, item_needed=False)
+            patience.seen.clear()
+            # an "ask" now means that the user was asked, and has said yes to these steps and to no others
+            asked = judge("computer_do", {"window": window, "steps": steps})[0] == "ask"
+            return _Row(w, judge, asked).run(steps)                     # type: ignore[arg-type]
+        return _said(work)
+
+    tools = FunctionToolset([computer_do, computer_look, computer_wait, computer_click, computer_type, computer_press, computer_scroll, computer_open], id="computer",
                             instructions=lambda ctx: _instructions_for_chat())
     return tools.filtered(lambda ctx, tool: on())

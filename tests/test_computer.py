@@ -86,7 +86,7 @@ class Chat:
     def __init__(self, root, mode="default", answer="allow_session"):
         self.policy, self.answer, self.asked, self.n, self.root = PermissionPolicy(mode=mode, root=root), answer, [], 0, root
         self.policy.prompter = self
-        self.tools = computer.toolset(self.policy.may_use).wrapped.tools
+        self.tools = computer.toolset(self.policy.may_use, lambda tool, args: self.policy.evaluate(tool, args, root)).wrapped.tools
 
     async def ask_permission(self, req):
         self.asked.append(req)
@@ -548,6 +548,15 @@ def test_a_real_window_is_used_without_mouse_and_keyboard(real, monkeypatch):
     assert '"Row 3" (selected)' in real.use("click", target=real.ref("Row 3"))
     assert "Row 9" in real.use("scroll", target="Swax test")
     assert time.monotonic() - began < 12                    # each step once waited 2 s for the keyboard focus
+
+
+def test_several_steps_in_a_real_window_with_one_call(real):
+    before = len(real.asked)
+    said = real.use("do", window="Swax test", steps=[
+        {"do": "type", "target": "Your name:", "text": "Karim", "replace": True}, {"do": "click", "target": "Row 2"}, {"do": "click", "target": "Send"}, {"do": "click", "target": "Row 1"}])
+    assert "2 of 4" in said and "computer_click" in said and len(real.asked) == before      # sending has its own question
+    look = real.use("look", window="Swax test")
+    assert '= "Karim"' in look and '"Row 2" (selected)' in look
 
 
 def test_a_window_that_is_gone_or_a_changed_button(real, window):

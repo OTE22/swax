@@ -1036,7 +1036,7 @@ def read_skill(
         )
     else:
         text = _substitute_skill_args(text, arguments=effective_args)
-    return text + _own_files(skill_file.parent)
+    return text + _own_files(skill_file.parent) + _guide_of(skill_file, src, text, permissions)
 
 
 async def read_skill_async(
@@ -1061,7 +1061,15 @@ async def read_skill_async(
         )
     else:
         text = _substitute_skill_args(text, arguments=effective_args)
-    return text + _own_files(skill_file.parent)
+    return text + _own_files(skill_file.parent) + _guide_of(skill_file, src, text, permissions)
+
+
+def _guide_of(skill_file: Path, src: str, text: str, permissions: Any) -> str:
+    """ego-browser keeps its real instructions in the program. Only for a skill of the user, also one from Claude Code or Codex, never for one that came with a project."""
+    if src not in ("mine", "home") or skill_file.parent.name != "ego-browser":
+        return ""
+    from swarm.tools import ego
+    return ego.guide(text, permissions)
 
 
 def _own_files(folder: Path) -> str:

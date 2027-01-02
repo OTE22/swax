@@ -315,7 +315,8 @@ def _assess_computer(tool: str, args: dict[str, Any]) -> ToolAssessment:
         a.note = " ".join(filter(None, [f"The text: “{typed[:2000]}”" if len(typed) > 60 else "", "swax asks before every step like this." if step.risk else ""]))
     elif step.app:
         a.question = f"Let swax use {step.app_name}?"
-        a.note = (f"First step: {step.text}. In this chat swax can then read this app's windows and click and type in them. What it reads goes to "
+        first = f"The steps:\n{step.parts}\n" if step.parts else f"First step: {step.text}. "
+        a.note = (f"{first}In this chat swax can then read this app's windows and click and type in them. What it reads goes to "
                   "the model. It still asks before it sends, deletes or pays.")
     return a
 

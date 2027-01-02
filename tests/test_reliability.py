@@ -193,7 +193,7 @@ def test_without_internet_swax_waits_and_then_stops_instead_of_switching_for_eve
 
 def test_a_silent_free_model_is_not_waited_for_ten_minutes(lab, monkeypatch):
     monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
-    monkeypatch.setattr(lab.resilience, "SILENCE", 0.2)
+    monkeypatch.setattr(lab.resilience, "SILENCES", (0.2, 0.2, 0.2))
 
     class Silent(Flaky):
         quiet = 2
@@ -213,7 +213,7 @@ def test_a_silent_free_model_is_not_waited_for_ten_minutes(lab, monkeypatch):
 
     model = Silent("a:free")                    # /stop still works while it is silent
     h, events = lab.make(model)
-    monkeypatch.setattr(lab.resilience, "SILENCE", 20)
+    monkeypatch.setattr(lab.resilience, "SILENCES", (20, 20, 20))
 
     async def stop_it():
         turn = asyncio.create_task(h.turn("hi"))
@@ -222,6 +222,59 @@ def test_a_silent_free_model_is_not_waited_for_ten_minutes(lab, monkeypatch):
         await asyncio.wait_for(turn, 5)
     asyncio.run(stop_it())
     assert kinds(events) == ["stopped"]
+
+
+class Slow(Flaky):
+    """Begins each answer after the next of these waits."""
+
+    def __init__(self, name, *waits):
+        super().__init__(name)
+        self.waits, self.asked = list(waits), 0
+
+    @asynccontextmanager
+    async def request_stream(self, *args, **kwargs):
+        self.asked += 1
+        await asyncio.sleep(self.waits.pop(0) if self.waits else 0)
+        async with super().request_stream(*args, **kwargs) as stream:
+            yield stream
+
+
+def test_a_free_answer_that_hangs_is_asked_for_again_soon(lab, monkeypatch):
+    """One free answer in ninety hung for one to three minutes, and the next try came at once."""
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    assert lab.resilience.SILENCES[0] <= 30 and lab.resilience.SILENCES[-1] >= 180
+    monkeypatch.setattr(lab.resilience, "SILENCES", (0.2, 30.0, 30.0))
+    model = Slow("hangs:free", 20)
+    h, events = lab.make(model, stand_ins=False)
+    started = time.time()
+    assert asyncio.run(h.turn("hi")) == "hello" and time.time() - started < 10
+    assert kinds(events) == ["model_wait", "done"] and model.asked == 2
+
+
+def test_each_further_try_waits_longer_so_a_slow_model_still_answers(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    monkeypatch.setattr(lab.resilience, "SILENCES", (0.1, 0.2, 30.0))
+    model = Slow("slow:free", 1.0, 1.0, 1.0)
+    h, events = lab.make(model, stand_ins=False)
+    assert asyncio.run(h.turn("hi")) == "hello"
+    assert kinds(events) == ["model_wait", "model_wait", "done"] and model.asked == 3
+
+
+def test_a_model_that_is_always_slow_to_begin_is_given_its_time_from_then_on(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "RESEND_WAIT", 0.0)
+    monkeypatch.setattr(lab.resilience, "SILENCES", (0.2, 30.0, 30.0))
+    model = Slow("always-slow:free", 1.0, 1.0, 1.0)
+    h, events = lab.make(model, stand_ins=False)
+    assert asyncio.run(h.turn("hi")) == "hello" and model.asked == 2
+    assert asyncio.run(h.turn("again")) == "hello" and model.asked == 3      # no try was cut off this time
+    assert kinds(events).count("model_wait") == 1
+
+
+def test_a_paid_model_is_never_asked_twice_for_being_slow(lab, monkeypatch):
+    monkeypatch.setattr(lab.resilience, "SILENCES", (0.1, 0.1, 0.1))
+    model = Slow("paid", 0.6)
+    h, events = lab.make(model, stand_ins=False)
+    assert asyncio.run(h.turn("hi")) == "hello" and model.asked == 1 and kinds(events) == ["done"]
 
 
 def test_an_overloaded_free_model_gets_two_more_tries_then_another_one_answers(lab, monkeypatch):

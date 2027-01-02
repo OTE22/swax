@@ -41,7 +41,7 @@ MAX_TOTAL_WAIT = 240.0          # per request
 PATIENCE = 30.0                 # an overloaded free model gets this long, then another free one goes on
 BUSY_WAITS = (4.0, 12.0)        # the provider said "too many" but not until when
 DOWN_WAITS = (5.0, 15.0, 30.0, 60.0)    # "overloaded", "bad gateway": most often over within a minute or two
-SILENCE = 180.0                 # a free model that says nothing for this long won't; a paid one gets the client's 10 minutes
+SILENCES = (30.0, 60.0, 180.0)  # a free answer that hasn't begun by then hangs: ask again, and wait longer. A paid one gets the client's 10 minutes
 RESEND_WAIT = 2.0
 MOST_BREAKS = 3                 # answers in a row that broke off: then it is no accident
 OFFLINE_WAITS = (10.0, 20.0, 40.0, 60.0, 60.0, 60.0)     # no model can be reached: a dropped Wi-Fi is often back by then
@@ -49,6 +49,7 @@ FREE_MODELS = ("super-vl", "ultra", "free")
 DOWN_FOR = 600.0                # don't ask a model that was gone again for this long
 
 _down_until: dict[str, float] = {}
+_begins: dict[str, float] = {}  # how long the last answer of a free model took to begin: some are always slow
 
 
 def is_free(model_id: str) -> bool:
@@ -370,14 +371,18 @@ class PatientModel(WrapperModel):
         """Wait for the answer to begin."""
         if not is_free(self.wrapped.model_name):
             return await opened.__aenter__()
-        limit = asyncio.timeout(SILENCE)
+        name = self.wrapped.model_name
+        patience = min(SILENCES[-1], max(SILENCES[min(self._resent, len(SILENCES) - 1)], 2 * _begins.get(name, 0.0)))
+        limit, asked = asyncio.timeout(patience), time.monotonic()
         try:
             async with limit:
-                return await opened.__aenter__()
+                stream = await opened.__aenter__()
+            _begins[name] = time.monotonic() - asked
+            return stream
         except TimeoutError:
             if not limit.expired():
                 raise
-            raise ModelTimeoutError(self.wrapped.model_name, f"no answer for {SILENCE:.0f}s") from None
+            raise ModelTimeoutError(name, f"no answer for {patience:.0f}s") from None
 
     @asynccontextmanager
     async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):

@@ -298,3 +298,40 @@ def test_nobody_waits_for_an_index_that_can_not_be_written(tmp_path, monkeypatch
     monkeypatch.setattr(e.Index, "put", lambda *a, **k: (_ for _ in ()).throw(e.sqlite3.OperationalError("database or disk is full")))
     got = read(engine, tmp_path / "p.db", [[f"{n}.txt", "x", "text", "1"] for n in range(5)])
     assert got["left"] == 0 and got["problems"] == [("the index", "database or disk is full")]
+
+
+def test_long_work_in_the_background_rests_and_short_work_does_not(monkeypatch):
+    """Reading a whole project kept half of a laptop busy for half an hour."""
+    clock, slept = [100.0], []
+    monkeypatch.setattr(e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e.time, "sleep", lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)))
+    made = e.Engine(Path("nowhere"))
+    pause = made.pace()
+    for _ in range(5):                          # a few files after an edit: at once
+        clock[0] += 3
+        pause()
+    assert not slept
+    for _ in range(20):
+        clock[0] += 3
+        pause()
+    worked, rested = 20 * 3, sum(slept)
+    assert 0.7 * worked <= rested <= worked * 1.1
+    clock[0] += 500                             # one enormous piece does not stop everything for as long
+    slept.clear()
+    pause()
+    assert 0 < sum(slept) <= e.LONGEST_REST and made.asked >= clock[0] - e.LONGEST_REST       # and it is not taken for idle
+
+
+@pytest.mark.parametrize("processors, threads", [(None, 1), (2, 1), (4, 1), (8, 2), (16, 4), (64, 4)])
+def test_it_takes_a_quarter_of_the_processor_and_does_not_spin(monkeypatch, processors, threads):
+    import sys
+    from types import SimpleNamespace
+    made_with = []
+
+    class Options:
+        def add_session_config_entry(self, key, value):
+            self.__dict__[key] = value
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(SessionOptions=Options, InferenceSession=lambda path, opts, providers: made_with.append(vars(opts))))
+    monkeypatch.setattr(e.os, "cpu_count", lambda: processors)
+    e.Model(Path("nowhere"))._part("model")
+    assert made_with[0]["intra_op_num_threads"] == threads and made_with[0]["session.intra_op.allow_spinning"] == "0"

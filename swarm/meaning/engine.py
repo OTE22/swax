@@ -29,6 +29,8 @@ import numpy as np
 DIM = 768
 FORMAT = "2"                        # another way of cutting or preparing: every index is made anew
 IDLE = 600.0                        # seconds without a request, then the memory is given back
+SPRINT = 20.0                       # seconds of work in the background at full speed: what a few edits need. After that it rests as long as it works
+LONGEST_REST = 5.0
 CHUNK, CHUNK_LINES = 1500, 60       # characters and lines of one piece of text
 GIST = 420                          # characters of a piece of code that the model reads
 MAX_PIECES = 200                    # of one file
@@ -219,7 +221,9 @@ class Model:
         if name not in self.parts:                              # each part is loaded when it is needed first
             import onnxruntime as ort
             opts = ort.SessionOptions()
-            opts.intra_op_num_threads = max(1, min(8, (os.cpu_count() or 2) // 2))
+            # measured on a laptop with 8 processors: 2 threads that don't spin while they wait for each other are as fast as 4 that do, for 60 % of the work
+            opts.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) // 4))
+            opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
             opts.enable_cpu_mem_arena = False                   # else the memory of the largest picture is kept
             opts.log_severity_level = 3
             self.parts[name] = ort.InferenceSession(str(self.folder / f"onnx/{name}_q4.onnx"), opts, providers=["CPUExecutionProvider"])
@@ -501,6 +505,19 @@ class Engine:
         while self.asking:                                      # a question goes before the work in the background
             time.sleep(0.02)
 
+    def pace(self):
+        """For one long work in the background: called before every piece of it."""
+        began = last = time.monotonic()
+
+        def pause() -> None:
+            nonlocal last
+            self._wait()
+            now = time.monotonic()
+            if now - began > SPRINT and now > last:
+                time.sleep(min(now - last, LONGEST_REST))
+            self.asked = last = time.monotonic()
+        return pause
+
     # -- requests --
 
     def sync(self, db: str, files: list, **_) -> dict:
@@ -519,6 +536,7 @@ class Engine:
         return index.state()
 
     def _work(self, index: Index) -> None:
+        pause = self.pace()
         while True:
             with index.lock:
                 if not index.wanted or index.closing:
@@ -526,11 +544,10 @@ class Engine:
                     return
                 name, path, kind, mark = index.wanted.pop(0)
                 index.now, index.left = name, len(index.wanted) + 1
-            self._wait()
-            self.asked = time.monotonic()
+            pause()
             try:
                 if index.marks().get(name) != mark:             # another swax may have done it meanwhile
-                    self._read(index, name, path, kind, mark, self._wait)
+                    self._read(index, name, path, kind, mark, pause)
             except sqlite3.Error as exc:                        # a full disk, a damaged index: nobody may wait for the rest
                 with index.lock:
                     index.wanted, index.left, index.now, index.thread, index.trouble = [], 0, "", None, str(exc)

@@ -247,4 +247,12 @@ uv sync
 uv run pytest                              # more than 5,200 tests, no key and no network needed
 ```
 
-[Development guide](docs/development.md): how the code is laid out, tests, releases. swax is built on [Pydantic AI](https://ai.pydantic.dev). License: MIT, and [the skills of others](swarm/bundled_skills/THIRD_PARTY.md) under MIT and Apache 2.0.
+[Development guide](docs/development.md): how the code is laid out, tests, releases. swax is built on [Pydantic AI](https://ai.pydantic.dev).
+
+## License
+
+swax is free under the [MIT License](LICENSE). You may use, change, share and sell it, also at work. **One condition:** keep the copyright line and the license text in every copy, or larger part, of swax that you pass on. It comes without a warranty.
+
+If you build on swax, a link is welcome: `Based on swax by OTE22, https://github.com/OTE22/swax, MIT License`.
+
+The skills that come with swax were written by others, [under MIT and Apache 2.0](swarm/bundled_skills/THIRD_PARTY.md).

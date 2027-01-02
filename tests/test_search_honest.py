@@ -11,6 +11,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from test_acp_editor import SAY_OK, Client, call, home, model_of  # noqa: F401
 from test_subagent import scripted_model
 
+from swarm import paths
 from swarm.harness import Harness
 from swarm.tools import web_tools
 from swarm.context.agents_def import AgentDef
@@ -138,7 +139,9 @@ def test_a_person_gets_a_short_message_and_the_model_all_of_it(home, engine):  #
     card = asyncio.run(run())
     assert "api.php" in web_tools.web_search("phones")           # the model is told where it can still look
     text = card["content"][-1]["content"]["text"]
-    assert card["status"] == "failed" and len(text) < 330 and "person" in text and "TAVILY_API_KEY" in text and "api.php" not in text
+    words = text.replace(str(paths.swax_home() / ".env"), "")    # how long the path is differs on each computer
+    assert words != text and len(words) < 260
+    assert card["status"] == "failed" and "person" in text and "TAVILY_API_KEY" in text and "api.php" not in text
 
 
 def test_a_command_that_is_sent_back_ends_its_card(home, monkeypatch):  # noqa: F811

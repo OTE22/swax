@@ -863,7 +863,7 @@
     hello.replaceChildren(mark, el('h1', null, state.folder ? `What should we do in ${state.folder}?` : 'What should we do?'), el('p', null, state.ready ? 'swax asks before it changes files or runs commands.' : early ? 'Starting swax… Your message goes as soon as it is ready.' : 'Starting swax…'),
       ...IDEAS.map(([i, text]) => el('button.start', { onclick: () => { input.value = text; changed(); input.focus(); } }, icon(i), el('span', null, text))),
       el('button.start.all', { onclick: () => commandsMenu() }, icon('slash'), el('span', null, 'Show all commands'), el('small', null, canRun ? String(allCommands().length) : '')),
-      state.apps && state.apps.able && !state.apps.count && el('button.start', { onclick: () => window.SwaxUI.apps && window.SwaxUI.apps('discover') }, icon('shield'), el('span', null, 'Auto-detect & authorize your apps'), el('small', null, 'Mail, Excel, Web & MCP')),
+      ...(state.apps && state.apps.able && !state.apps.count ? [el('button.start', { onclick: () => window.SwaxUI.apps && window.SwaxUI.apps('discover') }, icon('shield'), el('span', null, 'Auto-detect & authorize your apps'), el('small', null, 'Mail, Excel, Web & MCP'))] : []),
       ...(recent && recent.length ? [el('h2', null, 'Recent chats'), ...recent.slice(0, 4).map((r) => el('button.start', { onclick: () => send('open', { id: r.id }) }, icon('clock'), el('span', null, r.title), el('small', null, ago(r.at))))] : []));
     return undefined;
   }

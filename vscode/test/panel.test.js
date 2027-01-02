@@ -62,3 +62,10 @@ test('every /command result card has a close button and updates in place when re
   assert.match(cmdSrc, /x\.norm === norm && x\.box\.isConnected/);
   assert.match(ext, /case 'commandClose':\s*this\.commands\.close\(m\.id\);/);
 });
+
+test('the start screen shows no stray "false": replaceChildren writes every value that is not an element', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'media', 'app.js'), 'utf8');
+  const from = src.indexOf('hello.replaceChildren(mark'), call = src.slice(from, src.indexOf('return undefined;', from));
+  assert.ok(from > 0 && call.includes('Show all commands'));
+  assert.deepEqual(call.split('\n').filter((line) => /^\s*state\b.*&& el\(/.test(line)), []);
+});

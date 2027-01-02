@@ -303,11 +303,16 @@ def test_doctor_with_wrong_words_and_while_the_model_works(desk):
     assert "Python runtime" in desk.say("/doctor")
 
 
-def test_doctor_is_whole_in_a_narrow_window(desk):
+def test_doctor_is_whole_in_a_narrow_window(desk, monkeypatch):
     cli_app.ui.console.width = 50
-    said = re.sub(r"\W+", "", desk.say("/doctor"))
     from swarm.cli import power_cmds
-    for c in power_cmds.run_doctor(desk.runner):
+    checks: list[dict] = []
+    real = power_cmds.run_doctor
+    # the very rows that were shown: a second reading can find another amount of free disk space
+    monkeypatch.setattr(power_cmds, "run_doctor", lambda *a, **k: checks.extend(real(*a, **k)) or list(checks))
+    said = re.sub(r"\W+", "", desk.say("/doctor"))
+    assert checks
+    for c in checks:
         assert re.sub(r"\W+", "", c["detail"]) in said and re.sub(r"\W+", "", c["fix"]) in said, c
 
 

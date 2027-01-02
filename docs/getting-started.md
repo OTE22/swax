@@ -28,7 +28,7 @@ You need Python 3.11 or newer, or Node.js 18 or newer, and `git`.
 npm install -g @ote22/swax
 ```
 
-Without Node.js: `uv tool install git+https://github.com/OTE22/swax.git`. More ways are in the [README](../README.md#global-installation-any-cli-any-os).
+Without Node.js: `uv tool install git+https://github.com/OTE22/swax.git`. More ways are in the [README](../README.md#install).
 
 **In the terminal:** make a folder, go into it and type `swax`.
 
@@ -269,7 +269,8 @@ you:     /net host anywhere
          /net on omar
          /net invite            shows one line to send to your friend
 friend:  /net join …            pastes that line
-both:    /chat @omar            then just type. /chat off goes back to swax
+         /chat @omar            then just type. You write back with /chat and their name
+                                /chat off goes back to swax
 ```
 
 `/net ask @omar <question>` asks one friend, `/net council <question>` asks several, who also check the first answer. You see what is sent, and nothing goes out before you say yes.

@@ -1,6 +1,31 @@
 # swax for VS Code
 
-The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here? [Build an app with swax](https://github.com/OTE22/swax/blob/main/docs/getting-started.md) goes through most of it once. [Every command](https://github.com/OTE22/swax/blob/main/docs/commands.md) has its own page.
+**A coding agent next to your code.** You describe a task. swax reads the project, shows you each change before it makes it, runs the tests, and tells you what really happened.
+
+![Two tests fail: swax finds the cause, asks before each edit, and the tests pass](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/demo.gif)
+
+[Build an app with swax](https://github.com/OTE22/swax/blob/main/docs/getting-started.md) · [All guides](https://github.com/OTE22/swax/blob/main/docs/README.md) · [Every command](https://github.com/OTE22/swax/blob/main/docs/commands.md)
+
+## Start
+
+1. Install swax: `npm install -g @ote22/swax`, and [the extension](#build)
+2. Open a folder and click the swax icon in the side bar, or press `Alt+Shift+S`.
+3. No API key yet? The panel offers to set one up. Free models and models on your own computer work too.
+4. Write what you want, or click one of the suggestions.
+
+![The start screen of swax next to your code](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/vscode-start.png)
+
+## What you get
+
+| | |
+|---|---|
+| ![A change with Allow and Deny](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/ask-before-edit.png) | ![What the model gets instead of personal data](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/masking.png) |
+| **You see each change first.** `1` allows, `2` allows for the chat, `3` refuses | **Personal data can stay hidden.** The eye shows both sides |
+| ![What fills the memory of the model](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/context.png) | ![The list of commands](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/commands-menu.png) |
+| **You see where the tokens go.** Click the ring | **Every command of the terminal.** Type `/` |
+
+<details>
+<summary><b>Everything in one list</b></summary>
 
 - **Diffs** in the chat as swax edits, with line numbers and colours. Open any of them in VS Code's own diff editor, or undo a file.
 - **Tidy and checked before it runs**: each file swax writes goes through the formatter and the language servers of VS Code first (about 30 more languages through `/lsp`). What they find, swax repairs before it runs anything. Setting: `swax.checkEdits`.
@@ -22,11 +47,7 @@ The [swax](https://github.com/OTE22/swax) coding agent in your editor. New here?
 - **Agent Teams, Custom Subagents & Workflows** (`/team`, `/agents`, `/workflows`, `/peers`, `/bg`, `/pr`): parallel teammates with dependency-aware task queues, isolated worktrees, `@file` expansion, `ultrathink`, and forked skills.
 - **Chats** are saved per folder and shared with swax in the terminal. Several can run at once.
 
-## Start
-
-1. Install swax: `npm install -g @ote22/swax`
-2. Open a folder and click the swax icon in the side bar, or press `Alt+Shift+S`.
-3. No API key yet? The panel offers to set one up.
+</details>
 
 ## Handy
 
@@ -98,6 +119,8 @@ swax can download Google's [EmbeddingGemma 2](https://huggingface.co/google/embe
 
 When the model doesn't know what you mean, or is stuck, it asks: a card with answers appears above the message box. Click one, press its number, or write your own answer in the message box. swax then goes on from where it was. **Skip** lets it choose by itself.
 
+![A question with answers to click](https://raw.githubusercontent.com/OTE22/swax/main/docs/images/question.png)
+
 It works with every model and every tool. Some models don't notice that they are stuck, so swax watches too: when a model does the same step again and again, or four steps in a row have failed, swax stops it and asks you what to do.
 
 ## Authorized Apps & Smart Discovery (`/apps`)
@@ -163,4 +186,10 @@ Press the eye next to the message box and choose **Hide it from the model**. Whi
 
 ## Build
 
-`node --test test/` runs the tests. `node build.js` makes the `.vsix` file; install it with *Extensions: Install from VSIX...*. There are no dependencies.
+```bash
+node build.js                                  # makes swax-<version>.vsix
+code --install-extension swax-<version>.vsix   # or: Extensions: Install from VSIX...
+node --test test/                              # the tests
+```
+
+There are no dependencies. The extension is not in the Marketplace yet.
